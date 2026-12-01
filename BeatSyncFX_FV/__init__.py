@@ -1,0 +1,1 @@
+"""Portable BeatSyncFX application package."""
