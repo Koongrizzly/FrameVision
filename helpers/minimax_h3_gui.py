@@ -52,7 +52,7 @@ APP_UPDATE_REPO = "Koongrizzly/MiniMax_H3_Standalone_app"
 APP_UPDATE_PAGE = f"https://github.com/{APP_UPDATE_REPO}"
 APP_UPDATE_ZIP = f"https://api.github.com/repos/{APP_UPDATE_REPO}/zipball"
 APP_UPDATE_STATE = PRESET_DIR / "minimax_h3_update_state.json"
-APP_UPDATE_EXCLUDED_TOP = {"environments", "models", "output", "logs", "jobs", ".git"}
+APP_UPDATE_EXCLUDED_TOP = {"environments", "models", "output", "logs", "jobs", ".git", "beatsyncfx", "beatsyncfx_fv"}
 APP_UPDATE_EXCLUDED_PREFIXES = {"presets/setsave", "h3_prompt_builder/.runtime"}
 
 
@@ -3286,6 +3286,9 @@ class MainWindow(QMainWindow):
         if not rel or rel.endswith("/"):
             return False
         low = rel.lower()
+        # BeatSyncFX is maintained independently by FrameVision.
+        if low.split("/", 1)[0] in {"beatsyncfx", "beatsyncfx_fv"}:
+            return False
         # Never touch FrameVision's imported MiniMax helper/queue integration.
         if low == "helpers" or low.startswith("helpers/"):
             return False
@@ -3317,7 +3320,12 @@ class MainWindow(QMainWindow):
             extract_dir = temp_dir / "extract"
             extract_dir.mkdir(parents=True, exist_ok=True)
             with zipfile.ZipFile(zip_path, "r") as zf:
-                zf.extractall(extract_dir)
+                zf.extractall(extract_dir, members=[
+                    member for member in zf.infolist()
+                    if len(member.filename.replace("\\", "/").split("/")) < 2
+                    or member.filename.replace("\\", "/").split("/")[1].lower()
+                    not in {"beatsyncfx", "beatsyncfx_fv"}
+                ])
             roots = [x for x in extract_dir.iterdir() if x.is_dir()]
             if len(roots) != 1:
                 raise RuntimeError("Unexpected GitHub repository ZIP layout.")
@@ -3458,9 +3466,10 @@ print("FRAMEVISION_MINIMAX_ALL_DOWNLOADS_COMPLETE", flush=True)
         if not parts or parts[0].lower() in {x.lower() for x in APP_UPDATE_EXCLUDED_TOP}:
             return False
         low = rel.lower()
-        # FrameVision owns these two GUI integration files. Never replace them
+        # FrameVision owns these GUI integration files. Never replace them
         # with standalone-repository copies during an application update.
-        if low in {"helpers/minimax_h3_gui.py", "helpers/minimax_music_clip.py"}:
+        if low in {"helpers/minimax_h3_gui.py", "helpers/minimax_music_clip.py",
+                   "helpers/tools_tab.py", "helpers/beatsyncfx_bridge.py"}:
             return False
         if any(low == p.lower() or low.startswith(p.lower() + "/") for p in APP_UPDATE_EXCLUDED_PREFIXES):
             return False
@@ -3515,7 +3524,12 @@ print("FRAMEVISION_MINIMAX_ALL_DOWNLOADS_COMPLETE", flush=True)
             extract_dir = temp_dir / "extract"
             extract_dir.mkdir(parents=True, exist_ok=True)
             with zipfile.ZipFile(zip_path, "r") as zf:
-                zf.extractall(extract_dir)
+                zf.extractall(extract_dir, members=[
+                    member for member in zf.infolist()
+                    if len(member.filename.replace("\\", "/").split("/")) < 2
+                    or member.filename.replace("\\", "/").split("/")[1].lower()
+                    not in {"beatsyncfx", "beatsyncfx_fv"}
+                ])
 
             roots = [p for p in extract_dir.iterdir() if p.is_dir()]
             if len(roots) != 1:

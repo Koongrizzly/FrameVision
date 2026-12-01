@@ -828,6 +828,33 @@ class InstantToolsPane(QWidget):
         sec_videotext = CollapsibleSection("Video Text Overlay", expanded=False)
         sec_transition_video = CollapsibleSection("Transition Video", expanded=False)
         sec_beatsyncvisuals = CollapsibleSection("Beat-synced visuals", expanded=False)
+        sec_beatsyncfx = CollapsibleSection("BeatSyncFX", expanded=False)
+        _bs_layout = QVBoxLayout()
+        _bs_placeholder = QLabel("Expand to load BeatSyncFX.")
+        _bs_placeholder.setWordWrap(True)
+        _bs_layout.addWidget(_bs_placeholder)
+        sec_beatsyncfx.setContentLayout(_bs_layout)
+        self._beatsyncfx_widget = None
+        def _load_beatsyncfx(on):
+            if not on:
+                if self._beatsyncfx_widget is not None:
+                    self._beatsyncfx_widget.host_pause()
+                return
+            if self._beatsyncfx_widget is not None:
+                return
+            try:
+                from helpers.beatsyncfx_bridge import create_widget
+                editor = create_widget(self.main, sec_beatsyncfx.content, ROOT)
+                self._beatsyncfx_widget = editor
+                _bs_layout.removeWidget(_bs_placeholder)
+                _bs_placeholder.hide()
+                _bs_layout.addWidget(editor)
+                sec_beatsyncfx.content.setProperty("expand_min_h", 850)
+                sec_beatsyncfx.content.updateGeometry()
+                sec_beatsyncfx.updateGeometry()
+            except Exception as exc:
+                _bs_placeholder.setText("BeatSyncFX could not load: " + str(exc) + "\nCollapse and reopen to retry.")
+        sec_beatsyncfx.toggle.toggled.connect(_load_beatsyncfx)
         sec_describe = CollapsibleSection("Describe anything with Qwen3 VL", expanded=False)
         sec_lora_trainer = CollapsibleSection("LoRA Trainer", expanded=False)
         # Lazy-load the trainer only when this dropdown is opened. The embedded
@@ -1654,7 +1681,7 @@ class InstantToolsPane(QWidget):
         sec_beatsyncvisuals.setContentLayout(_bsv_layout)
 
         default_sections = [s for s in [sec_prompt, sec_lora_trainer, sec_bg, sec_image_fx_lab, sec_describe, sec_qwen3tts, sec_dotstts, sec_meme, sec_music, sec_audio, sec_speed, sec_reverse, sec_upscale, sec_rife,
-                            sec_resize, sec_trim, sec_crop, sec_videotext, sec_transition_video, sec_beatsyncvisuals, sec_splitglue, sec_gif, sec_extract, sec_whisper, sec_rename, sec_metadata] if s is not None]
+                            sec_resize, sec_trim, sec_crop, sec_videotext, sec_transition_video, sec_beatsyncvisuals, sec_beatsyncfx, sec_splitglue, sec_gif, sec_extract, sec_whisper, sec_rename, sec_metadata] if s is not None]
 
 # sec_musicclip,  # to re add put this back in default_sections
 
@@ -1697,6 +1724,7 @@ class InstantToolsPane(QWidget):
                 "Video Text Overlay": sec_videotext,
                 "Transition Video": sec_transition_video,
                 "Beat-synced visuals": sec_beatsyncvisuals,
+                "BeatSyncFX": sec_beatsyncfx,
 
                 "Thumbnail / Meme Creator": sec_meme,
                 "Prompt Enhancement": sec_prompt,
@@ -1729,7 +1757,7 @@ class InstantToolsPane(QWidget):
         except Exception:
             pass
         # Build default whitelist (all except Trim and Audio)
-        default_whitelist = [k for k in self._sections_map.keys() if k not in ("Trim Lab","Sound Lab","Background Remover","LoRA Trainer","Upscale")]
+        default_whitelist = [k for k in self._sections_map.keys() if k not in ("Trim Lab","Sound Lab","Background Remover","LoRA Trainer","Upscale","BeatSyncFX")]
         try:
             import json as _json
             wl_txt = self._qs.value("ToolsPane/remember_whitelist_json", "", type=str) or ""
@@ -1738,6 +1766,7 @@ class InstantToolsPane(QWidget):
             self._remember_whitelist = set(default_whitelist)
         # Existing Registry whitelists may still include Upscale. Ignore that entry.
         self._remember_whitelist.discard("Upscale")
+        self._remember_whitelist.discard("BeatSyncFX")
         # Helper: live read of the global "remember" toggle (checkbox if available, else QSettings)
         def _remember_enabled_now() -> bool:
             try:
@@ -1774,7 +1803,7 @@ class InstantToolsPane(QWidget):
             if self.remember_menu:
                 self.remember_menu.clear()
                 for name in self._sections_map.keys():
-                    if name in ("Trim Lab","Sound Lab","Upscale"): 
+                    if name in ("Trim Lab","Sound Lab","Upscale","BeatSyncFX"): 
                         continue
                     act = self.remember_menu.addAction(name)
                     act.setCheckable(True); act.setChecked(name in self._remember_whitelist)
@@ -1904,7 +1933,7 @@ class InstantToolsPane(QWidget):
                         expanded = True
                     content = getattr(sec, "content", sec)
                     entry = {"expanded": bool(expanded)}
-                    if name != "Upscale" and name in self._remember_whitelist:
+                    if name not in ("Upscale", "BeatSyncFX") and name in self._remember_whitelist:
                         entry["snap"] = _widget_snapshot(content)
                     data["sections"][name] = entry
                 self._qs.setValue("ToolsPane/saved_json", _json.dumps(data))
@@ -1925,7 +1954,7 @@ class InstantToolsPane(QWidget):
                     if not entry:
                         continue
                     snap = entry.get("snap")
-                    if name != "Upscale" and snap and (name in self._remember_whitelist):
+                    if name not in ("Upscale", "BeatSyncFX") and snap and (name in self._remember_whitelist):
                         content = getattr(sec, "content", sec)
                         _widget_restore(content, snap)
                     if "expanded" in entry:
@@ -1987,14 +2016,14 @@ class InstantToolsPane(QWidget):
                     pass
             try:
                 for _name, _sec in self._sections_map.items():
-                    if _name == "Upscale":
+                    if _name in ("Upscale", "BeatSyncFX"):
                         continue
                     _root = getattr(_sec, 'content', _sec)
                     _wire(_root)
             except Exception:
                 pass
         def _toggle_remember_tool(name, on):
-            if name == "Upscale":
+            if name in ("Upscale", "BeatSyncFX"):
                 return
             try:
                 if on: self._remember_whitelist.add(name)

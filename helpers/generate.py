@@ -12,14 +12,39 @@ from runtime.paths import ROOT
 from runtime.validate_models import validate
 from runtime import vram_manager as _vram_manager_module
 
-_EXPECTED_VRAM_SIGNATURE = "V11_5_EXTREME_DIFFUSION_SAFE_20260826A"
+_EXPECTED_VRAM_SIGNATURE = "V11_7_VIDEO_REF_ADMISSION_20261115A"
+
+def _prune_orphan_isolated_dirs(parent: Path, prefixes=("h3_isolated_", "h3_ref_isolated_")) -> int:
+    """Best-effort removal of leftover empty isolated worker folders."""
+    parent = Path(parent)
+    if not parent.is_dir():
+        return 0
+    removed = 0
+    for child in parent.iterdir():
+        try:
+            if not child.is_dir() or not any(child.name.startswith(prefix) for prefix in prefixes):
+                continue
+            try:
+                next(child.iterdir())
+                continue
+            except StopIteration:
+                pass
+            child.rmdir()
+            removed += 1
+        except FileNotFoundError:
+            continue
+        except Exception:
+            continue
+    if removed:
+        print(f"[CLEANUP] Removed {removed} empty isolated worker folder(s) from {parent}", flush=True)
+    return removed
 
 def _verify_vram_runtime():
     actual = getattr(_vram_manager_module, "VRAM_MANAGER_SIGNATURE", None)
     if actual != _EXPECTED_VRAM_SIGNATURE:
         path = getattr(_vram_manager_module, "__file__", "unknown")
         raise RuntimeError(
-            "VRAM Manager patch mismatch: the launcher is V11.5 but the loaded "
+            "VRAM Manager patch mismatch: the launcher is V11.7 but the loaded "
             f"runtime/vram_manager.py is not. Loaded: {path} | signature={actual!r}. "
             "Re-extract the patch into the MiniMax app root so both helpers/ and runtime/ are replaced."
         )
@@ -30,6 +55,8 @@ def main():
     import os, sys, tempfile, subprocess, shutil, time
     from runtime.ffmpeg_tools import ensure_ffmpeg_tools, tool_path
 
+    _prune_orphan_isolated_dirs(ROOT / "output")
+
     ap = argparse.ArgumentParser(description="MiniMax-H3 W4A8 ConvRot standalone generator")
     ap.add_argument("--prompt", default="A cinematic red sports car races through rain-soaked neon streets at night, dynamic tracking camera, realistic reflections and natural engine sound.")
     ap.add_argument("--width", type=int, default=832); ap.add_argument("--height", type=int, default=448)
@@ -37,7 +64,9 @@ def main():
     ap.add_argument("--cfg", type=float, default=1.0); ap.add_argument("--seed", type=int, default=-1)
     ap.add_argument("--shift", type=float, default=12.0); ap.add_argument("--audio-shift", type=float, default=3.0)
     ap.add_argument("--sampler", default="euler"); ap.add_argument("--scheduler", default="simple")
-    ap.add_argument("--first-frame"); ap.add_argument("--last-frame"); ap.add_argument("--continue-video"); ap.add_argument("--continue-context-frames", type=int, default=39); ap.add_argument("--continue-audio-memory", action="store_true", help="Experimental: use source clip audio as continuation memory/context"); ap.add_argument("--latent-continuation", action="store_true", help="Prefer the saved native H3 latent sidecar for continuation history; fall back to video history if unavailable/incompatible"); ap.add_argument("--glue-source"); ap.add_argument("--output")
+    ap.add_argument("--first-frame"); ap.add_argument("--last-frame"); ap.add_argument("--continue-video"); ap.add_argument("--continue-context-frames", type=int, default=90); ap.add_argument("--continue-audio-memory", action="store_true", help="Experimental: use source clip audio as continuation memory/context"); ap.add_argument("--latent-continuation", action="store_true", help="Prefer the saved native H3 latent sidecar for continuation history; fall back to video history if unavailable/incompatible"); ap.add_argument("--combine-frames-latent", action="store_true", help="When latent continuation is active, combine saved H3 latent history with decoded source-video frame history and the exact final-frame boundary"); ap.add_argument("--glue-source"); ap.add_argument("--output")
+    ap.add_argument("--continue-trim-in", type=float, default=0.0, help="Timeline predecessor visible start in seconds")
+    ap.add_argument("--continue-trim-out", type=float, default=None, help="Timeline predecessor visible end in seconds")
     ap.add_argument("--fl2va-checkpoint"); ap.add_argument("--ref2va-checkpoint"); ap.add_argument("--text-encoder"); ap.add_argument("--video-vae"); ap.add_argument("--audio-vae")
     ap.add_argument("--lora", action="append", default=[]); ap.add_argument("--lora-strength", action="append", type=float, default=[])
     ap.add_argument("--extended-logging", action="store_true")
@@ -104,7 +133,7 @@ def main():
             print(f"Comfy Kitchen W4A8 acceleration: requested but unavailable ({type(_exc).__name__}: {_exc})", flush=True)
     if ns.vram_manager:
         runtime_path = _verify_vram_runtime()
-        print(f"[VRAM-MGR] V11.5 runtime verified: {runtime_path}", flush=True)
+        print(f"[VRAM-MGR] V11.7 runtime verified: {runtime_path}", flush=True)
     if ns.video_vae_tile_size < 128: print("ERROR: video VAE tile size must be at least 128 px"); return 2
     if ns.video_vae_tile_overlap < 0 or ns.video_vae_tile_overlap >= ns.video_vae_tile_size: print("ERROR: video VAE tile overlap must be >= 0 and smaller than tile size"); return 2
     if len(ns.lora) != len(ns.lora_strength): print("ERROR: each --lora needs one matching --lora-strength"); return 2
@@ -198,7 +227,7 @@ def main():
         managed_sample_stages = [x for x in ("reference", "text", "diffusion") if stage_plan["stages"][x]["use_manager"]]
         use_vram_manager = bool(managed_sample_stages)
 
-    out = Path(ns.output) if ns.output else ROOT / "output" / f"minimax_h3_int4_{time.strftime('%Y%m%d_%H%M%S')}.mp4"
+    out = Path(ns.output) if ns.output else ROOT / "output" / f"minimax_h3_{time.strftime('%Y%m%d_%H%M%S')}.mp4"
     out.parent.mkdir(parents=True, exist_ok=True)
 
     def _ffprobe_has_audio(ffprobe, path):
@@ -329,6 +358,62 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix="h3_isolated_", dir=str(ROOT / "output")) as td:
         td = Path(td); lat = td / "latents.pt"; frames_dir = td / "frames"; wav = td / "audio.wav"
+        if ns.continue_video and (ns.continue_trim_in > 0.001 or ns.continue_trim_out is not None):
+            # The standalone sampler currently accepts a continuation media path,
+            # not an arbitrary [start, end] interval. Prepare a frame-accurate
+            # LOSSLESS temporary segment from the original source; never feed a
+            # second lossy H.264/AAC encode to the VAE or audio memory. The original
+            # file is unchanged. A future runtime API can eliminate this proxy.
+            start = max(0.0, float(ns.continue_trim_in))
+            end = ns.continue_trim_out
+            source = Path(ns.continue_video)
+            ffprobe_path = str(tool_path("ffprobe.exe"))
+            try:
+                duration = float(subprocess.check_output(
+                    [ffprobe_path, "-v", "error", "-show_entries", "format=duration",
+                     "-of", "default=noprint_wrappers=1:nokey=1", str(source)],
+                    text=True, timeout=15, stderr=subprocess.DEVNULL).strip())
+            except Exception as exc:
+                raise RuntimeError(f"Cannot determine continuation source duration: {source}: {exc}") from exc
+            if end is None:
+                end = duration
+            else:
+                end = min(duration, float(end))
+            if end <= start + 0.04:
+                raise RuntimeError(f"Invalid continuation trim: start={start:.3f}s, end={end:.3f}s, source duration={duration:.3f}s")
+            if start > 0.001 or end < duration - 0.04:
+                ok, msg = ensure_ffmpeg_tools(lambda line: print(line, flush=True))
+                if not ok:
+                    raise RuntimeError(f"FFmpeg unavailable for timeline continuation trim: {msg}")
+                proxy = td / "timeline_visible_predecessor_lossless.mkv"
+                command = [str(tool_path("ffmpeg.exe")), "-y", "-nostdin", "-hide_banner",
+                           "-loglevel", "error", "-ss", f"{start:.6f}", "-i", str(source),
+                           "-t", f"{end-start:.6f}", "-map", "0:v:0", "-map", "0:a?",
+                           "-map_metadata", "0", "-vf", "fps=24",
+                           "-c:v", "ffv1", "-level", "3", "-pix_fmt", "yuv420p",
+                           "-c:a", "pcm_s16le", "-avoid_negative_ts", "make_zero", str(proxy)]
+                print(f"[TIMELINE TRIM] Lossless FFV1/PCM continuation (no CRF/AAC re-encoding): {source}", flush=True)
+                print(f"[TIMELINE TRIM] Visible range: {start:.3f}s to {end:.3f}s (source {duration:.3f}s)", flush=True)
+                subprocess.check_call(command, cwd=ROOT)
+                if not proxy.is_file() or proxy.stat().st_size == 0:
+                    raise RuntimeError("FFmpeg did not create a valid trimmed continuation video")
+                # Validate the produced proxy before sampling: all continuation
+                # history must end at the *visible* timeline boundary.
+                proxy_duration = float(subprocess.check_output(
+                    [ffprobe_path, "-v", "error", "-show_entries", "format=duration",
+                     "-of", "default=noprint_wrappers=1:nokey=1", str(proxy)],
+                    text=True, timeout=15, stderr=subprocess.DEVNULL).strip())
+                if abs(proxy_duration - (end - start)) > 0.15:
+                    raise RuntimeError(
+                        f"Continuation trim proxy duration mismatch: requested {end-start:.3f}s, "
+                        f"got {proxy_duration:.3f}s. Refusing to use the wrong ending.")
+                print(f"[TIMELINE TRIM] VERIFIED proxy={proxy} duration={proxy_duration:.3f}s "
+                      f"visible_end={end:.3f}s context_frames={ns.continue_context_frames}", flush=True)
+                ns.continue_video = str(proxy)
+                if ns.latent_continuation:
+                    print("[TIMELINE TRIM] Saved full-length latent is incompatible with the trimmed endpoint; using exact trimmed frame history instead.", flush=True)
+                    ns.latent_continuation = False
+                    ns.combine_frames_latent = False
         sample_cmd = [py, "-m", "runtime.sample_worker", "--diffusion", str(diff), "--text-encoder", str(te), "--prompt", ns.prompt, "--width", str(width), "--height", str(height), "--frames", str(ns.frames), "--steps", str(ns.steps), "--cfg", str(ns.cfg), "--seed", str(ns.seed), "--shift", str(ns.shift), "--audio-shift", str(ns.audio_shift), "--sampler", ns.sampler, "--scheduler", ns.scheduler, "--out", str(lat)]
         if ns.experimental_long_duration: sample_cmd += ["--experimental-long-duration"]
         if ns.spectrum: sample_cmd += ["--spectrum"]
@@ -371,13 +456,13 @@ def main():
             if extreme_diffusion and effective_async_streams > 0:
                 effective_async_streams = 0
                 print(
-                    f"[VRAM-MGR] V11.5 extreme diffusion safety: estimate={diffusion_plan['required_gib']:.2f} GiB "
+                    f"[VRAM-MGR] V11.6 extreme diffusion safety: estimate={diffusion_plan['required_gib']:.2f} GiB "
                     f"> physical VRAM={physical_total:.2f} GiB; async weight offload automatically disabled for this sampling process",
                     flush=True,
                 )
             if effective_async_streams <= 0: comfy_args += ["--disable-async-offload"]
             else: comfy_args += ["--async-offload", str(effective_async_streams)]
-            print(f"VRAM Manager V11.5: sample stages={','.join(managed_sample_stages) if ns.vram_manager_auto else 'forced all'} | engine={ns.vram_residency_engine} | runtime free={ns.vram_runtime_free_gb:g} GB | text load headroom={ns.vram_text_headroom_gb:g} GB | diffusion load headroom={ns.vram_diffusion_headroom_gb:g} GB | chunk={ns.vram_offload_chunk_mb} MB | max weights={'auto' if ns.vram_max_resident_weights_gb <= 0 else f'{ns.vram_max_resident_weights_gb:g} GB'} | block check={ns.vram_block_interval if hasattr(ns, 'vram_block_interval') else ns.vram_block_check_interval} | async streams={effective_async_streams}", flush=True)
+            print(f"VRAM Manager V11.7: sample stages={','.join(managed_sample_stages) if ns.vram_manager_auto else 'forced all'} | engine={ns.vram_residency_engine} | runtime free={ns.vram_runtime_free_gb:g} GB | text load headroom={ns.vram_text_headroom_gb:g} GB | diffusion load headroom={ns.vram_diffusion_headroom_gb:g} GB | chunk={ns.vram_offload_chunk_mb} MB | max weights={'auto' if ns.vram_max_resident_weights_gb <= 0 else f'{ns.vram_max_resident_weights_gb:g} GB'} | block check={ns.vram_block_interval if hasattr(ns, 'vram_block_interval') else ns.vram_block_check_interval} | async streams={effective_async_streams}", flush=True)
         if comfy_args:
             sample_env["H3_COMFY_ARGS"] = " ".join(comfy_args)
         for lp, strength in zip(ns.lora, ns.lora_strength): sample_cmd += ["--lora", str(Path(lp).resolve()), "--lora-strength", str(strength)]
@@ -393,7 +478,11 @@ def main():
                     latent_sidecar = continue_path.with_suffix(".h3latent.pt")
                     if latent_sidecar.is_file():
                         sample_cmd += ["--continue-latent", str(latent_sidecar)]
-                        print(f"Latent continuation: using saved H3 state {latent_sidecar.name}", flush=True)
+                        if ns.combine_frames_latent:
+                            sample_cmd += ["--combine-frames-latent"]
+                            print(f"Latent continuation: using saved H3 state {latent_sidecar.name} + decoded frame memory", flush=True)
+                        else:
+                            print(f"Latent continuation: using saved H3 state {latent_sidecar.name}", flush=True)
                     else:
                         print(f"Latent continuation requested, but no sidecar was found at {latent_sidecar.name}; falling back to decoded-video history.", flush=True)
                 if ns.continue_audio_memory:
