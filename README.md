@@ -10,23 +10,10 @@ All-in-one Sound/Image/Video Tool
 Create, Edit, Upscale, Play 
 
 ---
-FrameVision
-
-Born from one question about PySide in August 2025.
-
-12,240 patch and bugfix files later (as on October 2nd 2026)…
-
-Still adding one more feature. 
-
-Because a.i. never sleeps😄
-
 ---
                               
 
--> Small update v2.5.6 brings Hue2 and Qwen edit/image 2.1
-
-also were added since last release : lora trainer, train your own loras for minimax, Krea2, and much more
-
+-> Small update v2.5.7 brings minimax bugfixes and updates and adds BeatSyncFX to the tools tab.
 ---
 - Comes with a simple setup menu and a one click installer for the main app,
 - -->  3 options : check requirements / repair-reset app / full (Cuda) install -> It will install an environment for the app and the smaller models such as upscalers)
