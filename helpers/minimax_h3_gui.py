@@ -4,7 +4,7 @@ from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QProcess, QProcessEnvironment, QTimer, QEvent, QUrl, QSizeF, Signal
-from PySide6.QtGui import QDesktopServices, QTextCursor, QPainter, QColor, QBrush, QPixmap, QIcon
+from PySide6.QtGui import QDesktopServices, QTextCursor, QPainter, QColor, QBrush, QPixmap, QIcon, QKeySequence, QShortcut
 
 # FrameVision imports this module only after its QApplication is already running.
 # Qt WebEngine/Multimedia can initialize native subsystems during import, so
@@ -37,7 +37,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit, QLineEdit, QFileDialog, QMessageBox, QTabWidget, QScrollArea,
     QCheckBox, QListWidget, QListWidgetItem, QFrame, QTreeWidget, QTreeWidgetItem,
     QHeaderView, QMenu, QSplitter, QSlider, QProgressBar, QGraphicsView, QGraphicsScene,
-    QDialog, QDialogButtonBox, QAbstractItemView, QLayout, QSizePolicy
+    QDialog, QDialogButtonBox, QAbstractItemView, QLayout, QSizePolicy, QInputDialog
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -494,17 +494,27 @@ class ImagePreviewDialog(QDialog):
 RESOLUTION_PRESETS = {
     "576 × 320":  {"16:9": (576, 320),  "9:16": (320, 576),  "1:1": (320, 320)},
     "736 × 384":  {"16:9": (736, 384),  "9:16": (384, 736),  "1:1": (384, 384)},
+    "832 × 448":  {"16:9": (832, 448),  "9:16": (448, 832),  "1:1": (448, 448)},
     "832 × 480":  {"16:9": (832, 480),  "9:16": (480, 832),  "1:1": (480, 480)},
     "960 × 544":  {"16:9": (960, 544),  "9:16": (544, 960),  "1:1": (544, 544)},
+    "1024 × 576": {"16:9": (1024, 576), "9:16": (576, 1024), "1:1": (576, 576)},
+    "1152 × 640": {"16:9": (1152, 640), "9:16": (640, 1152), "1:1": (640, 640)},
     "1280 × 720": {"16:9": (1280, 704), "9:16": (704, 1280), "1:1": (704, 704)},
     "1344 × 768": {"16:9": (1344, 768), "9:16": (768, 1344), "1:1": (768, 768)},
+    "1600 × 896": {"16:9": (1600, 896), "9:16": (896, 1600), "1:1": (896, 896)},
     "1920 × 1088":{"16:9": (1920, 1088),"9:16": (1088, 1920),"1:1": (1088, 1088)},
 }
+WIDESCREEN_21_9_PRESETS = {
+    "Low — 896 × 384": (896, 384),
+    "Medium — 1344 × 576": (1344, 576),
+    "High — 1792 × 768": (1792, 768),
+}
+
 DEFAULT_RESOLUTION = "832 × 480"
 NORMAL_FRAME_MAX = 719   # last H3 native-grid value below 30 seconds (29.958 s at 24 FPS)
 EXPERIMENTAL_FRAME_MAX = 2385  # last H3 native-grid value at/below 100 seconds (99.375 s at 24 FPS)
-FRAME_PRESETS = sorted(set(list(range(124, NORMAL_FRAME_MAX + 1, 17)) + [480]))
-EXPERIMENTAL_FRAME_PRESETS = sorted(set(list(range(124, EXPERIMENTAL_FRAME_MAX + 1, 17)) + [480]))
+FRAME_PRESETS = sorted(set(list(range(22, NORMAL_FRAME_MAX + 1, 17)) + [480]))
+EXPERIMENTAL_FRAME_PRESETS = sorted(set(list(range(22, EXPERIMENTAL_FRAME_MAX + 1, 17)) + [480]))
 SAMPLERS = [
     "euler", "euler_cfg_pp", "euler_ancestral", "euler_ancestral_cfg_pp",
     "heun", "heunpp2", "dpm_2", "dpm_2_ancestral", "dpmpp_2m",
@@ -748,6 +758,47 @@ class RefList(QWidget):
         for p in (vals or [])[:self.max_items]: self.list.addItem(self._make_item(str(p)))
 
 
+class OrderedRefModList(RefList):
+    def __init__(self, title, filt, max_items):
+        super().__init__(title, filt, max_items)
+        top = self.layout().itemAt(0).layout()
+        for label in ("Preview", "Fullscreen"):
+            for i in range(top.count()):
+                w = top.itemAt(i).widget()
+                if isinstance(w, QPushButton) and w.text() == label:
+                    w.hide()
+        self.list.itemDoubleClicked.disconnect()
+        for label, direction in (("Move up", -1), ("Move down", 1)):
+            b = QPushButton(label); b.clicked.connect(lambda checked=False, d=direction: self._move(d)); top.addWidget(b)
+    def _refresh_slots(self):
+        for i in range(self.list.count()):
+            item = self.list.item(i); path = str(item.data(Qt.ItemDataRole.UserRole))
+            item.setText(f"#{i+1}  {Path(path).name}")
+    def _move(self, direction):
+        i = self.list.currentRow(); j = i + direction
+        if i >= 0 and 0 <= j < self.list.count():
+            item = self.list.takeItem(i); self.list.insertItem(j, item); self.list.setCurrentItem(item); self._refresh_slots()
+    def add(self):
+        super().add(); self._refresh_slots()
+    def remove(self):
+        super().remove(); self._refresh_slots()
+    def set_paths(self, vals):
+        super().set_paths(vals); self._refresh_slots()
+
+
+class _MiniMaxFullscreenShell(QMainWindow):
+    def __init__(self, owner, host):
+        super().__init__(host, Qt.WindowType.Window)
+        self.owner = owner
+        self.setWindowTitle("MiniMax H3 — Fullscreen")
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, False)
+        self.escape = QShortcut(QKeySequence("Esc"), self)
+        self.escape.setContext(Qt.ShortcutContext.WindowShortcut)
+        self.escape.activated.connect(owner._leave_minimax_fullscreen)
+    def closeEvent(self, event):
+        event.ignore(); self.owner._leave_minimax_fullscreen()
+
+
 class MainWindow(QMainWindow):
     update_check_finished = Signal(object)
     update_check_failed = Signal(object)
@@ -757,6 +808,9 @@ class MainWindow(QMainWindow):
     def __init__(self, parent=None, embedded: bool = False):
         super().__init__(parent)
         self._embedded = bool(embedded)
+        self._fullscreen_shell = None
+        self._fullscreen_host = None
+        self._fullscreen_placeholder = None
         if self._embedded:
             self.setWindowFlags(Qt.WindowType.Widget)
         else:
@@ -881,7 +935,12 @@ class MainWindow(QMainWindow):
         root = QWidget(); outer = QVBoxLayout(root); outer.setContentsMargins(10, 10, 10, 10); outer.setSpacing(8)
         hdr = QHBoxLayout(); title = QLabel("MiniMax H3 INT4"); title.setObjectName("title")
         self.status = QLabel("Checking install…"); self.status.setObjectName("status")
-        hdr.addWidget(title); hdr.addStretch(); hdr.addWidget(self.status); outer.addLayout(hdr)
+        hdr.addWidget(title); hdr.addStretch(); hdr.addWidget(self.status)
+        if self._embedded:
+            self.fullscreen_button = QPushButton("⛶ Fullscreen")
+            self.fullscreen_button.clicked.connect(self._toggle_minimax_fullscreen)
+            hdr.addWidget(self.fullscreen_button)
+        outer.addLayout(hdr)
 
         # FrameVision already has its own system monitor. Avoid starting MiniMax HUD
         # polling/NVML when embedded; retain a harmless target for Settings code.
@@ -933,12 +992,58 @@ class MainWindow(QMainWindow):
                 w.installEventFilter(self.wheel_filter)
                 w.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
+    def _toggle_minimax_fullscreen(self):
+        if self._fullscreen_shell is not None:
+            self._leave_minimax_fullscreen(); return
+        if not self._embedded or self.centralWidget() is None:
+            return
+        host = self.window()
+        shell = _MiniMaxFullscreenShell(self, host)
+        shell.setStyleSheet(self.styleSheet())
+        placeholder = QWidget(); layout = QVBoxLayout(placeholder)
+        layout.addWidget(QLabel("MiniMax H3 is open in fullscreen."))
+        back = QPushButton("Return MiniMax to FrameVision"); back.clicked.connect(self._leave_minimax_fullscreen); layout.addWidget(back); layout.addStretch()
+        self._fullscreen_shell, self._fullscreen_host, self._fullscreen_placeholder = shell, host, placeholder
+        host.installEventFilter(self)
+        content = self.takeCentralWidget()
+        self.setCentralWidget(placeholder)
+        shell.setCentralWidget(content)
+        self.fullscreen_button.setText("Exit fullscreen (Esc)")
+        screen = host.screen()
+        if screen is not None:
+            shell.setGeometry(screen.geometry()); shell.winId()
+            if shell.windowHandle() is not None: shell.windowHandle().setScreen(screen)
+        shell.showFullScreen(); content.show(); shell.raise_(); shell.activateWindow()
+        self._schedule_layout_refresh()
+
+    def _leave_minimax_fullscreen(self):
+        shell = self._fullscreen_shell
+        if shell is None: return
+        self._fullscreen_shell = None
+        host = self._fullscreen_host; self._fullscreen_host = None
+        if host is not None: host.removeEventFilter(self)
+        content = shell.takeCentralWidget()
+        placeholder = self.takeCentralWidget()
+        if placeholder is not None: placeholder.deleteLater()
+        self._fullscreen_placeholder = None
+        if content is not None: self.setCentralWidget(content); content.show()
+        self.fullscreen_button.setText("⛶ Fullscreen")
+        shell.hide(); shell.deleteLater()
+        self._schedule_layout_refresh()
+
+    def eventFilter(self, watched, event):
+        if watched is self._fullscreen_host and event.type() == QEvent.Type.Close:
+            self._leave_minimax_fullscreen()
+        return super().eventFilter(watched, event)
+
     def _build_generation_tab(self):
         body = QWidget(); v = QVBoxLayout(body); v.setContentsMargins(8, 8, 8, 8); v.setSpacing(10)
         basic = QGroupBox("Generation"); form = QFormLayout(basic)
         self.mode = QComboBox(); self.mode.addItems(["Text to video (T2VA)", "Image / Continue Video (FL2VA)", "Reference to video (Ref2VA)"]); self.mode.currentIndexChanged.connect(self._sync_mode)
-        self.aspect = QComboBox(); self.aspect.addItems(["16:9", "9:16", "1:1"]); self.aspect.currentTextChanged.connect(self._sync_resolution)
+        self.aspect = QComboBox(); self.aspect.addItems(["16:9", "9:16", "1:1", "21:9"]); self.aspect.currentTextChanged.connect(self._sync_resolution)
         self.res_class = QComboBox(); self.res_class.addItems(list(RESOLUTION_PRESETS)); self.res_class.setCurrentText(DEFAULT_RESOLUTION); self.res_class.currentTextChanged.connect(self._sync_resolution)
+        self.widescreen_quality = QComboBox(); self.widescreen_quality.addItems(list(WIDESCREEN_21_9_PRESETS)); self.widescreen_quality.setCurrentText("Medium — 1344 × 576")
+        self.widescreen_quality.currentTextChanged.connect(self._sync_resolution); self.widescreen_quality.hide()
         self.resolved = QLabel()
         self.lanczos_scale_2x = QCheckBox("Use Lanczos scaling")
         self.lanczos_scale_2x.setChecked(False)
@@ -948,7 +1053,7 @@ class MainWindow(QMainWindow):
         )
         self.frames = QComboBox()
         for x in FRAME_PRESETS:
-            self.frames.addItem(f"{x} frames — {x / 24.0:.2f} s", x)
+            self.frames.addItem(f"{x} frames — {x / 24.0:.2f} s" + (" — experimental" if x < 90 else ""), x)
         self._set_frame_count(362)
         self.experimental_long_duration = QCheckBox("Experimental long duration")
         self.experimental_long_duration.setChecked(False)
@@ -956,7 +1061,7 @@ class MainWindow(QMainWindow):
         self.steps = QSpinBox(); self.steps.setRange(1, 100); self.steps.setValue(15)
         self.seed = QSpinBox(); self.seed.setRange(-1, 98_999_999); self.seed.setValue(-1); self.seed.setSpecialValueText("-1 (random)")
         form.addRow("Mode", self.mode)
-        rr = QHBoxLayout(); rr.addWidget(self.res_class); rr.addWidget(self.aspect); rr.addWidget(self.resolved); rr.addWidget(self.lanczos_scale_2x); rr.addStretch(); form.addRow("Resolution", rr)
+        rr = QHBoxLayout(); rr.addWidget(self.res_class); rr.addWidget(self.widescreen_quality); rr.addWidget(self.aspect); rr.addWidget(self.resolved); rr.addWidget(self.lanczos_scale_2x); rr.addStretch(); form.addRow("Resolution", rr)
         form.addRow("Frames", self.frames); form.addRow("", self.experimental_long_duration); form.addRow("Steps", self.steps); form.addRow("Seed", self.seed)
         v.addWidget(basic)
 
@@ -1042,6 +1147,45 @@ class MainWindow(QMainWindow):
         voice_map_form.addRow(voice_note)
         rfl.addWidget(voice_map_box)
         v.addWidget(self.ref_group)
+        self.refmod_group = QGroupBox("Saved RefMods (experimental)"); mod_layout = QVBoxLayout(self.refmod_group)
+        # RefMod experimental opt-in: preserves original raw image/video/audio references.
+        # Credits: Luisa (luisacaotica) original RefMod; Gary's integration/testing with ChatGPT.
+        self.refmods = OrderedRefModList("Saved H3 RefMods (experimental; max 8)", "H3 RefMods (*.safetensors)", 8)
+        self.refmods.setToolTip("Select saved visual and/or audio RefMods. A separate voice RefMod can accompany a visual RefMod. Qwen3-VL visual reference reconstruction can be enabled for improved character identity; voice identity is experimental.")
+        self.refmod_create_button = QPushButton("Create RefMod from images / 360 video...")
+        self.refmod_create_button.setToolTip("Uses the existing H3 video VAE to save a Full Reference identity RefMod. No diffusion model or training required.")
+        self.refmod_create_button.clicked.connect(self._create_refmod_dialog)
+        self.refmod_voice_button = QPushButton("Create Voice RefMod from audio...")
+        self.refmod_voice_button.setToolTip("Encode up to 30 seconds of a voice sample with the installed H3 audio VAE, saving a separate audio RefMod. Voice cloning is not guaranteed.")
+        self.refmod_voice_button.clicked.connect(self._create_voice_refmod_dialog)
+        self.refmod_qwen_vision = QCheckBox("RefMod Qwen3-VL visual conditioning (experimental)")
+        self.refmod_qwen_vision.setChecked(False)
+        self.refmod_qwen_vision.setToolTip(
+            "Decode selected visual RefMods with the existing H3 video VAE and feed their images "
+            "to the existing Qwen3-VL encoder in addition to the usual H3 latent references. "
+            "No additional model download. Uses more VRAM during prompt encoding. "
+            "Unchecked preserves the original latent-only RefMod behavior."
+        )
+        self.t2va_use_refmods = QCheckBox("Use saved RefMods in Text to video (experimental)")
+        self.t2va_use_refmods.setChecked(False)
+        self.t2va_use_refmods.setToolTip(
+            "Opt-in T2VA test. With no first frame, selected saved RefMods supply the identity "
+            "conditioning. Uses the already-working H3 Ref2VA conditioning worker and "
+            "Ref2VA-compatible checkpoint, not the separate native T2VA worker. "
+            "Ordinary Text to video is untouched when unchecked."
+        )
+        mod_layout.addWidget(self.t2va_use_refmods)
+        mod_layout.addWidget(self.refmods); mod_layout.addWidget(self.refmod_create_button); mod_layout.addWidget(self.refmod_voice_button)
+        mod_layout.addWidget(self.refmod_qwen_vision)
+        self.refmod_assignment_hint = QLabel(
+            "Multi-character: move visual RefMods into character order (singer, guitarist, drummer). "
+            "With Qwen visual conditioning ON, the worker binds them to <Subject 1>, <Subject 2>, "
+            "<Subject 3> and logs the matching <Video n>/<Picture n> markers. "
+            "Use <Subject n> in your prompt. Voice RefMods have separate audio slots."
+        )
+        self.refmod_assignment_hint.setWordWrap(True)
+        mod_layout.addWidget(self.refmod_assignment_hint)
+        v.addWidget(self.refmod_group)
 
         loras = QGroupBox("LoRA adapters (up to 3)"); lf = QFormLayout(loras)
         lnote = QLabel(f"Optional MiniMax H3 diffusion-model LoRAs. Browse starts in {DEFAULT_LORA_DIR}. Files from any other folder can also be selected. Strength 1.0 = normal; 0 disables that slot.")
@@ -1313,7 +1457,7 @@ class MainWindow(QMainWindow):
         self.frames.blockSignals(True)
         self.frames.clear()
         for x in presets:
-            self.frames.addItem(f"{x} frames — {x / 24.0:.2f} s", x)
+            self.frames.addItem(f"{x} frames — {x / 24.0:.2f} s" + (" — experimental" if x < 90 else ""), x)
         if not enabled and current > NORMAL_FRAME_MAX:
             current = NORMAL_FRAME_MAX
         nearest = min(presets, key=lambda n: (abs(n - current), n))
@@ -1323,13 +1467,13 @@ class MainWindow(QMainWindow):
         self.frames.blockSignals(False)
         if enabled:
             self.frames.setToolTip(
-                "MiniMax H3 long-duration research mode. Values follow the model's native 17k+5 frame grid at 24 FPS, "
+                "MiniMax H3 long-duration research mode. Values below 90 frames are experimental. Values follow the model's native 17k+5 frame grid at 24 FPS, "
                 "through 2385 frames = 99.375 seconds. Values above 30 seconds require this experimental mode. "
                 "The maximum frame count that will actually run depends on the available system RAM and GPU VRAM."
             )
         else:
             self.frames.setToolTip(
-                "Fixed MiniMax H3 frame count at 24 FPS. Normal mode stops at 719 frames = 29.96 seconds. "
+                "Fixed MiniMax H3 frame count at 24 FPS. Values below 90 frames are experimental. Normal mode stops at 719 frames = 29.96 seconds. "
                 "Enable Experimental long duration for values above 30 seconds, up to 2385 frames = 99.38 seconds. "
                 "The maximum frame count that will actually run depends on the available system RAM and GPU VRAM. Default: 362 frames."
             )
@@ -1346,7 +1490,7 @@ class MainWindow(QMainWindow):
         self.prompt.setPlainText(prompt)
 
         ratio = str(data.get("ratio", "")).strip()
-        if ratio in ("16:9", "9:16", "1:1"):
+        if ratio in ("16:9", "9:16", "1:1", "21:9"):
             self.aspect.setCurrentText(ratio)
 
         # Builder duration is expressed in seconds. This standalone intentionally
@@ -2536,68 +2680,78 @@ class MainWindow(QMainWindow):
         self.vram_residency_engine.setToolTip("Static partial disables (Comfy) DynamicVRAM and uses the ModelPatcher partial-residency budget. Test both settings to see whatworks best for you")
         vf.addRow("Residency engine", self.vram_residency_engine)
 
+        self.vram_advanced_toggle = QPushButton("▸ Advanced VRAM management")
+        self.vram_advanced_toggle.setCheckable(True)
+        self.vram_advanced_toggle.setToolTip("Show or hide detailed tuning without changing VRAM management.")
+        vf.addRow(self.vram_advanced_toggle)
+        self.vram_advanced_content = QWidget(vg)
+        avf = QFormLayout(self.vram_advanced_content)
         self.vram_runtime_free = QDoubleSpinBox(); self.vram_runtime_free.setRange(0.10, 8.0); self.vram_runtime_free.setDecimals(2); self.vram_runtime_free.setSingleStep(0.10); self.vram_runtime_free.setValue(0.50); self.vram_runtime_free.setSuffix(" GB")
         self.vram_runtime_free.setToolTip("Hard safety floor. If CUDA free memory drops below this, the manager asks Comfy to evict model weights. 0.50 GB is the aggressive 24 GB starting point.")
-        vf.addRow("Runtime minimum free", self.vram_runtime_free)
+        avf.addRow("Runtime minimum free", self.vram_runtime_free)
 
         self.vram_text_headroom = QDoubleSpinBox(); self.vram_text_headroom.setRange(0.10, 16.0); self.vram_text_headroom.setDecimals(2); self.vram_text_headroom.setSingleStep(0.25); self.vram_text_headroom.setValue(1.0); self.vram_text_headroom.setSuffix(" GB")
         self.vram_text_headroom.setToolTip("Free VRAM target while Qwen/text-encoder weights are first admitted. Increase this first for 12-16 GB cards if prompt encoding spills.")
-        vf.addRow("Text encoder load headroom", self.vram_text_headroom)
+        avf.addRow("Text encoder load headroom", self.vram_text_headroom)
 
         self.vram_diffusion_headroom = QDoubleSpinBox(); self.vram_diffusion_headroom.setRange(0.10, 16.0); self.vram_diffusion_headroom.setDecimals(2); self.vram_diffusion_headroom.setSingleStep(0.25); self.vram_diffusion_headroom.setValue(1.0); self.vram_diffusion_headroom.setSuffix(" GB")
         self.vram_diffusion_headroom.setToolTip("Free VRAM target when MiniMax diffusion weights are first loaded. This room is for the first-step activations. Once sampling runs, Runtime minimum free becomes the floor.")
-        vf.addRow("Diffusion load headroom", self.vram_diffusion_headroom)
+        avf.addRow("Diffusion load headroom", self.vram_diffusion_headroom)
 
         self.vram_offload_chunk = QSpinBox(); self.vram_offload_chunk.setRange(64, 4096); self.vram_offload_chunk.setSingleStep(64); self.vram_offload_chunk.setValue(512); self.vram_offload_chunk.setSuffix(" MB")
         self.vram_offload_chunk.setToolTip("Closest MiniMax equivalent to an offload block-size tuning knob. When headroom is breached, it will evict evict at least this much eligible model weight. Smaller = finer control; larger = fewer transfers but more VRAM released at once.")
-        vf.addRow("Offload chunk", self.vram_offload_chunk)
+        avf.addRow("Offload chunk", self.vram_offload_chunk)
 
 
         self.vram_residency_fill = QCheckBox("Fill unused dedicated VRAM with model weights")
         self.vram_residency_fill.setChecked(False)
         self.vram_residency_fill.setToolTip("Optional post-warm-up fill. With Static partial, Comfy already loads a larger initial resident weight set; this can use any remaining safe headroom. With DynamicVRAM this is retained mainly for comparison.")
-        vf.addRow(self.vram_residency_fill)
+        avf.addRow(self.vram_residency_fill)
 
         self.vram_residency_target_free = QDoubleSpinBox(); self.vram_residency_target_free.setRange(0.10, 8.0); self.vram_residency_target_free.setDecimals(2); self.vram_residency_target_free.setSingleStep(0.10); self.vram_residency_target_free.setValue(0.50); self.vram_residency_target_free.setSuffix(" GB")
         self.vram_residency_target_free.setToolTip("How much dedicated CUDA VRAM V2 tries to leave free while pulling offloaded diffusion weights back onto the GPU. Increase this if a resolution becomes unstable; lower it to search the 3090 limit.")
-        vf.addRow("Residency target free", self.vram_residency_target_free)
+        avf.addRow("Residency target free", self.vram_residency_target_free)
 
         self.vram_residency_warmup = QSpinBox(); self.vram_residency_warmup.setRange(0, 50); self.vram_residency_warmup.setValue(2)
         self.vram_residency_warmup.setToolTip("Number of full DiT blocks allowed to run before V2 starts filling spare VRAM. This avoids filling the card before the first 1080p activation/workspace footprint is known.")
-        vf.addRow("Residency warm-up blocks", self.vram_residency_warmup)
+        avf.addRow("Residency warm-up blocks", self.vram_residency_warmup)
 
         self.vram_residency_refill_interval = QSpinBox(); self.vram_residency_refill_interval.setRange(1, 50); self.vram_residency_refill_interval.setValue(1)
         self.vram_residency_refill_interval.setToolTip("After warm-up, retry residency fill every N DiT blocks. 1 reacts fastest; larger values reduce residency adjustments.")
-        vf.addRow("Residency refill every N blocks", self.vram_residency_refill_interval)
+        avf.addRow("Residency refill every N blocks", self.vram_residency_refill_interval)
 
         self.vram_max_weights = QDoubleSpinBox(); self.vram_max_weights.setRange(0.0, 48.0); self.vram_max_weights.setDecimals(2); self.vram_max_weights.setSingleStep(0.25); self.vram_max_weights.setValue(0.0); self.vram_max_weights.setSuffix(" GB")
         self.vram_max_weights.setSpecialValueText("Auto")
         self.vram_max_weights.setToolTip("0/Auto = no fixed cap; headroom controls residency. Set a value to cap resident model-weight memory, useful when developing 12 GB profiles.")
-        vf.addRow("Max resident model weights", self.vram_max_weights)
+        avf.addRow("Max resident model weights", self.vram_max_weights)
 
         self.vram_block_interval = QSpinBox(); self.vram_block_interval.setRange(1, 32); self.vram_block_interval.setValue(1)
         self.vram_block_interval.setToolTip("Check VRAM every N Qwen/DiT blocks. 1 reacts fastest. Larger values reduce tiny monitoring overhead but allow larger short-lived peaks.")
-        vf.addRow("Check every N blocks", self.vram_block_interval)
+        avf.addRow("Check every N blocks", self.vram_block_interval)
 
         self.vram_async_streams = QSpinBox(); self.vram_async_streams.setRange(0, 8); self.vram_async_streams.setValue(2)
         self.vram_async_streams.setToolTip("Comfy async weight-offload streams. 2 is its normal NVIDIA default. 0 disables async offload; more is not always faster.")
-        vf.addRow("Async offload streams", self.vram_async_streams)
+        avf.addRow("Async offload streams", self.vram_async_streams)
 
         self.vram_video_vae_reserve = QDoubleSpinBox(); self.vram_video_vae_reserve.setRange(0.10, 16.0); self.vram_video_vae_reserve.setDecimals(2); self.vram_video_vae_reserve.setSingleStep(0.25); self.vram_video_vae_reserve.setValue(2.0); self.vram_video_vae_reserve.setSuffix(" GB")
         self.vram_video_vae_reserve.setToolTip("Reserve passed to the isolated video-VAE worker. Fresh-install default is 2 GB.")
-        vf.addRow("Video VAE reserve", self.vram_video_vae_reserve)
+        avf.addRow("Video VAE reserve", self.vram_video_vae_reserve)
 
         self.vram_video_vae_tile_size = QSpinBox(); self.vram_video_vae_tile_size.setRange(128, 1024); self.vram_video_vae_tile_size.setSingleStep(32); self.vram_video_vae_tile_size.setValue(256); self.vram_video_vae_tile_size.setSuffix(" px")
         self.vram_video_vae_tile_size.setToolTip("MiniMax video-VAE spatial tile size. Safe/current default is 256 px. Larger tiles may decode faster but use more VRAM. Test carefully for OOMs and visible tile seams.")
-        vf.addRow("Video VAE tile size", self.vram_video_vae_tile_size)
+        avf.addRow("Video VAE tile size", self.vram_video_vae_tile_size)
 
         self.vram_video_vae_tile_overlap = QSpinBox(); self.vram_video_vae_tile_overlap.setRange(0, 512); self.vram_video_vae_tile_overlap.setSingleStep(32); self.vram_video_vae_tile_overlap.setValue(64); self.vram_video_vae_tile_overlap.setSuffix(" px")
         self.vram_video_vae_tile_overlap.setToolTip("Overlap between MiniMax video-VAE spatial tiles. Default is 64 px, but lower overlap can make tile boundaries visible in the final MP4. Overlap must stay smaller than tile size.")
-        vf.addRow("Video VAE tile overlap", self.vram_video_vae_tile_overlap)
+        avf.addRow("Video VAE tile overlap", self.vram_video_vae_tile_overlap)
 
         self.vram_audio_vae_reserve = QDoubleSpinBox(); self.vram_audio_vae_reserve.setRange(0.10, 16.0); self.vram_audio_vae_reserve.setDecimals(2); self.vram_audio_vae_reserve.setSingleStep(0.25); self.vram_audio_vae_reserve.setValue(1.0); self.vram_audio_vae_reserve.setSuffix(" GB")
         self.vram_audio_vae_reserve.setToolTip("Reserve passed to the isolated audio-VAE worker. Fresh-install default is 1 GB.")
-        vf.addRow("Audio VAE reserve", self.vram_audio_vae_reserve)
+        avf.addRow("Audio VAE reserve", self.vram_audio_vae_reserve)
+
+        vf.addRow(self.vram_advanced_content)
+        self.vram_advanced_content.hide()
+        self.vram_advanced_toggle.toggled.connect(self._set_vram_advanced_expanded)
 
         v.addWidget(vg)
 
@@ -2683,7 +2837,7 @@ class MainWindow(QMainWindow):
         )
         self.resolved.setToolTip("Exact width × height that will be sent to the backend for the selected aspect ratio.")
         self.frames.setToolTip(
-            "Fixed MiniMax H3 frame count at 24 FPS. Normal mode stops at 719 frames = 29.96 seconds. "
+            "Fixed MiniMax H3 frame count at 24 FPS. Values below 90 frames are experimental. Normal mode stops at 719 frames = 29.96 seconds. "
             "Enable Experimental long duration for values above 30 seconds, up to 2385 frames = 99.38 seconds. "
             "The maximum frame count that will actually run depends on the available system RAM and GPU VRAM. Default: 362 frames."
         )
@@ -2801,16 +2955,31 @@ class MainWindow(QMainWindow):
         style = style.replace("__BASE__", str(base)).replace("__TITLE__", str(title)).replace("__HUD__", str(hud))
         self.setStyleSheet(style)
 
+    def _current_resolution(self):
+        if self.aspect.currentText() == "21:9":
+            return WIDESCREEN_21_9_PRESETS[self.widescreen_quality.currentText()]
+        return RESOLUTION_PRESETS[self.res_class.currentText()][self.aspect.currentText()]
+
+    def _set_vram_advanced_expanded(self, expanded):
+        self.vram_advanced_toggle.setText(("▾ " if expanded else "▸ ") + "Advanced VRAM management")
+        self.vram_advanced_content.setVisible(bool(expanded))
+
     def _sync_resolution(self):
-        label = self.res_class.currentText()
-        w, h = RESOLUTION_PRESETS[label][self.aspect.currentText()]
-        if label == "1280 × 720":
+        if not hasattr(self, "resolved"):
+            return
+        wide = self.aspect.currentText() == "21:9"
+        self.res_class.setVisible(not wide)
+        self.widescreen_quality.setVisible(wide)
+        w, h = self._current_resolution()
+        if not wide and self.res_class.currentText() == "1280 × 720":
             self.resolved.setText(f"Generation: {w} × {h} (704p)")
         else:
             self.resolved.setText(f"{w} × {h}")
 
     def _sync_mode(self):
         i = self.mode.currentIndex(); self.fl_group.setVisible(i == 1); self.ref_group.setVisible(i == 2)
+        if hasattr(self, "refmod_group"):
+            self.refmod_group.setVisible(i in (0, 2)); self.t2va_use_refmods.setVisible(i == 0)
         self._sync_continue_video_options()
 
     def _sync_continue_video_options(self):
@@ -2942,12 +3111,13 @@ class MainWindow(QMainWindow):
 
     def settings_dict(self):
         return {
-            "mode": self.mode.currentIndex(), "aspect": self.aspect.currentText(), "resolution": self.res_class.currentText(), "lanczos_scale_2x": self.lanczos_scale_2x.isChecked(), "frames": self._frame_count(), "experimental_long_duration": self.experimental_long_duration.isChecked(),
+            "mode": self.mode.currentIndex(), "aspect": self.aspect.currentText(), "resolution": self.res_class.currentText(), "widescreen_quality": self.widescreen_quality.currentText(), "lanczos_scale_2x": self.lanczos_scale_2x.isChecked(), "frames": self._frame_count(), "experimental_long_duration": self.experimental_long_duration.isChecked(),
             "steps": self.steps.value(), "seed": self.seed.value(), "prompt": self.prompt.toPlainText(), "first": self.first.path(), "last": self.last.path(),
             "continue_video": self.continue_video.path(), "continue_context_frames": int(self.continue_context.currentData() or 39),
             "glue_results": self.glue_results.isChecked(), "continue_last_result": self.continue_last_result.isChecked(),
             "continue_audio_memory": self.continue_audio_memory.isChecked(),
             "ref_size": self.ref_size.currentText(), "ref_remove_backgrounds": self.ref_remove_backgrounds.isChecked(), "ref_images": self.ref_images.paths(), "ref_videos": self.ref_videos.paths(), "ref_audios": self.ref_audios.paths(),
+            "refmods": self.refmods.paths(), "refmod_qwen_vision": self.refmod_qwen_vision.isChecked(), "t2va_use_refmods": self.t2va_use_refmods.isChecked(),
             "lock_source_audio": self.lock_source_audio.isChecked(),
             "ref_audio_subjects": [int(combo.currentData() or 0) for combo in self.ref_audio_subjects],
             "cfg": self.cfg.value(), "shift": self.shift.value(), "audio_shift": self.audio_shift.value(), "sampler": self.sampler.currentText(), "scheduler": self.scheduler.currentText(),
@@ -2985,6 +3155,7 @@ class MainWindow(QMainWindow):
             saved_res = {"Low / test": "576 × 320", "480p": "832 × 480", "768p": "1344 × 768", "1080p": "1920 × 1088"}.get(saved_res, saved_res)
             if saved_res in RESOLUTION_PRESETS: self.res_class.setCurrentText(saved_res)
             else: self.res_class.setCurrentText(DEFAULT_RESOLUTION)
+            self.widescreen_quality.setCurrentText(d.get("widescreen_quality", "Medium — 1344 × 576") if d.get("widescreen_quality") in WIDESCREEN_21_9_PRESETS else "Medium — 1344 × 576")
             self.lanczos_scale_2x.setChecked(bool(d.get("lanczos_scale_2x", False)))
             self.experimental_long_duration.setChecked(bool(d.get("experimental_long_duration", False)))
             self._sync_long_duration_mode(self.experimental_long_duration.isChecked())
@@ -2993,6 +3164,7 @@ class MainWindow(QMainWindow):
             ctx=int(d.get("continue_context_frames",39)); idx=self.continue_context.findData(ctx); self.continue_context.setCurrentIndex(idx if idx >= 0 else 1)
             self.glue_results.setChecked(bool(d.get("glue_results", False))); self.continue_last_result.setChecked(bool(d.get("continue_last_result", False))); self.continue_audio_memory.setChecked(bool(d.get("continue_audio_memory", False))); self._sync_continue_video_options()
             self.ref_size.setCurrentText(d.get("ref_size", "match")); self.ref_remove_backgrounds.setChecked(bool(d.get("ref_remove_backgrounds", True))); self.ref_images.set_paths(d.get("ref_images", [])); self.ref_videos.set_paths(d.get("ref_videos", [])); self.ref_audios.set_paths(d.get("ref_audios", []))
+            self.refmods.set_paths(d.get("refmods", [])); self.refmod_qwen_vision.setChecked(bool(d.get("refmod_qwen_vision", False))); self.t2va_use_refmods.setChecked(bool(d.get("t2va_use_refmods", False)))
             self.lock_source_audio.setChecked(bool(d.get("lock_source_audio", False)))
             saved_voice_subjects = d.get("ref_audio_subjects", []) or []
             for i, combo in enumerate(self.ref_audio_subjects):
@@ -3469,7 +3641,7 @@ print("FRAMEVISION_MINIMAX_ALL_DOWNLOADS_COMPLETE", flush=True)
         # FrameVision owns these GUI integration files. Never replace them
         # with standalone-repository copies during an application update.
         if low in {"helpers/minimax_h3_gui.py", "helpers/minimax_music_clip.py",
-                   "helpers/tools_tab.py", "helpers/beatsyncfx_bridge.py"}:
+                   "helpers/tools_tab.py", "helpers/beatsyncfx_bridge.py", "helpers/minimax_timeline.py"}:
             return False
         if any(low == p.lower() or low.startswith(p.lower() + "/") for p in APP_UPDATE_EXCLUDED_PREFIXES):
             return False
@@ -3733,6 +3905,187 @@ print("FRAMEVISION_MINIMAX_ALL_DOWNLOADS_COMPLETE", flush=True)
         except Exception as exc:
             self.append_log(f"[LLM] Automatic Prompt Builder model unload warning: {exc}\n")
 
+    def _create_refmod_dialog(self):
+        """Create a Full Reference RefMod in an isolated subprocess (never main Qt thread)."""
+        if getattr(self, "_refpack_creation", None) is not None and self._refpack_creation.state() != QProcess.ProcessState.NotRunning:
+            QMessageBox.warning(self, "RefPacks busy", "Finish RefPack creation first."); return
+        if not (ROOT / "runtime" / "refmod_create.py").is_file():
+            QMessageBox.warning(self, "RefMod runtime missing", "Update the MiniMax backend first: runtime/refmod_create.py is missing."); return
+        if self.proc is not None and self.proc.state() != QProcess.ProcessState.NotRunning:
+            QMessageBox.warning(self, "MiniMax busy", "Finish the current generation first."); return
+        if self._framevision_queue_mode() and any(j.get("state") in ("pending", "running") for j in self._framevision_queue_job_records()):
+            QMessageBox.warning(self, "FrameVision queue busy", "Finish pending MiniMax jobs before creating RefMods."); return
+        if not PYTHON.is_file():
+            QMessageBox.warning(self, "MiniMax environment missing", f"Cannot find: {PYTHON}")
+            return
+        images, _ = QFileDialog.getOpenFileNames(
+            self, "Choose 1-8 reference images (Cancel for video)",
+            str(ROOT),
+            "Images (*.png *.jpg *.jpeg *.webp *.bmp)")
+        videos = []
+        if not images:
+            video, _ = QFileDialog.getOpenFileName(
+                self, "Choose a 360-degree reference video (Cancel to abort)",
+                str(ROOT),
+                "Videos (*.mp4 *.mov *.mkv *.webm *.avi)")
+            if not video:
+                return
+            videos = [video]
+        if len(images) > 8:
+            QMessageBox.warning(self, "Too many images", "Select at most eight images for one character.")
+            return
+        name, _ = QFileDialog.getSaveFileName(
+            self, "Save H3 RefMod", str(ROOT / "models" / "minimax_h3" / "refmods" / (Path((images or videos)[0]).stem + ".safetensors")),
+            "H3 RefMods (*.safetensors)")
+        if not name:
+            return
+        destination = Path(name)
+        if destination.suffix.lower() != ".safetensors":
+            destination = destination.with_suffix(".safetensors")
+        if destination.exists() and QMessageBox.question(
+                self, "Overwrite RefMod?", f"Replace existing RefMod?\n{destination}",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+            return
+        vae = self.video_vae_model.path()
+        if vae and Path(vae).is_dir():
+            candidates = list(Path(vae).rglob("*.safetensors"))
+            vae = str(candidates[0]) if len(candidates) == 1 else ""
+        if not vae or not Path(vae).is_file():
+            vae_dir = ROOT / "models" / "minimax_h3" / "video_vae"
+            candidates = list(vae_dir.rglob("*.safetensors")) if vae_dir.is_dir() else []
+            if len(candidates) == 1:
+                vae = str(candidates[0])
+            else:
+                vae, _ = QFileDialog.getOpenFileName(
+                    self, "Select your installed MiniMax H3 VIDEO VAE", str(vae_dir),
+                    "Safetensors (*.safetensors)")
+        if not vae or not Path(vae).is_file():
+            QMessageBox.warning(self, "Video VAE required", "Select your installed H3 video VAE to create a RefMod.")
+            return
+        if getattr(self, "_refmod_creation", None) is not None and self._refmod_creation.state() != QProcess.ProcessState.NotRunning:
+            QMessageBox.warning(self, "RefMod busy", "One RefMod creation is already running.")
+            return
+        resolution, ok = QInputDialog.getItem(
+            self, "RefMod image fidelity", "Short-edge encoding resolution (higher uses more VRAM and tokens):",
+            ["512 (previous default)", "768 (balanced)", "1024 (higher detail)"], 1, False)
+        if not ok:
+            return
+        refmod_resolution = resolution.split()[0]
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        proc = QProcess(self)
+        proc.setProgram(str(PYTHON))
+        proc.setWorkingDirectory(str(ROOT))
+        argv = ["-m", "runtime.refmod_create", "--vae", str(vae),
+                "--name", destination.stem, "--output", str(destination.parent),
+                "--mode", "encode", "--concept-type", "identity",
+                "--resolution", refmod_resolution, "--max-tokens", "10240"]
+        for item in images:
+            argv.extend(["--image", item])
+        for item in videos:
+            argv.extend(["--video", item])
+        proc.setArguments(argv)
+        proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        self._refmod_creation = proc
+        self._refmod_creation_path = str(destination)
+        self.refmod_create_button.setEnabled(False)
+        self.refmod_create_button.setText("Creating RefMod...")
+        proc.readyReadStandardOutput.connect(lambda: self.append_log(
+            bytes(proc.readAllStandardOutput()).decode(errors="replace")))
+        def finished(code, status):
+            self.refmod_create_button.setEnabled(True)
+            self.refmod_create_button.setText("Create RefMod from images / 360 video...")
+            if code == 0 and destination.is_file():
+                self.refmods.set_paths(self.refmods.paths() + [str(destination)])
+                QMessageBox.information(self, "RefMod created", f"Saved RefMod:\n{destination}\n\nIt is now selected for Ref2VA generation.")
+            else:
+                QMessageBox.warning(self, "RefMod creation failed", "Check the MiniMax H3 log for the extractor error. Your existing references were not changed.")
+        proc.finished.connect(finished)
+        proc.errorOccurred.connect(lambda error: finished(-1, None) if error == QProcess.ProcessError.FailedToStart else None)
+        proc.start()
+
+    def _create_voice_refmod_dialog(self):
+        if getattr(self, "_refpack_creation", None) is not None and self._refpack_creation.state() != QProcess.ProcessState.NotRunning:
+            QMessageBox.warning(self, "RefPacks busy", "Finish RefPack creation first."); return
+        """Encode a voice-only RefMod, separate from the visual RefMod.
+
+        Uses GrizzlyMax's existing audio VAE and FFmpeg path in a subprocess.
+        Original RefMod format by Luisa; Gary's shared experiments helped
+        establish the visual/audio split. Thanks to Gary and ChatGPT.
+        """
+        if not (ROOT / "runtime" / "refmod_voice_create.py").is_file():
+            QMessageBox.warning(self, "RefMod runtime missing", "Update the MiniMax backend first: runtime/refmod_voice_create.py is missing."); return
+        if self.proc is not None and self.proc.state() != QProcess.ProcessState.NotRunning:
+            QMessageBox.warning(self, "MiniMax busy", "Finish the current generation first."); return
+        if self._framevision_queue_mode() and any(j.get("state") in ("pending", "running") for j in self._framevision_queue_job_records()):
+            QMessageBox.warning(self, "FrameVision queue busy", "Finish pending MiniMax jobs before creating RefMods."); return
+        if not PYTHON.is_file():
+            QMessageBox.warning(self, "MiniMax environment missing", f"Cannot find: {PYTHON}")
+            return
+        sample, _ = QFileDialog.getOpenFileName(
+            self, "Choose voice sample (first 30 seconds encoded)",
+            str(ROOT),
+            "Audio/Video (*.wav *.mp3 *.flac *.m4a *.ogg *.aac *.mp4 *.mkv *.mov)")
+        if not sample:
+            return
+        name, _ = QFileDialog.getSaveFileName(
+            self, "Save Voice RefMod", str(ROOT / "models" / "minimax_h3" / "refmods" / (Path(sample).stem + "_voice.safetensors")),
+            "H3 RefMods (*.safetensors)")
+        if not name:
+            return
+        destination = Path(name)
+        if destination.suffix.lower() != ".safetensors":
+            destination = destination.with_suffix(".safetensors")
+        if destination.exists() and QMessageBox.question(
+                self, "Overwrite Voice RefMod?", f"Replace existing file?\n{destination}",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+            return
+        vae = self.audio_vae_model.path()
+        if vae and Path(vae).is_dir():
+            candidates = list(Path(vae).rglob("*.safetensors"))
+            vae = str(candidates[0]) if len(candidates) == 1 else ""
+        if not vae or not Path(vae).is_file():
+            vae_dir = ROOT / "models" / "minimax_h3" / "audio_vae"
+            candidates = list(vae_dir.rglob("*.safetensors")) if vae_dir.is_dir() else []
+            if len(candidates) == 1:
+                vae = str(candidates[0])
+            else:
+                vae, _ = QFileDialog.getOpenFileName(
+                    self, "Select installed H3 AUDIO VAE", str(vae_dir),
+                    "Safetensors (*.safetensors)")
+        if not vae or not Path(vae).is_file():
+            QMessageBox.warning(self, "Audio VAE required", "Select your installed MiniMax H3 audio VAE.")
+            return
+        if getattr(self, "_refmod_creation", None) is not None and self._refmod_creation.state() != QProcess.ProcessState.NotRunning:
+            QMessageBox.warning(self, "RefMod busy", "Another RefMod creation is still running.")
+            return
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        proc = QProcess(self)
+        proc.setProgram(str(PYTHON))
+        proc.setWorkingDirectory(str(ROOT))
+        proc.setArguments(["-m", "runtime.refmod_voice_create", "--audio", sample,
+                           "--audio-vae", str(vae), "--output", str(destination)])
+        proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        self._refmod_creation = proc
+        self.refmod_voice_button.setEnabled(False)
+        self.refmod_voice_button.setText("Creating Voice RefMod...")
+        proc.readyReadStandardOutput.connect(lambda: self.append_log(
+            bytes(proc.readAllStandardOutput()).decode(errors="replace")))
+        def finished(code, status):
+            self.refmod_voice_button.setEnabled(True)
+            self.refmod_voice_button.setText("Create Voice RefMod from audio...")
+            if code == 0 and destination.is_file():
+                self.refmods.set_paths(self.refmods.paths() + [str(destination)])
+                QMessageBox.information(self, "Voice RefMod created",
+                    f"Saved voice reference:\n{destination}\n\nSelected for Ref2VA. Voice fidelity still requires testing.")
+            else:
+                QMessageBox.warning(self, "Voice RefMod creation failed",
+                    "See MiniMax H3 log for the audio extractor error.")
+        proc.finished.connect(finished)
+        proc.errorOccurred.connect(lambda error: finished(-1, None) if error == QProcess.ProcessError.FailedToStart else None)
+        proc.start()
+
     def generate(self):
         prompt=self.prompt.toPlainText().strip()
         if not prompt: QMessageBox.warning(self,"Prompt required","Enter a prompt before adding the job to the queue."); return
@@ -3748,7 +4101,7 @@ print("FRAMEVISION_MINIMAX_ALL_DOWNLOADS_COMPLETE", flush=True)
                     "Use hybrid model is enabled, but no usable hybrid .safetensors checkpoint was found.\n\nSelect the exact file in Hybrid checkpoint, or leave that field blank to use automatic hybrid discovery under models\\minimax_h3."
                 )
                 return
-        w,h=RESOLUTION_PRESETS[self.res_class.currentText()][self.aspect.currentText()]; frames=self._frame_count()
+        w,h=self._current_resolution(); frames=self._frame_count()
         long_mode = self.experimental_long_duration.isChecked()
         max_frames = EXPERIMENTAL_FRAME_MAX if long_mode else NORMAL_FRAME_MAX
         if frames > max_frames:
@@ -3756,12 +4109,26 @@ print("FRAMEVISION_MINIMAX_ALL_DOWNLOADS_COMPLETE", flush=True)
         # Generation always gets first claim on VRAM. If the integrated Prompt Builder
         # currently has a local LLM loaded, unload it exactly like its Settings button.
         self._unload_prompt_builder_llm_for_generation()
-        script="helpers/generate.py" if mode<2 else "helpers/generate_ref.py"
+        t2va_refmod_test = bool(mode == 0 and self.t2va_use_refmods.isChecked())
+        script="helpers/generate_ref.py" if mode == 2 or t2va_refmod_test else "helpers/generate.py"
+        mods = self.refmods.paths() if mode == 2 or t2va_refmod_test else []
+        if t2va_refmod_test and not mods:
+            QMessageBox.warning(self, "RefMods required", "Select a saved RefMod or disable the T2VA option."); return
+        if mods and mode == 2 and (self.ref_images.paths() or self.ref_videos.paths() or self.ref_audios.paths()):
+            QMessageBox.warning(self, "RefMod test mode", "Clear ordinary image, video and audio references before using RefMods."); return
+        if any(not Path(p).is_file() for p in mods):
+            QMessageBox.warning(self, "RefMod missing", "One or more selected RefMod files do not exist."); return
+        if getattr(self, "_refmod_creation", None) is not None and self._refmod_creation.state() != QProcess.ProcessState.NotRunning:
+            QMessageBox.warning(self, "RefMod creation busy", "Finish RefMod creation before generating."); return
         for row, strength in self.lora_rows:
             lp = row.path()
             if lp and float(strength.value()) != 0.0 and not Path(lp).is_file():
                 QMessageBox.critical(self, "LoRA missing", f"Selected LoRA file was not found:\n{lp}"); return
         args=[script,"--width",str(w),"--height",str(h),"--frames",str(frames),"--steps",str(self.steps.value()),"--cfg",str(self.cfg.value()),"--shift",str(self.shift.value()),"--audio-shift",str(self.audio_shift.value()),"--seed",str(self.seed.value()),"--sampler",self.sampler.currentText(),"--scheduler",self.scheduler.currentText(),"--prompt",prompt]
+        if mods:
+            for modpath in mods: args += ["--refmod", modpath]
+            if self.refmod_qwen_vision.isChecked(): args += ["--refmod-qwen-vision"]
+            if t2va_refmod_test: args += ["--t2va-refmods"]
         if long_mode:
             args += ["--experimental-long-duration"]
         continue_last=False; continue_from_job_id=None; continue_from_job_number=None; manual_continue_video=""; glue_results=False; continue_audio_memory=False
@@ -3804,7 +4171,7 @@ print("FRAMEVISION_MINIMAX_ALL_DOWNLOADS_COMPLETE", flush=True)
                 except Exception as exc:
                     prepared_ref_images = self.ref_images.paths()
                     self.append_log(f"Ref background removal warning: {exc}\n")
-            refs=prepared_ref_images+self.ref_videos.paths()+self.ref_audios.paths()
+            refs=prepared_ref_images+self.ref_videos.paths()+self.ref_audios.paths()+mods
             if not refs: QMessageBox.warning(self,"Reference required","Add at least one Ref2VA reference."); return
             args += ["--ref-image-size",self.ref_size.currentText()]
             for pth in prepared_ref_images: args += ["--ref-image",pth]
@@ -3864,9 +4231,9 @@ print("FRAMEVISION_MINIMAX_ALL_DOWNLOADS_COMPLETE", flush=True)
             model_path = hybrid_checkpoint or self._find_hybrid_checkpoint()
             model_label = f"Hybrid: {Path(model_path).name}" if model_path else "Hybrid model"
         else:
-            model_path=self.ref2va_model.path() if mode==2 else self.fl2va_model.path()
-            model_label=Path(model_path).name if model_path else ("Ref2VA INT4 (default)" if mode==2 else "FL2VA INT4 (default)")
-        job={"id":uuid.uuid4().hex,"job_number":self._take_next_job_number(),"state":"pending","created_at":time.time(),"started_at":None,"finished_at":None,"elapsed":0,"mode":mode,"mode_name":self.mode.currentText(),"model_label":model_label,"output":str(out),"seed":self.seed.value(),"actual_seed":None,"resolution":f"{w} × {h}","frames":frames,"steps":self.steps.value(),"prompt":prompt,"args":args,"progress":None,"phase":"Waiting","error":"","cancel_reason":"","settings":self.settings_dict(),"log_tail":"","continue_last_result":bool(continue_last),"continue_from_job_id":continue_from_job_id,"continue_from_job_number":continue_from_job_number,"manual_continue_video":manual_continue_video,"continue_context_frames":int(self.continue_context.currentData() or 39) if mode==1 else None,"glue_results":bool(glue_results),"continue_audio_memory":bool(continue_audio_memory),"lanczos_scale_2x":bool(self.lanczos_scale_2x.isChecked())}
+            model_path=self.ref2va_model.path() if mode==2 or t2va_refmod_test else self.fl2va_model.path()
+            model_label=Path(model_path).name if model_path else ("Ref2VA INT4 (default)" if mode==2 or t2va_refmod_test else "FL2VA INT4 (default)")
+        job={"id":uuid.uuid4().hex,"job_number":self._take_next_job_number(),"state":"pending","created_at":time.time(),"started_at":None,"finished_at":None,"elapsed":0,"mode":mode,"mode_name":("Text to video + RefMods (experimental)" if t2va_refmod_test else self.mode.currentText()),"model_label":model_label,"output":str(out),"seed":self.seed.value(),"actual_seed":None,"resolution":f"{w} × {h}","frames":frames,"steps":self.steps.value(),"prompt":prompt,"args":args,"progress":None,"phase":"Waiting","error":"","cancel_reason":"","settings":self.settings_dict(),"log_tail":"","continue_last_result":bool(continue_last),"continue_from_job_id":continue_from_job_id,"continue_from_job_number":continue_from_job_number,"manual_continue_video":manual_continue_video,"continue_context_frames":int(self.continue_context.currentData() or 39) if mode==1 else None,"glue_results":bool(glue_results),"continue_audio_memory":bool(continue_audio_memory),"lanczos_scale_2x":bool(self.lanczos_scale_2x.isChecked())}
         if self._framevision_queue_mode():
             try:
                 qid = self._enqueue_framevision_minimax_job(job)
@@ -4016,6 +4383,7 @@ print("FRAMEVISION_MINIMAX_ALL_DOWNLOADS_COMPLETE", flush=True)
         super().changeEvent(event)
 
     def closeEvent(self, e):
+        self._leave_minimax_fullscreen()
         self._closing = True
         self.save_last()
         if self.proc and self.proc.state() != QProcess.ProcessState.NotRunning:
@@ -4026,6 +4394,8 @@ print("FRAMEVISION_MINIMAX_ALL_DOWNLOADS_COMPLETE", flush=True)
             pid=int(self.proc.processId())
             if os.name=='nt' and pid: subprocess.run(["taskkill","/PID",str(pid),"/T","/F"],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
             else: self.proc.kill()
+        if getattr(self, "_refmod_creation", None) is not None and self._refmod_creation.state() != QProcess.ProcessState.NotRunning:
+            self._refmod_creation.kill(); self._refmod_creation.waitForFinished(2000)
         self._stop_prompt_builder()
         super().closeEvent(e)
 
