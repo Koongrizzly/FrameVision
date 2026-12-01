@@ -679,15 +679,109 @@ class FolderRow(QWidget):
     def path(self): return self.edit.text().strip()
 
 
+def _read_saved_subject_description(path):
+    """Read from disk every time; None means no saved value."""
+    try:
+        data = json.loads(Path(path).resolve().with_suffix(".json").read_text(encoding="utf-8"))
+        if data.get("subject_description_asset", Path(path).name) != Path(path).name:
+            return None
+        value = data.get("subject_description")
+        return value if isinstance(value, str) else None
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def _read_subject_description(path):
+    return _read_saved_subject_description(path) or ""
+
+
+def _save_subject_description(path, description):
+    sidecar = Path(path).resolve().with_suffix(".json")
+    data = json.loads(sidecar.read_text(encoding="utf-8")) if sidecar.exists() else {}
+    if not isinstance(data, dict):
+        raise ValueError("Existing JSON is not an object; cannot safely update it.")
+    owner = data.get("subject_description_asset")
+    if owner and owner != Path(path).name:
+        raise ValueError(f"This JSON description already belongs to {owner}.")
+    data["subject_description_asset"] = Path(path).name
+    data["subject_description"] = description
+    tmp = sidecar.with_name(sidecar.name + ".subject.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, sidecar)
+
+
+def _subject_mod_role(path):
+    p = Path(path)
+    with p.open('rb') as f:
+        n = int.from_bytes(f.read(8), 'little')
+        if not 0 < n <= 16 * 1024 * 1024:
+            raise ValueError(f'Invalid RefMod header: {p.name}')
+        meta = json.loads(f.read(n)).get('__metadata__', {})
+    raw = meta.get('refmod_meta') or meta.get('audio_refmod_meta')
+    info = json.loads(raw) if raw else json.loads(p.with_suffix('.json').read_text(encoding='utf-8'))
+    return 'Audio' if info.get('kind') == 'audio' else 'Subject'
+
+
+def _merge_subject_descriptions(prompt, rows):
+    # Work only inside definition sections; Qt supplies plain text, but imported
+    # prompts can contain CRLF, wrapped definitions and both heading spellings.
+    result = prompt
+    missing = []
+    section = r'(?im)(^\[(?:SUBJECTS|SUBJECT DESCRIPTIONS)\][ \t]*\r?\n)([\s\S]*?)(?=^\[[^\r\n]+\][ \t]*\r?$|\Z)'
+    for label, markers, description in rows:
+        if description is None:
+            continue
+        description = re.sub(r'\s+', ' ', description).strip()
+        binding = ('Shown in ' + ', '.join(markers) + '.') if markers else ''
+        line = f'{label}: ' + ' '.join(x for x in (description, binding) if x)
+        found = False
+        def update_section(match):
+            nonlocal found
+            # Replace a complete definition, including nonblank continuation lines.
+            pattern = (r'(?im)^[ \t]*' + re.escape(label) +
+                       r'[ \t]*(?::|is\b)[^\r\n]*'
+                       r'(?:\r?\n(?![ \t]*(?:<[^>]+>|\[|$))[^\r\n]+)*')
+            body, count = re.subn(pattern, lambda _: line, match.group(2))
+            found = found or bool(count)
+            return match.group(1) + body
+        result = re.sub(section, update_section, result)
+        if not found and description:
+            missing.append(line)
+    if missing:
+        heading = re.search(r'(?im)^\[(?:SUBJECTS|SUBJECT DESCRIPTIONS)\][ \t]*\r?\n', result)
+        if heading:
+            result = result[:heading.end()] + '\n'.join(missing) + '\n' + result[heading.end():]
+        else:
+            result = '[SUBJECT DESCRIPTIONS]\n' + '\n'.join(missing) + '\n\n' + result
+    return result
+
+
 class RefList(QWidget):
-    def __init__(self, title, filt, max_items, parent=None):
+    def __init__(self, title, filt, max_items, parent=None, ordered_slots=False, description_kind=None):
         super().__init__(parent); self.filt = filt; self.max_items = max_items
+        self.ordered_slots = bool(ordered_slots)
+        self.description_kind = description_kind
         self.preview_dialog = None
         lay = QVBoxLayout(self); lay.setContentsMargins(0, 0, 0, 0)
         top = QHBoxLayout(); top.addWidget(QLabel(title)); top.addStretch()
         add = QPushButton("Add…"); rem = QPushButton("Remove"); prev = QPushButton("Preview"); full = QPushButton("Fullscreen")
         add.clicked.connect(self.add); rem.clicked.connect(self.remove); prev.clicked.connect(self.preview_selected); full.clicked.connect(self.preview_selected_fullscreen)
-        top.addWidget(add); top.addWidget(rem); top.addWidget(prev); top.addWidget(full); lay.addLayout(top)
+        top.addWidget(add); top.addWidget(rem)
+        if description_kind not in ('refpacks', 'refmods'):
+            top.addWidget(prev); top.addWidget(full)
+        if description_kind:
+            desc = QPushButton("Add subject description")
+            desc.setToolTip("Edit and save a reusable subject description beside the selected reference file.")
+            desc.clicked.connect(self._edit_subject_description)
+            top.addWidget(desc)
+        if self.ordered_slots:
+            up = QPushButton("Move up"); down = QPushButton("Move down")
+            up.setToolTip("Move selected reference one slot earlier. Visual slots map to <Subject 1>, <Subject 2>, ...")
+            down.setToolTip("Move selected reference one slot later.")
+            up.clicked.connect(lambda: self._move_selected(-1))
+            down.clicked.connect(lambda: self._move_selected(1))
+            top.addWidget(up); top.addWidget(down)
+        lay.addLayout(top)
         self.list = QListWidget()
         self.list.setMinimumHeight(118)
         self.list.setViewMode(QListWidget.ViewMode.IconMode)
@@ -697,8 +791,46 @@ class RefList(QWidget):
         self.list.setIconSize(QSizeF(92, 92).toSize())
         self.list.setWordWrap(True)
         self.list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.list.itemDoubleClicked.connect(lambda _it: self.preview_selected())
+        self.list.itemDoubleClicked.connect(lambda _it: self._edit_subject_description() if self.description_kind in ("refpacks", "refmods") else self.preview_selected())
         lay.addWidget(self.list)
+
+    def _edit_subject_description(self):
+        path = self._selected_path()
+        if not path:
+            QMessageBox.information(self, "Subject description", "Select a reference first.")
+            return
+        try:
+            if self.description_kind == 'refpacks' and Path(path).suffix.lower() == '.json':
+                from helpers.refpacks import expand
+                children = expand([path])
+                if not children:
+                    return
+                choices = [str(p) for p in children]
+                path, ok = QInputDialog.getItem(self, "Bundle member", "Select a pack to describe:", choices, 0, False)
+                if not ok:
+                    return
+            dlg = QDialog(self)
+            dlg.setWindowTitle("Subject description")
+            dlg.resize(620, 260)
+            layout = QVBoxLayout(dlg)
+            name = QLabel(str(Path(path).resolve().with_suffix(".json"))); name.setWordWrap(True); name.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse); layout.addWidget(name)
+            edit = QPlainTextEdit(_read_subject_description(path))
+            edit.setPlaceholderText("Describe identity, appearance, clothing or distinguishing features.")
+            layout.addWidget(edit)
+            buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+            def save():
+                try:
+                    value = edit.toPlainText().strip()
+                    _save_subject_description(path, value)
+                    if _read_saved_subject_description(path) != value:
+                        raise IOError("Saved description did not match the JSON read back from disk.")
+                except Exception as exc:
+                    QMessageBox.warning(dlg, "Cannot save description", str(exc)); return
+                dlg.accept()
+            buttons.accepted.connect(save); buttons.rejected.connect(dlg.reject)
+            layout.addWidget(buttons); dlg.exec()
+        except Exception as exc:
+            QMessageBox.warning(self, "Subject description", str(exc))
 
     def _make_item(self, path):
         item = QListWidgetItem(Path(path).name)
@@ -710,6 +842,30 @@ class RefList(QWidget):
             item.setIcon(QIcon(icon_pix))
         return item
 
+    def _refresh_slot_labels(self):
+        if not self.ordered_slots:
+            return
+        for index in range(self.list.count()):
+            item = self.list.item(index)
+            path = str(item.data(Qt.ItemDataRole.UserRole))
+            item.setText(f"#{index + 1}  {Path(path).name}")
+            item.setToolTip(f"Selected reference slot {index + 1}\n{path}\n"
+                            "Visual <Video>/<Picture> numbering depends on reference kind. "
+                            "The worker prints exact marker assignments in the log.")
+
+    def _move_selected(self, direction):
+        item = self.list.currentItem() or (self.list.selectedItems()[0] if self.list.selectedItems() else None)
+        if item is None:
+            return
+        old = self.list.row(item)
+        new = old + direction
+        if new < 0 or new >= self.list.count():
+            return
+        item = self.list.takeItem(old)
+        self.list.insertItem(new, item)
+        self.list.setCurrentItem(item)
+        self._refresh_slot_labels()
+
     def _selected_path(self):
         item = self.list.currentItem() or (self.list.selectedItems()[0] if self.list.selectedItems() else None)
         return item.data(Qt.ItemDataRole.UserRole) if item else ""
@@ -717,6 +873,8 @@ class RefList(QWidget):
     def add(self):
         if self.list.count() >= self.max_items:
             QMessageBox.information(self, "Reference limit", f"Maximum {self.max_items} items in this group."); return
+        low_filter = self.filt.lower()
+        history_key = "ref_audio" if "audio" in low_filter else ("ref_videos" if "video" in low_filter else "ref_images")
         paths, _ = QFileDialog.getOpenFileNames(self, "Add references", str(ROOT), self.filt)
         existing = {self.list.item(i).data(Qt.ItemDataRole.UserRole) for i in range(self.list.count())}
         for p in paths:
@@ -724,9 +882,11 @@ class RefList(QWidget):
             if p not in existing:
                 self.list.addItem(self._make_item(p))
                 existing.add(p)
+        self._refresh_slot_labels()
 
     def remove(self):
         for it in self.list.selectedItems(): self.list.takeItem(self.list.row(it))
+        self._refresh_slot_labels()
 
     def _ensure_preview_dialog(self):
         if self.preview_dialog is None:
@@ -756,34 +916,7 @@ class RefList(QWidget):
     def set_paths(self, vals):
         self.list.clear()
         for p in (vals or [])[:self.max_items]: self.list.addItem(self._make_item(str(p)))
-
-
-class OrderedRefModList(RefList):
-    def __init__(self, title, filt, max_items):
-        super().__init__(title, filt, max_items)
-        top = self.layout().itemAt(0).layout()
-        for label in ("Preview", "Fullscreen"):
-            for i in range(top.count()):
-                w = top.itemAt(i).widget()
-                if isinstance(w, QPushButton) and w.text() == label:
-                    w.hide()
-        self.list.itemDoubleClicked.disconnect()
-        for label, direction in (("Move up", -1), ("Move down", 1)):
-            b = QPushButton(label); b.clicked.connect(lambda checked=False, d=direction: self._move(d)); top.addWidget(b)
-    def _refresh_slots(self):
-        for i in range(self.list.count()):
-            item = self.list.item(i); path = str(item.data(Qt.ItemDataRole.UserRole))
-            item.setText(f"#{i+1}  {Path(path).name}")
-    def _move(self, direction):
-        i = self.list.currentRow(); j = i + direction
-        if i >= 0 and 0 <= j < self.list.count():
-            item = self.list.takeItem(i); self.list.insertItem(j, item); self.list.setCurrentItem(item); self._refresh_slots()
-    def add(self):
-        super().add(); self._refresh_slots()
-    def remove(self):
-        super().remove(); self._refresh_slots()
-    def set_paths(self, vals):
-        super().set_paths(vals); self._refresh_slots()
+        self._refresh_slot_labels()
 
 
 class _MiniMaxFullscreenShell(QMainWindow):
@@ -1067,6 +1200,7 @@ class MainWindow(QMainWindow):
 
         pg = QGroupBox("Prompt"); pgl = QVBoxLayout(pg)
         self.prompt = QPlainTextEdit(); self.prompt.setPlaceholderText("Describe the full MiniMax H3 video, including sound/dialogue/music directions when wanted."); self.prompt.setMinimumHeight(150)
+        insert_desc = QPushButton("Insert subject descriptions"); insert_desc.clicked.connect(self._insert_subject_descriptions); pgl.addWidget(insert_desc)
         pgl.addWidget(self.prompt); v.addWidget(pg)
 
         self.fl_group = QGroupBox("FL2VA visual conditioning"); fl = QFormLayout(self.fl_group)
@@ -1106,7 +1240,7 @@ class MainWindow(QMainWindow):
         )
         rs = QFormLayout(); rs.addRow("Reference image size", self.ref_size); rfl.addLayout(rs)
         rfl.addWidget(self.ref_remove_backgrounds)
-        self.ref_images = RefList("Reference images (max 9)", "Images (*.png *.jpg *.jpeg *.webp *.bmp)", 9)
+        self.ref_images = RefList("Reference images (max 9)", "Images (*.png *.jpg *.jpeg *.webp *.bmp)", 9, description_kind="images")
         self.ref_videos = RefList("Reference videos (max 3; soundtrack extracted when present)", "Video (*.mp4 *.mov *.mkv *.webm *.avi)", 3)
         self.ref_audios = RefList("Voice / standalone reference audio (max 3)", "Audio (*.wav *.mp3 *.flac *.m4a *.aac *.ogg)", 3)
         rfl.addWidget(self.ref_images); rfl.addWidget(self.ref_videos); rfl.addWidget(self.ref_audios)
@@ -1146,11 +1280,28 @@ class MainWindow(QMainWindow):
         voice_note.setWordWrap(True)
         voice_map_form.addRow(voice_note)
         rfl.addWidget(voice_map_box)
+        self.refpack_group = QGroupBox("Native H3 RefPacks (experimental)")
+        rp = QVBoxLayout(self.refpack_group)
+        self.refpacks = RefList("Selected packs / bundles (max 25, ordered)", "Native RefPacks (*.safetensors *.json)", 25, ordered_slots=True, description_kind="refpacks")
+        rp.addWidget(self.refpacks)
+        buttons = QHBoxLayout()
+        self.refpack_create_button = QPushButton("Create RefPack…")
+        self.refpack_create_button.clicked.connect(self._create_refpack_dialog)
+        buttons.addWidget(self.refpack_create_button)
+        for label, callback in (("Load from library…", self._load_refpacks), ("Save bundle…", self._save_refpack_bundle), ("Inspect / preview prompt", self._preview_refpacks)):
+            b = QPushButton(label); b.clicked.connect(callback); buttons.addWidget(b)
+        rp.addLayout(buttons)
+        self.refpack_auto_outfit = QCheckBox("Auto outfit (one character + one outfit only)"); self.refpack_auto_outfit.setChecked(True)
+        self.refpack_raw = QCheckBox("Use raw structured prompt (skip compiler)")
+        rp.addWidget(self.refpack_auto_outfit); rp.addWidget(self.refpack_raw)
+        hint = QLabel("Use Subject 1, Outfit 1, Location 1, Motion 1, Item 1 or native Audio tags. Packs precede raw images/audio in native numbering. RefMods and raw video cannot be mixed with packs yet."); hint.setWordWrap(True); rp.addWidget(hint)
+        rfl.addWidget(self.refpack_group)
+
         v.addWidget(self.ref_group)
         self.refmod_group = QGroupBox("Saved RefMods (experimental)"); mod_layout = QVBoxLayout(self.refmod_group)
         # RefMod experimental opt-in: preserves original raw image/video/audio references.
         # Credits: Luisa (luisacaotica) original RefMod; Gary's integration/testing with ChatGPT.
-        self.refmods = OrderedRefModList("Saved H3 RefMods (experimental; max 8)", "H3 RefMods (*.safetensors)", 8)
+        self.refmods = RefList("Saved H3 RefMods (experimental; max 8)", "H3 RefMods (*.safetensors)", 8, ordered_slots=True, description_kind="refmods")
         self.refmods.setToolTip("Select saved visual and/or audio RefMods. A separate voice RefMod can accompany a visual RefMod. Qwen3-VL visual reference reconstruction can be enabled for improved character identity; voice identity is experimental.")
         self.refmod_create_button = QPushButton("Create RefMod from images / 360 video...")
         self.refmod_create_button.setToolTip("Uses the existing H3 video VAE to save a Full Reference identity RefMod. No diffusion model or training required.")
@@ -2245,6 +2396,7 @@ class MainWindow(QMainWindow):
         return max(candidates, key=lambda j: float(j.get("created_at") or 0))
 
     def _start_next_pending(self):
+        if getattr(self, "_refpack_creation", None) is not None and self._refpack_creation.state() != QProcess.ProcessState.NotRunning: return
         if self.proc and self.proc.state()!=QProcess.ProcessState.NotRunning: return
         if self._framevision_queue_mode():
             self.current_job_id=None; self.gen.setEnabled(True); self.cancel.setEnabled(False)
@@ -2980,6 +3132,7 @@ class MainWindow(QMainWindow):
         i = self.mode.currentIndex(); self.fl_group.setVisible(i == 1); self.ref_group.setVisible(i == 2)
         if hasattr(self, "refmod_group"):
             self.refmod_group.setVisible(i in (0, 2)); self.t2va_use_refmods.setVisible(i == 0)
+        self.refpack_group.setVisible(i == 2)
         self._sync_continue_video_options()
 
     def _sync_continue_video_options(self):
@@ -3117,6 +3270,7 @@ class MainWindow(QMainWindow):
             "glue_results": self.glue_results.isChecked(), "continue_last_result": self.continue_last_result.isChecked(),
             "continue_audio_memory": self.continue_audio_memory.isChecked(),
             "ref_size": self.ref_size.currentText(), "ref_remove_backgrounds": self.ref_remove_backgrounds.isChecked(), "ref_images": self.ref_images.paths(), "ref_videos": self.ref_videos.paths(), "ref_audios": self.ref_audios.paths(),
+            "refpacks": self.refpacks.paths(), "refpack_auto_outfit": self.refpack_auto_outfit.isChecked(), "refpack_raw": self.refpack_raw.isChecked(),
             "refmods": self.refmods.paths(), "refmod_qwen_vision": self.refmod_qwen_vision.isChecked(), "t2va_use_refmods": self.t2va_use_refmods.isChecked(),
             "lock_source_audio": self.lock_source_audio.isChecked(),
             "ref_audio_subjects": [int(combo.currentData() or 0) for combo in self.ref_audio_subjects],
@@ -3164,6 +3318,7 @@ class MainWindow(QMainWindow):
             ctx=int(d.get("continue_context_frames",39)); idx=self.continue_context.findData(ctx); self.continue_context.setCurrentIndex(idx if idx >= 0 else 1)
             self.glue_results.setChecked(bool(d.get("glue_results", False))); self.continue_last_result.setChecked(bool(d.get("continue_last_result", False))); self.continue_audio_memory.setChecked(bool(d.get("continue_audio_memory", False))); self._sync_continue_video_options()
             self.ref_size.setCurrentText(d.get("ref_size", "match")); self.ref_remove_backgrounds.setChecked(bool(d.get("ref_remove_backgrounds", True))); self.ref_images.set_paths(d.get("ref_images", [])); self.ref_videos.set_paths(d.get("ref_videos", [])); self.ref_audios.set_paths(d.get("ref_audios", []))
+            self.refpacks.set_paths(d.get("refpacks", [])); self.refpack_auto_outfit.setChecked(bool(d.get("refpack_auto_outfit", True))); self.refpack_raw.setChecked(bool(d.get("refpack_raw", False)))
             self.refmods.set_paths(d.get("refmods", [])); self.refmod_qwen_vision.setChecked(bool(d.get("refmod_qwen_vision", False))); self.t2va_use_refmods.setChecked(bool(d.get("t2va_use_refmods", False)))
             self.lock_source_audio.setChecked(bool(d.get("lock_source_audio", False)))
             saved_voice_subjects = d.get("ref_audio_subjects", []) or []
@@ -3905,7 +4060,175 @@ print("FRAMEVISION_MINIMAX_ALL_DOWNLOADS_COMPLETE", flush=True)
         except Exception as exc:
             self.append_log(f"[LLM] Automatic Prompt Builder model unload warning: {exc}\n")
 
+    def _insert_subject_descriptions(self):
+        try:
+            mode = self.mode.currentIndex()
+            if mode != 2 and not (mode == 0 and self.t2va_use_refmods.isChecked()):
+                return
+            prompt = self.prompt.toPlainText()
+            rows = []
+            packs = self.refpacks.paths() if mode == 2 else []
+            mods = self.refmods.paths()
+            image_offset = 0
+            if packs and mods:
+                raise ValueError("RefPacks and RefMods cannot be mixed.")
+            if packs:
+                from helpers.refpacks import expand, header
+                counts = {}; media = {'image': 0, 'video': 0, 'audio': 0}
+                for path in expand(packs):
+                    meta, entries = header(path)
+                    role = 'Subject' if meta['role'] == 'Character' else meta['role']
+                    counts[role] = counts.get(role, 0) + 1
+                    markers = []
+                    for e in entries:
+                        kind = e['kind']; media[kind] += 1
+                        markers.append(f"<{dict(image='Picture', video='Video', audio='Audio')[kind]} {media[kind]}>")
+                    label = f'<Subject {counts[role]}>' if role == 'Subject' else ', '.join(markers)
+                    rows.append((label, markers if role == 'Subject' else [], _read_saved_subject_description(path)))
+                image_offset = media['image']
+            elif mods:
+                counts = {'Subject': 0, 'Audio': 0}
+                for path in mods:
+                    role = _subject_mod_role(path); counts[role] += 1
+                    rows.append((f'<{role} {counts[role]}>', [], _read_saved_subject_description(path)))
+            if mode == 2:
+                # Existing manual subject-to-picture bindings take precedence. For
+                # unbound images use their native Picture marker, not a guessed subject.
+                definitions = "\n".join(re.findall(r"(?im)^\[SUBJECTS\][ \t]*\n([\s\S]*?)(?=^\[[^\n]+\][ \t]*$|\Z)", prompt))
+                for i, path in enumerate(self.ref_images.paths(), image_offset + 1):
+                    marker = f'<Picture {i}>'
+                    label = marker
+                    for match in re.finditer(r'(?im)^[ \t]*(<Subject \d+>)[ \t]*(?::|is\b)([^\n]*)', definitions):
+                        if marker in match.group(2) and len(re.findall(r'<Picture \d+>', match.group(2))) == 1:
+                            label = match.group(1); break
+                    rows.append((label, [marker] if label != marker else [], _read_saved_subject_description(path)))
+            # Report the exact assets and sidecars used, including missing/invalid data.
+            diagnostic_paths = ([str(p) for p in expand(packs)] if packs else list(mods))
+            if mode == 2:
+                diagnostic_paths += list(self.ref_images.paths())
+            diagnostics = []
+            for (label, _, description), path in zip(rows, diagnostic_paths):
+                sidecar = Path(path).resolve().with_suffix(".json")
+                diagnostics.append(f"{label} | {sidecar} | {description!r}")
+            saved = sum(description is not None for _, _, description in rows)
+            updated = _merge_subject_descriptions(prompt, rows)
+            if updated != prompt:
+                cursor = self.prompt.textCursor(); cursor.beginEditBlock()
+                cursor.select(QTextCursor.SelectionType.Document); cursor.insertText(updated); cursor.endEditBlock()
+            actual = self.prompt.toPlainText()
+            self.append_log("[REFERENCES] Subject description disk diagnostics:\n" + "\n".join(diagnostics) + "\n")
+            self.append_log(f"[REFERENCES] Read {saved} saved subject description(s) from disk; prompt {'updated' if actual != prompt else 'unchanged'}; editor matches compiled text: {actual == updated}.\n")
+            report = QDialog(self)
+            report.setWindowTitle("Subject description refresh report")
+            report.resize(800, 420)
+            layout = QVBoxLayout(report)
+            layout.addWidget(QLabel(f"Loaded {saved} saved description(s). Prompt {'updated' if actual != prompt else 'unchanged'}."))
+            details = QPlainTextEdit("\n\n".join(diagnostics) + f"\n\nEditor matches updated prompt: {actual == updated}")
+            details.setReadOnly(True); layout.addWidget(details)
+            buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+            buttons.rejected.connect(report.reject); layout.addWidget(buttons)
+            report.exec()
+        except Exception as exc:
+            QMessageBox.warning(self, "Insert subject descriptions", str(exc))
+
+    def _load_refpacks(self):
+        try:
+            from helpers.refpacks import LIBRARY, expand, header
+        except Exception as exc:
+            QMessageBox.warning(self, "RefPacks backend missing", str(exc)); return
+        LIBRARY.mkdir(parents=True, exist_ok=True)
+        paths, _ = QFileDialog.getOpenFileNames(self, "Load native RefPacks", str(LIBRARY), "Native RefPacks (*.safetensors *.json)")
+        if not paths: return
+        try:
+            combined = self.refpacks.paths() + paths
+            if len(combined)>25: raise ValueError("Maximum 25 selected packs or bundles.")
+            for p in expand(combined): header(p)
+            self.refpacks.set_paths(combined)
+        except Exception as exc: QMessageBox.warning(self, "RefPacks", str(exc))
+
+    def _save_refpack_bundle(self):
+        try:
+            from helpers.refpacks import LIBRARY, save_bundle
+        except Exception as exc:
+            QMessageBox.warning(self, "RefPacks backend missing", str(exc)); return
+        folder = LIBRARY / "bundles"; folder.mkdir(parents=True, exist_ok=True)
+        path, _ = QFileDialog.getSaveFileName(self, "Save native bundle", str(folder / "bundle.json"), "Bundle (*.json)")
+        if not path: return
+        try: save_bundle(Path(path).with_suffix(".json"), self.refpacks.paths())
+        except Exception as exc: QMessageBox.warning(self, "RefPacks", str(exc))
+
+    def _preview_refpacks(self):
+        try:
+            from helpers.refpacks import plan
+        except Exception as exc:
+            QMessageBox.warning(self, "RefPacks backend missing", str(exc)); return
+        try:
+            mapping, compiled, _ = plan(self.refpacks.paths(), self.prompt.toPlainText(), self.refpack_auto_outfit.isChecked(), self.refpack_raw.isChecked(), len(self.ref_images.paths()), 0, len(self.ref_audios.paths()))
+            msg = "\n".join(f"{label}: {p.name} -> {', '.join(markers)}" for p, _, _, label, markers in mapping)
+            dlg = QDialog(self); dlg.setWindowTitle("RefPack mapping and compiled prompt"); dlg.resize(800, 600)
+            layout = QVBoxLayout(dlg); edit = QPlainTextEdit(); edit.setReadOnly(True); edit.setPlainText(msg + "\n\n" + compiled); layout.addWidget(edit); dlg.exec()
+        except Exception as exc: QMessageBox.warning(self, "RefPacks", str(exc))
+
+    def _create_refpack_dialog(self):
+        try:
+            from helpers.refpacks import LIBRARY, ROLES
+        except Exception as exc:
+            QMessageBox.warning(self, "RefPacks backend missing", str(exc)); return
+        if not PYTHON.is_file(): QMessageBox.warning(self,"RefPacks","MiniMax environment missing"); return
+        for proc in (self.proc, getattr(self,"_refmod_creation",None), getattr(self,"_refpack_creation",None)):
+            if proc is not None and proc.state()!=QProcess.ProcessState.NotRunning:
+                QMessageBox.warning(self,"RefPacks","Finish the current GPU job first."); return
+        role, ok = QInputDialog.getItem(self,"Create RefPack","Reference role",list(ROLES),0,False)
+        if not ok: return
+        if role in ("Motion","Audio"):
+            filt = "Videos (*.mp4 *.mov *.mkv *.webm *.avi)" if role=="Motion" else "Audio (*.wav *.mp3 *.flac *.m4a *.aac *.ogg)"
+            path, _ = QFileDialog.getOpenFileName(self,"Select source",str(ROOT),filt); paths=[path] if path else []
+        else: paths, _ = QFileDialog.getOpenFileNames(self,"Select up to nine images",str(ROOT),"Images (*.png *.jpg *.jpeg *.webp *.bmp)")
+        if not paths: return
+        if len(paths)>9: QMessageBox.warning(self,"RefPacks","Maximum nine images"); return
+        vae_kind = "audio_vae" if role=="Audio" else "video_vae"
+        vae_row = getattr(self, vae_kind+"_model")
+        vae = vae_row.path(); folder = ROOT / "models" / "minimax_h3" / vae_kind
+        if not vae or not Path(vae).is_file():
+            candidates=list((Path(vae) if vae and Path(vae).is_dir() else folder).rglob("*.safetensors"))
+            vae = str(candidates[0]) if len(candidates)==1 else QFileDialog.getOpenFileName(self,"Select installed H3 VAE",str(folder),"Safetensors (*.safetensors)")[0]
+        if not vae: return
+        edge=512; frames=90
+        if role!="Audio":
+            v,ok=QInputDialog.getItem(self,"Reference resolution","Maximum short edge",["384","512","768","1024"],1,False)
+            if not ok: return
+            edge=int(v)
+        if role=="Motion":
+            v,ok=QInputDialog.getItem(self,"Motion reference","Maximum frames (source assumed 24 fps)",["56","90","124","243"],1,False)
+            if not ok: return
+            frames=int(v)
+        folder=LIBRARY/ROLES[role]; folder.mkdir(parents=True,exist_ok=True)
+        dest,_=QFileDialog.getSaveFileName(self,"Save native RefPack",str(folder/(Path(paths[0]).stem+".safetensors")),"Native RefPack (*.safetensors)")
+        if not dest: return
+        dest=Path(dest).with_suffix(".safetensors")
+        if dest.exists(): QMessageBox.warning(self,"RefPacks","Choose a new filename to avoid changing queued jobs."); return
+        self._unload_prompt_builder_llm_for_generation()
+        proc=QProcess(self); self._refpack_creation=proc; proc.setProgram(str(PYTHON)); proc.setWorkingDirectory(str(ROOT))
+        args=["-m","helpers.refpacks","--role",role,"--vae",vae,"--output",str(dest),"--edge",str(edge),"--frames",str(frames)]
+        for path in paths: args += ["--input",path]
+        proc.setArguments(args); proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        self.refpack_create_button.setEnabled(False); self.refpack_create_button.setText("Creating RefPack…")
+        proc.readyReadStandardOutput.connect(lambda: self.append_log(bytes(proc.readAllStandardOutput()).decode(errors="replace")))
+        def finished(code, status=None):
+            if getattr(self, "_closing", False): return
+            self.refpack_create_button.setEnabled(True); self.refpack_create_button.setText("Create RefPack…")
+            if code==0 and dest.is_file():
+                if len(self.refpacks.paths())<25: self.refpacks.set_paths(self.refpacks.paths()+[str(dest)])
+                QMessageBox.information(self,"RefPack saved",str(dest))
+            else: QMessageBox.warning(self,"RefPack failed","See MiniMax log for details.")
+            if not getattr(self, "_closing", False): self._start_next_pending()
+        proc.finished.connect(finished)
+        proc.errorOccurred.connect(lambda err: finished(-1) if err==QProcess.ProcessError.FailedToStart else None)
+        proc.start()
+
     def _create_refmod_dialog(self):
+        if getattr(self, "_refpack_creation", None) is not None and self._refpack_creation.state() != QProcess.ProcessState.NotRunning:
+            QMessageBox.warning(self, "RefPacks busy", "Finish RefPack creation first."); return
         """Create a Full Reference RefMod in an isolated subprocess (never main Qt thread)."""
         if getattr(self, "_refpack_creation", None) is not None and self._refpack_creation.state() != QProcess.ProcessState.NotRunning:
             QMessageBox.warning(self, "RefPacks busy", "Finish RefPack creation first."); return
@@ -4005,6 +4328,8 @@ print("FRAMEVISION_MINIMAX_ALL_DOWNLOADS_COMPLETE", flush=True)
         proc.start()
 
     def _create_voice_refmod_dialog(self):
+        if getattr(self, "_refpack_creation", None) is not None and self._refpack_creation.state() != QProcess.ProcessState.NotRunning:
+            QMessageBox.warning(self, "RefPacks busy", "Finish RefPack creation first."); return
         if getattr(self, "_refpack_creation", None) is not None and self._refpack_creation.state() != QProcess.ProcessState.NotRunning:
             QMessageBox.warning(self, "RefPacks busy", "Finish RefPack creation first."); return
         """Encode a voice-only RefMod, separate from the visual RefMod.
@@ -4112,6 +4437,22 @@ print("FRAMEVISION_MINIMAX_ALL_DOWNLOADS_COMPLETE", flush=True)
         t2va_refmod_test = bool(mode == 0 and self.t2va_use_refmods.isChecked())
         script="helpers/generate_ref.py" if mode == 2 or t2va_refmod_test else "helpers/generate.py"
         mods = self.refmods.paths() if mode == 2 or t2va_refmod_test else []
+        packs = self.refpacks.paths() if mode == 2 else []
+        pack_visual_count = 0
+        if getattr(self, "_refpack_creation", None) is not None and self._refpack_creation.state() != QProcess.ProcessState.NotRunning:
+            QMessageBox.warning(self, "RefPacks busy", "Finish RefPack creation first."); return
+        if packs:
+            try:
+                from helpers.refpacks import plan, expand, header
+                if mods or self.ref_videos.paths(): raise ValueError("Clear RefMods and raw videos before using RefPacks.")
+                plan(packs, prompt, self.refpack_auto_outfit.isChecked(), self.refpack_raw.isChecked(), len(self.ref_images.paths()), 0, len(self.ref_audios.paths()))
+                pack_visual_count = sum(e['kind'] in ('image','video') for p in expand(packs) for e in header(p)[1])
+                if any(c.currentData() for c in self.ref_audio_subjects[:len(self.ref_audios.paths())]):
+                    raise ValueError("Use explicit audio tags in the prompt with RefPacks; set automatic voice mapping to Generic audio.")
+                if self.lock_source_audio.isChecked():
+                    raise ValueError("Exact source audio locking with RefPacks is not yet validated. Disable it for this job.")
+            except Exception as exc:
+                QMessageBox.warning(self, "Invalid RefPacks", str(exc)); return
         if t2va_refmod_test and not mods:
             QMessageBox.warning(self, "RefMods required", "Select a saved RefMod or disable the T2VA option."); return
         if mods and mode == 2 and (self.ref_images.paths() or self.ref_videos.paths() or self.ref_audios.paths()):
@@ -4125,6 +4466,10 @@ print("FRAMEVISION_MINIMAX_ALL_DOWNLOADS_COMPLETE", flush=True)
             if lp and float(strength.value()) != 0.0 and not Path(lp).is_file():
                 QMessageBox.critical(self, "LoRA missing", f"Selected LoRA file was not found:\n{lp}"); return
         args=[script,"--width",str(w),"--height",str(h),"--frames",str(frames),"--steps",str(self.steps.value()),"--cfg",str(self.cfg.value()),"--shift",str(self.shift.value()),"--audio-shift",str(self.audio_shift.value()),"--seed",str(self.seed.value()),"--sampler",self.sampler.currentText(),"--scheduler",self.scheduler.currentText(),"--prompt",prompt]
+        if packs:
+            for pack in packs: args += ["--refpack", pack]
+            if self.refpack_raw.isChecked(): args += ["--refpack-raw"]
+            if not self.refpack_auto_outfit.isChecked(): args += ["--refpack-no-auto-outfit"]
         if mods:
             for modpath in mods: args += ["--refmod", modpath]
             if self.refmod_qwen_vision.isChecked(): args += ["--refmod-qwen-vision"]
@@ -4171,7 +4516,7 @@ print("FRAMEVISION_MINIMAX_ALL_DOWNLOADS_COMPLETE", flush=True)
                 except Exception as exc:
                     prepared_ref_images = self.ref_images.paths()
                     self.append_log(f"Ref background removal warning: {exc}\n")
-            refs=prepared_ref_images+self.ref_videos.paths()+self.ref_audios.paths()+mods
+            refs=prepared_ref_images+self.ref_videos.paths()+self.ref_audios.paths()+mods+packs
             if not refs: QMessageBox.warning(self,"Reference required","Add at least one Ref2VA reference."); return
             args += ["--ref-image-size",self.ref_size.currentText()]
             for pth in prepared_ref_images: args += ["--ref-image",pth]
@@ -4179,7 +4524,7 @@ print("FRAMEVISION_MINIMAX_ALL_DOWNLOADS_COMPLETE", flush=True)
             for i, pth in enumerate(self.ref_audios.paths()):
                 args += ["--ref-audio", pth]
                 subject_n = int(self.ref_audio_subjects[i].currentData() or 0) if i < len(self.ref_audio_subjects) else 0
-                args += ["--ref-audio-subject", str(subject_n)]
+                if not packs: args += ["--ref-audio-subject", str(subject_n)]
             if self.lock_source_audio.isChecked():
                 if not self.ref_audios.paths():
                     QMessageBox.warning(self, "Source audio required", "Use exact source/output needs at least one standalone audio file in Audio slot 1."); return
@@ -4196,7 +4541,7 @@ print("FRAMEVISION_MINIMAX_ALL_DOWNLOADS_COMPLETE", flush=True)
             # runtime estimator itself carries conditioning cost into the diffusion budget.
             visual_ref_count = 0
             if mode == 2:
-                visual_ref_count = len(prepared_ref_images) + len(self.ref_videos.paths())
+                visual_ref_count = len(prepared_ref_images) + len(self.ref_videos.paths()) + pack_visual_count
             force_ref2va_vram_manager = (mode == 2 and visual_ref_count >= 4)
             use_auto_vram = self.vram_manager_auto_bypass.isChecked() and not force_ref2va_vram_manager
             args += ["--vram-manager-auto" if use_auto_vram else "--vram-manager"]
@@ -4396,6 +4741,8 @@ print("FRAMEVISION_MINIMAX_ALL_DOWNLOADS_COMPLETE", flush=True)
             else: self.proc.kill()
         if getattr(self, "_refmod_creation", None) is not None and self._refmod_creation.state() != QProcess.ProcessState.NotRunning:
             self._refmod_creation.kill(); self._refmod_creation.waitForFinished(2000)
+        if getattr(self, "_refpack_creation", None) is not None and self._refpack_creation.state() != QProcess.ProcessState.NotRunning:
+            self._refpack_creation.kill(); self._refpack_creation.waitForFinished(2000)
         self._stop_prompt_builder()
         super().closeEvent(e)
 
