@@ -16,11 +16,16 @@ The ConvRot layout remains environments/ltx25_convrot + models/ltx_2_5_convrot.
 import argparse
 import concurrent.futures
 import io
+import json
 import os
 import shutil
 import subprocess
 import sys
 import urllib.request
+import urllib.error
+import urllib.parse
+import getpass
+import re
 import zipfile
 import threading
 import time
@@ -155,64 +160,168 @@ def _installer_uv(root: Path) -> Path:
 def _hf_direct_url(repo: str, rel: str) -> str:
     return f"https://huggingface.co/{repo}/resolve/main/{rel}?download=true"
 
-def _hf_headers() -> dict[str, str]:
-    headers = {"User-Agent": "FrameVision-LTX25-Installer/2.0"}
-    token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
-    if not token:
-        token_file = Path.home() / ".cache" / "huggingface" / "token"
+def _hf_tokens(root: Path, supplied: Optional[str] = None) -> list[str]:
+    candidates = [supplied, os.environ.get("HF_TOKEN"), os.environ.get("HUGGING_FACE_HUB_TOKEN")]
+    paths = [root / "temp/cache/hf/token", Path.home() / ".cache/huggingface/token"]
+    if os.environ.get("HF_HOME"):
+        paths.insert(0, Path(os.environ["HF_HOME"]) / "token")
+    if os.environ.get("HF_TOKEN_PATH"):
+        paths.insert(0, Path(os.environ["HF_TOKEN_PATH"]))
+    for path in paths:
         try:
-            token = token_file.read_text(encoding="utf-8").strip()
-        except Exception:
-            token = None
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    return headers
+            candidates.append(path.read_text(encoding="utf-8"))
+        except OSError:
+            pass
+    return list(dict.fromkeys(t.strip() for t in candidates if t and t.strip()))
 
-def _remote_file_size(url: str) -> tuple[Optional[int], str]:
-    req = urllib.request.Request(url, headers=_hf_headers(), method="HEAD")
+
+class _SafeRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if redirected is not None and urllib.parse.urlsplit(req.full_url).netloc != urllib.parse.urlsplit(newurl).netloc:
+            redirected.remove_header("Authorization")
+        return redirected
+
+
+def _hf_open(url, token=None, *, method="GET", extra=None, timeout=60):
+    headers = {"User-Agent": "FrameVision-LTX25-Installer/3.1", **(extra or {})}
+    req = urllib.request.Request(url, headers=headers, method=method)
+    if token and urllib.parse.urlsplit(url).hostname == "huggingface.co":
+        req.add_unredirected_header("Authorization", "Bearer " + token)
+    return urllib.request.build_opener(_SafeRedirect()).open(req, timeout=timeout)
+
+
+def _probe(url, token):
     try:
-        with urllib.request.urlopen(req, timeout=60) as response:
-            size = response.headers.get("Content-Length")
-            return (int(size) if size else None), response.geturl()
-    except Exception:
-        req = urllib.request.Request(
-            url,
-            headers={**_hf_headers(), "Range": "bytes=0-0"},
-        )
-        with urllib.request.urlopen(req, timeout=60) as response:
-            content_range = response.headers.get("Content-Range", "")
-            if "/" in content_range:
-                return int(content_range.rsplit("/", 1)[1]), response.geturl()
-            size = response.headers.get("Content-Length")
-            return (int(size) if size else None), response.geturl()
+        with _hf_open(url, token, method="HEAD") as r:
+            size = r.headers.get("Content-Length")
+            if size and int(size) > 0:
+                return int(size)
+    except urllib.error.HTTPError as exc:
+        if exc.code not in (400, 405, 501):
+            raise
+    with _hf_open(url, token, extra={"Range": "bytes=0-0"}) as r:
+        cr = r.headers.get("Content-Range", "")
+        size = cr.rsplit("/", 1)[-1] if r.status == 206 else r.headers.get("Content-Length")
+        if not size or not size.isdigit() or int(size) <= 0:
+            raise RuntimeError("Cannot establish checkpoint size: " + url)
+        return int(size)
 
-def _download_direct(url: str, dest: Path) -> None:
+
+_SESSION_TOKEN = None
+
+
+def _remote_file_size(url: str, root: Path, supplied=None):
+    global _SESSION_TOKEN
+    # Always try anonymous access first; an expired token must not break public files.
+    for token in [None, *dict.fromkeys([t for t in [_SESSION_TOKEN, *_hf_tokens(root, supplied)] if t])]:
+        try:
+            return _probe(url, token), token
+        except urllib.error.HTTPError as exc:
+            if exc.code not in (401, 403):
+                raise RuntimeError(f"HTTP {exc.code}: {url}") from None
+    repo = "/".join(urllib.parse.urlsplit(url).path.split("/")[1:3])
+    status("AUTH", f"Access denied: {url}")
+    status("AUTH", f"Check access at https://huggingface.co/{repo}; accept terms if required.")
+    # Optional-install launchers may capture stdin, so do not prompt unless interactive.
+    if sys.stdin is not None and sys.stdin.isatty():
+        token = getpass.getpass("Hugging Face read token (blank to cancel): ").strip()
+        if token:
+            try:
+                size = _probe(url, token)
+                _SESSION_TOKEN = token
+                return size, token
+            except urllib.error.HTTPError:
+                pass
+    raise RuntimeError(f"Hugging Face access denied for {url}. Set HF_TOKEN to a valid read token in the launching environment or log in with hf auth login after accepting repository terms. Public files are tried anonymously first.")
+
+
+def _local_safetensors_complete(path: Path) -> bool:
+    """Check container structure and exact tensor payload length, not just file existence."""
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as f:
+            n = int.from_bytes(f.read(8), "little")
+            if not 2 <= n <= min(100_000_000, size - 8):
+                return False
+            header = json.loads(f.read(n))
+        if not isinstance(header, dict):
+            return False
+        spans = []
+        for name, value in header.items():
+            if name == "__metadata__":
+                continue
+            a, b = value["data_offsets"]
+            if type(a) is not int or type(b) is not int or not 0 <= a <= b:
+                return False
+            spans.append((a, b))
+        end = 0
+        for a, b in sorted(spans):
+            if a != end:
+                return False
+            end = b
+        return bool(spans) and end > 0 and 8 + n + end == size
+    except (OSError, ValueError, TypeError, KeyError, OverflowError):
+        return False
+
+
+def _download_direct(url: str, dest: Path, root: Path, supplied=None) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
-    size, final_url = _remote_file_size(url)
-    if dest.is_file() and size is not None and dest.stat().st_size == size:
+    if _local_safetensors_complete(dest):
+        status("FOUND", f"Local checkpoint (container length verified): {dest}")
+        return
+    size, token = _remote_file_size(url, root, supplied)
+    if dest.is_file() and dest.stat().st_size == size and _local_safetensors_complete(dest):
         status("FOUND", f"Model file: {dest}")
         return
-
     part = dest.with_name(dest.name + ".part")
-    have = part.stat().st_size if part.exists() else 0
-    headers = _hf_headers()
-    if have:
-        headers["Range"] = f"bytes={have}-"
-    request = urllib.request.Request(final_url, headers=headers)
-    status("DOWNLOADING", f"{dest.name}")
-    with urllib.request.urlopen(request, timeout=180) as response, open(part, "ab") as fh:
-        while True:
-            block = response.read(8 * 1024 * 1024)
-            if not block:
-                break
-            fh.write(block)
-    part.replace(dest)
-    if size is not None and dest.stat().st_size != size:
-        raise RuntimeError(
-            f"Downloaded size mismatch for {dest.name}: "
-            f"{dest.stat().st_size} != {size}"
-        )
-    status("OK", f"Model file: {dest}")
+    control = part.with_name(part.name + ".aria2")
+    aria = next((p for p in (root / "presets/bin/aria2c.exe", root / "presets/bin/aria2/aria2c.exe") if p.is_file()), None)
+    # Keep authenticated downloads in Python so tokens never enter command lines or aria logs.
+    if aria and token is None:
+        if part.exists() and not control.exists():
+            # A Python partial is contiguous, but aria's allocation/resume bookkeeping differs.
+            # Preserve it and let the Python resume path finish it instead.
+            aria = None
+        else:
+            status("DOWNLOADING", f"{dest.name} via aria2c")
+            rc = subprocess.run([str(aria), "--no-conf", "--continue=true", "--auto-file-renaming=false", "--allow-overwrite=false", "--file-allocation=none", "--max-connection-per-server=8", "--split=8", "--min-split-size=16M", "--max-tries=3", "--retry-wait=3", "--timeout=60", "--dir="+str(dest.parent), "--out="+part.name, url], cwd=str(root)).returncode
+            if rc == 0 and not control.exists() and part.is_file() and part.stat().st_size == size and _local_safetensors_complete(part):
+                part.replace(dest)
+                status("OK", f"Model file: {dest}")
+                return
+            status("WARN", "aria2c did not complete; falling back to Python downloader")
+    if control.exists():
+        # Multi-range aria2 partials may contain holes: never append to them as contiguous data.
+        part.unlink(missing_ok=True)
+        control.unlink(missing_ok=True)
+    for attempt in range(MODEL_DOWNLOAD_RETRIES):
+        try:
+            have = part.stat().st_size if part.exists() else 0
+            if have >= size:
+                part.unlink(missing_ok=True)
+                have = 0
+            status("DOWNLOADING", f"{dest.name} ({attempt+1}/{MODEL_DOWNLOAD_RETRIES})")
+            with _hf_open(url, token, extra={"Range": f"bytes={have}-"} if have else {}, timeout=180) as r:
+                if r.status == 206:
+                    match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", r.headers.get("Content-Range", ""))
+                    if not match or int(match[1]) != have or int(match[3]) != size:
+                        raise RuntimeError("Invalid resume response")
+                elif r.status == 200:
+                    have = 0  # server ignored Range: restart, never append
+                else:
+                    raise RuntimeError(f"Unexpected HTTP status {r.status}")
+                with part.open("ab" if have else "wb") as fh:
+                    shutil.copyfileobj(r, fh, length=8*1024*1024)
+            if part.stat().st_size != size or not _local_safetensors_complete(part):
+                raise RuntimeError("Incomplete or invalid checkpoint download")
+            part.replace(dest)
+            status("OK", f"Model file: {dest}")
+            return
+        except (OSError, RuntimeError) as exc:
+            if attempt + 1 == MODEL_DOWNLOAD_RETRIES:
+                raise RuntimeError(f"Download failed: {url} ({type(exc).__name__})") from None
+            time.sleep(2)
 
 def _ensure_convrot_repo(root: Path, model_root: Path) -> Path:
     repo_path = model_root / "LTX-2"
@@ -221,42 +330,19 @@ def _ensure_convrot_repo(root: Path, model_root: Path) -> Path:
         return repo_path
     return ensure_repo(root, repo_path, update_repo=False)
 
-def install_convrot(root: Path, mode: str) -> int:
+def install_convrot(root: Path, mode: str, supplied=None) -> int:
     model_root = root / CONVROT_MODEL_ROOT_RELATIVE
     env_path = root / CONVROT_ENV_RELATIVE
     model_root.mkdir(parents=True, exist_ok=True)
 
     status("OK", f"FrameVision root: {root}")
-    status("OK", f"ConvRot env: {env_path}")
-    status("OK", f"ConvRot model root: {model_root}")
+    status("TARGET", f"ConvRot env: {env_path}")
+    status("TARGET", f"ConvRot model root: {model_root}")
     status("OK", "FP16 paths are not touched by ConvRot installation")
-
-    _ensure_convrot_repo(root, model_root)
-    files = CONVROT_W4A8_FILES if mode == "w4a8" else CONVROT_INT4_FILES
-
-    checked = []
-    missing = []
-    for rel in files:
-        url = _hf_direct_url(CONVROT_REPO, rel)
-        try:
-            _remote_file_size(url)
-            checked.append((rel, url))
-        except urllib.error.HTTPError as exc:
-            if exc.code == 404:
-                missing.append(rel)
-            else:
-                raise
-
-    if missing:
-        status("UNAVAILABLE", f"{mode.upper()} is not fully published upstream")
-        for rel in missing:
-            status("MISSING", rel)
+    if mode == "int4":
+        status("UNAVAILABLE", "INT4 ConvRot downloads are disabled until both upstream weights are published. Use W4A8 instead.")
         return 2
-
-    for rel, url in checked:
-        _download_direct(url, model_root / rel)
-    for rel in CONVROT_COMMON_FILES:
-        _download_direct(_hf_direct_url(HF_REPO, rel), model_root / rel)
+    _ensure_convrot_repo(root, model_root)
 
     uv = _installer_uv(root)
     py = env_path / "Scripts" / "python.exe"
@@ -272,12 +358,34 @@ def install_convrot(root: Path, mode: str) -> int:
     run(
         [uv, "pip", "install", "--python", py,
          "comfy-kitchen>=0.2.24", "comfy-aimdo", "torchsde",
-         "safetensors", "transformers", "sentencepiece", "protobuf",
+         "safetensors", "transformers", "sentencepiece", "protobuf", "huggingface_hub",
          "numpy", "pillow", "einops", "psutil", "pyyaml", "av",
          "soundfile", "scipy", "tqdm"],
         cwd=root, check=True,
     )
     install_comfy_backend(root, model_root, env_path)
+    run([py, "-c", "import torch; assert torch.cuda.is_available(), 'CUDA unavailable'"], cwd=root, check=True)
+    status("OK", f"ConvRot environment and backend verified: {env_path}")
+    for rel in CONVROT_W4A8_FILES:
+        _download_direct(_hf_direct_url(CONVROT_REPO, rel), model_root / rel, root, supplied)
+    for rel in CONVROT_COMMON_FILES:
+        dest = model_root / rel
+        # Reuse an existing native copy, but keep the canonical separate layout.
+        native = root / MODEL_ROOT_RELATIVE / rel
+        if not _local_safetensors_complete(dest) and _local_safetensors_complete(native):
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            staged = dest.with_name(dest.name + ".localcopy")
+            shutil.copyfile(native, staged)
+            if not _local_safetensors_complete(staged):
+                raise RuntimeError(f"Invalid local copy: {staged}")
+            staged.replace(dest)
+        try:
+            _download_direct(_hf_direct_url(HF_REPO, rel), dest, root, supplied)
+        except RuntimeError as exc:
+            if "access denied" in str(exc).lower():
+                status("AUTH", "Accept the official LTX terms at https://huggingface.co/Lightricks/LTX-2.5, then run this command in a terminal and retry the optional install:")
+                status("AUTH", f'"{py.parent / "hf.exe"}" auth login')
+            raise
     status("OK", f"{mode.upper()} ConvRot install/repair complete (models + isolated ComfyUI backend)")
     return 0
 
@@ -514,13 +622,13 @@ def install_comfy_backend(root: Path, model_root: Path, env_path: Path) -> None:
     status("OK", f"ConvRot ComfyUI backend ready: {comfy_dir}")
 
 
-def install_msr(root: Path) -> int:
+def install_msr(root: Path, supplied=None) -> int:
     """Install/repair the Licon Multiple Subject Reference model."""
     model_root = root / MODEL_ROOT_RELATIVE
     dest = model_root / "msr" / MSR_FILE
     dest.parent.mkdir(parents=True, exist_ok=True)
     status("OK", "Installing LTX 2.5 Licon Multiple Subject Reference model")
-    _download_direct(_hf_direct_url(MSR_REPO, MSR_FILE), dest)
+    _download_direct(_hf_direct_url(MSR_REPO, MSR_FILE), dest, root, supplied)
     if not dest.is_file() or dest.stat().st_size < 1_000_000_000:
         raise RuntimeError(f"MSR model is missing or unexpectedly small: {dest}")
     status("OK", f"Licon MSR ready: {dest}")
@@ -574,7 +682,7 @@ def hf_file_present(model_root: Path, filename: str) -> bool:
 
 def _hf_access_probe(py: Path, root: Path, filename: str, *, hf_token: Optional[str]) -> tuple[bool, str]:
     """HEAD-only access check for one gated file; does not start the large download."""
-    token_expr = repr(hf_token) if hf_token else "True"
+    token_expr = "True"
     code = f"""
 from huggingface_hub import get_hf_file_metadata, hf_hub_url
 url = hf_hub_url(repo_id={HF_REPO!r}, filename={filename!r})
@@ -661,7 +769,7 @@ def download_hf_file(py: Path, root: Path, model_root: Path, filename: str, *, h
         return
 
     target.parent.mkdir(parents=True, exist_ok=True)
-    token_expr = repr(hf_token) if hf_token else "True"
+    token_expr = "True"
     code = f"""
 from huggingface_hub import hf_hub_download
 p = hf_hub_download(
@@ -746,13 +854,13 @@ def ensure_models(py: Path, root: Path, model_root: Path, args: argparse.Namespa
 
     active_token = args.hf_token
     if pending:
-        active_token = ensure_hf_auth(py, root, pending, supplied_token=args.hf_token)
+        _, active_token = _remote_file_size(_hf_direct_url(HF_REPO, pending[0]), root, args.hf_token)
 
     errors: list[tuple[str, Exception]] = []
     if pending:
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers, thread_name_prefix="ltx25-hf") as pool:
             future_map = {
-                pool.submit(download_hf_file, py, root, model_root, filename, hf_token=active_token): filename
+                pool.submit(_download_direct, _hf_direct_url(HF_REPO, filename), model_root / filename, root, active_token): filename
                 for filename in pending
             }
             for future in concurrent.futures.as_completed(future_map):
@@ -881,11 +989,11 @@ def main() -> int:
             status("LEGACY", f"Ignored old path (never created/used): {legacy}")
 
     if args.action == "install-w4a8":
-        return install_convrot(root, "w4a8")
+        return install_convrot(root, "w4a8", args.hf_token)
     if args.action == "install-int4":
-        return install_convrot(root, "int4")
+        return install_convrot(root, "int4", args.hf_token)
     if args.action == "install-msr":
-        return install_msr(root)
+        return install_msr(root, args.hf_token)
     if args.action == "verify-fp16":
         args.verify_only = True
 
@@ -943,4 +1051,8 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except Exception as exc:
+        status("FAILED", str(exc))
+        raise SystemExit(1) from None
