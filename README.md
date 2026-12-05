@@ -24,6 +24,8 @@ Create, Edit, Upscale, Play
 - 10 improved and 10 brand-new audio-reactive music player visualizations.
 - 3 new animated startup intros.
 - New Easter eggs! Keep using FrameVision to unlock more Easter eggs.
+- Updated the response voice in the chat app, now sounds more human/chatgpt while still fast and on cpu
+- 
 - improvements to queue performance and responsiveness.
 - Reduced background resource usage for smoother media playback.
 - Improved Settings layout and accessibility.
