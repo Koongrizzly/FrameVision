@@ -1,5 +1,87 @@
 from __future__ import annotations
 
+
+# --- FrameVision media-explorer results opener ------------------------------
+def _fv_open_results_in_media_explorer(widget, folder, preset="images") -> bool:
+    """Open/scan a results folder in FrameVision Media Explorer when embedded.
+
+    Falls back to the operating-system file explorer when the main FrameVision
+    helper is not available (for standalone tool runs).
+    """
+    try:
+        from pathlib import Path as _Path
+        _folder = _Path(folder).expanduser()
+        try:
+            _folder.mkdir(parents=True, exist_ok=True)
+        except Exception:
+            pass
+        _folder_s = str(_folder)
+    except Exception:
+        return False
+
+    def _try_main(_mw) -> bool:
+        try:
+            if _mw is not None and hasattr(_mw, "open_media_explorer_folder"):
+                try:
+                    _mw.open_media_explorer_folder(_folder_s, preset=preset, include_subfolders=False)
+                    return True
+                except TypeError:
+                    kwargs = {"include_subfolders": False}
+                    if preset == "images":
+                        kwargs.update({"want_images": True, "want_videos": False, "want_audio": False})
+                    elif preset == "videos":
+                        kwargs.update({"want_images": False, "want_videos": True, "want_audio": False})
+                    elif preset == "audio":
+                        kwargs.update({"want_images": False, "want_videos": False, "want_audio": True})
+                    _mw.open_media_explorer_folder(_folder_s, **kwargs)
+                    return True
+        except Exception:
+            pass
+        return False
+
+    try:
+        _w = widget
+        while _w is not None:
+            if _try_main(_w):
+                return True
+            try:
+                _w = _w.parent()
+            except Exception:
+                break
+    except Exception:
+        pass
+
+    try:
+        from PySide6.QtWidgets import QApplication as _QApplication
+        _app = _QApplication.instance()
+        if _app is not None:
+            for _w in _app.topLevelWidgets():
+                if _try_main(_w):
+                    return True
+    except Exception:
+        pass
+
+    try:
+        from PySide6.QtGui import QDesktopServices as _QDesktopServices
+        from PySide6.QtCore import QUrl as _QUrl
+        _QDesktopServices.openUrl(_QUrl.fromLocalFile(_folder_s))
+        return True
+    except Exception:
+        pass
+
+    try:
+        import os as _os, sys as _sys, subprocess as _subprocess
+        if _os.name == "nt":
+            _os.startfile(_folder_s)  # type: ignore[attr-defined]
+        elif _sys.platform == "darwin":
+            _subprocess.Popen(["open", _folder_s])
+        else:
+            _subprocess.Popen(["xdg-open", _folder_s])
+        return True
+    except Exception:
+        return False
+# ---------------------------------------------------------------------------
+
 import argparse
 import gc
 import inspect
@@ -33,6 +115,18 @@ def settings_path() -> Path:
     out = framevision_root() / "presets" / "setsave" / "ideogram.json"
     out.parent.mkdir(parents=True, exist_ok=True)
     return out
+
+
+def layout_templates_dir() -> Path:
+    out = framevision_root() / "presets" / "setsave" / "templates"
+    out.mkdir(parents=True, exist_ok=True)
+    return out
+
+
+def _safe_template_filename(name: str) -> str:
+    safe = re.sub(r"[^A-Za-z0-9_. -]+", "_", str(name or "template")).strip(" ._")
+    safe = re.sub(r"\s+", "_", safe)
+    return safe or "template"
 
 
 def load_saved_settings() -> dict[str, Any]:
@@ -102,6 +196,87 @@ def default_sd_cli_path() -> Path:
     if str(p) and p.exists():
         return p
     return framevision_root() / "presets" / "bin" / "sd-cli.exe"
+
+
+# --- FrameVision queue fallback for Ideogram 4 GGUF -------------------------
+def _enqueue_ideogram4_generate_local(settings: dict, priority: int = 610):
+    """Queue Ideogram 4 directly when helpers.queue_adapter is older/broken.
+
+    Some queue_adapter builds can throw NameError("inner") from unrelated
+    widget-based enqueue helpers. Ideogram already has all required settings,
+    so this fallback writes the normal FrameVision pending job directly.
+    """
+    try:
+        from helpers.job_helper import make_job_json
+    except Exception:
+        from job_helper import make_job_json
+
+    root = framevision_root()
+    pending_dir = root / "jobs" / "pending"
+    pending_dir.mkdir(parents=True, exist_ok=True)
+
+    data = dict(settings or {})
+    out_dir = Path(str(data.get("output_dir") or default_output_dir())).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    def _text(key: str, default: str = "") -> str:
+        try:
+            return str(data.get(key, default) or "")
+        except Exception:
+            return default
+
+    def _int(key: str, default: int) -> int:
+        try:
+            return int(data.get(key, default))
+        except Exception:
+            try:
+                return int(float(data.get(key, default)))
+            except Exception:
+                return int(default)
+
+    def _float(key: str, default: float) -> float:
+        try:
+            return float(data.get(key, default))
+        except Exception:
+            return float(default)
+
+    prompt = _text("prompt").strip()
+    if not prompt:
+        raise RuntimeError("Prompt is empty.")
+
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S") + f"_{int((time.time() % 1.0) * 1000):03d}"
+    out_file = str(out_dir / f"ideogram4_gguf_{stamp}.png")
+    preview = prompt.replace("\n", " ").strip()[:80] or "Ideogram 4 GGUF"
+
+    args = {
+        "label": "Ideogram 4 GGUF: " + preview,
+        "engine": "ideogram4_gguf",
+        "prompt": prompt,
+        "negative": _text("negative"),
+        "width": _int("width", 1024),
+        "height": _int("height", 1024),
+        "steps": _int("steps", 20),
+        "guidance": _float("guidance", 3.5),
+        "preset": _text("preset", "Custom"),
+        "seed": _int("seed", -1),
+        "raw_prompt": bool(data.get("raw_prompt", False)),
+        "gguf_stream_layers": bool(data.get("gguf_stream_layers", False)),
+        "gguf_dir": _text("gguf_dir"),
+        "gguf_diffusion_file": _text("gguf_diffusion_file"),
+        "gguf_unconditional_file": _text("gguf_unconditional_file"),
+        "gguf_llm_file": _text("gguf_llm_file"),
+        "gguf_vae_file": _text("gguf_vae_file"),
+        "sd_cli_path": _text("sd_cli_path"),
+        "lora_enabled": bool(data.get("lora_enabled", False)),
+        "lora_path": _text("lora_path"),
+        "lora_scale": _float("lora_scale", 1.0),
+        "lora_apply_mode": _lora_apply_mode_value(data.get("lora_apply_mode", "auto")),
+        "output_dir": str(out_dir),
+        "out_file": out_file,
+        "outfile": out_file,
+    }
+    return make_job_json("ideogram4_generate", "", str(out_dir), args, str(pending_dir), priority=int(priority))
+# ---------------------------------------------------------------------------
 
 
 def looks_like_gguf_dir(path: Path) -> bool:
@@ -224,36 +399,145 @@ def looks_like_json_prompt(text: str) -> bool:
         return False
 
 
-def build_structured_caption(prompt: str, width: int, height: int) -> str:
-    prompt = (prompt or "").strip()
-    orientation = "square"
-    if width > height:
-        orientation = "landscape"
-    elif height > width:
-        orientation = "portrait"
+def _norm_bbox_1000(box: dict[str, Any]) -> list[int]:
+    # KJ Ideogram node format: normalized {x,y,w,h} fractions ->
+    # [ymin, xmin, ymax, xmax] on a 0-1000 grid.
+    def c(v):
+        try:
+            return max(0, min(1000, round(float(v) * 1000)))
+        except Exception:
+            return 0
+    x = float(box.get("x", 0.0) or 0.0)
+    y = float(box.get("y", 0.0) or 0.0)
+    w = float(box.get("w", 0.0) or 0.0)
+    h = float(box.get("h", 0.0) or 0.0)
+    ymin, xmin, ymax, xmax = c(y), c(x), c(y + h), c(x + w)
+    if ymin > ymax:
+        ymin, ymax = ymax, ymin
+    if xmin > xmax:
+        xmin, xmax = xmax, xmin
+    return [ymin, xmin, ymax, xmax]
 
-    caption = {
-        "high_level_description": prompt,
-        "style_description": {
-            "aesthetics": "high quality, detailed, clean composition, visually striking",
-            "lighting": "balanced cinematic lighting with clear subject separation",
-            "photo": f"sharp focus, professional {orientation} composition",
-            "medium": "digital image",
-            "color_palette": ["#111827", "#2563EB", "#FACC15", "#FFFFFF", "#22C55E"],
-        },
-        "compositional_deconstruction": {
-            "background": "A coherent background that supports the main subject without distracting from it.",
-            "elements": [
-                {
-                    "type": "obj",
-                    "bbox": [80, 80, 920, 920],
-                    "desc": prompt,
-                    "color_palette": ["#111827", "#2563EB", "#FACC15", "#FFFFFF"],
-                }
-            ],
-        },
+
+def _palette_upper(colors) -> list[str]:
+    if isinstance(colors, dict):
+        colors = colors.values()
+    out = []
+    for color in colors or []:
+        color = str(color or "").strip()
+        if color:
+            out.append(color.upper())
+    return out
+
+
+def _kj_dumps(v, lvl: int = 0) -> str:
+    # Same style as the KJ node: pretty JSON, scalar arrays kept on one line.
+    pad, end = "    " * (lvl + 1), "    " * lvl
+    if isinstance(v, str):
+        return json.dumps(v, ensure_ascii=False)
+    if isinstance(v, list):
+        if not v:
+            return "[]"
+        if all(not isinstance(x, (dict, list)) for x in v):
+            return "[" + ", ".join(_kj_dumps(x, lvl) for x in v) + "]"
+        return "[\n" + ",\n".join(pad + _kj_dumps(x, lvl + 1) for x in v) + "\n" + end + "]"
+    if isinstance(v, dict):
+        if not v:
+            return "{}"
+        items = [pad + json.dumps(k, ensure_ascii=False) + ": " + _kj_dumps(val, lvl + 1) for k, val in v.items()]
+        return "{\n" + ",\n".join(items) + "\n" + end + "}"
+    return json.dumps(v, ensure_ascii=False)
+
+
+def build_structured_caption(
+    prompt: str,
+    width: int,
+    height: int,
+    *,
+    regions: list[dict[str, Any]] | None = None,
+    background: str = "",
+    aesthetics: str = "",
+    lighting: str = "",
+    photo: str = "",
+    art_style: str = "",
+    medium: str = "",
+    style: str = "photo",
+) -> str:
+    prompt = (prompt or "").strip()
+
+    # Keep the original plain-prompt path untouched for normal generation.
+    # The KJ-exact schema below is used only when the layout builder passes a
+    # regions list.
+    if regions is None:
+        orientation = "square"
+        if width > height:
+            orientation = "landscape"
+        elif height > width:
+            orientation = "portrait"
+        caption = {
+            "high_level_description": prompt,
+            "style_description": {
+                "aesthetics": "high quality, detailed, clean composition, visually striking",
+                "lighting": "balanced cinematic lighting with clear subject separation",
+                "photo": f"sharp focus, professional {orientation} composition",
+                "medium": "digital image",
+                "color_palette": ["#111827", "#2563EB", "#FACC15", "#FFFFFF", "#22C55E"],
+            },
+            "compositional_deconstruction": {
+                "background": "A coherent background that supports the main subject without distracting from it.",
+                "elements": [
+                    {
+                        "type": "obj",
+                        "bbox": [80, 80, 920, 920],
+                        "desc": prompt,
+                        "color_palette": ["#111827", "#2563EB", "#FACC15", "#FFFFFF"],
+                    }
+                ],
+            },
+        }
+        return json.dumps(caption, separators=(",", ":"), ensure_ascii=False)
+
+    kind = (style or "none").strip()
+    if kind == "art style":
+        kind = "art_style"
+
+    caption: dict[str, Any] = {}
+    if prompt:
+        caption["high_level_description"] = prompt
+
+    if kind != "none":
+        # Key order mirrors Ideogram4PromptBuilderKJ. For a chosen style, all
+        # required style keys are present, even when their value is blank.
+        sd: dict[str, Any] = {"aesthetics": aesthetics, "lighting": lighting}
+        if kind == "photo":
+            sd["photo"] = photo
+            sd["medium"] = medium
+        else:
+            sd["medium"] = medium
+            sd["art_style"] = art_style or photo
+        caption["style_description"] = sd
+
+    elements: list[dict[str, Any]] = []
+    for box in regions or []:
+        if not isinstance(box, dict):
+            continue
+        etype = "text" if box.get("type") == "text" else "obj"
+        elem: dict[str, Any] = {"type": etype}
+        if not box.get("nobbox"):
+            elem["bbox"] = _norm_bbox_1000(box)
+        if etype == "text":
+            elem["text"] = str(box.get("text", "") or "")
+        elem["desc"] = str(box.get("desc", "") or "")
+        palette = _palette_upper(box.get("palette", []))
+        if palette:
+            elem["color_palette"] = palette[:5]
+        elements.append(elem)
+
+    caption["compositional_deconstruction"] = {
+        "background": background,
+        "elements": elements,
     }
-    return json.dumps(caption, separators=(",", ":"), ensure_ascii=False)
+    return _kj_dumps(caption)
 
 
 PRESET_KEYS = {
@@ -380,7 +664,7 @@ class GenerateConfig:
     width: int = 1024
     height: int = 1024
     steps: int = 20
-    guidance: float = 3.5
+    guidance: float = 4.0
     seed: int = -1
     compile_sdnq: bool = False
     raw_prompt: bool = False
@@ -395,6 +679,10 @@ class GenerateConfig:
     sd_cli_path: Path = default_sd_cli_path()
     gguf_max_vram: float = 0.0
     gguf_stream_layers: bool = False
+    lora_enabled: bool = False
+    lora_path: str = ""
+    lora_scale: float = 1.0
+    lora_apply_mode: str = "auto"
 
 
 def _first_image(result):
@@ -616,6 +904,208 @@ def _safe_cuda_cleanup() -> None:
         pass
 
 
+def _lora_path_text(value: Any) -> str:
+    return str(value or "").strip()
+
+
+def _lora_is_enabled(cfg: GenerateConfig) -> bool:
+    return bool(getattr(cfg, "lora_enabled", False)) and bool(_lora_path_text(getattr(cfg, "lora_path", "")))
+
+
+def _lora_scale_value(value: Any) -> float:
+    try:
+        return float(value)
+    except Exception:
+        return 1.0
+
+
+def _lora_apply_mode_value(value: Any) -> str:
+    text = str(value or "auto").strip().lower()
+    return text if text in {"auto", "immediately", "at_runtime"} else "auto"
+
+
+def _lora_adapter_name(path_text: str) -> str:
+    text = _lora_path_text(path_text)
+    if not text:
+        return "framevision_lora"
+    try:
+        p = Path(text)
+        if p.suffix:
+            name = p.stem
+        else:
+            name = p.name
+    except Exception:
+        name = text.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+    name = re.sub(r"[^A-Za-z0-9_.-]+", "_", name).strip("._")
+    return name or "framevision_lora"
+
+
+def _configure_diffusers_lora(pipe, enabled: bool, lora_path: str, lora_scale: float = 1.0, log=None) -> None:
+    """Load/unload one LoRA adapter on Diffusers-like Ideogram pipelines.
+
+    The official TurboTime LoRA card uses:
+        pipe.load_lora_weights("ostris/ideogram_4_turbotime_lora")
+
+    This wrapper keeps cached pipelines predictable by unloading the previous
+    FrameVision LoRA before loading a new one.
+    """
+    enabled = bool(enabled) and bool(_lora_path_text(lora_path))
+    current_key = getattr(pipe, "_framevision_lora_key", "")
+    next_key = f"{_lora_path_text(lora_path)}|{_lora_scale_value(lora_scale):.6g}" if enabled else ""
+
+    if current_key == next_key:
+        if enabled and log:
+            log(f"LoRA already active: {_lora_path_text(lora_path)} @ {_lora_scale_value(lora_scale):.3g}")
+        return
+
+    if current_key:
+        unloaded = False
+        for method_name in ("unload_lora_weights", "delete_adapters", "disable_lora"):
+            method = getattr(pipe, method_name, None)
+            if not callable(method):
+                continue
+            try:
+                if method_name == "delete_adapters":
+                    method(["framevision_lora"])
+                else:
+                    method()
+                unloaded = True
+                if log:
+                    log("Previous LoRA unloaded from cached pipeline.")
+                break
+            except TypeError:
+                try:
+                    method("framevision_lora")
+                    unloaded = True
+                    if log:
+                        log("Previous LoRA unloaded from cached pipeline.")
+                    break
+                except Exception:
+                    pass
+            except Exception as exc:
+                if log:
+                    log(f"Could not unload previous LoRA with {method_name}: {exc}")
+        if not unloaded and log:
+            log("Previous LoRA could not be unloaded cleanly; continuing with best effort.")
+
+    setattr(pipe, "_framevision_lora_key", "")
+
+    if not enabled:
+        return
+
+    loader = getattr(pipe, "load_lora_weights", None)
+    if not callable(loader):
+        if log:
+            log("LoRA requested, but this pipeline has no load_lora_weights() method. LoRA ignored.")
+        return
+
+    path_text = _lora_path_text(lora_path)
+    adapter_name = "framevision_lora"
+    try:
+        p = Path(path_text)
+        if p.exists() and p.is_file():
+            loader(str(p.parent), weight_name=p.name, adapter_name=adapter_name)
+        elif p.exists() and p.is_dir():
+            loader(str(p), adapter_name=adapter_name)
+        else:
+            # Hugging Face repo id, e.g. ostris/ideogram_4_turbotime_lora
+            loader(path_text, adapter_name=adapter_name)
+    except TypeError:
+        try:
+            loader(path_text)
+        except Exception as exc:
+            if log:
+                log(f"LoRA load failed: {exc}")
+            return
+    except Exception as exc:
+        if log:
+            log(f"LoRA load failed: {exc}")
+        return
+
+    scale = _lora_scale_value(lora_scale)
+    try:
+        set_adapters = getattr(pipe, "set_adapters", None)
+        if callable(set_adapters):
+            set_adapters([adapter_name], adapter_weights=[scale])
+    except Exception as exc:
+        if log:
+            log(f"LoRA loaded, but adapter strength could not be set: {exc}")
+
+    setattr(pipe, "_framevision_lora_key", next_key)
+    if log:
+        log(f"LoRA loaded: {path_text} @ {scale:.3g}")
+
+
+def _sd_cli_lora_dir_flag(help_text: str) -> str:
+    """Pick the installed sd-cli LoRA folder flag from --help output.
+
+    Different stable-diffusion.cpp/sd-cli builds have used slightly different
+    LoRA option names. Do not guess blindly: inspect the real binary help text
+    at runtime and only emit a flag that exists in that build.
+    """
+    help_text = str(help_text or "")
+    candidates = ("--lora-model-dir", "--lora-dir", "--lora-models-dir", "--lora-path")
+    for flag in candidates:
+        if flag in help_text:
+            return flag
+    return ""
+
+
+def _sd_cli_lora_help_lines(help_text: str) -> list[str]:
+    lines = []
+    for line in str(help_text or "").splitlines():
+        if "lora" in line.lower():
+            line = line.strip()
+            if line:
+                lines.append(line)
+    return lines[:20]
+
+
+def _gguf_lora_command_parts(lora_path: str, lora_scale: float = 1.0, help_text: str = "") -> tuple[str, str, str, str] | None:
+    """Return (dir_flag, model_dir, lora_name, prompt_tag) for sd-cli LoRA.
+
+    stable-diffusion.cpp-style LoRA is normally selected with a local LoRA
+    folder flag plus a prompt tag like <lora:name:strength>. This helper first
+    checks the installed sd-cli --help output so FrameVision does not pass a
+    LoRA flag unsupported by the user's binary.
+    """
+    dir_flag = _sd_cli_lora_dir_flag(help_text)
+    if not dir_flag:
+        return None
+    path_text = _lora_path_text(lora_path)
+    if not path_text:
+        return None
+    p = Path(path_text)
+    if p.exists() and p.is_file():
+        model_dir = str(p.parent)
+        name = p.stem
+    elif p.exists() and p.is_dir():
+        model_dir = str(p)
+        safes = sorted(list(p.glob("*.safetensors")) + list(p.glob("*.ckpt")), key=lambda x: x.name.lower())
+        name = safes[0].stem if safes else p.name
+    else:
+        return None
+    name = _lora_adapter_name(name)
+    scale = _lora_scale_value(lora_scale)
+    return dir_flag, model_dir, name, f"<lora:{name}:{scale:.4g}>"
+
+
+def _inject_lora_tag_into_prompt(prompt_text: str, tag: str) -> str:
+    text = str(prompt_text or "")
+    tag = str(tag or "").strip()
+    if not tag:
+        return text
+    try:
+        data = json.loads(text)
+        if isinstance(data, dict):
+            hld = str(data.get("high_level_description", "") or "")
+            data["high_level_description"] = (hld + " " + tag).strip() if hld else tag
+            return json.dumps(data, separators=(",", ":"), ensure_ascii=False)
+    except Exception:
+        pass
+    return (text + " " + tag).strip()
+
+
 def _module_device(module) -> str:
     try:
         for p in module.parameters(recurse=True):
@@ -835,7 +1325,7 @@ def generate_once_gguf(cfg: GenerateConfig, log=None) -> tuple[Path, int, str]:
         cfg.gguf_llm_file,
         cfg.gguf_vae_file,
     )
-    _check_sd_cli_supports_ideogram(sd_cli_path)
+    sd_cli_help_text = _check_sd_cli_supports_ideogram(sd_cli_path)
     files = required_gguf_files(
         gguf_dir,
         cfg.gguf_diffusion_file,
@@ -846,6 +1336,19 @@ def generate_once_gguf(cfg: GenerateConfig, log=None) -> tuple[Path, int, str]:
 
     final_prompt = cfg.prompt if (cfg.raw_prompt or looks_like_json_prompt(cfg.prompt)) else build_structured_caption(cfg.prompt, cfg.width, cfg.height)
     prompt_note = "Wrapped plain prompt into Ideogram JSON caption." if final_prompt != cfg.prompt else "Using raw/JSON prompt as provided."
+
+    gguf_lora_parts = None
+    if _lora_is_enabled(cfg):
+        gguf_lora_parts = _gguf_lora_command_parts(cfg.lora_path, cfg.lora_scale, sd_cli_help_text)
+        if gguf_lora_parts is not None:
+            _lora_flag, _lora_dir, _lora_name, _lora_tag = gguf_lora_parts
+            final_prompt = _inject_lora_tag_into_prompt(final_prompt, _lora_tag)
+            prompt_note += " LoRA enabled."
+        else:
+            if not _sd_cli_lora_dir_flag(sd_cli_help_text):
+                prompt_note += " LoRA was requested but could not be enabled."
+            else:
+                prompt_note += " LoRA was requested but no valid local LoRA file/folder was selected."
 
     output_target.parent.mkdir(parents=True, exist_ok=True)
 
@@ -874,6 +1377,9 @@ def generate_once_gguf(cfg: GenerateConfig, log=None) -> tuple[Path, int, str]:
         cmd.extend(["--max-vram", str(max_vram)])
     if bool(cfg.gguf_stream_layers):
         cmd.append("--stream-layers")
+    if gguf_lora_parts is not None:
+        cmd.extend([gguf_lora_parts[0], gguf_lora_parts[1]])
+        cmd.extend(["--lora-apply-mode", _lora_apply_mode_value(getattr(cfg, "lora_apply_mode", "auto"))])
 
     if log:
         log("Backend: GGUF / sd-cli")
@@ -892,6 +1398,10 @@ def generate_once_gguf(cfg: GenerateConfig, log=None) -> tuple[Path, int, str]:
         log(f"Raw prompt mode: {cfg.raw_prompt}")
         log(f"Max VRAM: {max_vram if max_vram else 'off'}")
         log(f"Stream layers: {bool(cfg.gguf_stream_layers)}")
+        if _lora_is_enabled(cfg):
+            log(f"LoRA: {cfg.lora_path} @ {_lora_scale_value(cfg.lora_scale):.3g}")
+            if gguf_lora_parts is None:
+                log("LoRA could not be enabled for this backend/path.")
         log(prompt_note)
         log("Final prompt payload sent to sd-cli:")
         log(_preview_text(final_prompt, 4000))
@@ -969,8 +1479,13 @@ def generate_once(cfg: GenerateConfig, log=None) -> tuple[Path, int, str]:
         log(f"Negative prompt present: {'yes' if cfg.negative.strip() else 'no'}")
         log(f"Raw prompt mode: {cfg.raw_prompt}")
         log(f"Text encoder CPU offload: {bool(cfg.text_encoder_cpu_offload)}")
+        log(f"LoRA enabled: {bool(_lora_is_enabled(cfg))}")
+        if _lora_is_enabled(cfg):
+            log(f"LoRA path/repo: {cfg.lora_path}")
+            log(f"LoRA strength: {_lora_scale_value(cfg.lora_scale):.3g}")
 
     pipe = get_pipeline(model_dir, compile_sdnq=cfg.compile_sdnq, text_encoder_cpu_offload=cfg.text_encoder_cpu_offload, log=log)
+    _configure_diffusers_lora(pipe, _lora_is_enabled(cfg), cfg.lora_path, cfg.lora_scale, log=log)
 
     generator, used_seed = _make_generator(torch, cfg.seed)
     final_prompt = cfg.prompt if (cfg.raw_prompt or looks_like_json_prompt(cfg.prompt)) else build_structured_caption(cfg.prompt, cfg.width, cfg.height)
@@ -1101,6 +1616,8 @@ def generate_once(cfg: GenerateConfig, log=None) -> tuple[Path, int, str]:
         log(f"Total run time: {total_dt:.2f}s")
 
     notes = [prompt_note, f"Preset: {preset_key}", f"Total run time: {total_dt:.2f}s"]
+    if _lora_is_enabled(cfg):
+        notes.append(f"LoRA: {cfg.lora_path} @ {_lora_scale_value(cfg.lora_scale):.3g}")
     if dropped_note:
         notes.append(dropped_note)
     return out, used_seed, "\n".join(notes)
@@ -1160,6 +1677,10 @@ def cli_main(args: argparse.Namespace) -> int:
         sd_cli_path=Path(args.sd_cli_path),
         gguf_max_vram=float(args.gguf_max_vram),
         gguf_stream_layers=bool(args.gguf_stream_layers),
+        lora_enabled=bool(args.lora_enabled),
+        lora_path=str(args.lora_path),
+        lora_scale=float(args.lora_scale),
+        lora_apply_mode=_lora_apply_mode_value(args.lora_apply_mode),
     )
     log_prefix = "[Ideogram4 GGUF]" if _backend_name(args.backend) == "gguf" else "[Ideogram4 SDNQ]"
     out, used_seed, notes = generate_once(cfg, log=lambda m: print(f"{log_prefix} {m}"))
@@ -1185,7 +1706,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--height", type=int, default=1024)
     parser.add_argument("--steps", type=int, default=20)
     parser.add_argument("--preset", default="Default 20", choices=["Turbo 12", "Default 20", "Quality 48", "Custom"], help="Ideogram preset exposed by ideogram4.PRESETS")
-    parser.add_argument("--guidance", type=float, default=3.5)
+    parser.add_argument("--guidance", type=float, default=4.0)
     parser.add_argument("--seed", type=int, default=-1)
     parser.add_argument("--compile-sdnq", action="store_true", help="Try SDNQ quantized matmul / compile acceleration")
     parser.add_argument("--text-encoder-cpu-offload", action="store_true", help="Experimental: move the text encoder to CPU after prompt encoding to reduce denoise VRAM")
@@ -1198,6 +1719,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--sd-cli-path", default=str(default_sd_cli_path()), help="Path to sd-cli.exe")
     parser.add_argument("--gguf-max-vram", type=float, default=0.0, help="Optional sd-cli --max-vram value. 0 disables it.")
     parser.add_argument("--gguf-stream-layers", action="store_true", help="Use sd-cli --stream-layers with --max-vram")
+    parser.add_argument("--lora-enabled", action="store_true", help="Load one LoRA adapter. Official TurboTime path is Diffusers/SDNQ; GGUF is best-effort when sd-cli supports LoRA tags.")
+    parser.add_argument("--lora-path", default="", help="LoRA repo id, folder, or .safetensors/.ckpt file. Example: ostris/ideogram_4_turbotime_lora")
+    parser.add_argument("--lora-scale", type=float, default=1.0, help="LoRA adapter strength. 1.0 is the normal default.")
+    parser.add_argument("--lora-apply-mode", default="auto", choices=["auto", "immediately", "at_runtime"], help="sd-cli LoRA apply mode. Auto uses runtime mode for quantized models.")
     return parser
 
 
@@ -1227,7 +1752,7 @@ GUI_DEFAULTS: dict[str, Any] = {
     "width": "1024",
     "height": "1024",
     "steps": "20",
-    "guidance": "3.5",
+    "guidance": "4.0",
     "preset": "Default 20",
     "seed": "-1",
     "backend": "gguf",
@@ -1240,10 +1765,25 @@ GUI_DEFAULTS: dict[str, Any] = {
     "sd_cli_path": str(default_sd_cli_path()),
     "gguf_max_vram": "0",
     "gguf_stream_layers": False,
+    "lora_enabled": False,
+    "lora_path": "",
+    "lora_scale": "1.0",
+    "lora_apply_mode": "auto",
     "output_dir": str(default_output_dir()),
     "compile_sdnq": False,
     "text_encoder_cpu_offload": False,
     "raw_prompt": False,
+    "layout_prompt_enabled": False,
+    "layout_background": "",
+    "layout_style": "photo",
+    "layout_style_photo": "",
+    "layout_aesthetics": "",
+    "layout_lighting": "",
+    "layout_medium": "",
+    "layout_regions": [],
+    "layout_background_preview_path": "",
+    "layout_background_preview_live": False,
+    "layout_background_preview_opacity": 35,
     "theme": "dark",
     "generate_split": "0.60",
 }
@@ -1398,6 +1938,208 @@ except Exception:
 
 
 if _FVQtWidgets is not None:
+    class RegionPromptCanvas(_FVQtWidgets.QWidget):
+        selectionChanged = _FVQtCore.Signal(int)
+        regionsChanged = _FVQtCore.Signal()
+
+        def __init__(self, parent=None):
+            super().__init__(parent)
+            self._regions: list[dict[str, Any]] = []
+            self._selected_index = -1
+            self._canvas_width = 1024
+            self._canvas_height = 1024
+            self._drag_mode = ""
+            self._drag_anchor = None
+            self._drag_region = None
+            self._background_pixmap = _FVQtGui.QPixmap()
+            self._background_path = ""
+            self._background_opacity = 0.35
+            self.setMinimumHeight(260)
+            self.setMinimumWidth(260)
+            self.setMouseTracking(True)
+
+        def set_canvas_size(self, width: int, height: int) -> None:
+            self._canvas_width = max(1, int(width or 1))
+            self._canvas_height = max(1, int(height or 1))
+            self.update()
+
+        def set_regions(self, regions: list[dict[str, Any]]) -> None:
+            self._regions = regions
+            if self._selected_index >= len(self._regions):
+                self._selected_index = len(self._regions) - 1
+            self.update()
+
+        def set_background_image(self, path: str) -> bool:
+            path = str(path or "").strip()
+            if not path:
+                return False
+            pix = _FVQtGui.QPixmap(path)
+            if pix.isNull():
+                return False
+            self._background_pixmap = pix
+            self._background_path = path
+            self.update()
+            return True
+
+        def clear_background_image(self) -> None:
+            self._background_pixmap = _FVQtGui.QPixmap()
+            self._background_path = ""
+            self.update()
+
+        def background_path(self) -> str:
+            return str(self._background_path or "")
+
+        def set_background_opacity(self, value: float | int) -> None:
+            try:
+                value = float(value)
+            except Exception:
+                value = 35.0
+            if value > 1.0:
+                value = value / 100.0
+            self._background_opacity = max(0.0, min(1.0, value))
+            self.update()
+
+        def selected_index(self) -> int:
+            return self._selected_index
+
+        def set_selected_index(self, idx: int) -> None:
+            idx = int(idx)
+            if idx < -1:
+                idx = -1
+            if idx >= len(self._regions):
+                idx = len(self._regions) - 1
+            if idx != self._selected_index:
+                self._selected_index = idx
+                self.selectionChanged.emit(self._selected_index)
+            self.update()
+
+        def _inner_rect(self):
+            margin = 12
+            area = self.rect().adjusted(margin, margin, -margin, -margin)
+            if area.width() <= 0 or area.height() <= 0:
+                return _FVQtCore.QRectF()
+            aspect = float(self._canvas_width) / float(max(1, self._canvas_height))
+            w = float(area.width())
+            h = float(area.height())
+            if w / max(1.0, h) > aspect:
+                draw_h = h
+                draw_w = h * aspect
+            else:
+                draw_w = w
+                draw_h = w / max(aspect, 1e-6)
+            x = area.x() + (w - draw_w) / 2.0
+            y = area.y() + (h - draw_h) / 2.0
+            return _FVQtCore.QRectF(x, y, draw_w, draw_h)
+
+        def _region_rect(self, reg: dict[str, Any]):
+            inner = self._inner_rect()
+            x = inner.x() + float(reg.get('x', 0.0)) * inner.width()
+            y = inner.y() + float(reg.get('y', 0.0)) * inner.height()
+            w = float(reg.get('w', 0.1)) * inner.width()
+            h = float(reg.get('h', 0.1)) * inner.height()
+            return _FVQtCore.QRectF(x, y, w, h)
+
+        def paintEvent(self, _event):
+            p = _FVQtGui.QPainter(self)
+            p.setRenderHint(_FVQtGui.QPainter.Antialiasing, True)
+            p.fillRect(self.rect(), _FVQtGui.QColor(24, 28, 34))
+            inner = self._inner_rect()
+            p.fillRect(inner, _FVQtGui.QColor(16, 20, 25))
+            try:
+                if not self._background_pixmap.isNull() and inner.width() > 1 and inner.height() > 1:
+                    target_size = _FVQtCore.QSize(max(1, int(inner.width())), max(1, int(inner.height())))
+                    scaled = self._background_pixmap.scaled(target_size, _FVQtCore.Qt.KeepAspectRatio, _FVQtCore.Qt.SmoothTransformation)
+                    x = inner.x() + (inner.width() - scaled.width()) / 2.0
+                    y = inner.y() + (inner.height() - scaled.height()) / 2.0
+                    p.save()
+                    p.setClipRect(inner)
+                    p.setOpacity(float(self._background_opacity))
+                    p.drawPixmap(_FVQtCore.QPointF(x, y), scaled)
+                    p.restore()
+            except Exception:
+                pass
+            p.setPen(_FVQtGui.QPen(_FVQtGui.QColor(88, 102, 120), 1))
+            p.drawRoundedRect(inner, 6, 6)
+            p.setPen(_FVQtGui.QPen(_FVQtGui.QColor(50, 62, 78), 1, _FVQtCore.Qt.DashLine))
+            p.drawLine(inner.center().x(), inner.top(), inner.center().x(), inner.bottom())
+            p.drawLine(inner.left(), inner.center().y(), inner.right(), inner.center().y())
+            for i, reg in enumerate(self._regions):
+                rr = self._region_rect(reg)
+                selected = (i == self._selected_index)
+                pen = _FVQtGui.QPen(_FVQtGui.QColor(70, 180, 255) if selected else _FVQtGui.QColor(190, 190, 190), 2 if selected else 1)
+                p.setPen(pen)
+                fill = _FVQtGui.QColor(35, 130, 210, 48) if selected else _FVQtGui.QColor(255, 255, 255, 18)
+                p.fillRect(rr, fill)
+                p.drawRect(rr)
+                tag_rect = _FVQtCore.QRectF(rr.x(), rr.y(), 28, 20)
+                p.fillRect(tag_rect, _FVQtGui.QColor(230, 230, 230, 210))
+                p.setPen(_FVQtGui.QPen(_FVQtGui.QColor(40, 40, 40), 1))
+                p.drawText(tag_rect, _FVQtCore.Qt.AlignCenter, f"{i+1:02d}")
+                p.setPen(_FVQtGui.QPen(_FVQtGui.QColor(225, 225, 225), 1))
+                desc = str(reg.get('desc') or reg.get('text') or '').strip()
+                if desc:
+                    txt = desc[:64] + ('…' if len(desc) > 64 else '')
+                    text_rect = rr.adjusted(6, 24, -6, -6)
+                    p.drawText(text_rect, _FVQtCore.Qt.TextWordWrap | _FVQtCore.Qt.AlignLeft | _FVQtCore.Qt.AlignTop, txt)
+                if selected:
+                    handle = _FVQtCore.QRectF(rr.right() - 8, rr.bottom() - 8, 10, 10)
+                    p.fillRect(handle, _FVQtGui.QColor(70, 180, 255))
+            p.end()
+
+        def _hit_test(self, pos):
+            for i in range(len(self._regions) - 1, -1, -1):
+                rr = self._region_rect(self._regions[i])
+                handle = _FVQtCore.QRectF(rr.right() - 10, rr.bottom() - 10, 14, 14)
+                if handle.contains(pos):
+                    return i, 'resize'
+                if rr.contains(pos):
+                    return i, 'move'
+            return -1, ''
+
+        def mousePressEvent(self, event):
+            pos = event.position() if hasattr(event, 'position') else event.posF()
+            idx, mode = self._hit_test(pos)
+            self.set_selected_index(idx)
+            if idx >= 0 and mode:
+                self._drag_mode = mode
+                self._drag_anchor = (float(pos.x()), float(pos.y()))
+                self._drag_region = dict(self._regions[idx])
+            super().mousePressEvent(event)
+
+        def mouseMoveEvent(self, event):
+            pos = event.position() if hasattr(event, 'position') else event.posF()
+            idx, mode = self._hit_test(pos)
+            if not self._drag_mode:
+                if mode == 'resize':
+                    self.setCursor(_FVQtCore.Qt.SizeFDiagCursor)
+                elif mode == 'move':
+                    self.setCursor(_FVQtCore.Qt.SizeAllCursor)
+                else:
+                    self.setCursor(_FVQtCore.Qt.ArrowCursor)
+            if self._drag_mode and 0 <= self._selected_index < len(self._regions):
+                inner = self._inner_rect()
+                if inner.width() > 1 and inner.height() > 1 and self._drag_anchor and self._drag_region is not None:
+                    dx = (float(pos.x()) - self._drag_anchor[0]) / inner.width()
+                    dy = (float(pos.y()) - self._drag_anchor[1]) / inner.height()
+                    reg = dict(self._drag_region)
+                    if self._drag_mode == 'move':
+                        reg['x'] = min(max(0.0, float(reg.get('x', 0.0)) + dx), 1.0 - float(reg.get('w', 0.1)))
+                        reg['y'] = min(max(0.0, float(reg.get('y', 0.0)) + dy), 1.0 - float(reg.get('h', 0.1)))
+                    elif self._drag_mode == 'resize':
+                        reg['w'] = min(max(0.04, float(reg.get('w', 0.1)) + dx), 1.0 - float(reg.get('x', 0.0)))
+                        reg['h'] = min(max(0.04, float(reg.get('h', 0.1)) + dy), 1.0 - float(reg.get('y', 0.0)))
+                    self._regions[self._selected_index].update(reg)
+                    self.regionsChanged.emit()
+                    self.update()
+            super().mouseMoveEvent(event)
+
+        def mouseReleaseEvent(self, event):
+            self._drag_mode = ''
+            self._drag_anchor = None
+            self._drag_region = None
+            self.setCursor(_FVQtCore.Qt.ArrowCursor)
+            super().mouseReleaseEvent(event)
+
     class Ideogram4Widget(_FVQtWidgets.QWidget):
         """Embedded PySide Ideogram 4 GGUF UI for FrameVision txt2img.
 
@@ -1419,11 +2161,21 @@ if _FVQtWidgets is not None:
             self._last_output = ""
             self.queue_data = load_queue_state()
             self.jobs = self.queue_data.setdefault("jobs", [])
+            self._loading_settings = True
             self._build_ui()
             self._connect_signals()
             self._load_settings_into_ui()
             self.refresh_files()
             self._refresh_queue_table()
+            self._loading_settings = False
+
+            # Fancy banner: shared working QLabel style and per-tab default palette.
+            try:
+                from helpers.fancy_banner import install_fancy_banner
+            except ModuleNotFoundError:
+                from fancy_banner import install_fancy_banner
+            install_fancy_banner(self, 'Create Images with Ideogram 4', 'images')
+            
 
         def _build_ui(self) -> None:
             Qt = _FVQtCore.Qt
@@ -1432,10 +2184,13 @@ if _FVQtWidgets is not None:
             root.setContentsMargins(10, 10, 10, 10)
             root.setSpacing(8)
 
-            title = _FVQtWidgets.QLabel("Ideogram 4 GGUF")
-            title.setAlignment(Qt.AlignCenter)
-            title.setStyleSheet("font-size: 20px; font-weight: 700; padding: 6px;")
-            root.addWidget(title)
+            # FrameVision already shows the engine banner/title. Keep this helper
+            # title only when the widget is used outside the embedded FrameVision page.
+            if not self.embedded:
+                title = _FVQtWidgets.QLabel("Ideogram 4 GGUF")
+                title.setAlignment(Qt.AlignCenter)
+                title.setStyleSheet("font-size: 20px; font-weight: 700; padding: 6px;")
+                root.addWidget(title)
 
             self.tabs = _FVQtWidgets.QTabWidget()
             self.tabs.setDocumentMode(True)
@@ -1485,12 +2240,16 @@ if _FVQtWidgets is not None:
             left_layout.addWidget(self.negative)
 
             row = _FVQtWidgets.QHBoxLayout()
+            self.preset_combo = _FVQtWidgets.QComboBox()
+            self.preset_combo.addItems(["Turbo 12", "Default 20", "Quality 48", "Custom"])
+            self.preset_combo.setCurrentText("Default 20")
+            self.preset_combo.setToolTip("Ideogram preset. Turbo 12 is fastest, Default 20 is balanced, Quality 48 is slowest/highest quality.")
             self.width = _FVQtWidgets.QSpinBox(); self.width.setRange(256, 4096); self.width.setSingleStep(32); self.width.setValue(1024)
             self.height = _FVQtWidgets.QSpinBox(); self.height.setRange(256, 4096); self.height.setSingleStep(32); self.height.setValue(1024)
             self.steps = _FVQtWidgets.QSpinBox(); self.steps.setRange(1, 200); self.steps.setValue(20)
-            self.guidance = _FVQtWidgets.QDoubleSpinBox(); self.guidance.setRange(0.0, 20.0); self.guidance.setDecimals(2); self.guidance.setSingleStep(0.1); self.guidance.setValue(3.5)
+            self.guidance = _FVQtWidgets.QDoubleSpinBox(); self.guidance.setRange(0.0, 20.0); self.guidance.setDecimals(2); self.guidance.setSingleStep(0.1); self.guidance.setValue(4.0); self.guidance.setToolTip("Default: 4.0")
             self.seed = _FVQtWidgets.QSpinBox(); self.seed.setRange(-1, 2147483647); self.seed.setValue(-1)
-            for label, widget in (("W", self.width), ("H", self.height), ("Steps", self.steps), ("CFG", self.guidance), ("Seed", self.seed)):
+            for label, widget in (("Preset", self.preset_combo), ("W", self.width), ("H", self.height), ("Steps", self.steps), ("CFG", self.guidance), ("Seed", self.seed)):
                 col = _FVQtWidgets.QVBoxLayout()
                 col.addWidget(_FVQtWidgets.QLabel(label))
                 col.addWidget(widget)
@@ -1516,19 +2275,131 @@ if _FVQtWidgets is not None:
                 pass
             left_layout.addWidget(tip)
 
-            btns = _FVQtWidgets.QHBoxLayout()
-            self.generate_btn = _FVQtWidgets.QPushButton("Generate Ideogram image")
-            self.add_queue_btn = _FVQtWidgets.QPushButton("Add to Ideogram queue")
-            self.framevision_queue_btn = _FVQtWidgets.QPushButton("Add to queue")
-            self.framevision_queue_btn.setVisible(False)
-            self.open_output_btn = _FVQtWidgets.QPushButton("Open output folder")
-            self.open_last_btn = _FVQtWidgets.QPushButton("Open last image")
-            btns.addWidget(self.generate_btn, 2)
-            btns.addWidget(self.add_queue_btn, 2)
-            btns.addWidget(self.framevision_queue_btn, 2)
-            btns.addWidget(self.open_output_btn)
-            btns.addWidget(self.open_last_btn)
-            left_layout.addLayout(btns)
+            self.layout_group = _FVQtWidgets.QGroupBox("Layout / Region Prompt Builder")
+            layout_box = _FVQtWidgets.QVBoxLayout(self.layout_group)
+            layout_box.setContentsMargins(10, 10, 10, 10)
+            layout_box.setSpacing(8)
+
+            top_row = _FVQtWidgets.QHBoxLayout()
+            self.enable_layout_prompt = _FVQtWidgets.QCheckBox("Enable layout prompt builder")
+            self.enable_layout_prompt.setToolTip("Use draggable regions to build the Ideogram JSON prompt used by the Comfy/KJ workflow style.")
+            self.layout_preview_json_btn = _FVQtWidgets.QPushButton("Preview built prompt")
+            self.layout_add_region_btn = _FVQtWidgets.QPushButton("Add region")
+            self.layout_remove_region_btn = _FVQtWidgets.QPushButton("Remove selected")
+            self.layout_clear_regions_btn = _FVQtWidgets.QPushButton("Clear all")
+            top_row.addWidget(self.enable_layout_prompt)
+            top_row.addStretch(1)
+            top_row.addWidget(self.layout_preview_json_btn)
+            top_row.addWidget(self.layout_add_region_btn)
+            top_row.addWidget(self.layout_remove_region_btn)
+            top_row.addWidget(self.layout_clear_regions_btn)
+            layout_box.addLayout(top_row)
+
+            template_row = _FVQtWidgets.QHBoxLayout()
+            self.layout_save_template_btn = _FVQtWidgets.QPushButton("Save template")
+            self.layout_template_include_text = _FVQtWidgets.QCheckBox("Include text")
+            self.layout_template_include_text.setChecked(True)
+            self.layout_template_include_text.setToolTip("When off, saves the same boxes/regions but clears prompt and region text so the layout can be reused as a blank structure.")
+            self.layout_load_template_btn = _FVQtWidgets.QPushButton("Load template")
+            self.layout_load_template_btn.setToolTip("Open the template folder and load a saved Ideogram layout template JSON.")
+            template_row.addStretch(1)
+            template_row.addWidget(self.layout_save_template_btn)
+            template_row.addWidget(self.layout_template_include_text)
+            template_row.addWidget(self.layout_load_template_btn)
+            layout_box.addLayout(template_row)
+
+            credit_label = _FVQtWidgets.QLabel("Inspired by the ComfyUI KJ Ideogram prompt node. Check 3rd party license section for more info.")
+            credit_label.setWordWrap(True)
+            try:
+                credit_label.setStyleSheet("color: #9ca3af; font-size: 11px;")
+            except Exception:
+                pass
+            layout_box.addWidget(credit_label)
+
+            bg_row = _FVQtWidgets.QHBoxLayout()
+            self.layout_grab_background_btn = _FVQtWidgets.QPushButton("Grab background")
+            self.layout_grab_background_btn.setToolTip("Use the latest generated image as a faint guide behind the layout boxes. If there is no latest image, pick one from the output folder.")
+            self.layout_clear_background_btn = _FVQtWidgets.QPushButton("Clear background")
+            self.layout_live_background = _FVQtWidgets.QCheckBox("Live background")
+            self.layout_live_background.setToolTip("Automatically show each newly generated Ideogram image behind the layout boxes.")
+            self.layout_background_opacity = _FVQtWidgets.QSlider(Qt.Horizontal)
+            self.layout_background_opacity.setRange(0, 100)
+            self.layout_background_opacity.setValue(35)
+            self.layout_background_opacity.setToolTip("Background guide opacity / transparency behind the region boxes.")
+            self.layout_background_opacity_label = _FVQtWidgets.QLabel("BG opacity: 35%")
+            bg_row.addWidget(self.layout_grab_background_btn)
+            bg_row.addWidget(self.layout_clear_background_btn)
+            bg_row.addWidget(self.layout_live_background)
+            bg_row.addWidget(self.layout_background_opacity_label)
+            bg_row.addWidget(self.layout_background_opacity, 1)
+            layout_box.addLayout(bg_row)
+
+            layout_note = _FVQtWidgets.QLabel("Use the normal Prompt box above as the high-level description. Add boxes below to describe what should appear in specific parts of the image. Text regions support exact text and optional typography notes.")
+            layout_note.setWordWrap(True)
+            layout_box.addWidget(layout_note)
+
+            style_grid = _FVQtWidgets.QGridLayout()
+            style_grid.addWidget(_FVQtWidgets.QLabel("Background"), 0, 0)
+            self.layout_background = _FVQtWidgets.QLineEdit()
+            self.layout_background.setPlaceholderText("Background / scene notes")
+            style_grid.addWidget(self.layout_background, 0, 1)
+            style_grid.addWidget(_FVQtWidgets.QLabel("Style"), 0, 2)
+            self.layout_style = _FVQtWidgets.QComboBox()
+            self.layout_style.addItems(["none", "photo", "art_style"])
+            style_grid.addWidget(self.layout_style, 0, 3)
+            style_grid.addWidget(_FVQtWidgets.QLabel("Style.photo"), 1, 0)
+            self.layout_style_photo = _FVQtWidgets.QLineEdit()
+            self.layout_style_photo.setPlaceholderText("Example: realistic, amateur, casual")
+            style_grid.addWidget(self.layout_style_photo, 1, 1)
+            style_grid.addWidget(_FVQtWidgets.QLabel("Aesthetics"), 1, 2)
+            self.layout_aesthetics = _FVQtWidgets.QLineEdit()
+            self.layout_aesthetics.setPlaceholderText("Example: minimalist, cinematic")
+            style_grid.addWidget(self.layout_aesthetics, 1, 3)
+            style_grid.addWidget(_FVQtWidgets.QLabel("Lighting"), 2, 0)
+            self.layout_lighting = _FVQtWidgets.QLineEdit()
+            self.layout_lighting.setPlaceholderText("Example: overcast, calm")
+            style_grid.addWidget(self.layout_lighting, 2, 1)
+            style_grid.addWidget(_FVQtWidgets.QLabel("Medium"), 2, 2)
+            self.layout_medium = _FVQtWidgets.QLineEdit()
+            self.layout_medium.setPlaceholderText("Example: photography, poster, watercolor")
+            style_grid.addWidget(self.layout_medium, 2, 3)
+            layout_box.addLayout(style_grid)
+
+            mid = _FVQtWidgets.QHBoxLayout()
+            self.layout_canvas = RegionPromptCanvas()
+            mid.addWidget(self.layout_canvas, 2)
+            side = _FVQtWidgets.QVBoxLayout()
+            self.layout_region_list = _FVQtWidgets.QListWidget()
+            self.layout_region_list.setMinimumWidth(230)
+            side.addWidget(self.layout_region_list, 2)
+            self.layout_region_desc = _FVQtWidgets.QTextEdit()
+            self.layout_region_desc.setPlaceholderText("Describe what should be in the selected region")
+            self.layout_region_desc.setMinimumHeight(80)
+            side.addWidget(self.layout_region_desc)
+            detail_row = _FVQtWidgets.QHBoxLayout()
+            self.layout_region_type = _FVQtWidgets.QComboBox()
+            self.layout_region_type.addItems(["obj", "text"])
+            detail_row.addWidget(self.layout_region_type)
+            self.layout_region_text = _FVQtWidgets.QLineEdit()
+            self.layout_region_text.setPlaceholderText("Exact text for text regions")
+            detail_row.addWidget(self.layout_region_text, 1)
+            side.addLayout(detail_row)
+            self.layout_region_palette = _FVQtWidgets.QLineEdit()
+            self.layout_region_palette.setPlaceholderText("Optional palette: #ff6600, #ffffff")
+            side.addWidget(self.layout_region_palette)
+            self.layout_json_preview = _FVQtWidgets.QPlainTextEdit()
+            self.layout_json_preview.setReadOnly(True)
+            self.layout_json_preview.setMinimumHeight(120)
+            self.layout_json_preview.setPlaceholderText("Built layout prompt preview")
+            side.addWidget(self.layout_json_preview, 1)
+            mid.addLayout(side, 1)
+            layout_box.addLayout(mid)
+            left_layout.addWidget(self.layout_group)
+            self.layout_regions = []
+
+            # Keep the bottom action row outside the scroll area.
+            # When the layout builder grows taller than the tab, only the form
+            # should scroll; Generate/Add/View/Open must remain reachable.
             left_layout.addStretch(1)
 
             self.generate_right_panel = _FVQtWidgets.QWidget()
@@ -1545,12 +2416,31 @@ if _FVQtWidgets is not None:
             self.log_box.setMinimumHeight(180)
             right_layout.addWidget(self.log_box, 2)
 
+            self.generate_button_bar = _FVQtWidgets.QWidget()
+            self.generate_button_bar.setObjectName("IdeogramGenerateStickyButtonBar")
+            btns = _FVQtWidgets.QHBoxLayout(self.generate_button_bar)
+            btns.setContentsMargins(0, 0, 0, 0)
+            btns.setSpacing(8)
+            self.generate_btn = _FVQtWidgets.QPushButton("Generate Ideogram image")
+            self.add_queue_btn = _FVQtWidgets.QPushButton("Add to Ideogram queue")
+            self.framevision_queue_btn = _FVQtWidgets.QPushButton("Add to queue")
+            self.framevision_queue_btn.setVisible(False)
+            self.open_output_btn = _FVQtWidgets.QPushButton("View results")
+            self.open_last_btn = _FVQtWidgets.QPushButton("Open last image")
+            btns.addWidget(self.generate_btn, 2)
+            btns.addWidget(self.add_queue_btn, 2)
+            btns.addWidget(self.framevision_queue_btn, 2)
+            btns.addWidget(self.open_output_btn)
+            btns.addWidget(self.open_last_btn)
+            layout.addWidget(self.generate_button_bar, 0)
+
             try:
                 self.generate_splitter.setSizes([680, 540])
             except Exception:
                 pass
 
         def _build_settings_tab(self) -> None:
+            Qt = _FVQtCore.Qt
             outer = _FVQtWidgets.QVBoxLayout(self.settings_tab)
             outer.setContentsMargins(0, 8, 0, 0)
             outer.setSpacing(8)
@@ -1619,6 +2509,39 @@ if _FVQtWidgets is not None:
             files_form.addRow("", self.btn_refresh)
             layout.addWidget(files_box)
 
+            lora_box = _FVQtWidgets.QGroupBox("LoRA")
+            lora_form = _FVQtWidgets.QFormLayout(lora_box)
+            self.lora_path = _FVQtWidgets.QLineEdit("")
+            self.btn_browse_lora = _FVQtWidgets.QPushButton("Load")
+            self.lora_scale = _FVQtWidgets.QSlider(Qt.Horizontal)
+            self.lora_scale.setRange(0, 200)
+            self.lora_scale.setSingleStep(5)
+            self.lora_scale.setPageStep(10)
+            try:
+                self.lora_scale.setTickPosition(_FVQtWidgets.QSlider.TickPosition.TicksBelow)
+            except Exception:
+                try:
+                    self.lora_scale.setTickPosition(_FVQtWidgets.QSlider.TicksBelow)
+                except Exception:
+                    pass
+            self.lora_scale.setTickInterval(50)
+            self.lora_scale.setValue(100)
+            self.lora_scale_value = _FVQtWidgets.QLabel("1.00")
+            self.lora_scale_value.setMinimumWidth(48)
+            self.lora_scale_value.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            lora_strength_row = _FVQtWidgets.QWidget()
+            lora_strength_layout = _FVQtWidgets.QHBoxLayout(lora_strength_row)
+            lora_strength_layout.setContentsMargins(0, 0, 0, 0)
+            lora_strength_layout.setSpacing(8)
+            lora_strength_layout.addWidget(self.lora_scale, 1)
+            lora_strength_layout.addWidget(self.lora_scale_value)
+            self.lora_enabled = _FVQtWidgets.QCheckBox()
+            self.lora_apply_mode = _FVQtWidgets.QComboBox()
+            self.lora_apply_mode.addItems(["auto", "at_runtime", "immediately"])
+            lora_form.addRow("LoRA", line_with_button(self.lora_path, self.btn_browse_lora))
+            lora_form.addRow("Strength", lora_strength_row)
+            layout.addWidget(lora_box)
+
             layout.addStretch(1)
 
         def _build_queue_tab(self) -> None:
@@ -1645,7 +2568,7 @@ if _FVQtWidgets is not None:
             self.queue_start_btn = _FVQtWidgets.QPushButton("Start queue")
             self.queue_stop_after_btn = _FVQtWidgets.QPushButton("Stop after current")
             self.queue_clear_done_btn = _FVQtWidgets.QPushButton("Clear done/failed")
-            self.queue_open_output_btn = _FVQtWidgets.QPushButton("Open output folder")
+            self.queue_open_output_btn = _FVQtWidgets.QPushButton("View results")
             btns.addWidget(self.queue_add_btn)
             btns.addWidget(self.queue_start_btn)
             btns.addWidget(self.queue_stop_after_btn)
@@ -1653,6 +2576,378 @@ if _FVQtWidgets is not None:
             btns.addWidget(self.queue_open_output_btn)
             layout.addLayout(btns)
             self._queue_stop_requested = False
+
+        def _default_region(self) -> dict[str, Any]:
+            count = len(getattr(self, 'layout_regions', []) or [])
+            offset = min(0.06 * count, 0.42)
+            return {
+                'x': max(0.0, min(0.72, 0.06 + offset)),
+                'y': max(0.0, min(0.72, 0.06 + offset)),
+                'w': 0.28,
+                'h': 0.22,
+                'type': 'obj',
+                'text': '',
+                'desc': f'region {count + 1}',
+                'palette': [],
+            }
+
+        def _collect_layout_regions(self) -> list[dict[str, Any]]:
+            items = []
+            for reg in getattr(self, 'layout_regions', []) or []:
+                try:
+                    item = {
+                        'x': float(reg.get('x', 0.0)),
+                        'y': float(reg.get('y', 0.0)),
+                        'w': float(reg.get('w', 0.2)),
+                        'h': float(reg.get('h', 0.2)),
+                        'type': str(reg.get('type') or 'obj'),
+                        'text': str(reg.get('text') or ''),
+                        'desc': str(reg.get('desc') or ''),
+                        'palette': list(reg.get('palette') or []),
+                    }
+                except Exception:
+                    continue
+                items.append(item)
+            return items
+
+        def _layout_prompt_enabled(self) -> bool:
+            try:
+                return bool(self.enable_layout_prompt.isChecked())
+            except Exception:
+                return False
+
+        def _build_layout_prompt_json(self) -> str:
+            return build_structured_caption(
+                self.prompt.toPlainText().strip(),
+                int(self.width.value()),
+                int(self.height.value()),
+                regions=self._collect_layout_regions(),
+                background=self.layout_background.text().strip(),
+                aesthetics=self.layout_aesthetics.text().strip(),
+                lighting=self.layout_lighting.text().strip(),
+                photo=self.layout_style_photo.text().strip(),
+                art_style=self.layout_style_photo.text().strip(),
+                medium=self.layout_medium.text().strip(),
+                style=self.layout_style.currentText().strip() or 'photo',
+            )
+
+        def _layout_template_payload(self, include_text: bool) -> dict[str, Any]:
+            regions: list[dict[str, Any]] = []
+            for reg in self._collect_layout_regions():
+                item = dict(reg)
+                if not include_text:
+                    item["text"] = ""
+                    item["desc"] = ""
+                regions.append(item)
+
+            return {
+                "layout_prompt_enabled": bool(self.enable_layout_prompt.isChecked()),
+                "last_prompt": self.prompt.toPlainText() if include_text else "",
+                "layout_background": self.layout_background.text().strip() if include_text else "",
+                "layout_style": self.layout_style.currentText().strip(),
+                "layout_style_photo": self.layout_style_photo.text().strip() if include_text else "",
+                "layout_aesthetics": self.layout_aesthetics.text().strip() if include_text else "",
+                "layout_lighting": self.layout_lighting.text().strip() if include_text else "",
+                "layout_medium": self.layout_medium.text().strip() if include_text else "",
+                "layout_regions": regions,
+            }
+
+        def _apply_layout_template_payload(self, payload: dict[str, Any]) -> None:
+            if not isinstance(payload, dict):
+                raise ValueError("Template payload is not a JSON object.")
+
+            def _text(key: str, default: str = "") -> str:
+                return str(payload.get(key, default) or default)
+
+            self.enable_layout_prompt.setChecked(bool(payload.get("layout_prompt_enabled", True)))
+            self.prompt.setPlainText(_text("last_prompt", ""))
+            self.layout_background.setText(_text("layout_background", ""))
+            self.layout_style_photo.setText(_text("layout_style_photo", ""))
+            self.layout_aesthetics.setText(_text("layout_aesthetics", ""))
+            self.layout_lighting.setText(_text("layout_lighting", ""))
+            self.layout_medium.setText(_text("layout_medium", ""))
+            style_value = _text("layout_style", "photo")
+            if style_value == "art style":
+                style_value = "art_style"
+            idx = self.layout_style.findText(style_value)
+            if idx >= 0:
+                self.layout_style.setCurrentIndex(idx)
+
+            regions = payload.get("layout_regions", [])
+            self.layout_regions = list(regions) if isinstance(regions, list) else []
+            try:
+                self.layout_canvas.set_selected_index(0 if self.layout_regions else -1)
+            except Exception:
+                pass
+            self._refresh_layout_ui(keep_preview=True)
+            self._save_from_ui()
+
+        def _save_layout_template(self) -> None:
+            name, ok = _FVQtWidgets.QInputDialog.getText(self, "Save Ideogram layout template", "Template name:")
+            if not ok:
+                return
+            name = str(name or "").strip()
+            if not name:
+                _FVQtWidgets.QMessageBox.warning(self, "Ideogram 4 GGUF", "Template name is empty.")
+                return
+            include_text = bool(self.layout_template_include_text.isChecked())
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            filename = f"{_safe_template_filename(name)}_{stamp}.json"
+            path = layout_templates_dir() / filename
+            data = {
+                "version": 1,
+                "kind": "ideogram4_layout_template",
+                "name": name,
+                "created": datetime.now().isoformat(timespec="seconds"),
+                "include_text": include_text,
+                "data": self._layout_template_payload(include_text),
+            }
+            try:
+                path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+            except Exception as exc:
+                _FVQtWidgets.QMessageBox.warning(self, "Ideogram 4 GGUF", f"Could not save template.\n\n{exc}")
+                return
+            self.log(f"[Ideogram4] Saved layout template: {path}")
+            _FVQtWidgets.QMessageBox.information(self, "Ideogram 4 GGUF", f"Template saved:\n{path}")
+
+        def _load_layout_template(self) -> None:
+            folder = layout_templates_dir()
+            path, _ = _FVQtWidgets.QFileDialog.getOpenFileName(self, "Load Ideogram layout template", str(folder), "JSON templates (*.json);;All files (*)")
+            if not path:
+                return
+            try:
+                data = json.loads(Path(path).read_text(encoding="utf-8"))
+                payload = data.get("data", data) if isinstance(data, dict) else {}
+                self._apply_layout_template_payload(payload)
+            except Exception as exc:
+                _FVQtWidgets.QMessageBox.warning(self, "Ideogram 4 GGUF", f"Could not load template.\n\n{exc}")
+                return
+            self.log(f"[Ideogram4] Loaded layout template: {path}")
+
+        def _set_layout_background_preview(self, path: str, *, show_warning: bool = False) -> bool:
+            try:
+                ok = self.layout_canvas.set_background_image(str(path or ""))
+                if ok:
+                    self.log(f"[Ideogram4] Layout background preview: {path}")
+                    self._save_from_ui()
+                    return True
+            except Exception:
+                ok = False
+            if show_warning:
+                _FVQtWidgets.QMessageBox.warning(self, "Ideogram 4 GGUF", "Could not load background preview image.")
+            return False
+
+        def _grab_layout_background(self) -> None:
+            path = str(getattr(self, "_last_output", "") or "").strip()
+            if path and Path(path).exists():
+                self._set_layout_background_preview(path, show_warning=True)
+                return
+            folder = Path(self.output_dir.text().strip() or str(default_output_dir()))
+            path, _ = _FVQtWidgets.QFileDialog.getOpenFileName(self, "Select layout background preview", str(folder), "Images (*.png *.jpg *.jpeg *.webp *.bmp);;All files (*)")
+            if path:
+                self._set_layout_background_preview(path, show_warning=True)
+
+        def _clear_layout_background(self) -> None:
+            try:
+                self.layout_canvas.clear_background_image()
+                self._save_from_ui()
+            except Exception:
+                pass
+
+        def _on_layout_background_opacity_changed(self, value: int) -> None:
+            try:
+                value = int(value)
+            except Exception:
+                value = 35
+            value = max(0, min(100, value))
+            try:
+                self.layout_background_opacity_label.setText(f"BG opacity: {value}%")
+            except Exception:
+                pass
+            try:
+                self.layout_canvas.set_background_opacity(value)
+            except Exception:
+                pass
+            self._save_from_ui()
+
+        def _refresh_layout_ui(self, keep_preview: bool = True) -> None:
+            if not hasattr(self, 'layout_region_list'):
+                return
+            selected = -1
+            try:
+                selected = self.layout_canvas.selected_index()
+            except Exception:
+                pass
+            self.layout_region_list.blockSignals(True)
+            self.layout_region_list.clear()
+            for i, reg in enumerate(getattr(self, 'layout_regions', []) or []):
+                desc = str(reg.get('desc') or reg.get('text') or f'region {i+1}').strip()
+                self.layout_region_list.addItem(_FVQtWidgets.QListWidgetItem(f"{i+1:02d}  {desc[:80]}"))
+            self.layout_region_list.blockSignals(False)
+            try:
+                self.layout_canvas.set_canvas_size(int(self.width.value()), int(self.height.value()))
+                self.layout_canvas.set_regions(self.layout_regions)
+            except Exception:
+                pass
+            if 0 <= selected < self.layout_region_list.count():
+                self.layout_region_list.setCurrentRow(selected)
+                self.layout_canvas.set_selected_index(selected)
+            elif self.layout_region_list.count() and self.layout_canvas.selected_index() < 0:
+                self.layout_region_list.setCurrentRow(0)
+                self.layout_canvas.set_selected_index(0)
+            else:
+                self._sync_region_editor_from_selection()
+            if keep_preview:
+                self._update_layout_preview()
+
+        def _sync_region_editor_from_selection(self) -> None:
+            idx = -1
+            try:
+                idx = self.layout_canvas.selected_index()
+            except Exception:
+                pass
+            enabled = 0 <= idx < len(getattr(self, 'layout_regions', []) or [])
+            for w in (self.layout_region_desc, self.layout_region_type, self.layout_region_text, self.layout_region_palette, self.layout_remove_region_btn):
+                try:
+                    w.setEnabled(enabled)
+                except Exception:
+                    pass
+            if not enabled:
+                try:
+                    self._layout_loading_editor = True
+                    self.layout_region_desc.blockSignals(True); self.layout_region_desc.setPlainText(''); self.layout_region_desc.blockSignals(False)
+                    self.layout_region_text.blockSignals(True); self.layout_region_text.setText(''); self.layout_region_text.blockSignals(False)
+                    self.layout_region_palette.blockSignals(True); self.layout_region_palette.setText(''); self.layout_region_palette.blockSignals(False)
+                except Exception:
+                    pass
+                finally:
+                    self._layout_loading_editor = False
+                return
+            reg = self.layout_regions[idx]
+            try:
+                self._layout_loading_editor = True
+                self.layout_region_desc.blockSignals(True); self.layout_region_desc.setPlainText(str(reg.get('desc') or '')); self.layout_region_desc.blockSignals(False)
+                self.layout_region_text.blockSignals(True); self.layout_region_text.setText(str(reg.get('text') or '')); self.layout_region_text.blockSignals(False)
+                self.layout_region_type.blockSignals(True); self.layout_region_type.setCurrentText(str(reg.get('type') or 'obj')); self.layout_region_type.blockSignals(False)
+                palette = ', '.join(list(reg.get('palette') or []))
+                self.layout_region_palette.blockSignals(True); self.layout_region_palette.setText(palette); self.layout_region_palette.blockSignals(False)
+            except Exception:
+                pass
+            finally:
+                self._layout_loading_editor = False
+
+        def _sync_region_selection_from_list(self) -> None:
+            self.layout_canvas.set_selected_index(self.layout_region_list.currentRow())
+            self._sync_region_editor_from_selection()
+
+        def _on_layout_canvas_selection_changed(self, idx: int) -> None:
+            try:
+                self.layout_region_list.blockSignals(True)
+                self.layout_region_list.setCurrentRow(int(idx))
+                self.layout_region_list.blockSignals(False)
+            except Exception:
+                pass
+            self._sync_region_editor_from_selection()
+
+        def _on_layout_region_editor_changed(self) -> None:
+            if bool(getattr(self, '_layout_loading_editor', False)):
+                return
+            idx = self.layout_canvas.selected_index()
+            if idx < 0 or idx >= len(getattr(self, 'layout_regions', []) or []):
+                return
+            reg = self.layout_regions[idx]
+            reg['desc'] = self.layout_region_desc.toPlainText().strip()
+            reg['type'] = self.layout_region_type.currentText().strip() or 'obj'
+            reg['text'] = self.layout_region_text.text().strip()
+            reg['palette'] = [p.strip() for p in self.layout_region_palette.text().split(',') if p.strip()]
+            try:
+                desc = str(reg.get('desc') or reg.get('text') or f'region {idx+1}').strip()
+                item = self.layout_region_list.item(idx)
+                if item is not None:
+                    item.setText(f"{idx+1:02d}  {desc[:80]}")
+            except Exception:
+                pass
+            try:
+                self.layout_canvas.update()
+            except Exception:
+                pass
+            self._update_layout_preview()
+            self._save_from_ui()
+
+        def _on_layout_regions_changed(self) -> None:
+            self._refresh_layout_ui(keep_preview=True)
+            self._save_from_ui()
+
+        def _add_layout_region(self) -> None:
+            self.layout_regions.append(self._default_region())
+            self._refresh_layout_ui(keep_preview=True)
+            last = len(self.layout_regions) - 1
+            try:
+                self.layout_region_list.setCurrentRow(last)
+                self.layout_canvas.set_selected_index(last)
+            except Exception:
+                pass
+            self._save_from_ui()
+
+        def _remove_layout_region(self) -> None:
+            idx = self.layout_canvas.selected_index()
+            if idx < 0 or idx >= len(getattr(self, 'layout_regions', []) or []):
+                return
+            self.layout_regions.pop(idx)
+            idx = min(idx, len(self.layout_regions) - 1) if self.layout_regions else -1
+            try:
+                self.layout_canvas.set_selected_index(idx)
+            except Exception:
+                pass
+            self._refresh_layout_ui(keep_preview=True)
+            self._save_from_ui()
+
+        def _clear_layout_regions(self) -> None:
+            self.layout_regions = []
+            try:
+                self.layout_canvas.set_selected_index(-1)
+            except Exception:
+                pass
+            self._refresh_layout_ui(keep_preview=True)
+            self._save_from_ui()
+
+        def _update_layout_preview(self) -> None:
+            if not hasattr(self, 'layout_json_preview'):
+                return
+            if self._layout_prompt_enabled():
+                try:
+                    self.layout_json_preview.setPlainText(self._build_layout_prompt_json())
+                except Exception as exc:
+                    self.layout_json_preview.setPlainText(f'Could not build prompt yet: {exc}')
+            else:
+                self.layout_json_preview.setPlainText('Enable the layout prompt builder to preview the generated Ideogram JSON prompt.')
+
+        def _on_preview_layout_prompt(self) -> None:
+            self._update_layout_preview()
+            try:
+                self.layout_json_preview.setFocus()
+            except Exception:
+                pass
+
+        def _on_size_changed(self, *_args) -> None:
+            try:
+                self.layout_canvas.set_canvas_size(int(self.width.value()), int(self.height.value()))
+            except Exception:
+                pass
+            self._update_layout_preview()
+            self._save_from_ui()
+
+        def _on_pyside_preset_changed(self, value: str) -> None:
+            try:
+                preset = str(value or '')
+                if preset == 'Turbo 12':
+                    self.steps.setValue(12)
+                elif preset == 'Default 20':
+                    self.steps.setValue(20)
+                elif preset == 'Quality 48':
+                    self.steps.setValue(48)
+            except Exception:
+                pass
 
         def _connect_signals(self) -> None:
             self._log_signal.connect(self._append_log)
@@ -1667,23 +2962,54 @@ if _FVQtWidgets is not None:
             self.queue_start_btn.clicked.connect(self.start_queue)
             self.queue_stop_after_btn.clicked.connect(self.stop_queue_after_current)
             self.queue_clear_done_btn.clicked.connect(self.clear_finished_queue_jobs)
-            self.queue_open_output_btn.clicked.connect(self.open_output_folder)
-            self.open_output_btn.clicked.connect(self.open_output_folder)
+            self.queue_open_output_btn.clicked.connect(self.view_results)
+            self.open_output_btn.clicked.connect(self.view_results)
             self.open_last_btn.clicked.connect(self.open_last_image)
             self.btn_browse_gguf.clicked.connect(lambda: self._browse_dir(self.gguf_dir, refresh=True))
             self.btn_browse_output.clicked.connect(lambda: self._browse_dir(self.output_dir, refresh=False))
             self.btn_browse_sdcli.clicked.connect(self._browse_sdcli)
-            for w in (self.gguf_dir, self.sd_cli_path, self.output_dir):
+            self.btn_browse_lora.clicked.connect(self._browse_lora)
+            for w in (self.gguf_dir, self.sd_cli_path, self.output_dir, self.lora_path):
                 w.editingFinished.connect(self._save_from_ui)
             for w in (self.diffusion_file, self.uncond_file, self.llm_file, self.vae_file):
                 w.currentTextChanged.connect(self._save_from_ui)
-            for w in (self.width, self.height, self.steps, self.guidance, self.seed):
+            self.preset_combo.currentTextChanged.connect(self._on_pyside_preset_changed)
+            self.preset_combo.currentTextChanged.connect(self._save_from_ui)
+            for w in (self.steps, self.guidance, self.seed):
                 w.valueChanged.connect(self._save_from_ui)
+            self.width.valueChanged.connect(self._on_size_changed)
+            self.height.valueChanged.connect(self._on_size_changed)
             self.raw_prompt.toggled.connect(self._save_from_ui)
             self.stream_layers.toggled.connect(self._save_from_ui)
+            self.lora_scale.valueChanged.connect(self._on_lora_scale_changed)
             self.use_framevision_queue.toggled.connect(self._on_framevision_queue_toggled)
             self.prompt.textChanged.connect(self._save_from_ui)
+            self.prompt.textChanged.connect(self._update_layout_preview)
             self.negative.textChanged.connect(self._save_from_ui)
+            self.enable_layout_prompt.toggled.connect(self._save_from_ui)
+            self.enable_layout_prompt.toggled.connect(self._update_layout_preview)
+            self.layout_preview_json_btn.clicked.connect(self._on_preview_layout_prompt)
+            self.layout_save_template_btn.clicked.connect(self._save_layout_template)
+            self.layout_load_template_btn.clicked.connect(self._load_layout_template)
+            self.layout_grab_background_btn.clicked.connect(self._grab_layout_background)
+            self.layout_clear_background_btn.clicked.connect(self._clear_layout_background)
+            self.layout_live_background.toggled.connect(self._save_from_ui)
+            self.layout_background_opacity.valueChanged.connect(self._on_layout_background_opacity_changed)
+            self.layout_add_region_btn.clicked.connect(self._add_layout_region)
+            self.layout_remove_region_btn.clicked.connect(self._remove_layout_region)
+            self.layout_clear_regions_btn.clicked.connect(self._clear_layout_regions)
+            self.layout_region_list.currentRowChanged.connect(lambda _row: self._sync_region_selection_from_list())
+            self.layout_canvas.selectionChanged.connect(self._on_layout_canvas_selection_changed)
+            self.layout_canvas.regionsChanged.connect(self._on_layout_regions_changed)
+            self.layout_region_desc.textChanged.connect(self._on_layout_region_editor_changed)
+            self.layout_region_type.currentTextChanged.connect(self._on_layout_region_editor_changed)
+            self.layout_region_text.textChanged.connect(self._on_layout_region_editor_changed)
+            self.layout_region_palette.textChanged.connect(self._on_layout_region_editor_changed)
+            for w in (self.layout_background, self.layout_style_photo, self.layout_aesthetics, self.layout_lighting, self.layout_medium):
+                w.textChanged.connect(self._save_from_ui)
+                w.textChanged.connect(self._update_layout_preview)
+            self.layout_style.currentTextChanged.connect(self._save_from_ui)
+            self.layout_style.currentTextChanged.connect(self._update_layout_preview)
 
         def _append_log(self, text: str) -> None:
             try:
@@ -1712,6 +3038,22 @@ if _FVQtWidgets is not None:
                 self.sd_cli_path.setText(path)
                 self._save_from_ui()
 
+        def _browse_lora(self) -> None:
+            current = self.lora_path.text().strip()
+            start = str(Path(current).parent) if current else str(framevision_root() / "models")
+            path, _ = _FVQtWidgets.QFileDialog.getOpenFileName(self, "Load LoRA", start, "LoRA files (*.safetensors *.ckpt);;All files (*)")
+            if path:
+                self.lora_path.setText(path)
+                self.lora_enabled.setChecked(True)
+                self._save_from_ui()
+
+        def _on_lora_scale_changed(self, value: int) -> None:
+            try:
+                self.lora_scale_value.setText(f"{float(value) / 100.0:.2f}")
+            except Exception:
+                pass
+            self._save_from_ui()
+
         def _choose_combo_text(self, combo, preferred: str) -> None:
             try:
                 idx = combo.findText(str(preferred))
@@ -1724,26 +3066,38 @@ if _FVQtWidgets is not None:
             folder = Path(self.gguf_dir.text().strip() or str(default_gguf_dir()))
             saved = load_saved_settings()
             pairs = [
-                (self.diffusion_file, "diffusion", saved.get("gguf_diffusion_file") or default_gguf_file_name("diffusion")),
-                (self.uncond_file, "unconditional", saved.get("gguf_unconditional_file") or default_gguf_file_name("unconditional")),
-                (self.llm_file, "llm", saved.get("gguf_llm_file") or default_gguf_file_name("llm")),
-                (self.vae_file, "vae", saved.get("gguf_vae_file") or default_gguf_file_name("vae")),
+                (self.diffusion_file, "diffusion", str(saved.get("gguf_diffusion_file") or "")),
+                (self.uncond_file, "unconditional", str(saved.get("gguf_unconditional_file") or "")),
+                (self.llm_file, "llm", str(saved.get("gguf_llm_file") or "")),
+                (self.vae_file, "vae", str(saved.get("gguf_vae_file") or "")),
             ]
+            changed_selection = False
             for combo, role, preferred in pairs:
                 combo.blockSignals(True)
-                combo.clear()
-                names = _list_gguf_files_for_role(folder, role)
-                if preferred and preferred not in names:
-                    names.insert(0, str(preferred))
-                if not names:
-                    names = [str(preferred or "")]
-                for name in names:
-                    if name:
-                        combo.addItem(name)
-                combo.blockSignals(False)
-                self._choose_combo_text(combo, str(preferred or ""))
+                try:
+                    combo.clear()
+                    names = _list_gguf_files_for_role(folder, role)
+                    for name in names:
+                        if name:
+                            combo.addItem(name)
+                    if preferred and preferred in names:
+                        idx = combo.findText(preferred)
+                        if idx >= 0:
+                            combo.setCurrentIndex(idx)
+                    elif names:
+                        combo.setCurrentIndex(0)
+                        changed_selection = True
+                    else:
+                        try:
+                            combo.setEditText("")
+                        except Exception:
+                            pass
+                        changed_selection = True
+                finally:
+                    combo.blockSignals(False)
             self.log(f"[Ideogram4] Scanned GGUF folder: {folder}")
-            self._save_from_ui()
+            if changed_selection and not getattr(self, "_loading_settings", False):
+                self._save_from_ui()
 
         def _load_settings_into_ui(self) -> None:
             s = load_saved_settings()
@@ -1759,15 +3113,33 @@ if _FVQtWidgets is not None:
             except Exception: pass
             try: self.height.setValue(int(s.get("height", 1024)))
             except Exception: pass
+            try:
+                preset_value = str(s.get("preset", "Default 20") or "Default 20")
+                idx = self.preset_combo.findText(preset_value)
+                if idx >= 0:
+                    self.preset_combo.setCurrentIndex(idx)
+            except Exception: pass
             try: self.steps.setValue(int(s.get("steps", 20)))
             except Exception: pass
-            try: self.guidance.setValue(float(s.get("guidance", 3.5)))
+            try: self.guidance.setValue(float(s.get("guidance", 4.0)))
             except Exception: pass
             try: self.seed.setValue(int(s.get("seed", -1)))
             except Exception: pass
             try: self.raw_prompt.setChecked(bool(s.get("raw_prompt", False)))
             except Exception: pass
             try: self.stream_layers.setChecked(bool(s.get("gguf_stream_layers", False)))
+            except Exception: pass
+            set_text(self.lora_path, "lora_path", "")
+            try: self.lora_enabled.setChecked(bool(self.lora_path.text().strip()))
+            except Exception: pass
+            try: self.lora_scale.setValue(int(round(float(s.get("lora_scale", 1.0)) * 100.0)))
+            except Exception: pass
+            try: self.lora_scale_value.setText(f"{float(self.lora_scale.value()) / 100.0:.2f}")
+            except Exception: pass
+            try:
+                idx = self.lora_apply_mode.findText("auto")
+                if idx >= 0:
+                    self.lora_apply_mode.setCurrentIndex(idx)
             except Exception: pass
             try: self.use_framevision_queue.setChecked(bool(s.get("use_framevision_queue", False)))
             except Exception: pass
@@ -1776,9 +3148,51 @@ if _FVQtWidgets is not None:
                 self.negative.setPlainText(str(s.get("negative", "") or ""))
             except Exception:
                 pass
+            try: self.enable_layout_prompt.setChecked(bool(s.get("layout_prompt_enabled", False)))
+            except Exception: pass
+            set_text(self.layout_background, "layout_background", "")
+            set_text(self.layout_style_photo, "layout_style_photo", "")
+            set_text(self.layout_aesthetics, "layout_aesthetics", "")
+            set_text(self.layout_lighting, "layout_lighting", "")
+            set_text(self.layout_medium, "layout_medium", "")
+            try:
+                style_value = str(s.get("layout_style", "photo") or "photo")
+                if style_value == "art style":
+                    style_value = "art_style"
+                idx = self.layout_style.findText(style_value)
+                if idx >= 0:
+                    self.layout_style.setCurrentIndex(idx)
+            except Exception:
+                pass
+            try:
+                regions = s.get("layout_regions", [])
+                self.layout_regions = list(regions) if isinstance(regions, list) else []
+            except Exception:
+                self.layout_regions = []
+            try:
+                opacity = int(float(s.get("layout_background_preview_opacity", 35) or 35))
+                opacity = max(0, min(100, opacity))
+                self.layout_background_opacity.setValue(opacity)
+                self.layout_canvas.set_background_opacity(opacity)
+                self.layout_background_opacity_label.setText(f"BG opacity: {opacity}%")
+            except Exception:
+                pass
+            try:
+                self.layout_live_background.setChecked(bool(s.get("layout_background_preview_live", False)))
+            except Exception:
+                pass
+            try:
+                bg_path = str(s.get("layout_background_preview_path", "") or "").strip()
+                if bg_path and Path(bg_path).exists():
+                    self.layout_canvas.set_background_image(bg_path)
+            except Exception:
+                pass
+            self._refresh_layout_ui(keep_preview=True)
             self._apply_framevision_queue_mode()
 
         def _save_from_ui(self) -> None:
+            if getattr(self, "_loading_settings", False):
+                return
             try:
                 s = load_saved_settings()
                 s.update({
@@ -1792,15 +3206,31 @@ if _FVQtWidgets is not None:
                     "gguf_vae_file": self.vae_file.currentText().strip(),
                     "width": int(self.width.value()),
                     "height": int(self.height.value()),
+                    "preset": self.preset_combo.currentText().strip(),
                     "steps": int(self.steps.value()),
                     "guidance": float(self.guidance.value()),
                     "seed": int(self.seed.value()),
                     "gguf_max_vram": 0.0,
                     "gguf_stream_layers": bool(self.stream_layers.isChecked()),
+                    "lora_enabled": bool(self.lora_path.text().strip()),
+                    "lora_path": self.lora_path.text().strip(),
+                    "lora_scale": float(self.lora_scale.value()) / 100.0,
+                    "lora_apply_mode": "auto",
                     "raw_prompt": bool(self.raw_prompt.isChecked()),
                     "use_framevision_queue": bool(self.use_framevision_queue.isChecked()),
                     "last_prompt": self.prompt.toPlainText(),
                     "negative": self.negative.toPlainText(),
+                    "layout_prompt_enabled": bool(self.enable_layout_prompt.isChecked()),
+                    "layout_background": self.layout_background.text().strip(),
+                    "layout_style": self.layout_style.currentText().strip(),
+                    "layout_style_photo": self.layout_style_photo.text().strip(),
+                    "layout_aesthetics": self.layout_aesthetics.text().strip(),
+                    "layout_lighting": self.layout_lighting.text().strip(),
+                    "layout_medium": self.layout_medium.text().strip(),
+                    "layout_regions": self._collect_layout_regions(),
+                    "layout_background_preview_path": self.layout_canvas.background_path(),
+                    "layout_background_preview_live": bool(self.layout_live_background.isChecked()),
+                    "layout_background_preview_opacity": int(self.layout_background_opacity.value()),
                 })
                 save_saved_settings(s)
             except Exception:
@@ -1896,6 +3326,7 @@ if _FVQtWidgets is not None:
                 'height': int(cfg.height),
                 'steps': int(cfg.steps),
                 'guidance': float(cfg.guidance),
+                'preset': str(cfg.preset or 'Custom'),
                 'seed': int(cfg.seed),
                 'raw_prompt': bool(cfg.raw_prompt),
                 'gguf_dir': str(cfg.gguf_dir),
@@ -1905,6 +3336,10 @@ if _FVQtWidgets is not None:
                 'gguf_vae_file': str(cfg.gguf_vae_file or ''),
                 'sd_cli_path': str(cfg.sd_cli_path),
                 'gguf_stream_layers': bool(cfg.gguf_stream_layers),
+                'lora_enabled': bool(cfg.lora_enabled),
+                'lora_path': str(cfg.lora_path or ''),
+                'lora_scale': float(cfg.lora_scale),
+                'lora_apply_mode': _lora_apply_mode_value(getattr(cfg, 'lora_apply_mode', 'auto')),
                 'output_dir': str(Path(self.output_dir.text().strip() or str(default_output_dir()))),
             }
             try:
@@ -1912,13 +3347,24 @@ if _FVQtWidgets is not None:
                     from helpers.queue_adapter import enqueue_ideogram4_generate as _enq
                 except Exception:
                     from queue_adapter import enqueue_ideogram4_generate as _enq
-                jid = _enq(payload, priority=610)
                 try:
-                    _FVQtWidgets.QMessageBox.information(self, "Queued", f"Job queued to jobs/pending.\n\n{jid}")
+                    jid = _enq(payload, priority=610)
+                    self.log(f"[FrameVision queue] queued: {jid}")
+                except Exception as exc:
+                    # Some older/broken queue_adapter builds can throw
+                    # NameError("inner") from unrelated widget enqueue helpers.
+                    # Do not block Ideogram for that; write the normal pending
+                    # job directly from the settings we already collected here.
+                    if isinstance(exc, NameError) and "inner" in str(exc):
+                        self.log(f"[FrameVision queue] queue_adapter failed ({exc}); using Ideogram local queue fallback.")
+                        jid = _enqueue_ideogram4_generate_local(payload, priority=610)
+                        self.log(f"[FrameVision queue] queued with fallback: {jid}")
+                    else:
+                        raise
+                try:
+                    self._switch_to_main_queue_tab()
                 except Exception:
                     pass
-                self.log(f"[FrameVision queue] queued: {jid}")
-                self._switch_to_main_queue_tab()
             except Exception as exc:
                 _FVQtWidgets.QMessageBox.warning(self, "Ideogram 4 GGUF", f"Could not add job to FrameVision queue.\n\n{exc}")
 
@@ -1928,8 +3374,14 @@ if _FVQtWidgets is not None:
                 seed = secrets.randbelow(2147483646) + 1
             out_dir = Path(self.output_dir.text().strip() or str(default_output_dir()))
             out = output_path(out_dir, "ideogram4_gguf")
+            prompt_text = self.prompt.toPlainText().strip()
+            layout_enabled = self._layout_prompt_enabled()
+            if layout_enabled:
+                if not self._collect_layout_regions():
+                    raise ValueError("Add at least one layout region before generating with the layout prompt builder.")
+                prompt_text = self._build_layout_prompt_json()
             return GenerateConfig(
-                prompt=self.prompt.toPlainText().strip(),
+                prompt=prompt_text,
                 negative=self.negative.toPlainText().strip(),
                 model_dir=default_model_dir(),
                 output=out,
@@ -1937,10 +3389,10 @@ if _FVQtWidgets is not None:
                 height=int(self.height.value()),
                 steps=int(self.steps.value()),
                 guidance=float(self.guidance.value()),
-                preset="Custom",
+                preset=self.preset_combo.currentText().strip() or "Custom",
                 seed=seed,
                 compile_sdnq=False,
-                raw_prompt=bool(self.raw_prompt.isChecked()),
+                raw_prompt=bool(True if layout_enabled else self.raw_prompt.isChecked()),
                 text_encoder_cpu_offload=False,
                 backend="gguf",
                 gguf_dir=Path(self.gguf_dir.text().strip() or str(default_gguf_dir())),
@@ -1951,6 +3403,10 @@ if _FVQtWidgets is not None:
                 sd_cli_path=Path(self.sd_cli_path.text().strip() or str(default_sd_cli_path())),
                 gguf_max_vram=0.0,
                 gguf_stream_layers=bool(self.stream_layers.isChecked()),
+                lora_enabled=bool(self.lora_path.text().strip()),
+                lora_path=self.lora_path.text().strip(),
+                lora_scale=float(self.lora_scale.value()) / 100.0,
+                lora_apply_mode="auto",
             )
 
         def _config_to_job(self, cfg: GenerateConfig) -> dict[str, Any]:
@@ -1964,6 +3420,7 @@ if _FVQtWidgets is not None:
                 "height": cfg.height,
                 "steps": cfg.steps,
                 "guidance": cfg.guidance,
+                "preset": cfg.preset,
                 "seed": cfg.seed,
                 "raw_prompt": cfg.raw_prompt,
                 "gguf_dir": str(cfg.gguf_dir),
@@ -1974,6 +3431,10 @@ if _FVQtWidgets is not None:
                 "sd_cli_path": str(cfg.sd_cli_path),
                 "gguf_max_vram": cfg.gguf_max_vram,
                 "gguf_stream_layers": cfg.gguf_stream_layers,
+                "lora_enabled": bool(cfg.lora_enabled),
+                "lora_path": str(cfg.lora_path or ""),
+                "lora_scale": float(cfg.lora_scale),
+                "lora_apply_mode": _lora_apply_mode_value(getattr(cfg, "lora_apply_mode", "auto")),
                 "output_dir": str(Path(cfg.output).parent),
                 "output": str(cfg.output),
                 "created": datetime.now().strftime("%H:%M:%S"),
@@ -1994,8 +3455,8 @@ if _FVQtWidgets is not None:
                 width=int(job.get("width") or 1024),
                 height=int(job.get("height") or 1024),
                 steps=int(job.get("steps") or 20),
-                guidance=float(job.get("guidance") or 3.5),
-                preset="Custom",
+                guidance=float(job.get("guidance") or 4.0),
+                preset=str(job.get("preset") or "Custom"),
                 seed=int(job.get("seed") or -1),
                 compile_sdnq=False,
                 raw_prompt=bool(job.get("raw_prompt", False)),
@@ -2009,6 +3470,10 @@ if _FVQtWidgets is not None:
                 sd_cli_path=Path(job.get("sd_cli_path") or self.sd_cli_path.text().strip() or str(default_sd_cli_path())),
                 gguf_max_vram=float(job.get("gguf_max_vram") or 0.0),
                 gguf_stream_layers=bool(job.get("gguf_stream_layers", False)),
+                lora_enabled=bool(job.get("lora_enabled", False)),
+                lora_path=str(job.get("lora_path") or ""),
+                lora_scale=float(job.get("lora_scale") or 1.0),
+                lora_apply_mode=_lora_apply_mode_value(job.get("lora_apply_mode", "auto")),
             )
 
         def generate_clicked(self) -> None:
@@ -2144,6 +3609,11 @@ if _FVQtWidgets is not None:
             if notes:
                 self.log(notes)
             self._load_preview(out)
+            try:
+                if self.layout_live_background.isChecked():
+                    self._set_layout_background_preview(out)
+            except Exception:
+                pass
 
         def _on_error(self, msg: str) -> None:
             self.generate_btn.setEnabled(True)
@@ -2166,6 +3636,10 @@ if _FVQtWidgets is not None:
             super().resizeEvent(event)
             if self._last_output:
                 self._load_preview(self._last_output)
+
+        def view_results(self) -> None:
+            path = Path(self.output_dir.text().strip() or str(default_output_dir()))
+            _fv_open_results_in_media_explorer(self, path, preset="images")
 
         def open_output_folder(self) -> None:
             path = Path(self.output_dir.text().strip() or str(default_output_dir()))
@@ -2192,6 +3666,14 @@ else:
     class Ideogram4Widget:  # type: ignore
         def __init__(self, *args, **kwargs):
             raise RuntimeError("PySide6 is required for embedded Ideogram4Widget")
+
+            # Fancy banner: shared working QLabel style and per-tab default palette.
+            try:
+                from helpers.fancy_banner import install_fancy_banner
+            except ModuleNotFoundError:
+                from fancy_banner import install_fancy_banner
+            install_fancy_banner(self, 'Create Images with Ideogram 4', 'images')
+            
 
 def launch_gui() -> int:
     ensure_framevision_env()
@@ -2237,7 +3719,7 @@ def launch_gui() -> int:
             self.width_var = tk.StringVar(value="1024")
             self.height_var = tk.StringVar(value="1024")
             self.steps_var = tk.StringVar(value="20")
-            self.guidance_var = tk.StringVar(value="3.5")
+            self.guidance_var = tk.StringVar(value="4.0")
             self.preset_var = tk.StringVar(value="Default 20")
             self.seed_var = tk.StringVar(value="-1")
             self.backend_var = tk.StringVar(value="sdnq")
@@ -2254,6 +3736,21 @@ def launch_gui() -> int:
             self.compile_var = tk.BooleanVar(value=False)
             self.text_encoder_offload_var = tk.BooleanVar(value=False)
             self.raw_prompt_var = tk.BooleanVar(value=False)
+            self.layout_prompt_var = tk.BooleanVar(value=False)
+            self.layout_background_var = tk.StringVar(value="")
+            self.layout_style_var = tk.StringVar(value="photo")
+            self.layout_style_photo_var = tk.StringVar(value="")
+            self.layout_aesthetics_var = tk.StringVar(value="")
+            self.layout_lighting_var = tk.StringVar(value="")
+            self.layout_medium_var = tk.StringVar(value="")
+            self.layout_region_type_var = tk.StringVar(value="obj")
+            self.layout_region_text_var = tk.StringVar(value="")
+            self.layout_region_palette_var = tk.StringVar(value="")
+            self.layout_regions: list[dict[str, Any]] = []
+            self.layout_selected_index = -1
+            self.layout_drag_mode = ""
+            self.layout_drag_start: tuple[float, float] | None = None
+            self.layout_drag_region: dict[str, Any] | None = None
             self.theme_var = tk.StringVar(value=THEME_LABELS["dark"])
             self.hud_var = tk.StringVar(value="DDR: -- / --   VRAM: -- / --   CPU: --%")
             self.status_var = tk.StringVar(value="Ready")
@@ -2263,7 +3760,7 @@ def launch_gui() -> int:
             self._load_settings()
             self.root.after(250, self._restore_generate_splitter)
             self._autofill_gguf_install_paths()
-            self._refresh_gguf_file_dropdowns()
+            self._refresh_gguf_file_dropdowns(save_fallback=False)
             self._update_backend_visibility()
             self._apply_theme()
             self._loading_settings = False
@@ -2405,13 +3902,109 @@ def launch_gui() -> int:
             self.compile_check.grid(row=4, column=0, sticky="w", pady=(8, 0))
             self.text_encoder_offload_check = ttk.Checkbutton(settings, text="Text encoder CPU offload", variable=self.text_encoder_offload_var)
             self.text_encoder_offload_check.grid(row=4, column=1, columnspan=2, sticky="w", pady=(8, 0))
-            ToolTip(self.guidance_label, "Guidance / CFG-like strength. Default: 3.5.")
-            ToolTip(self.guidance_entry, "Guidance / CFG-like strength. Default: 3.5.")
+            ToolTip(self.guidance_label, "Default: 4.0")
+            ToolTip(self.guidance_entry, "Default: 4.0")
             ToolTip(self.seed_label, "Seed. Default: -1 which means random seed each run.")
             ToolTip(self.seed_entry, "Seed. Use -1 for random, or enter a fixed number for repeatability.")
             ToolTip(self.raw_prompt_check, "If enabled, the prompt is sent exactly as typed. If disabled, plain text is wrapped into Ideogram JSON automatically.")
             ToolTip(self.compile_check, "Try SDNQ compile / quantized matmul acceleration. Default: off. Can help on some systems, but keep off if unsure.")
             ToolTip(self.text_encoder_offload_check, "Experimental low-VRAM mode. Moves the Qwen text encoder back to CPU after prompt encoding so denoising has more VRAM. Slower, but may reduce shared-memory spill.")
+
+            layout_box = ttk.LabelFrame(left, text="Layout / region prompt builder", padding=10)
+            layout_box.grid(row=3, column=0, sticky="nsew", pady=(10, 0))
+            layout_box.columnconfigure(0, weight=1)
+            layout_box.columnconfigure(1, weight=1)
+            layout_box.rowconfigure(4, weight=1)
+
+            layout_top = ttk.Frame(layout_box)
+            layout_top.grid(row=0, column=0, columnspan=2, sticky="ew")
+            layout_top.columnconfigure(1, weight=1)
+            self.layout_prompt_check = ttk.Checkbutton(layout_top, text="Enable layout prompt builder", variable=self.layout_prompt_var, command=self._layout_settings_changed)
+            self.layout_prompt_check.grid(row=0, column=0, sticky="w")
+            ttk.Label(layout_top, text="Drag boxes to place objects/text like the Ideogram KJ prompt-builder workflow.").grid(row=0, column=1, sticky="w", padx=(12, 0))
+
+            layout_style = ttk.Frame(layout_box)
+            layout_style.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+            for col in (1, 3):
+                layout_style.columnconfigure(col, weight=1)
+            ttk.Label(layout_style, text="Background").grid(row=0, column=0, sticky="w")
+            self.layout_background_entry = ttk.Entry(layout_style, textvariable=self.layout_background_var)
+            self.layout_background_entry.grid(row=0, column=1, sticky="ew", padx=(4, 10))
+            ttk.Label(layout_style, text="Style").grid(row=0, column=2, sticky="w")
+            self.layout_style_combo = ttk.Combobox(layout_style, textvariable=self.layout_style_var, values=["none", "photo", "art_style"], state="readonly")
+            self.layout_style_combo.grid(row=0, column=3, sticky="ew")
+            ttk.Label(layout_style, text="Style.photo").grid(row=1, column=0, sticky="w", pady=(6, 0))
+            self.layout_style_photo_entry = ttk.Entry(layout_style, textvariable=self.layout_style_photo_var)
+            self.layout_style_photo_entry.grid(row=1, column=1, sticky="ew", padx=(4, 10), pady=(6, 0))
+            ttk.Label(layout_style, text="Aesthetics").grid(row=1, column=2, sticky="w", pady=(6, 0))
+            self.layout_aesthetics_entry = ttk.Entry(layout_style, textvariable=self.layout_aesthetics_var)
+            self.layout_aesthetics_entry.grid(row=1, column=3, sticky="ew", pady=(6, 0))
+            ttk.Label(layout_style, text="Lighting").grid(row=2, column=0, sticky="w", pady=(6, 0))
+            self.layout_lighting_entry = ttk.Entry(layout_style, textvariable=self.layout_lighting_var)
+            self.layout_lighting_entry.grid(row=2, column=1, sticky="ew", padx=(4, 10), pady=(6, 0))
+            ttk.Label(layout_style, text="Medium").grid(row=2, column=2, sticky="w", pady=(6, 0))
+            self.layout_medium_entry = ttk.Entry(layout_style, textvariable=self.layout_medium_var)
+            self.layout_medium_entry.grid(row=2, column=3, sticky="ew", pady=(6, 0))
+
+            layout_buttons = ttk.Frame(layout_box)
+            layout_buttons.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+            self.layout_add_btn = ttk.Button(layout_buttons, text="Add region", command=self._layout_add_region)
+            self.layout_add_btn.grid(row=0, column=0, sticky="w", padx=(0, 6))
+            self.layout_remove_btn = ttk.Button(layout_buttons, text="Remove selected", command=self._layout_remove_region)
+            self.layout_remove_btn.grid(row=0, column=1, sticky="w", padx=(0, 6))
+            self.layout_clear_btn = ttk.Button(layout_buttons, text="Clear all", command=self._layout_clear_regions)
+            self.layout_clear_btn.grid(row=0, column=2, sticky="w", padx=(0, 6))
+            self.layout_preview_prompt_btn = ttk.Button(layout_buttons, text="Preview built prompt", command=self._layout_preview_prompt)
+            self.layout_preview_prompt_btn.grid(row=0, column=3, sticky="w")
+
+            self.layout_canvas = tk.Canvas(layout_box, height=260, background="#1f242b", highlightthickness=1, highlightbackground="#7b8794", cursor="crosshair")
+            self.layout_canvas.grid(row=4, column=0, sticky="nsew", pady=(8, 0), padx=(0, 8))
+            self.layout_canvas.bind("<ButtonPress-1>", self._layout_canvas_press)
+            self.layout_canvas.bind("<B1-Motion>", self._layout_canvas_drag)
+            self.layout_canvas.bind("<ButtonRelease-1>", self._layout_canvas_release)
+            self.layout_canvas.bind("<Configure>", lambda event: self._layout_redraw())
+
+            layout_side = ttk.Frame(layout_box)
+            layout_side.grid(row=4, column=1, sticky="nsew", pady=(8, 0))
+            layout_side.columnconfigure(0, weight=1)
+            layout_side.rowconfigure(1, weight=1)
+            ttk.Label(layout_side, text="Regions").grid(row=0, column=0, sticky="w")
+            self.layout_region_list = tk.Listbox(layout_side, height=6, exportselection=False)
+            self.layout_region_list.grid(row=1, column=0, sticky="nsew")
+            self.layout_region_list.bind("<<ListboxSelect>>", self._layout_list_selected)
+            ttk.Label(layout_side, text="Selected region description").grid(row=2, column=0, sticky="w", pady=(8, 0))
+            self.layout_desc_text = tk.Text(layout_side, height=4, wrap="word")
+            self.layout_desc_text.grid(row=3, column=0, sticky="ew")
+            self.layout_desc_text.bind("<KeyRelease>", lambda event: self._layout_editor_changed())
+            self._install_edit_menu(self.layout_desc_text)
+            detail_row = ttk.Frame(layout_side)
+            detail_row.grid(row=4, column=0, sticky="ew", pady=(6, 0))
+            detail_row.columnconfigure(3, weight=1)
+            ttk.Label(detail_row, text="Type").grid(row=0, column=0, sticky="w")
+            self.layout_type_combo = ttk.Combobox(detail_row, textvariable=self.layout_region_type_var, values=["obj", "text"], state="readonly", width=8)
+            self.layout_type_combo.grid(row=0, column=1, sticky="w", padx=(4, 10))
+            self.layout_type_combo.bind("<<ComboboxSelected>>", lambda event: self._layout_editor_changed())
+            ttk.Label(detail_row, text="Text").grid(row=0, column=2, sticky="w")
+            self.layout_text_entry = ttk.Entry(detail_row, textvariable=self.layout_region_text_var)
+            self.layout_text_entry.grid(row=0, column=3, sticky="ew", padx=(4, 0))
+            ttk.Label(layout_side, text="Optional palette (#hex, comma separated)").grid(row=5, column=0, sticky="w", pady=(8, 0))
+            self.layout_palette_entry = ttk.Entry(layout_side, textvariable=self.layout_region_palette_var)
+            self.layout_palette_entry.grid(row=6, column=0, sticky="ew")
+            self.layout_region_text_var.trace_add("write", lambda *_: self._layout_editor_changed())
+            self.layout_region_palette_var.trace_add("write", lambda *_: self._layout_editor_changed())
+            for _w in (self.layout_background_entry, self.layout_style_photo_entry, self.layout_aesthetics_entry, self.layout_lighting_entry, self.layout_medium_entry):
+                _w.bind("<KeyRelease>", lambda event: self._layout_settings_changed(), add="+")
+                _w.bind("<FocusOut>", lambda event: self._layout_settings_changed(), add="+")
+            self.layout_style_combo.bind("<<ComboboxSelected>>", lambda event: self._layout_settings_changed())
+            self.prompt_text.bind("<KeyRelease>", lambda event: self._layout_update_preview_text(), add="+")
+            self.width_entry.bind("<KeyRelease>", lambda event: (self._layout_redraw(), self._layout_update_preview_text()), add="+")
+            self.height_entry.bind("<KeyRelease>", lambda event: (self._layout_redraw(), self._layout_update_preview_text()), add="+")
+            self.layout_json_preview = tk.Text(layout_side, height=5, wrap="word", state="disabled")
+            self.layout_json_preview.grid(row=7, column=0, sticky="ew", pady=(8, 0))
+            self._install_edit_menu(self.layout_json_preview, readonly=True)
+
+            ToolTip(self.layout_prompt_check, "Turn this on to send the generated region JSON prompt instead of the plain prompt.")
+            ToolTip(self.layout_canvas, "Click a box to select it, drag to move it, drag the lower-right corner to resize it.")
 
             preview_frame = ttk.LabelFrame(right, text="Preview", padding=10)
             preview_frame.grid(row=0, column=0, sticky="nsew")
@@ -2455,7 +4048,7 @@ def launch_gui() -> int:
                 actions.columnconfigure(col, weight=1)
             self.generate_btn = ttk.Button(actions, text="Generate", command=self._start_generate)
             self.generate_btn.grid(row=0, column=0, sticky="ew", padx=(0, 6))
-            self.open_output_btn = ttk.Button(actions, text="Open output folder", command=self._open_output_folder)
+            self.open_output_btn = ttk.Button(actions, text="View results", command=self._open_output_folder)
             self.open_output_btn.grid(row=0, column=1, sticky="ew", padx=(0, 6))
             self.open_logs_btn = ttk.Button(actions, text="Open logs folder", command=self._open_logs_folder)
             self.open_logs_btn.grid(row=0, column=2, sticky="ew", padx=(0, 6))
@@ -2746,8 +4339,8 @@ def launch_gui() -> int:
             self.gguf_dir_entry = ttk.Entry(paths, textvariable=self.gguf_dir_var)
             self.gguf_dir_entry.grid(row=1, column=1, sticky="ew", padx=6, pady=(8, 0))
             self._install_edit_menu(self.gguf_dir_entry)
-            self.gguf_dir_entry.bind("<Return>", lambda event: (self._refresh_gguf_file_dropdowns(), self._save_settings()))
-            self.gguf_dir_entry.bind("<FocusOut>", lambda event: (self._refresh_gguf_file_dropdowns(), self._save_settings()))
+            self.gguf_dir_entry.bind("<Return>", lambda event: (self._refresh_gguf_file_dropdowns(save_fallback=True), self._save_settings()))
+            self.gguf_dir_entry.bind("<FocusOut>", lambda event: (self._refresh_gguf_file_dropdowns(save_fallback=True), self._save_settings()))
             self.gguf_dir_browse = ttk.Button(paths, text="Browse", command=self._browse_gguf_model)
             self.gguf_dir_browse.grid(row=1, column=2, pady=(8, 0))
 
@@ -3254,6 +4847,302 @@ def launch_gui() -> int:
                         "step_seconds": step_seconds,
                     }))
 
+        def _layout_canvas_rect(self):
+            try:
+                cw = max(1, int(self.layout_canvas.winfo_width()))
+                ch = max(1, int(self.layout_canvas.winfo_height()))
+                margin = 10
+                aw = max(1, cw - margin * 2)
+                ah = max(1, ch - margin * 2)
+                try:
+                    w = max(1, int(float(self.width_var.get().strip())))
+                    h = max(1, int(float(self.height_var.get().strip())))
+                except Exception:
+                    w, h = 1024, 1024
+                aspect = w / float(max(1, h))
+                if aw / float(max(1, ah)) > aspect:
+                    draw_h = ah
+                    draw_w = int(draw_h * aspect)
+                else:
+                    draw_w = aw
+                    draw_h = int(draw_w / max(aspect, 1e-6))
+                x0 = margin + (aw - draw_w) // 2
+                y0 = margin + (ah - draw_h) // 2
+                return x0, y0, max(1, draw_w), max(1, draw_h)
+            except Exception:
+                return 10, 10, 300, 200
+
+        def _layout_region_to_canvas(self, reg: dict[str, Any]):
+            x0, y0, cw, ch = self._layout_canvas_rect()
+            x = x0 + float(reg.get('x', 0.0)) * cw
+            y = y0 + float(reg.get('y', 0.0)) * ch
+            w = float(reg.get('w', 0.2)) * cw
+            h = float(reg.get('h', 0.2)) * ch
+            return x, y, x + w, y + h
+
+        def _layout_collect_regions(self) -> list[dict[str, Any]]:
+            out: list[dict[str, Any]] = []
+            for reg in getattr(self, 'layout_regions', []) or []:
+                try:
+                    out.append({
+                        'x': float(reg.get('x', 0.0)),
+                        'y': float(reg.get('y', 0.0)),
+                        'w': float(reg.get('w', 0.2)),
+                        'h': float(reg.get('h', 0.2)),
+                        'type': str(reg.get('type') or 'obj'),
+                        'text': str(reg.get('text') or ''),
+                        'desc': str(reg.get('desc') or ''),
+                        'palette': list(reg.get('palette') or []),
+                    })
+                except Exception:
+                    pass
+            return out
+
+        def _layout_redraw(self):
+            if not hasattr(self, 'layout_canvas'):
+                return
+            c = self.layout_canvas
+            c.delete('all')
+            x0, y0, cw, ch = self._layout_canvas_rect()
+            c.create_rectangle(x0, y0, x0 + cw, y0 + ch, fill='#111820', outline='#7b8794')
+            c.create_line(x0 + cw / 2, y0, x0 + cw / 2, y0 + ch, fill='#394555', dash=(3, 3))
+            c.create_line(x0, y0 + ch / 2, x0 + cw, y0 + ch / 2, fill='#394555', dash=(3, 3))
+            try:
+                w = int(float(self.width_var.get().strip())); h = int(float(self.height_var.get().strip()))
+                c.create_text(x0 + 8, y0 + 8, anchor='nw', fill='#b9c5d6', text=f"{w} x {h}")
+            except Exception:
+                pass
+            for i, reg in enumerate(getattr(self, 'layout_regions', []) or []):
+                x1, y1, x2, y2 = self._layout_region_to_canvas(reg)
+                selected = (i == int(getattr(self, 'layout_selected_index', -1)))
+                outline = '#35bdf6' if selected else '#c0c0c0'
+                fill = '#265d7a' if selected else '#3c424b'
+                stipple = 'gray25' if selected else 'gray50'
+                c.create_rectangle(x1, y1, x2, y2, outline=outline, width=2 if selected else 1, fill=fill, stipple=stipple)
+                c.create_rectangle(x1, y1, x1 + 28, y1 + 20, fill='#eeeeee', outline='')
+                c.create_text(x1 + 14, y1 + 10, text=f"{i+1:02d}", fill='#222222')
+                desc = str(reg.get('desc') or reg.get('text') or '').strip()
+                if desc:
+                    txt = desc[:72] + ('…' if len(desc) > 72 else '')
+                    c.create_text(x1 + 6, y1 + 26, anchor='nw', fill='#f0f0f0', text=txt, width=max(20, int(x2 - x1 - 12)))
+                if selected:
+                    c.create_rectangle(x2 - 9, y2 - 9, x2 + 2, y2 + 2, fill='#35bdf6', outline='')
+
+        def _layout_hit_test(self, x: float, y: float):
+            for i in range(len(getattr(self, 'layout_regions', []) or []) - 1, -1, -1):
+                x1, y1, x2, y2 = self._layout_region_to_canvas(self.layout_regions[i])
+                if x2 - 12 <= x <= x2 + 4 and y2 - 12 <= y <= y2 + 4:
+                    return i, 'resize'
+                if x1 <= x <= x2 and y1 <= y <= y2:
+                    return i, 'move'
+            return -1, ''
+
+        def _layout_select(self, idx: int):
+            try: idx = int(idx)
+            except Exception: idx = -1
+            if idx < 0 or idx >= len(getattr(self, 'layout_regions', []) or []):
+                idx = -1
+            self.layout_selected_index = idx
+            if hasattr(self, 'layout_region_list'):
+                try:
+                    self.layout_region_list.selection_clear(0, 'end')
+                    if idx >= 0:
+                        self.layout_region_list.selection_set(idx)
+                        self.layout_region_list.see(idx)
+                except Exception:
+                    pass
+            self._layout_load_selected_editor()
+            self._layout_redraw()
+
+        def _layout_load_selected_editor(self):
+            idx = int(getattr(self, 'layout_selected_index', -1))
+            if idx < 0 or idx >= len(getattr(self, 'layout_regions', []) or []):
+                try:
+                    self._layout_loading_editor = True
+                    self.layout_desc_text.delete('1.0', 'end')
+                    self.layout_region_text_var.set('')
+                    self.layout_region_type_var.set('obj')
+                    self.layout_region_palette_var.set('')
+                except Exception:
+                    pass
+                finally:
+                    self._layout_loading_editor = False
+                return
+            reg = self.layout_regions[idx]
+            try:
+                self._layout_loading_editor = True
+                self.layout_desc_text.delete('1.0', 'end')
+                self.layout_desc_text.insert('1.0', str(reg.get('desc') or ''))
+                self.layout_region_text_var.set(str(reg.get('text') or ''))
+                self.layout_region_type_var.set(str(reg.get('type') or 'obj'))
+                self.layout_region_palette_var.set(', '.join(list(reg.get('palette') or [])))
+            except Exception:
+                pass
+            finally:
+                self._layout_loading_editor = False
+
+        def _layout_refresh_list(self):
+            if not hasattr(self, 'layout_region_list'):
+                return
+            try:
+                self.layout_region_list.delete(0, 'end')
+                for i, reg in enumerate(getattr(self, 'layout_regions', []) or []):
+                    desc = str(reg.get('desc') or reg.get('text') or f'region {i+1}').strip()
+                    self.layout_region_list.insert('end', f"{i+1:02d}  {desc[:80]}")
+            except Exception:
+                pass
+            self._layout_select(getattr(self, 'layout_selected_index', -1))
+            self._layout_update_preview_text()
+
+        def _layout_add_region(self):
+            count = len(getattr(self, 'layout_regions', []) or [])
+            offset = min(0.06 * count, 0.42)
+            self.layout_regions.append({
+                'x': min(0.72, 0.06 + offset),
+                'y': min(0.72, 0.06 + offset),
+                'w': 0.28,
+                'h': 0.22,
+                'type': 'obj',
+                'text': '',
+                'desc': f'region {count + 1}',
+                'palette': [],
+            })
+            self.layout_selected_index = len(self.layout_regions) - 1
+            self._layout_refresh_list()
+            self._save_settings()
+
+        def _layout_remove_region(self):
+            idx = int(getattr(self, 'layout_selected_index', -1))
+            if idx < 0 or idx >= len(getattr(self, 'layout_regions', []) or []):
+                return
+            self.layout_regions.pop(idx)
+            self.layout_selected_index = min(idx, len(self.layout_regions) - 1)
+            self._layout_refresh_list()
+            self._save_settings()
+
+        def _layout_clear_regions(self):
+            self.layout_regions = []
+            self.layout_selected_index = -1
+            self._layout_refresh_list()
+            self._save_settings()
+
+        def _layout_list_selected(self, _event=None):
+            if bool(getattr(self, '_layout_list_updating', False)):
+                return
+            try:
+                sel = self.layout_region_list.curselection()
+                self._layout_select(int(sel[0]) if sel else -1)
+            except Exception:
+                self._layout_select(-1)
+
+        def _layout_canvas_press(self, event):
+            idx, mode = self._layout_hit_test(event.x, event.y)
+            self._layout_select(idx)
+            if idx >= 0:
+                self.layout_drag_mode = mode
+                self.layout_drag_start = (float(event.x), float(event.y))
+                self.layout_drag_region = dict(self.layout_regions[idx])
+
+        def _layout_canvas_drag(self, event):
+            idx = int(getattr(self, 'layout_selected_index', -1))
+            if idx < 0 or idx >= len(getattr(self, 'layout_regions', []) or []):
+                return
+            if not self.layout_drag_mode or self.layout_drag_start is None or self.layout_drag_region is None:
+                return
+            _x0, _y0, cw, ch = self._layout_canvas_rect()
+            dx = (float(event.x) - self.layout_drag_start[0]) / max(1.0, float(cw))
+            dy = (float(event.y) - self.layout_drag_start[1]) / max(1.0, float(ch))
+            reg = dict(self.layout_drag_region)
+            if self.layout_drag_mode == 'move':
+                rw = float(reg.get('w', 0.2)); rh = float(reg.get('h', 0.2))
+                reg['x'] = min(max(0.0, float(reg.get('x', 0.0)) + dx), max(0.0, 1.0 - rw))
+                reg['y'] = min(max(0.0, float(reg.get('y', 0.0)) + dy), max(0.0, 1.0 - rh))
+            elif self.layout_drag_mode == 'resize':
+                reg['w'] = min(max(0.04, float(reg.get('w', 0.2)) + dx), max(0.04, 1.0 - float(reg.get('x', 0.0))))
+                reg['h'] = min(max(0.04, float(reg.get('h', 0.2)) + dy), max(0.04, 1.0 - float(reg.get('y', 0.0))))
+            self.layout_regions[idx].update(reg)
+            self._layout_redraw()
+            self._layout_update_preview_text()
+
+        def _layout_canvas_release(self, _event=None):
+            self.layout_drag_mode = ''
+            self.layout_drag_start = None
+            self.layout_drag_region = None
+            self._layout_refresh_list()
+            self._save_settings()
+
+        def _layout_editor_changed(self):
+            if bool(getattr(self, '_layout_loading_editor', False)):
+                return
+            idx = int(getattr(self, 'layout_selected_index', -1))
+            if idx < 0 or idx >= len(getattr(self, 'layout_regions', []) or []):
+                return
+            try:
+                self.layout_regions[idx]['desc'] = self.layout_desc_text.get('1.0', 'end').strip()
+                self.layout_regions[idx]['type'] = self.layout_region_type_var.get().strip() or 'obj'
+                self.layout_regions[idx]['text'] = self.layout_region_text_var.get().strip()
+                self.layout_regions[idx]['palette'] = [p.strip() for p in self.layout_region_palette_var.get().split(',') if p.strip()]
+            except Exception:
+                pass
+            self._layout_redraw()
+            try:
+                self._layout_list_updating = True
+                self.layout_region_list.delete(idx)
+                desc = str(self.layout_regions[idx].get('desc') or self.layout_regions[idx].get('text') or f'region {idx+1}').strip()
+                self.layout_region_list.insert(idx, f"{idx+1:02d}  {desc[:80]}")
+                self.layout_region_list.selection_set(idx)
+            except Exception:
+                pass
+            finally:
+                self._layout_list_updating = False
+            self._layout_update_preview_text()
+            self._save_settings()
+
+        def _layout_build_prompt_json(self) -> str:
+            return build_structured_caption(
+                self.prompt_text.get('1.0', 'end').strip(),
+                int(float(self.width_var.get().strip() or 1024)),
+                int(float(self.height_var.get().strip() or 1024)),
+                regions=self._layout_collect_regions(),
+                background=self.layout_background_var.get().strip(),
+                aesthetics=self.layout_aesthetics_var.get().strip(),
+                lighting=self.layout_lighting_var.get().strip(),
+                photo=self.layout_style_photo_var.get().strip(),
+                art_style=self.layout_style_photo_var.get().strip(),
+                medium=self.layout_medium_var.get().strip(),
+                style=self.layout_style_var.get().strip() or 'photo',
+            )
+
+        def _layout_update_preview_text(self):
+            if not hasattr(self, 'layout_json_preview'):
+                return
+            txt = 'Enable the layout prompt builder to preview the Ideogram JSON prompt.'
+            if bool(self.layout_prompt_var.get()):
+                try:
+                    txt = self._layout_build_prompt_json()
+                except Exception as exc:
+                    txt = f'Could not build prompt yet: {exc}'
+            try:
+                self.layout_json_preview.configure(state='normal')
+                self.layout_json_preview.delete('1.0', 'end')
+                self.layout_json_preview.insert('1.0', txt)
+                self.layout_json_preview.configure(state='disabled')
+            except Exception:
+                pass
+
+        def _layout_preview_prompt(self):
+            self._layout_update_preview_text()
+            try:
+                preview = self._layout_build_prompt_json()
+                messagebox.showinfo('Built Ideogram JSON prompt', preview[:3500] + ('\n\n...' if len(preview) > 3500 else ''))
+            except Exception as exc:
+                messagebox.showerror('Layout prompt', str(exc))
+
+        def _layout_settings_changed(self):
+            self._layout_redraw()
+            self._layout_update_preview_text()
+            self._save_settings()
+
         def _load_settings(self):
             data = load_gui_settings()
             self.width_var.set(str(data.get("width", GUI_DEFAULTS["width"])))
@@ -3271,10 +5160,10 @@ def launch_gui() -> int:
             if not looks_like_gguf_dir(gguf_dir_value):
                 gguf_dir_value = Path(GUI_DEFAULTS["gguf_dir"])
             self.gguf_dir_var.set(str(gguf_dir_value))
-            self.gguf_diffusion_var.set(str(data.get("gguf_diffusion_file", GUI_DEFAULTS["gguf_diffusion_file"])))
-            self.gguf_unconditional_var.set(str(data.get("gguf_unconditional_file", GUI_DEFAULTS["gguf_unconditional_file"])))
-            self.gguf_llm_var.set(str(data.get("gguf_llm_file", GUI_DEFAULTS["gguf_llm_file"])))
-            self.gguf_vae_var.set(str(data.get("gguf_vae_file", GUI_DEFAULTS["gguf_vae_file"])))
+            self.gguf_diffusion_var.set(str(data.get("gguf_diffusion_file", "") or ""))
+            self.gguf_unconditional_var.set(str(data.get("gguf_unconditional_file", "") or ""))
+            self.gguf_llm_var.set(str(data.get("gguf_llm_file", "") or ""))
+            self.gguf_vae_var.set(str(data.get("gguf_vae_file", "") or ""))
             sd_cli_value = Path(str(data.get("sd_cli_path", GUI_DEFAULTS["sd_cli_path"]) or ""))
             if not looks_like_sd_cli_path(sd_cli_value):
                 sd_cli_value = Path(GUI_DEFAULTS["sd_cli_path"])
@@ -3285,8 +5174,24 @@ def launch_gui() -> int:
             self.compile_var.set(bool(data.get("compile_sdnq", GUI_DEFAULTS["compile_sdnq"])))
             self.text_encoder_offload_var.set(bool(data.get("text_encoder_cpu_offload", GUI_DEFAULTS["text_encoder_cpu_offload"])))
             self.raw_prompt_var.set(bool(data.get("raw_prompt", GUI_DEFAULTS["raw_prompt"])))
+            self.layout_prompt_var.set(bool(data.get("layout_prompt_enabled", GUI_DEFAULTS["layout_prompt_enabled"])))
+            self.layout_background_var.set(str(data.get("layout_background", GUI_DEFAULTS["layout_background"])))
+            style_value = str(data.get("layout_style", GUI_DEFAULTS["layout_style"]))
+            if style_value == "art style":
+                style_value = "art_style"
+            self.layout_style_var.set(style_value)
+            self.layout_style_photo_var.set(str(data.get("layout_style_photo", GUI_DEFAULTS["layout_style_photo"])))
+            self.layout_aesthetics_var.set(str(data.get("layout_aesthetics", GUI_DEFAULTS["layout_aesthetics"])))
+            self.layout_lighting_var.set(str(data.get("layout_lighting", GUI_DEFAULTS["layout_lighting"])))
+            self.layout_medium_var.set(str(data.get("layout_medium", GUI_DEFAULTS["layout_medium"])))
+            regions = data.get("layout_regions", GUI_DEFAULTS["layout_regions"])
+            self.layout_regions = list(regions) if isinstance(regions, list) else []
             theme = normalize_theme_key(data.get("theme", GUI_DEFAULTS.get("theme", "dark")))
             self.theme_var.set(THEME_LABELS.get(theme, THEME_LABELS["dark"]))
+            self.layout_selected_index = 0 if self.layout_regions else -1
+            self._layout_refresh_list()
+            self._layout_redraw()
+            self._layout_update_preview_text()
 
         def _gather_settings(self) -> dict[str, Any]:
             return {
@@ -3299,10 +5204,10 @@ def launch_gui() -> int:
                 "backend": _backend_name(self.backend_var.get()),
                 "model_dir": self._clean_model_dir_for_save(),
                 "gguf_dir": self.gguf_dir_var.get().strip() or GUI_DEFAULTS["gguf_dir"],
-                "gguf_diffusion_file": self.gguf_diffusion_var.get().strip() or GUI_DEFAULTS["gguf_diffusion_file"],
-                "gguf_unconditional_file": self.gguf_unconditional_var.get().strip() or GUI_DEFAULTS["gguf_unconditional_file"],
-                "gguf_llm_file": self.gguf_llm_var.get().strip() or GUI_DEFAULTS["gguf_llm_file"],
-                "gguf_vae_file": self.gguf_vae_var.get().strip() or GUI_DEFAULTS["gguf_vae_file"],
+                "gguf_diffusion_file": self.gguf_diffusion_var.get().strip(),
+                "gguf_unconditional_file": self.gguf_unconditional_var.get().strip(),
+                "gguf_llm_file": self.gguf_llm_var.get().strip(),
+                "gguf_vae_file": self.gguf_vae_var.get().strip(),
                 "sd_cli_path": self.sd_cli_path_var.get().strip() or GUI_DEFAULTS["sd_cli_path"],
                 "gguf_max_vram": "0",
                 "gguf_stream_layers": bool(self.gguf_stream_layers_var.get()),
@@ -3310,6 +5215,14 @@ def launch_gui() -> int:
                 "compile_sdnq": bool(self.compile_var.get()),
                 "text_encoder_cpu_offload": bool(self.text_encoder_offload_var.get()),
                 "raw_prompt": bool(self.raw_prompt_var.get()),
+                "layout_prompt_enabled": bool(self.layout_prompt_var.get()),
+                "layout_background": self.layout_background_var.get().strip(),
+                "layout_style": self.layout_style_var.get().strip(),
+                "layout_style_photo": self.layout_style_photo_var.get().strip(),
+                "layout_aesthetics": self.layout_aesthetics_var.get().strip(),
+                "layout_lighting": self.layout_lighting_var.get().strip(),
+                "layout_medium": self.layout_medium_var.get().strip(),
+                "layout_regions": self._layout_collect_regions(),
                 "theme": self._theme_key(),
                 "generate_split": self._current_generate_split(),
             }
@@ -3376,7 +5289,7 @@ def launch_gui() -> int:
 
         def _backend_changed(self, event=None):
             self._autofill_gguf_install_paths()
-            self._refresh_gguf_file_dropdowns()
+            self._refresh_gguf_file_dropdowns(save_fallback=True)
             self._update_backend_visibility()
             self._save_settings()
             self.status_var.set(f"Backend: {_backend_name(self.backend_var.get())}")
@@ -3480,31 +5393,12 @@ def launch_gui() -> int:
                 return []
 
         def _pick_default_file(self, names: list[str], current: str, key: str) -> str:
+            current = str(current or "").strip()
             if current in names:
                 return current
-            lowered = [(name, name.lower()) for name in names]
-            if key == "diffusion":
-                for name, low in lowered:
-                    if "ideogram4" in low and "uncond" not in low:
-                        return name
-            elif key == "unconditional":
-                for name, low in lowered:
-                    if "uncond" in low:
-                        return name
-            elif key == "llm":
-                for name, low in lowered:
-                    if "qwen" in low or "vl" in low:
-                        return name
-            elif key == "vae":
-                for name, low in lowered:
-                    if "flux2" in low or "vae" in low or "ae" in low:
-                        return name
-            fallback = DEFAULT_GGUF_FILES.get(key, "")
-            if fallback in names:
-                return fallback
-            return names[0] if names else fallback
+            return names[0] if names else ""
 
-        def _refresh_gguf_file_dropdowns(self):
+        def _refresh_gguf_file_dropdowns(self, save_fallback: bool = False):
             gguf_names = self._file_names_in_gguf_dir((".gguf",))
             vae_names = self._file_names_in_gguf_dir((".safetensors", ".sft"))
             diffusion_names = [name for name in gguf_names if _gguf_name_role(name) == "diffusion"]
@@ -3520,10 +5414,24 @@ def launch_gui() -> int:
             if getattr(self, "gguf_vae_combo", None) is not None:
                 self.gguf_vae_combo.configure(values=vae_names)
 
-            self.gguf_diffusion_var.set(self._pick_default_file(diffusion_names, self.gguf_diffusion_var.get().strip(), "diffusion"))
-            self.gguf_unconditional_var.set(self._pick_default_file(unconditional_names, self.gguf_unconditional_var.get().strip(), "unconditional"))
-            self.gguf_llm_var.set(self._pick_default_file(llm_names, self.gguf_llm_var.get().strip(), "llm"))
-            self.gguf_vae_var.set(self._pick_default_file(vae_names, self.gguf_vae_var.get().strip(), "vae"))
+            before = (
+                self.gguf_diffusion_var.get().strip(),
+                self.gguf_unconditional_var.get().strip(),
+                self.gguf_llm_var.get().strip(),
+                self.gguf_vae_var.get().strip(),
+            )
+            self.gguf_diffusion_var.set(self._pick_default_file(diffusion_names, before[0], "diffusion"))
+            self.gguf_unconditional_var.set(self._pick_default_file(unconditional_names, before[1], "unconditional"))
+            self.gguf_llm_var.set(self._pick_default_file(llm_names, before[2], "llm"))
+            self.gguf_vae_var.set(self._pick_default_file(vae_names, before[3], "vae"))
+            after = (
+                self.gguf_diffusion_var.get().strip(),
+                self.gguf_unconditional_var.get().strip(),
+                self.gguf_llm_var.get().strip(),
+                self.gguf_vae_var.get().strip(),
+            )
+            if save_fallback and after != before and not getattr(self, "_loading_settings", False):
+                self._save_settings()
 
         def _browse_model(self):
             folder = filedialog.askdirectory(initialdir=self.model_dir_var.get() or str(default_model_dir()))
@@ -3535,7 +5443,7 @@ def launch_gui() -> int:
             folder = filedialog.askdirectory(initialdir=self.gguf_dir_var.get() or str(default_gguf_dir()))
             if folder:
                 self.gguf_dir_var.set(folder)
-                self._refresh_gguf_file_dropdowns()
+                self._refresh_gguf_file_dropdowns(save_fallback=True)
                 self._save_settings()
 
         def _browse_sd_cli(self):
@@ -3619,6 +5527,11 @@ def launch_gui() -> int:
             sd_cli_path = Path(self.sd_cli_path_var.get().strip() or str(default_sd_cli_path()))
             gguf_max_vram = float(self.gguf_max_vram_var.get().strip() or "0")
             out_dir = Path(self.output_dir_var.get().strip() or str(default_output_dir()))
+            layout_enabled = bool(self.layout_prompt_var.get())
+            if layout_enabled:
+                if not self._layout_collect_regions():
+                    raise ValueError("Add at least one layout region before generating with the layout prompt builder.")
+                prompt = self._layout_build_prompt_json()
             return GenerateConfig(
                 prompt=prompt,
                 negative=self.negative_var.get().strip(),
@@ -3631,7 +5544,7 @@ def launch_gui() -> int:
                 seed=seed,
                 preset=self.preset_var.get(),
                 compile_sdnq=self.compile_var.get(),
-                raw_prompt=self.raw_prompt_var.get(),
+                raw_prompt=(True if layout_enabled else self.raw_prompt_var.get()),
                 text_encoder_cpu_offload=self.text_encoder_offload_var.get(),
                 backend=backend,
                 gguf_dir=gguf_dir,
@@ -3696,7 +5609,7 @@ def launch_gui() -> int:
                 width=int(job.get("width", 1024)),
                 height=int(job.get("height", 1024)),
                 steps=int(job.get("steps", 20)),
-                guidance=float(job.get("guidance", 3.5)),
+                guidance=float(job.get("guidance", 4.0)),
                 seed=int(job.get("seed", -1)),
                 preset=str(job.get("preset", "Default 20")),
                 compile_sdnq=bool(job.get("compile_sdnq", False)),

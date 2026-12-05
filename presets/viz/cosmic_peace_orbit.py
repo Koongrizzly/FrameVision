@@ -71,6 +71,28 @@ _RAD=1.0
 _H=0.0
 _TWINK=[]  # ambient twinkles
 
+def _kick(self, bands, rms, t):
+    # Detect fresh low-frequency rises, rather than sustained loudness.
+    n = len(bands) if bands else 0
+    low = sum(bands[:max(1,n//8)]) / max(1,n//8) if n else 0.0
+    low = max(0.0, min(1.0, float(low)))
+    prev, baseline, pulse, last, hit_at, count = getattr(self, '_fv_kick_state', (low, low, 0.0, t-1/30, -1e9, 0))
+    dt = t-last
+    if dt < 0 or dt > 0.25:
+        prev, baseline, pulse, hit_at, dt = low, low, 0.0, -1e9, 1/30
+    dt = max(0.0, dt)
+    rise = max(0.0, low-prev)
+    threshold = max(0.012, 0.065*baseline)
+    hit = rise > threshold and t-hit_at >= 0.105
+    pulse *= 0.5 ** (dt/0.055)
+    if hit:
+        pulse = max(pulse, min(1.0, 0.45 + 0.55*rise/max(threshold*3, 0.035)))
+        hit_at, count = t, count+1
+    baseline += (low-baseline)*(1-0.5**(dt/0.45))
+    self._fv_kick_state = (low, baseline, pulse, t, hit_at, count)
+    return pulse, hit, count, dt
+
+
 @register_visualizer
 class CosmicPeaceOrbit(BaseVisualizer):
     display_name = "Cosmic Peace Orbit"
@@ -90,11 +112,12 @@ class CosmicPeaceOrbit(BaseVisualizer):
         # audio
         n = max(24, len(bands) if bands else 32)
         env, gate, boom, punch = drive(bands or [0.0]*n, rms or 0.0, t)
+        punch, _, _, dt = _kick(self, bands, rms, t)
 
         cx, cy = r.center().x(), r.center().y()
         base_R = min(w,h)*0.32
-        target_R = base_R*(1.0 + 0.35*env + 0.45*punch + 0.25*boom)
-        _RAD = 0.85*_RAD + 0.15*target_R
+        target_R = base_R*(0.87 + 0.15*env + 0.32*punch + 0.10*boom)
+        _RAD = target_R
         _ANG += dt*(0.6 + 1.2*env + 0.4*punch)
         _H += 60*dt
 
@@ -125,7 +148,7 @@ class CosmicPeaceOrbit(BaseVisualizer):
         # Orbit of main icons
         icons = ICONS
         N = len(icons)
-        size = int(min(w,h)*0.08 + 10*env + 6*punch)
+        size = int(min(w,h)*(0.07 + 0.02*env + 0.035*punch))
         p.setFont(font_px(size))
         p.setCompositionMode(QPainter.CompositionMode_SourceOver)
         for i,ch in enumerate(icons):
@@ -136,6 +159,6 @@ class CosmicPeaceOrbit(BaseVisualizer):
             p.drawText(int(x), int(y), ch)
 
         # optional inner glow ring on strong beats
-        if punch > 0.55:
-            p.setPen(QPen(HSV(_H+120, a=200), 3))
+        if punch > 0.12:
+            p.setPen(QPen(HSV(_H+120, a=int(200*punch)), 3))
             p.drawEllipse(QPointF(cx,cy), _RAD*0.6, _RAD*0.6)

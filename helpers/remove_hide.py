@@ -26,6 +26,8 @@ import os
 import shutil
 import sys
 import glob
+import tempfile
+import logging
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
@@ -52,10 +54,60 @@ class Entry:
     shared_env_group: Optional[str] = None
     shared_env_path: Optional[str] = None  # app-relative
     shared_helper_note: Optional[str] = None
+    can_remove: bool = True  # hide-only entries retain shared/unaudited assets
 
 
 def build_registry() -> List[Entry]:
     return [
+        Entry(
+            id="ostris_lora_trainer",
+            title="Ostris AI Toolkit / LoRA Trainer",
+            env_paths=["/environments/.ostris/"],
+            model_paths=["/models/ostris/"],
+            repo_paths=[],
+            helper_paths=[],
+            shared_helper_note=(
+                "Deletes the dedicated training environment and AI Toolkit repository/model folder. "
+                "The FrameVision LoRA Trainer helper and installer are kept so the backend can be reinstalled later."
+            ),
+        ),
+        Entry(
+            id="ltx25_fp16",
+            title="LTX 2.5 Full FP16 / BF16",
+            env_paths=["/environments/ltx25/"],
+            model_paths=["/models/ltx-2.5/"],
+            repo_paths=[],
+            helper_paths=[],
+            exclude_paths=["/models/ltx-2.5/msr/"],
+            shared_helper_note=(
+                "Deletes the native LTX 2.5 environment, repo and BF16 model files. "
+                "The Licon MSR add-on folder is preserved and can be removed separately. "
+                "The helper and unified installer are kept for reinstall."
+            ),
+        ),
+        Entry(
+            id="ltx25_convrot",
+            title="LTX 2.5 ConvRot (W4A8 / INT4)",
+            env_paths=["/environments/ltx25_convrot/"],
+            model_paths=["/models/ltx_2_5_convrot/"],
+            repo_paths=[],
+            helper_paths=[],
+            shared_helper_note=(
+                "W4A8 and INT4 share this environment/model tree and isolated ComfyUI backend. "
+                "Deleting this entry removes both ConvRot variants that are present, but keeps the LTX helper and installer."
+            ),
+        ),
+        Entry(
+            id="ltx25_msr",
+            title="LTX 2.5 Licon MSR addon",
+            env_paths=[],
+            model_paths=["/models/ltx-2.5/msr/"],
+            repo_paths=[],
+            helper_paths=[],
+            shared_helper_note=(
+                "Removes only the Licon Multiple-Subject-Reference add-on. It does not remove the base LTX 2.5 environment or models."
+            ),
+        ),
         Entry(
             id="wan22",
             title="WAN 2.2",
@@ -87,6 +139,17 @@ def build_registry() -> List[Entry]:
             helper_paths=["/helpers/hunyuan15.py"],
         ),
         Entry(
+            id="bernini_r_1p3b",
+            title="Bernini-R 1.3B",
+            env_paths=["/environments/.bernini_r/"],
+            model_paths=["/models/bernini_r_1p3b/"],
+            helper_paths=["/helpers/bernini_small.py"],
+            shared_helper_note=(
+                "Hide only removes the Bernini-R 1.3B selection from the WAN/Video engine selector. "
+                "Delete removes the Bernini env, repo/model folder, and helper file."
+            ),
+        ),
+        Entry(
             id="hiar",
             title="HiAR WAN 2.1 long format video",
             env_paths=["/environments/.hiar/"],
@@ -116,8 +179,8 @@ def build_registry() -> List[Entry]:
             id="sdxl_txt2img",
             title="SDXL Text-to-Image",
             model_paths=["/models/sdxl/"],
-            helper_paths=["/helpers/txt2img"],
-            shared_helper_note="Shared helper with other models , hiding all will also hide the full tab in the app , hiding all will also hide the full tab in the app .",
+            helper_paths=["/helpers/txt2img.py"],
+            shared_helper_note="Hiding removes only SD15/SDXL from Images. The shared legacy GUI is retained.",
         ),
         Entry(
             id="sdxl_inpaint",
@@ -127,13 +190,32 @@ def build_registry() -> List[Entry]:
             helper_paths=["/helpers/sdxl_inpaint.py"],
         ),
         Entry(
-            id="qwen_edit_2511",
-            title="Qwen Edit 2511",
+            id="qwen_edit_2511_gguf",
+            title="Qwen Edit 2511 GGUF",
             # Qwen GGUF generation uses a model-specific sd-cli build, not a private Python env.
             # Do not delete /.qwen2512/bin from here; it may be shared by 2511/2512.
             model_paths=["/models/qwen2511gguf/"],
             helper_paths=["/helpers/qwen2511.py"],
-            shared_helper_note="Uses the shared Qwen sd-cli bin; this entry only removes the 2511 model files.",
+            shared_helper_note=(
+                "Uses the shared Qwen sd-cli bin; this entry only removes the 2511 GGUF model files. "
+                "Hiding removes only the GGUF entry from Images. Other image tools remain available."
+            ),
+        ),
+        Entry(
+            id="qwen_edit_2511_int4",
+            title="Qwen Edit 2511 INT4 (Nunchaku)",
+            env_paths=["/environments/.qwen2511_int/"],
+            # Keep the Nunchaku source repo separate in size reporting and delete
+            # it after the model/runtime assets.
+            model_paths=["/models/qwen2511_int/"],
+            repo_paths=["/models/qwen2511_int/repo/"],
+            helper_paths=["/helpers/qwen2511_int.py"],
+            exclude_paths=["/models/qwen2511_int/repo/"],
+            shared_helper_note=(
+                "Primarily for RTX 30XX and RTX 40XX cards. RTX 50XX cards should "
+                "use the Qwen Edit 2511 GGUF backend. Hiding removes only the INT4 "
+                "entry from Images; GGUF and other image tools remain available."
+            ),
         ),
         Entry(
             id="qwen_image_2512",
@@ -143,6 +225,74 @@ def build_registry() -> List[Entry]:
             model_paths=["/models/Qwen-Image-2512 GGUF/"],
             helper_paths=["/helpers/qwen2512.py"],
             shared_helper_note="Uses the shared Qwen sd-cli bin; this entry only removes the 2512 model files.",
+        ),
+        # New Images dropdown entries. Hide/unhide is supported immediately.
+        # Do not introduce destructive removal paths before the installers and
+        # pending queue jobs have been reviewed. Ideogram's shared-env group
+        # protects .images_models when deleting one of the older siblings.
+        Entry(
+            id="ideogram4_gguf",
+            title="Ideogram 4",
+            model_paths=["/models/ideogram4_gguf/", "/models/ideogram4/sdnq_uint4/"],
+            helper_paths=["/helpers/ideogram4.py"],
+            shared_env_group="image_models_shared",
+            shared_env_path="/environments/.images_models/",
+            shared_helper_note="Hide/unhide only for now. Shared environment protected.",
+            can_remove=False,
+        ),
+        Entry(
+            id="krea2",
+            title="Krea 2 GGUF",
+            model_paths=["/models/krea2/"],
+            helper_paths=["/helpers/krea2.py"],
+            shared_helper_note="Hide/unhide only for now; shared sd-cli is retained.",
+            can_remove=False,
+        ),
+        Entry(
+            id="boogu_image",
+            title="Boogu Image (Create and Edit)",
+            model_paths=["/models/boogu_image/"],
+            helper_paths=["/helpers/boogu_ui.py"],
+            shared_helper_note="Hide/unhide only for now; shared sd-cli is retained.",
+            can_remove=False,
+        ),
+        Entry(
+            id="mage_image",
+            title="Mage Image",
+            model_paths=["/models/mage_edit/Mage-Flow-Turbo/"],
+            helper_paths=["/helpers/mage.py"],
+            shared_helper_note="Hide/unhide only for now. Mage Edit shares the parent model directory and environment.",
+            can_remove=False,
+        ),
+        Entry(
+            id="qwen_image_21",
+            title="Qwen Image 2.1 (Create and Edit)",
+            helper_paths=["/helpers/qwen_image_2_1_sd_cpp_gui.py"],
+            shared_helper_note="Hide/unhide only; shared model/runtime paths retained.",
+            can_remove=False,
+        ),
+        Entry(
+            id="hidream",
+            title="HiDream (Create and Edit)",
+            helper_paths=["/helpers/hidream_ui.py"],
+            shared_helper_note="Hide/unhide only; shared model/runtime paths retained.",
+            can_remove=False,
+        ),
+        Entry(
+            id="mage_edit",
+            title="Mage Edit",
+            model_paths=["/models/mage_edit/Mage-Flow-Edit-Turbo/"],
+            helper_paths=["/helpers/mage_edit.py"],
+            shared_helper_note="Hide/unhide only; Mage Image shares the parent model directory and environment.",
+            can_remove=False,
+        ),
+        Entry(
+            id="minimax_h3_image",
+            title="MiniMax H3 Image (Create and Edit)",
+            model_paths=["/models/minimax_h3_image/"],
+            helper_paths=["/helpers/h3_image_gui.py"],
+            shared_helper_note="Hide/unhide only for now. The image runtime and shared encoder require a separate installation audit.",
+            can_remove=False,
         ),
         Entry(
             id="lens_turbo_u4",
@@ -223,6 +373,14 @@ def build_registry() -> List[Entry]:
             helper_paths=["/helpers/qwentts_ui.py"],
         ),
         Entry(
+            id="dotstts",
+            title="dots.tts Text to Speech",
+            env_paths=["/environments/.dots_tts/"],
+            model_paths=["/models/dots_tts/"],
+            repo_paths=["/models/dots_tts/repo/"],
+            helper_paths=["/helpers/dotstts.py"],
+        ),
+        Entry(
             id="whisper",
             title="Whisper Lab",
             env_paths=["/environments/.whisper/"],
@@ -260,24 +418,9 @@ def _safe_mkdir(p: str) -> None:
 
 
 def get_state_path(app_name: str = "FrameVision") -> str:
-    """Where to store state.
-
-    Priority:
-    1) FRAMEVISION_STATE_DIR env var
-    2) QStandardPaths AppDataLocation
-    3) CWD
-    """
-    env_dir = os.environ.get("FRAMEVISION_STATE_DIR", "").strip()
-    if env_dir:
-        _safe_mkdir(env_dir)
-        return os.path.join(env_dir, "remove_hide_state.json")
-
-    base = QtCore.QStandardPaths.writableLocation(QtCore.QStandardPaths.AppDataLocation)
-    if base:
-        _safe_mkdir(base)
-        return os.path.join(base, "remove_hide_state.json")
-
-    return os.path.abspath("remove_hide_state.json")
+    """Keep preferences local to this FrameVision installation."""
+    base = os.path.join(guess_app_root(), "presets", "setsave")
+    return os.path.join(base, "remove_hide_state.json")
 
 
 def load_state(state_path: str) -> Dict:
@@ -292,18 +435,71 @@ def load_state(state_path: str) -> Dict:
         out.update(data)
         if not isinstance(out.get("hidden_ids"), list):
             out["hidden_ids"] = []
+
+        # Older builds used qwen_edit_2511 for the complete Qwen editor pane.
+        # It now means only the GGUF backend selector. Migrate the flag so
+        # FrameVision no longer hides the outer tab that also contains Flux,
+        # HiDream and FireRed.
+        hidden_ids = set(str(value) for value in out.get("hidden_ids", []))
+        original_ids = set(hidden_ids)
+        for old, new in {
+            "ideogram4": "ideogram4_gguf",
+            "krea2_gguf": "krea2",
+            "boogu": "boogu_image",
+            "mage": "mage_image",
+            "qwen_image_2_1": "qwen_image_21",
+            **{key: "hidream" for key in ("hidream_edit", "hidream_edit_base", "hidream_edit_dev", "hidream_edit_dev_2604_bf16", "hidream_edit_both", "hidream_edit_base_fp8", "hidream_edit_dev_fp8", "hidream_edit_both_fp8", "hidream_edit_all")},
+        }.items():
+            if old in hidden_ids:
+                hidden_ids.discard(old)
+                hidden_ids.add(new)
+        if "qwen_edit_2511" in hidden_ids:
+            hidden_ids.discard("qwen_edit_2511")
+            hidden_ids.add("qwen_edit_2511_gguf")
+        if hidden_ids != original_ids:
+            out["hidden_ids"] = sorted(hidden_ids)
+            try:
+                save_state(state_path, out)
+            except Exception:
+                pass
         return out
     except Exception:
         return dict(DEFAULT_STATE)
 
 
-def save_state(state_path: str, state: Dict) -> None:
+# Runtime visibility is immutable until the next process start. The manager
+# continues to read/write the editable state independently.
+_runtime_hidden_snapshot = None
+
+def runtime_hidden_ids() -> frozenset[str]:
+    global _runtime_hidden_snapshot
+    if _runtime_hidden_snapshot is None:
+        state = load_state(get_state_path())
+        _runtime_hidden_snapshot = frozenset(str(x) for x in state.get("hidden_ids", []))
+    return _runtime_hidden_snapshot
+
+
+def save_state(state_path: str, state: Dict) -> bool:
+    tmp = None
     try:
-        _safe_mkdir(os.path.dirname(state_path) or ".")
-        with open(state_path, "w", encoding="utf-8") as f:
+        folder = os.path.dirname(os.path.abspath(state_path))
+        os.makedirs(folder, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=folder,
+                                         prefix=".remove_hide_", suffix=".tmp", delete=False) as f:
+            tmp = f.name
             json.dump(state, f, indent=2)
+            f.flush()
+        os.replace(tmp, state_path)
+        return True
     except Exception:
-        pass
+        logging.getLogger(__name__).exception("Could not save hide preferences: %s", state_path)
+        return False
+    finally:
+        if tmp and os.path.exists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
 
 # -------------------------
@@ -697,6 +893,8 @@ def remove_path_excluding(p: str, exclude_paths: List[str]) -> Tuple[bool, str]:
 
 def remove_entry(app_root: str, registry: List[Entry], e: Entry) -> List[Tuple[bool, str]]:
     """Delete models/repos/envs for an entry. Honors shared-env groups."""
+    if not getattr(e, "can_remove", True):
+        return [(False, "This entry currently supports Hide/Unhide only.")]
     results: List[Tuple[bool, str]] = []
     r = entry_paths_resolved(app_root, e)
     excludes = r.get("excludes", [])
@@ -757,6 +955,33 @@ def remove_entry(app_root: str, registry: List[Entry], e: Entry) -> List[Tuple[b
     return results
 
 
+def _prepare_live_widgets_for_entry_removal(entry_id: str) -> None:
+    """Allow open tool panes to release model processes before files are deleted."""
+    try:
+        app = QtWidgets.QApplication.instance()
+        if app is None:
+            return
+        called = set()
+        for widget in app.allWidgets():
+            fn = getattr(widget, "prepare_optional_entry_removal", None)
+            if not callable(fn):
+                continue
+            key = id(fn)
+            if key in called:
+                continue
+            called.add(key)
+            try:
+                fn(str(entry_id))
+            except Exception:
+                pass
+        try:
+            QtWidgets.QApplication.processEvents(QtCore.QEventLoop.ExcludeUserInputEvents)
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+
 # -------------------------
 # UI components
 # -------------------------
@@ -767,7 +992,7 @@ class _SizeSignals(QtCore.QObject):
 
 
 class _SizeOnDiskJob(QtCore.QRunnable):
-    """Background job to compute env+model size for an Entry."""
+    """Background job to compute environment, model and repository size."""
 
     def __init__(self, app_root: str, entry: Entry):
         super().__init__()
@@ -780,40 +1005,33 @@ class _SizeOnDiskJob(QtCore.QRunnable):
             r = entry_paths_resolved(self.app_root, self.entry)
             env_paths = [p for p in r.get("envs", []) if os.path.exists(p)]
             model_paths = [p for p in r.get("models", []) if os.path.exists(p)]
+            repo_paths = [p for p in r.get("repos", []) if os.path.exists(p)]
             excludes = [p for p in r.get("excludes", []) if p]
 
-            # Avoid double counting when envs live inside model folders (e.g., GFPGAN),
-            # and ignore nested subpaths that belong to another entry (e.g., wan_turbo under WAN 2.2).
-            env_bytes = sum(_path_size_bytes_excluding(p, model_paths + excludes) for p in env_paths)
-            model_bytes = sum(_path_size_bytes_excluding(p, env_paths + excludes) for p in model_paths)
+            # Keep each category separate without double counting nested roots.
+            env_bytes = sum(
+                _path_size_bytes_excluding(p, model_paths + repo_paths + excludes)
+                for p in env_paths
+            )
+            model_bytes = sum(
+                _path_size_bytes_excluding(p, env_paths + repo_paths + excludes)
+                for p in model_paths
+            )
+            repo_bytes = sum(
+                _path_size_bytes_excluding(p, env_paths + model_paths)
+                for p in repo_paths
+            )
 
-            # True union size for Total (dedupe nested roots across env+models)
-            all_roots = []
-            for p in (env_paths + model_paths):
-                if p and os.path.exists(p):
-                    all_roots.append(p)
-            # Deduplicate and remove roots that are inside another root.
-            uniq = []
-            seen = set()
-            for p in all_roots:
-                pn = _norm_path(p)
-                if pn not in seen:
-                    uniq.append(p)
-                    seen.add(pn)
-            uniq.sort(key=lambda x: len(_norm_path(x)))
-            kept: List[str] = []
-            for p in uniq:
-                if any(_is_within(p, k) for k in kept):
-                    continue
-                kept.append(p)
-            total = 0
-            for p in kept:
-                total += _path_size_bytes_excluding(p, excludes)
+            # Each category excludes nested roots belonging to the other
+            # categories, so their sum is the true union size while still
+            # respecting entry-specific excludes.
+            total = env_bytes + model_bytes + repo_bytes
 
             # Human-friendly summary. Keep it short (UI width varies).
             parts = []
             parts.append(f"Env: {_format_bytes(env_bytes)}" if env_paths else "Env: —")
             parts.append(f"Models: {_format_bytes(model_bytes)}" if model_paths else "Models: —")
+            parts.append(f"Repo: {_format_bytes(repo_bytes)}" if repo_paths else "Repo: —")
             parts.append(f"Total: {_format_bytes(total)}")
             self.signals.done.emit(" | ".join(parts))
         except Exception:
@@ -888,13 +1106,14 @@ class EntryCard(QtWidgets.QFrame):
 
         job = _SizeOnDiskJob(self.app_root, self.entry)
 
-        def _done(text: str) -> None:
-            self.size_lbl.setText(text)
-            self.btn_size.setText("Size on disk")
-            self.btn_size.setEnabled(True)
-
-        job.signals.done.connect(_done)
+        job.signals.done.connect(self._on_size_done, QtCore.Qt.ConnectionType.QueuedConnection)
         QtCore.QThreadPool.globalInstance().start(job)
+
+    @QtCore.Slot(str)
+    def _on_size_done(self, text: str) -> None:
+        self.size_lbl.setText(text)
+        self.btn_size.setText("Size on disk")
+        self.btn_size.setEnabled(True)
 
     def is_hidden(self) -> bool:
         if not getattr(self.entry, "can_hide", True):
@@ -909,12 +1128,15 @@ class EntryCard(QtWidgets.QFrame):
             hidden_ids.add(self.entry.id)
         else:
             hidden_ids.discard(self.entry.id)
+        previous = self.state.get("hidden_ids", [])
         self.state["hidden_ids"] = sorted(hidden_ids)
-        save_state(self.state_path, self.state)
+        if not save_state(self.state_path, self.state):
+            self.state["hidden_ids"] = previous
+            QtWidgets.QMessageBox.warning(self, "Save failed", "Could not save hidden model preferences.")
 
     def refresh(self) -> None:
         env_ok, models_ok, repos_ok = installed_status(self.app_root, self.entry)
-        hidden = self.is_hidden()
+        self._installed = bool(env_ok or models_ok or repos_ok)
 
         status_parts = []
         if env_ok:
@@ -929,15 +1151,13 @@ class EntryCard(QtWidgets.QFrame):
             base = "Installed (" + ", ".join(status_parts) + ")"
         else:
             base = "Not installed"
-        if hidden:
-            base += " • Hidden"
+        self._base_status = base
 
         # Simple color badges (avoid hardcoding theme colors; just use neutral styles)
         if installed:
             self.badge.setStyleSheet("QLabel { padding: 4px 8px; border-radius: 8px; border: 1px solid palette(mid); }")
         else:
             self.badge.setStyleSheet("QLabel { padding: 4px 8px; border-radius: 8px; border: 1px dashed palette(mid); }")
-        self.badge.setText(base)
 
         r = entry_paths_resolved(self.app_root, self.entry)
 
@@ -962,7 +1182,13 @@ class EntryCard(QtWidgets.QFrame):
 
         self.paths_lbl.setText("\n\n".join([b for b in blocks if b.strip()]))
 
+        self.refresh_visibility()
+
+    def refresh_visibility(self) -> None:
+        hidden = self.is_hidden()
+        self.badge.setText(self._base_status + (" • Hidden" if hidden else ""))
         # Button states
+        self.btn_remove.setVisible(bool(getattr(self.entry, "can_remove", True)))
         can_hide = bool(getattr(self.entry, "can_hide", True))
         if not can_hide:
             self.btn_hide.setVisible(False)
@@ -973,50 +1199,33 @@ class EntryCard(QtWidgets.QFrame):
 
 
     def _request_refresh_all(self) -> None:
-
-        """Ask the owning pane to rebuild cards, without assuming a fixed parent() chain."""
-
+        """Refresh only the owning manager, not arbitrary ancestors."""
         w = self.parentWidget()
-
-        # Walk up the parent chain until we find something that implements refresh_all()
-
         while w is not None:
+            if isinstance(w, RemoveHidePane):
+                w.refresh_all()
+                return
+            w = w.parentWidget()
 
-            try:
-
-                fn = getattr(w, "refresh_all", None)
-
-                if callable(fn):
-
-                    fn()
-
-                    return
-
-            except Exception:
-
-                pass
-
-            try:
-
-                w = w.parentWidget()
-
-            except Exception:
-
-                break
-
-
+    def _request_visibility_refresh(self) -> None:
+        w = self.parentWidget()
+        while w is not None:
+            if isinstance(w, RemoveHidePane):
+                w.schedule_visibility_refresh(self.entry.id)
+                return
+            w = w.parentWidget()
 
     def on_hide(self) -> None:
         self.set_hidden(True)
-        self.refresh()
-        self._request_refresh_all()
+        self._request_visibility_refresh()
 
     def on_unhide(self) -> None:
         self.set_hidden(False)
-        self.refresh()
-        self._request_refresh_all()
+        self._request_visibility_refresh()
 
     def on_remove(self) -> None:
+        if not getattr(self.entry, "can_remove", True):
+            return
         # Confirmation
         msg = QtWidgets.QMessageBox(self)
         msg.setIcon(QtWidgets.QMessageBox.Warning)
@@ -1029,7 +1238,11 @@ class EntryCard(QtWidgets.QFrame):
         if ret != QtWidgets.QMessageBox.Ok:
             return
 
+        _prepare_live_widgets_for_entry_removal(self.entry.id)
         results = remove_entry(self.app_root, self.registry, self.entry)
+        # Refresh any open tool pane again after deletion so installation badges
+        # and backend placeholders immediately reflect the files now on disk.
+        _prepare_live_widgets_for_entry_removal(self.entry.id)
 
         # Show result dialog
         ok_all = all(ok for ok, _ in results)
@@ -1043,7 +1256,6 @@ class EntryCard(QtWidgets.QFrame):
         res.setStandardButtons(QtWidgets.QMessageBox.Ok)
         res.exec()
 
-        self.refresh()
         self._request_refresh_all()
 
 
@@ -1052,8 +1264,8 @@ class RemoveHidePane(QtWidgets.QWidget):
         super().__init__(parent)
         self.app_root = app_root
         self.registry = build_registry()
-        self.state_path = state_path
-        self.state = load_state(state_path)
+        self.state_path = os.path.join(os.path.abspath(app_root), "presets", "setsave", "remove_hide_state.json")
+        self.state = load_state(self.state_path)
 
         # Drop any hide flags for entries that can't be hidden (keeps UI sane if the state file is old).
         try:
@@ -1102,6 +1314,12 @@ class RemoveHidePane(QtWidgets.QWidget):
         self.cards_layout.setContentsMargins(0, 0, 0, 0)
         self.cards_layout.setSpacing(10)
         self.cards_layout.addStretch(1)
+        self._cards: Dict[str, EntryCard] = {}
+        self._dirty_cards = set()
+        self._visibility_timer = QtCore.QTimer(self)
+        self._visibility_timer.setSingleShot(True)
+        self._visibility_timer.setInterval(0)
+        self._visibility_timer.timeout.connect(self._apply_visibility_refresh)
 
         self.scroll = QtWidgets.QScrollArea()
         self.scroll.setWidgetResizable(True)
@@ -1117,69 +1335,68 @@ class RemoveHidePane(QtWidgets.QWidget):
 
     def on_show_hidden_changed(self) -> None:
         self.state["show_hidden_in_manager"] = bool(self.chk_show_hidden.isChecked())
-        save_state(self.state_path, self.state)
-        self.refresh_all()
+        if not save_state(self.state_path, self.state):
+            self.state["show_hidden_in_manager"] = not self.chk_show_hidden.isChecked()
+            blocker = QtCore.QSignalBlocker(self.chk_show_hidden)
+            self.chk_show_hidden.setChecked(self.state["show_hidden_in_manager"])
+            del blocker
+            QtWidgets.QMessageBox.warning(self, "Save failed", "Could not save manager preferences.")
+            return
+        self._dirty_cards.update(self._cards)
+        self._visibility_timer.start()
 
     def on_restart_app(self) -> None:
-        """Restart the whole app/process so hide/unhide changes apply."""
         try:
-            cwd = os.getcwd()
-            # Frozen exe: sys.executable is the app itself, argv[1:] are args.
-            if getattr(sys, "frozen", False):
-                program = sys.executable
-                args = sys.argv[1:]
-            else:
-                # Python script: restart via interpreter + current argv (includes script path).
-                program = sys.executable
-                args = sys.argv
+            from helpers.app_lifecycle import request_restart
+        except ImportError:
+            from app_lifecycle import request_restart
+        request_restart(self)
 
-            ok = QtCore.QProcess.startDetached(program, args, cwd)
-            if not ok:
-                raise RuntimeError("startDetached returned False")
+    def schedule_visibility_refresh(self, entry_id: str) -> None:
+        self._dirty_cards.add(entry_id)
+        self._visibility_timer.start()
 
-            QtCore.QCoreApplication.quit()
-            # Belt-and-suspenders: ensure full exit even if embedded.
-            QtCore.QTimer.singleShot(50, lambda: os._exit(0))
-        except Exception as ex:
-            QtWidgets.QMessageBox.warning(self, "Restart failed", f"Could not restart the app.\n\n{ex}")
-
-    def refresh_all(self) -> None:
-        # Clear cards
-        while self.cards_layout.count() > 0:
-            item = self.cards_layout.takeAt(0)
-            w = item.widget()
-            if w is not None:
-                w.deleteLater()
-
-        show_hidden = bool(self.chk_show_hidden.isChecked())
+    @QtCore.Slot()
+    def _apply_visibility_refresh(self) -> None:
+        dirty = self._dirty_cards.copy()
+        self._dirty_cards.clear()
+        show_hidden = self.chk_show_hidden.isChecked()
         hidden_ids = set(self.state.get("hidden_ids", []))
+        for entry_id in dirty:
+            card = self._cards.get(entry_id)
+            if card is None:
+                continue
+            card.refresh_visibility()
+            card.setVisible(show_hidden or entry_id not in hidden_ids or not card.entry.can_hide)
+        self._update_counts()
 
-        cards = []
-        installed_count = 0
-        hidden_count = 0
-
-        for e in self.registry:
-            can_hide = bool(getattr(e, "can_hide", True))
-            is_hidden = can_hide and (e.id in hidden_ids)
-            if is_hidden:
-                hidden_count += 1
-                if not show_hidden:
-                    continue
-
-            if is_installed(self.app_root, e):
-                installed_count += 1
-
-            card = EntryCard(self.cards_container, self.app_root, self.registry, e, self.state, self.state_path)
-            cards.append(card)
-            self.cards_layout.addWidget(card)
-
-        self.cards_layout.addStretch(1)
-
+    def _update_counts(self) -> None:
+        hidden_ids = set(self.state.get("hidden_ids", []))
+        show_hidden = self.chk_show_hidden.isChecked()
+        hidden_count = sum(e.can_hide and e.id in hidden_ids for e in self.registry)
+        installed_count = sum(card._installed for card in self._cards.values()
+                              if show_hidden or not card.is_hidden())
         self.info_lbl.setText(
             f"App root: {self.app_root}\n"
             f"Installed entries detected: {installed_count} / {len(self.registry)}\n"
             f"Hidden entries: {hidden_count} (toggle 'Show hidden' to reveal)"
         )
+
+    def refresh_all(self) -> None:
+        # Build once. Only explicit Refresh or Delete rechecks disk status.
+        self._visibility_timer.stop()
+        self._dirty_cards.clear()
+        show_hidden = self.chk_show_hidden.isChecked()
+        for e in self.registry:
+            card = self._cards.get(e.id)
+            if card is None:
+                card = EntryCard(self.cards_container, self.app_root, self.registry, e, self.state, self.state_path)
+                self._cards[e.id] = card
+                self.cards_layout.insertWidget(self.cards_layout.count() - 1, card)
+            else:
+                card.refresh()
+            card.setVisible(show_hidden or not card.is_hidden())
+        self._update_counts()
 
 
 class StandaloneWindow(QtWidgets.QMainWindow):
@@ -1216,7 +1433,7 @@ def main(argv: List[str]) -> int:
     QtCore.QCoreApplication.setApplicationName("FrameVision")
 
     app = QtWidgets.QApplication(sys.argv)
-    state_path = get_state_path("FrameVision")
+    state_path = os.path.join(app_root, "presets", "setsave", "remove_hide_state.json")
 
     win = StandaloneWindow(app_root=app_root, state_path=state_path)
     win.show()

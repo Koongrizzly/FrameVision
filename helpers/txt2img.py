@@ -1,5 +1,15 @@
 from __future__ import annotations
 
+try:
+    from runtime.tool_preferences import tool_preferences
+except ModuleNotFoundError:
+    # Also support launching this helper directly from its own directory.
+    import sys as _tool_pref_sys
+    from pathlib import Path as _ToolPrefPath
+    _tool_pref_sys.path.insert(0, str(_ToolPrefPath(__file__).resolve().parents[1]))
+    from runtime.tool_preferences import tool_preferences
+
+
 # --- Minimal no-overwrite helper ---
 from pathlib import Path as _P
 def _unique_path(p: _P) -> _P:
@@ -393,7 +403,7 @@ class Txt2ImgPane(QWidget):
                 from helpers import remove_hide as _rh  # type: ignore
             except Exception:
                 import remove_hide as _rh  # type: ignore
-            _st = _rh.load_state(_rh.get_state_path())
+            _st = {"hidden_ids": _rh.runtime_hidden_ids()}
             _hidden = set(str(x) for x in (_st.get("hidden_ids") or []))
         except Exception:
             _hidden = set()
@@ -403,7 +413,13 @@ class Txt2ImgPane(QWidget):
             "zimage_turbo_gguf": "zimage_gguf",
             "qwen_image_2512": "qwen2512",
             "chroma": "chroma",
+            "krea2": "krea2",
+            "krea2_gguf": "krea2",
             "lens_turbo_u4": "lens_turbo_u4",
+            "boogu_image": "boogu_image",
+            "boogu": "boogu_image",
+            "mage_image": "mage_image",
+            "mage": "mage_image",
         }
         return {engine for entry_id, engine in _hide_map.items() if entry_id in _hidden}
 
@@ -411,15 +427,20 @@ class Txt2ImgPane(QWidget):
         return [
             ("SD models (SD15/SDXL)", "diffusers"),
             ("Z-Image Turbo (FP16)", "zimage"),
-            ("Z-Image Turbo (GGUF Low VRAM)", "zimage_gguf"),
-            ("Qwen 2.5 12B GGUF (Low VRAM)", "qwen2512"),
-            ("Ideogram 4 GGUF", "ideogram4_gguf"),
+            ("Z-Image Turbo (GGUF, fast)", "zimage_gguf"),
+            ("Qwen 2.5 12B (GGUF)", "qwen2512"),
+            ("Ideogram 4 (GGUF)", "ideogram4_gguf"),
+            ("Krea 2 (GGUF, fast)", "krea2"),
             ("Chroma", "chroma"),
-            ("Lens Turbo U4", "lens_turbo_u4"),
+            ("Lens Turbo 'U4, fast)", "lens_turbo_u4"),
+            ("Boogu Image (gguf)", "boogu_image"),
+            ("Mage Image", "mage_image"),
         ]
 
     def refresh_hidden_tools(self) -> None:
         """Refresh txt2img engine visibility without restarting FrameVision."""
+        if getattr(self, "_images_managed", False):
+            return  # the Images registry is the sole visibility authority
         try:
             cb = getattr(self, "engine_combo", None)
             if cb is None:
@@ -493,26 +514,60 @@ class Txt2ImgPane(QWidget):
             pass
 
     def _install_hidden_tools_refresh_timer(self) -> None:
-        """Poll the hide-state JSON so hide/unhide takes effect immediately."""
-        try:
-            self._last_hidden_engine_state = tuple(sorted(self._hidden_engine_keys_from_remove_hide()))
-        except Exception:
-            self._last_hidden_engine_state = None
-        try:
-            self._hidden_tools_timer = QTimer(self)
-            self._hidden_tools_timer.setInterval(800)
-            self._hidden_tools_timer.timeout.connect(self._check_hidden_tools_refresh)
-            self._hidden_tools_timer.start()
-        except Exception:
-            pass
+        """Compatibility hook: visibility changes require a restart."""
+        return
 
     def _check_hidden_tools_refresh(self) -> None:
+        return
+
+    def _force_hide_img2img_section(self) -> None:
+        """Hide the generic img2img/init-image row and force it off.
+
+        The controls are kept in the file for compatibility with old saved JSON and
+        older job readers, but the visible txt2img UI no longer exposes this row.
+        """
         try:
-            state = tuple(sorted(self._hidden_engine_keys_from_remove_hide()))
-            if state != getattr(self, "_last_hidden_engine_state", None):
-                self.refresh_hidden_tools()
+            if getattr(self, "zimg_init_enable", None) is not None:
+                try:
+                    self.zimg_init_enable.blockSignals(True)
+                except Exception:
+                    pass
+                try:
+                    self.zimg_init_enable.setChecked(False)
+                except Exception:
+                    pass
+                try:
+                    self.zimg_init_enable.blockSignals(False)
+                except Exception:
+                    pass
         except Exception:
             pass
+        for _w in (getattr(self, "zimg_i2i_label", None), getattr(self, "zimg_i2i_wrap", None)):
+            try:
+                if _w is not None:
+                    _w.setVisible(False)
+                    try:
+                        _w.hide()
+                    except Exception:
+                        pass
+                    try:
+                        _w.setMaximumHeight(0)
+                    except Exception:
+                        pass
+                    try:
+                        _w.setMinimumHeight(0)
+                    except Exception:
+                        pass
+                
+            except Exception:
+                pass
+        for _w in (getattr(self, "zimg_init_path", None), getattr(self, "zimg_init_browse", None),
+                   getattr(self, "zimg_init_clear", None), getattr(self, "zimg_strength", None)):
+            try:
+                if _w is not None:
+                    _w.setEnabled(False)
+            except Exception:
+                pass
 
     def _apply_queue_visibility(self, checked: bool | None = None):
         """Hide progress + status when queue mode is on."""
@@ -567,15 +622,9 @@ class Txt2ImgPane(QWidget):
             except Exception:
                 pass
             try:
-                if hasattr(self, "zimg_init_enable") and "init_image_enabled" in s:
-                    self.zimg_init_enable.setChecked(bool(s.get("init_image_enabled", False)))
-                if hasattr(self, "zimg_init_path") and "init_image" in s:
-                    self.zimg_init_path.setText(str(s.get("init_image") or ""))
-                if hasattr(self, "zimg_strength") and "img2img_strength" in s:
-                    try:
-                        self.zimg_strength.setValue(float(s.get("img2img_strength") or 0.35))
-                    except Exception:
-                        pass
+                # Generic img2img/init-image row is intentionally hidden/disabled.
+                # Keep any saved old value from turning it back on at startup.
+                self._force_hide_img2img_section()
             except Exception:
                 pass
             try:
@@ -595,6 +644,8 @@ class Txt2ImgPane(QWidget):
                 pass
             try:
                 eng = (str(s.get("engine") or s.get("backend") or "")).strip().lower()
+                if getattr(self, "_images_managed", False):
+                    eng = str(self._images_engine or "")
                 cb = getattr(self, "engine_combo", None)
                 if cb is not None and eng:
                     idx = -1
@@ -641,8 +692,6 @@ class Txt2ImgPane(QWidget):
             except Exception:
                 pass
             try:
-                if hasattr(self,'vram_profile') and 'vram_profile' in s:
-                    self.vram_profile.setCurrentText(s.get('vram_profile'))
                 if hasattr(self,'sampler') and 'sampler' in s:
                     self.sampler.setCurrentText(s.get('sampler'))
                 if hasattr(self,'qwen_flow_shift') and 'flow_shift' in s:
@@ -748,13 +797,23 @@ class Txt2ImgPane(QWidget):
         return p
 
 
-    def __init__(self, app_window):
+    def __init__(self, app_window, managed_engine=None):
         super().__init__(parent=app_window)
+        self.setProperty("_fv_own_settings", True)
         self.app_window = app_window
+        # Images owns navigation and hide state in managed mode. Keep the
+        # legacy renderer/queue implementation and standalone compatibility.
+        self._images_managed = managed_engine is not None
+        self._images_engine = managed_engine
         self.setObjectName("Txt2ImgPane")
         self._build_ui()
+        if self._images_managed:
+            # Some legacy visibility rules are evaluated while _build_ui is
+            # still constructing advanced controls. Reapply once complete.
+            self._on_engine_changed()
         try:
-            self._install_hidden_tools_refresh_timer()
+            if not self._images_managed:
+                self._install_hidden_tools_refresh_timer()
         except Exception:
             pass
 
@@ -763,8 +822,9 @@ class Txt2ImgPane(QWidget):
         self.add_and_run.clicked.connect(lambda: self._enqueue(run_now=True))
         self.generate_now.clicked.connect(self._on_generate_clicked)
         try:
-            self.add_to_queue.hide()
+            self.add_to_queue.show()
             self.add_and_run.hide()
+            self.generate_now.hide()
         except Exception:
             pass
         
@@ -921,6 +981,14 @@ class Txt2ImgPane(QWidget):
                         self.seed_policy.setCurrentIndex(idx) if sp is not None else None
         except Exception:
             pass
+
+        # Fancy banner: shared working QLabel style and per-tab default palette.
+        try:
+            from helpers.fancy_banner import install_fancy_banner
+        except ModuleNotFoundError:
+            from fancy_banner import install_fancy_banner
+        install_fancy_banner(self, 'Create Images', 'images')
+        
     def _apply_preset(self, name: str):
         # Presets only apply to SD (diffusers) engine; ignore for Z-Image and Qwen
         try:
@@ -1128,6 +1196,17 @@ class Txt2ImgPane(QWidget):
             return False
         return False
 
+    def set_managed_engine(self, key: str) -> None:
+        """Select a legacy backend from the neutral Images host."""
+        if not self._images_managed:
+            raise RuntimeError("Not an Images-managed pane")
+        index = self.engine_combo.findData(key)
+        if index < 0:
+            raise ValueError(f"Unknown legacy image engine: {key}")
+        self._images_engine = key
+        if self.engine_combo.currentIndex() != index:
+            self.engine_combo.setCurrentIndex(index)
+
     def _engine_key_selected(self) -> str:
         """Normalize the selected backend key even if combo userData is unavailable."""
         key = ""
@@ -1159,8 +1238,17 @@ class Txt2ImgPane(QWidget):
         if ("lens" in key) or ("turbo_u4" in key) or ("turbo u4" in key):
             return "lens_turbo_u4"
 
+        if "krea" in key:
+            return "krea2"
+
         if "chroma" in key:
             return "chroma"
+
+        if "boogu" in key:
+            return "boogu_image"
+
+        if "mage" in key:
+            return "mage_image"
 
         if ("diffusers" in key) or ("sd models" in key) or ("sd15" in key) or ("sdxl" in key):
             return "diffusers"
@@ -1360,8 +1448,12 @@ class Txt2ImgPane(QWidget):
 
     def _build_ui(self):
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(10,10,10,10)
-        outer.setSpacing(8)
+        if self._images_managed:
+            outer.setContentsMargins(2, 2, 2, 2)
+            outer.setSpacing(4)
+        else:
+            outer.setContentsMargins(10,10,10,10)
+            outer.setSpacing(8)
 
         # Fancy purple banner at the top
         self.banner = QLabel("Text to Image with SDXL Loader")
@@ -1391,7 +1483,8 @@ class Txt2ImgPane(QWidget):
             "}"
         )
         outer.addWidget(self.banner)
-        outer.addSpacing(4)
+        if not self._images_managed:
+            outer.addSpacing(4)
 
         # Clean two-tab layout:
         # - Generation keeps only the day-to-day controls users need to create an image.
@@ -1429,6 +1522,23 @@ class Txt2ImgPane(QWidget):
             pass
         self.txt2img_tabs.addTab(settings_scroll, "Settings / Advanced")
 
+        # Embedded selective-edit tab for Z-Image GGUF only.
+        self._zimg_sel_edit_tab = QWidget(self)
+        self._zimg_sel_edit_tab_layout = QVBoxLayout(self._zimg_sel_edit_tab)
+        try:
+            self._zimg_sel_edit_tab_layout.setContentsMargins(0, 0, 0, 0)
+            self._zimg_sel_edit_tab_layout.setSpacing(0)
+        except Exception:
+            pass
+        self._zimg_sel_edit_loading_label = QLabel("Loading Z-Image selective edit UI...")
+        try:
+            self._zimg_sel_edit_loading_label.setAlignment(Qt.AlignCenter)
+            self._zimg_sel_edit_loading_label.setStyleSheet("padding: 24px; font-size: 16px; font-weight: 600;")
+            self._zimg_sel_edit_tab_layout.addWidget(self._zimg_sel_edit_loading_label, 1)
+        except Exception:
+            pass
+        self._zimg_sel_edit_open_pending = False
+
         # Compact combo boxes so long items don't force a huge minimum width
         def _compact_combo(cb, min_chars=10):
             try:
@@ -1449,191 +1559,302 @@ class Txt2ImgPane(QWidget):
         engine_row = QHBoxLayout()
         self.engine_combo = QComboBox()
         _compact_combo(self.engine_combo, 10)
-        try:
-            self.engine_combo.addItem("SD models (SD15/SDXL)", "diffusers")
-            self.engine_combo.addItem("Z-Image Turbo (FP16)", "zimage")
-            self.engine_combo.addItem("Z-Image Turbo (GGUF Low VRAM)", "zimage_gguf")
-            self.engine_combo.addItem("Qwen 2.5 12B GGUF (Low VRAM)", "qwen2512")
-            self.engine_combo.addItem("Ideogram 4 GGUF", "ideogram4_gguf")
-            self.engine_combo.addItem("Chroma", "chroma")
-            self.engine_combo.addItem("Lens Turbo U4", "lens_turbo_u4")
-        except Exception:
-            # Fallback without userData support
-            self.engine_combo.addItem("SD models (SD15/SDXL)")
-            self.engine_combo.addItem("Z-Image Turbo (FP16)")
-            self.engine_combo.addItem("Z-Image Turbo (GGUF Low VRAM)")
-            self.engine_combo.addItem("qwen 2.5 12B GGUF (Low VRAM)")
-            self.engine_combo.addItem("Ideogram 4 GGUF")
-            self.engine_combo.addItem("Chroma")
-            self.engine_combo.addItem("Lens Turbo U4")
-
-
-        # Optional installs hide wiring (remove_hide.py state)
-        # If the user hid an optional engine entry, remove it from the engine list.
-        try:
+        if self._images_managed:
+            for label, key in self._txt2img_engine_defs():
+                if key in {"diffusers", "zimage", "zimage_gguf", "qwen2512"}:
+                    self.engine_combo.addItem(label, key)
+            index = self.engine_combo.findData(self._images_engine)
+            if index < 0:
+                raise ValueError(f"Unknown managed legacy image engine: {self._images_engine}")
+            self.engine_combo.setCurrentIndex(index)
+        else:
             try:
-                from helpers import remove_hide as _rh  # type: ignore
+                self.engine_combo.addItem("SD models (SD15/SDXL)", "diffusers")
+                self.engine_combo.addItem("Z-Image Turbo (FP16)", "zimage")
+                self.engine_combo.addItem("Z-Image Turbo (GGUF Low VRAM)", "zimage_gguf")
+                self.engine_combo.addItem("Qwen 2.5 12B GGUF (Low VRAM)", "qwen2512")
+                self.engine_combo.addItem("Ideogram 4 GGUF", "ideogram4_gguf")
+                self.engine_combo.addItem("Krea 2 GGUF", "krea2")
+                self.engine_combo.addItem("Chroma", "chroma")
+                self.engine_combo.addItem("Lens Turbo U4", "lens_turbo_u4")
+                self.engine_combo.addItem("Boogu Image", "boogu_image")
+                self.engine_combo.addItem("Mage Image", "mage_image")
             except Exception:
-                import remove_hide as _rh  # type: ignore
-        except Exception:
-            _rh = None  # type: ignore
+                # Fallback without userData support
+                self.engine_combo.addItem("SD models (SD15/SDXL)")
+                self.engine_combo.addItem("Z-Image Turbo (FP16)")
+                self.engine_combo.addItem("Z-Image Turbo (GGUF Low VRAM)")
+                self.engine_combo.addItem("qwen 2.5 12B GGUF (Low VRAM)")
+                self.engine_combo.addItem("Ideogram 4 GGUF")
+                self.engine_combo.addItem("Krea 2 GGUF")
+                self.engine_combo.addItem("Chroma")
+                self.engine_combo.addItem("Lens Turbo U4")
+                self.engine_combo.addItem("Boogu Image")
+                self.engine_combo.addItem("Mage Image")
 
-        try:
-            if _rh is not None:
-                _st = _rh.load_state(_rh.get_state_path())
-                _hidden = set([str(x) for x in (_st.get("hidden_ids") or [])])
-                _hide_map = {
-                    "sdxl_txt2img": "diffusers",
-                    "zimage_turbo_fp16": "zimage",
-                    "zimage_turbo_gguf": "zimage_gguf",
-                    "qwen_image_2512": "qwen2512",
-                    "ideogram4_gguf": "ideogram4_gguf",
-                    "chroma": "chroma",
-                    "lens_turbo_u4": "lens_turbo_u4",
-                }
-                _hide_keys = set()
-                for _hid, _ek in _hide_map.items():
-                    if _hid in _hidden:
-                        _hide_keys.add(_ek)
 
-                if _hide_keys:
-                    for _i in range(self.engine_combo.count() - 1, -1, -1):
-                        try:
-                            _data = self.engine_combo.itemData(_i)
-                        except Exception:
-                            _data = None
-                        try:
-                            _d = (str(_data).strip().lower() if _data is not None else "")
-                        except Exception:
-                            _d = ""
-                        if not _d:
+            # Optional installs hide wiring (remove_hide.py state)
+            # If the user hid an optional engine entry, remove it from the engine list.
+            try:
+                try:
+                    from helpers import remove_hide as _rh  # type: ignore
+                except Exception:
+                    import remove_hide as _rh  # type: ignore
+            except Exception:
+                _rh = None  # type: ignore
+
+            try:
+                if _rh is not None:
+                    _st = {"hidden_ids": _rh.runtime_hidden_ids()}
+                    _hidden = set([str(x) for x in (_st.get("hidden_ids") or [])])
+                    _hide_map = {
+                        "sdxl_txt2img": "diffusers",
+                        "zimage_turbo_fp16": "zimage",
+                        "zimage_turbo_gguf": "zimage_gguf",
+                        "qwen_image_2512": "qwen2512",
+                        "ideogram4_gguf": "ideogram4_gguf",
+                        "krea2": "krea2",
+                        "krea2_gguf": "krea2",
+                        "chroma": "chroma",
+                        "lens_turbo_u4": "lens_turbo_u4",
+                        "boogu_image": "boogu_image",
+                        "boogu": "boogu_image",
+                        "mage_image": "mage_image",
+                        "mage": "mage_image",
+                    }
+                    _hide_keys = set()
+                    for _hid, _ek in _hide_map.items():
+                        if _hid in _hidden:
+                            _hide_keys.add(_ek)
+
+                    if _hide_keys:
+                        for _i in range(self.engine_combo.count() - 1, -1, -1):
                             try:
-                                _d = (self.engine_combo.itemText(_i) or "").lower()
+                                _data = self.engine_combo.itemData(_i)
+                            except Exception:
+                                _data = None
+                            try:
+                                _d = (str(_data).strip().lower() if _data is not None else "")
                             except Exception:
                                 _d = ""
-                        if _d in _hide_keys:
+                            if not _d:
+                                try:
+                                    _d = (self.engine_combo.itemText(_i) or "").lower()
+                                except Exception:
+                                    _d = ""
+                            if _d in _hide_keys:
+                                try:
+                                    self.engine_combo.removeItem(_i)
+                                except Exception:
+                                    pass
+
+                    # If everything is hidden, leave a disabled placeholder.
+                    if self.engine_combo.count() <= 0:
+                        try:
+                            self.engine_combo.addItem("All engines hidden by user", "none")
+                        except Exception:
                             try:
-                                self.engine_combo.removeItem(_i)
+                                self.engine_combo.addItem("All engines hidden by user")
                             except Exception:
                                 pass
-
-                # If everything is hidden, leave a disabled placeholder.
-                if self.engine_combo.count() <= 0:
-                    try:
-                        self.engine_combo.addItem("All engines hidden by user", "none")
-                    except Exception:
                         try:
-                            self.engine_combo.addItem("All engines hidden by user")
+                            self.engine_combo.setEnabled(False)
                         except Exception:
                             pass
-                    try:
-                        self.engine_combo.setEnabled(False)
-                    except Exception:
-                        pass
-        except Exception:
-            pass
-        self.engine_label = QLabel("Engine:")
-        engine_row.addWidget(self.engine_label)
-        engine_row.addWidget(self.engine_combo, 1)
-        # Keep the engine selector above the Generation / Settings tabs.
-        # Some engines, such as Lens, bring their own embedded UI and do not use these tabs.
-        try:
-            outer.insertLayout(2, engine_row)
-        except Exception:
-            try:
-                outer.addLayout(engine_row)
             except Exception:
-                root.addLayout(engine_row)
+                pass
+        self.engine_label = QLabel("Engine:")
+        if self._images_managed:
+            # Keep internal controls for existing job/settings code, but don't
+            # allocate a second selector row in the unified Images page.
+            self.engine_label.setParent(self)
+            self.engine_combo.setParent(self)
+            self.engine_label.hide()
+            self.engine_combo.hide()
+        else:
+            engine_row.addWidget(self.engine_label)
+            engine_row.addWidget(self.engine_combo, 1)
+            # Keep the engine selector above the Generation / Settings tabs.
+            # Some engines, such as Lens, bring their own embedded UI and do not use these tabs.
+            try:
+                outer.insertLayout(2, engine_row)
+            except Exception:
+                try:
+                    outer.addLayout(engine_row)
+                except Exception:
+                    root.addLayout(engine_row)
 
-        # Embedded Lens UI host. Lens stays in its own helper/UI code, but is shown inside this tab.
-        self._txt2img_root_layout = root
-        self._lens_embed_host = QWidget(self)
-        self._lens_embed_host.setVisible(False)
-        self._lens_embed_layout = QVBoxLayout(self._lens_embed_host)
-        try:
-            self._lens_embed_layout.setContentsMargins(0, 0, 0, 0)
-        except Exception:
-            pass
-        self._lens_loading_label = QLabel("Loading Lens Turbo U4 UI...")
-        try:
-            self._lens_loading_label.setAlignment(Qt.AlignCenter)
-            self._lens_loading_label.setStyleSheet("padding: 24px; font-size: 16px; font-weight: 600;")
-            self._lens_embed_layout.addWidget(self._lens_loading_label, 1)
-        except Exception:
-            pass
-        self._lens_open_pending = False
-        # Important: Lens is a complete embedded helper UI with its own tabs/footer.
-        # Keep it OUTSIDE the normal Generation QScrollArea. This matches the Wan22
-        # engine-page pattern: imported helper UIs get their own full page area, while
-        # txt2img's normal scrolled controls are hidden when that helper engine is active.
-        try:
-            self._lens_embed_host.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        except Exception:
-            pass
-        outer.addWidget(self._lens_embed_host, 1)
+        if not self._images_managed:
+            # Embedded Lens UI host. Lens stays in its own helper/UI code, but is shown inside this tab.
+            self._txt2img_root_layout = root
+            self._lens_embed_host = QWidget(self)
+            self._lens_embed_host.setVisible(False)
+            self._lens_embed_layout = QVBoxLayout(self._lens_embed_host)
+            try:
+                self._lens_embed_layout.setContentsMargins(0, 0, 0, 0)
+            except Exception:
+                pass
+            self._lens_loading_label = QLabel("Loading Lens Turbo U4 UI...")
+            try:
+                self._lens_loading_label.setAlignment(Qt.AlignCenter)
+                self._lens_loading_label.setStyleSheet("padding: 24px; font-size: 16px; font-weight: 600;")
+                self._lens_embed_layout.addWidget(self._lens_loading_label, 1)
+            except Exception:
+                pass
+            self._lens_open_pending = False
+            # Important: Lens is a complete embedded helper UI with its own tabs/footer.
+            # Keep it OUTSIDE the normal Generation QScrollArea. This matches the Wan22
+            # engine-page pattern: imported helper UIs get their own full page area, while
+            # txt2img's normal scrolled controls are hidden when that helper engine is active.
+            try:
+                self._lens_embed_host.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+            except Exception:
+                pass
+            outer.addWidget(self._lens_embed_host, 1)
 
-        # Embedded Chroma UI host. Chroma keeps its own helper UI/settings/logs and
-        # txt2img only embeds it, like Lens, instead of running it through the main UI.
-        self._chroma_embed_host = QWidget(self)
-        self._chroma_embed_host.setVisible(False)
-        self._chroma_embed_layout = QVBoxLayout(self._chroma_embed_host)
-        try:
-            self._chroma_embed_layout.setContentsMargins(0, 0, 0, 0)
-        except Exception:
-            pass
-        self._chroma_loading_label = QLabel("Loading Chroma UI...")
-        try:
-            self._chroma_loading_label.setAlignment(Qt.AlignCenter)
-            self._chroma_loading_label.setStyleSheet("padding: 24px; font-size: 16px; font-weight: 600;")
-            self._chroma_embed_layout.addWidget(self._chroma_loading_label, 1)
-        except Exception:
-            pass
-        self._chroma_open_pending = False
-        # Same rule as Lens: Chroma is a full helper page, not a child of the
-        # txt2img Generation scroll area.
-        try:
-            self._chroma_embed_host.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        except Exception:
-            pass
-        outer.addWidget(self._chroma_embed_host, 1)
+            # Embedded Chroma UI host. Chroma keeps its own helper UI/settings/logs and
+            # txt2img only embeds it, like Lens, instead of running it through the main UI.
+            self._chroma_embed_host = QWidget(self)
+            self._chroma_embed_host.setVisible(False)
+            self._chroma_embed_layout = QVBoxLayout(self._chroma_embed_host)
+            try:
+                self._chroma_embed_layout.setContentsMargins(0, 0, 0, 0)
+            except Exception:
+                pass
+            self._chroma_loading_label = QLabel("Loading Chroma UI...")
+            try:
+                self._chroma_loading_label.setAlignment(Qt.AlignCenter)
+                self._chroma_loading_label.setStyleSheet("padding: 24px; font-size: 16px; font-weight: 600;")
+                self._chroma_embed_layout.addWidget(self._chroma_loading_label, 1)
+            except Exception:
+                pass
+            self._chroma_open_pending = False
+            # Same rule as Lens: Chroma is a full helper page, not a child of the
+            # txt2img Generation scroll area.
+            try:
+                self._chroma_embed_host.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+            except Exception:
+                pass
+            outer.addWidget(self._chroma_embed_host, 1)
 
-        # Embedded Ideogram 4 GGUF UI host. This is a real PySide embedded helper page,
-        # not a Tkinter subprocess placeholder. It stays isolated from txt2img controls.
-        self._ideogram4_embed_host = QWidget(self)
-        self._ideogram4_embed_host.setVisible(False)
-        self._ideogram4_embed_layout = QVBoxLayout(self._ideogram4_embed_host)
+            # Embedded Ideogram 4 GGUF UI host. This is a real PySide embedded helper page,
+            # not a Tkinter subprocess placeholder. It stays isolated from txt2img controls.
+            self._ideogram4_embed_host = QWidget(self)
+            self._ideogram4_embed_host.setVisible(False)
+            self._ideogram4_embed_layout = QVBoxLayout(self._ideogram4_embed_host)
+            try:
+                self._ideogram4_embed_layout.setContentsMargins(0, 0, 0, 0)
+            except Exception:
+                pass
+            self._ideogram4_loading_label = QLabel("Loading Ideogram 4 GGUF UI...")
+            try:
+                self._ideogram4_loading_label.setAlignment(Qt.AlignCenter)
+                self._ideogram4_loading_label.setStyleSheet("padding: 24px; font-size: 16px; font-weight: 600;")
+                self._ideogram4_embed_layout.addWidget(self._ideogram4_loading_label, 1)
+            except Exception:
+                pass
+            self._ideogram4_open_pending = False
+            try:
+                self._ideogram4_embed_host.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+            except Exception:
+                pass
+            outer.addWidget(self._ideogram4_embed_host, 1)
+
+            # Embedded Krea 2 GGUF UI host. Krea 2 is a full helper page that runs
+            # through sd-cli, so txt2img embeds its own UI instead of mixing controls.
+            self._krea2_embed_host = QWidget(self)
+            self._krea2_embed_host.setVisible(False)
+            self._krea2_embed_layout = QVBoxLayout(self._krea2_embed_host)
+            try:
+                self._krea2_embed_layout.setContentsMargins(0, 0, 0, 0)
+            except Exception:
+                pass
+            self._krea2_loading_label = QLabel("Loading Krea 2 GGUF UI...")
+            try:
+                self._krea2_loading_label.setAlignment(Qt.AlignCenter)
+                self._krea2_loading_label.setStyleSheet("padding: 24px; font-size: 16px; font-weight: 600;")
+                self._krea2_embed_layout.addWidget(self._krea2_loading_label, 1)
+            except Exception:
+                pass
+            self._krea2_open_pending = False
+            try:
+                self._krea2_embed_host.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+            except Exception:
+                pass
+            outer.addWidget(self._krea2_embed_host, 1)
+
+            # Embedded Boogu Image UI host. Boogu is a full sd-cli helper page with
+            # its own Create/Edit/Settings tabs and queue toggle.
+            self._boogu_embed_host = QWidget(self)
+            self._boogu_embed_host.setVisible(False)
+            self._boogu_embed_layout = QVBoxLayout(self._boogu_embed_host)
+            try:
+                self._boogu_embed_layout.setContentsMargins(0, 0, 0, 0)
+            except Exception:
+                pass
+            self._boogu_loading_label = QLabel("Loading Boogu Image UI...")
+            try:
+                self._boogu_loading_label.setAlignment(Qt.AlignCenter)
+                self._boogu_loading_label.setStyleSheet("padding: 24px; font-size: 16px; font-weight: 600;")
+                self._boogu_embed_layout.addWidget(self._boogu_loading_label, 1)
+            except Exception:
+                pass
+            self._boogu_open_pending = False
+            try:
+                self._boogu_embed_host.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+            except Exception:
+                pass
+            outer.addWidget(self._boogu_embed_host, 1)
+
+            # Embedded Mage Image UI host. Mage is a full helper page with its own
+            # Generate/Settings tabs, sticky footer, persistent backend, and logs.
+            self._mage_embed_host = QWidget(self)
+            self._mage_embed_host.setVisible(False)
+            self._mage_embed_layout = QVBoxLayout(self._mage_embed_host)
+            try:
+                self._mage_embed_layout.setContentsMargins(0, 0, 0, 0)
+            except Exception:
+                pass
+            self._mage_loading_label = QLabel("Loading Mage Image UI...")
+            try:
+                self._mage_loading_label.setAlignment(Qt.AlignCenter)
+                self._mage_loading_label.setStyleSheet("padding: 24px; font-size: 16px; font-weight: 600;")
+                self._mage_embed_layout.addWidget(self._mage_loading_label, 1)
+            except Exception:
+                pass
+            self._mage_open_pending = False
+            try:
+                self._mage_embed_host.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+            except Exception:
+                pass
+            outer.addWidget(self._mage_embed_host, 1)
+
+        # Main generation form. Keep left-side labels in one clean column instead of
+        # mixing free-floating labels and embedded row labels.
+        form = QFormLayout()
         try:
-            self._ideogram4_embed_layout.setContentsMargins(0, 0, 0, 0)
+            form.setLabelAlignment(Qt.AlignRight | Qt.AlignTop)
+            form.setFormAlignment(Qt.AlignLeft | Qt.AlignTop)
+            form.setHorizontalSpacing(14)
+            form.setVerticalSpacing(10)
         except Exception:
             pass
-        self._ideogram4_loading_label = QLabel("Loading Ideogram 4 GGUF UI...")
-        try:
-            self._ideogram4_loading_label.setAlignment(Qt.AlignCenter)
-            self._ideogram4_loading_label.setStyleSheet("padding: 24px; font-size: 16px; font-weight: 600;")
-            self._ideogram4_embed_layout.addWidget(self._ideogram4_loading_label, 1)
-        except Exception:
-            pass
-        self._ideogram4_open_pending = False
-        try:
-            self._ideogram4_embed_host.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        except Exception:
-            pass
-        outer.addWidget(self._ideogram4_embed_host, 1)
 
         # Presets and chips
-        top = QHBoxLayout()
-        self.preset_label = QLabel("Preset:")
+        preset_row = QHBoxLayout()
+        preset_row.setContentsMargins(0, 0, 0, 0)
+        self.preset_label = QLabel("Preset")
         self.preset_combo = QComboBox()
         _compact_combo(self.preset_combo, 12)
         self.style_builder_btn = QPushButton("Style Builder")
         self.style_builder_btn.hide()
-        top.addWidget(self.preset_label)
-        top.addWidget(self.preset_combo, 1)
-        top.addWidget(self.style_builder_btn, 0)
-        root.addLayout(top)
+        preset_row.addWidget(self.preset_combo, 1)
+        preset_row.addWidget(self.style_builder_btn, 0)
+        self.preset_row_wrap = QWidget(self)
+        self.preset_row_wrap.setLayout(preset_row)
+        form.addRow(self.preset_label, self.preset_row_wrap)
 
         # Prompts
-        form = QFormLayout()
         self.prompt = QTextEdit(); self.prompt.setPlaceholderText("Describe the image you want…"); self.prompt.setFixedHeight(124)
         self.negative = QTextEdit(); self.negative.setPlaceholderText("What to avoid (optional)…"); self.negative.setFixedHeight(48)
         form.addRow("Prompt", self.prompt)
@@ -1680,7 +1901,7 @@ class Txt2ImgPane(QWidget):
                     pass
                 want = "Default"
                 try:
-                    want = str(QSettings('FrameVision','FrameVision').value("txt2img_prompt_preset", "Default") or "Default")
+                    want = str(tool_preferences('txt2img').value("txt2img_prompt_preset", "Default") or "Default")
                 except Exception:
                     want = "Default"
                 try:
@@ -1790,9 +2011,17 @@ class Txt2ImgPane(QWidget):
 
             self.zimg_i2i_label = QLabel("Init image")
             self.zimg_i2i_wrap = zimg_i2i_wrap
-            form.addRow(self.zimg_i2i_label, self.zimg_i2i_wrap)
-
-            _zimg_i2i_sync_enabled()
+            # Hidden by request: keep img2img/init-image off while hidden.
+            # Do not add this row to the visible form layout.
+            try:
+                self.zimg_i2i_label.setVisible(False)
+            except Exception:
+                pass
+            try:
+                self.zimg_i2i_wrap.setVisible(False)
+            except Exception:
+                pass
+            self._force_hide_img2img_section()
         except Exception:
             # UI is best-effort; older builds may not have all widgets available
             self.zimg_i2i_label = None
@@ -1815,13 +2044,13 @@ class Txt2ImgPane(QWidget):
             self.batch.setMaximumWidth(90)
         except Exception:
             pass
-        row.addWidget(QLabel("Seed:")); row.addWidget(self.seed)
-        row.addWidget(QLabel("")); row.addWidget(self.seed_policy)
-        form.addRow(row)
+        row.addWidget(self.seed)
+        row.addWidget(self.seed_policy, 1)
+        form.addRow("Seed", row)
 
         # --- Quality / Output Size (next to seed) ---
         size_row = QHBoxLayout()
-        size_row.addWidget(QLabel("Output size:"))
+        size_row.setContentsMargins(0, 0, 0, 0)
         self.size_combo = QComboBox()
         _compact_combo(self.size_combo, 12)
         # Common buckets across aspects
@@ -2024,7 +2253,7 @@ class Txt2ImgPane(QWidget):
                 pass
         # (Intentionally not added to the layout)
 
-        form.addRow(size_row)
+        form.addRow("Output size", size_row)
         self.size_warning_label = QLabel("Higher resolutions can create 'clones' in the image")
         self.size_warning_label.setWordWrap(True)
         try:
@@ -2037,6 +2266,7 @@ class Txt2ImgPane(QWidget):
 
         # Steps slider (right behind seed section)
         steps_row = QHBoxLayout()
+        steps_row.setContentsMargins(0, 0, 0, 0)
         self.steps_slider = QSlider(Qt.Horizontal)
         self.steps_slider.setRange(10, 100)
         self.steps_slider.setValue(30)
@@ -2059,11 +2289,10 @@ class Txt2ImgPane(QWidget):
         except Exception:
             pass
         self.steps_slider.valueChanged.connect(lambda v: self.steps_value.setText(str(int(v))))
-        steps_row.addWidget(QLabel("Steps:"))
         steps_row.addWidget(self.steps_slider, 1)
         steps_row.addWidget(self.steps_value, 0)
         # 'Lock to default' is intentionally not added to the layout anymore
-        form.addRow(steps_row)
+        form.addRow("Steps", steps_row)
 
         # CFG scale
         cfg_row = QHBoxLayout()
@@ -2074,8 +2303,8 @@ class Txt2ImgPane(QWidget):
         steps_row.addWidget(self.cfg_scale, 0)
         # (removed) form.addRow(cfg_row) — CFG now sits on Steps row
         # Seed used (always visible)
-        self.seed_used_label = QLabel("Seed used: —"); self.seed_used_label.setVisible(False)
-        form.addRow(self.seed_used_label)
+        self.seed_used_label = QLabel("—"); self.seed_used_label.setVisible(False)
+        form.addRow("Seed used", self.seed_used_label)
 
         # Output path + show in player + queue toggle
         out_row = QHBoxLayout()
@@ -2096,28 +2325,14 @@ class Txt2ImgPane(QWidget):
         out_row.addWidget(QLabel("Output:")); out_row.addWidget(self.output_path, 1); out_row.addWidget(self.browse_btn)
         # Output path belongs in Settings / Advanced, not the main Generation tab.
 
-        # VRAM profile override (kept for jobs but hidden in UI)
-        vram_row = QHBoxLayout()
-        self.vram_profile = QComboBox();
-        try:
-            _compact_combo(self.vram_profile, 6)
-        except Exception:
-            pass
-        self.vram_profile.addItems(["Auto", "6 GB", "8 GB", "12 GB", "24 GB"])
-        self.restore_auto = QPushButton("Restore Auto")
-        self.restore_auto.hide(); self.restore_auto.clicked.connect(lambda: self.vram_profile.setCurrentIndex(0))
-        self.vram_label = QLabel("VRAM profile:")
-        vram_row.addWidget(self.vram_label); vram_row.addWidget(self.vram_profile); vram_row.addWidget(self.restore_auto)
-        
-        vram_row.addWidget(self.show_in_player)
-        vram_row.addWidget(self.use_queue)
-        # VRAM/workflow controls live in Settings / Advanced, keeping Generation clean.
-        try:
-            self.vram_label.show()
-            self.vram_profile.show()
-            self.restore_auto.show()
-        except Exception:
-            pass
+        # Workflow controls. The old VRAM profile dropdown was removed because it was
+        # cosmetic in this tab. Keep a constant compatibility value for older queue/result
+        # code that still reads job["vram_profile"].
+        self._vram_profile_compat = "Auto"
+        workflow_row = QHBoxLayout()
+        workflow_row.addWidget(self.show_in_player)
+        workflow_row.addWidget(self.use_queue)
+        workflow_row.addStretch(1)
         try:
             _settings_note = QLabel("Less-used settings are here so the Generation tab stays simple for new users.")
             _settings_note.setWordWrap(True)
@@ -2131,12 +2346,12 @@ class Txt2ImgPane(QWidget):
             _output_lay.setContentsMargins(10, 10, 10, 10)
             _output_lay.setSpacing(8)
             _output_lay.addLayout(out_row)
-            _output_lay.addLayout(vram_row)
+            _output_lay.addLayout(workflow_row)
             settings_root.addWidget(_output_box)
         except Exception:
             try:
                 settings_root.addLayout(out_row)
-                settings_root.addLayout(vram_row)
+                settings_root.addLayout(workflow_row)
             except Exception:
                 pass
         # Ensure hidden CLI fields exist before persistence restore
@@ -2156,9 +2371,9 @@ class Txt2ImgPane(QWidget):
             self._persist_settings
         except Exception:
             try:
-                self._persist_settings = QSettings('FrameVision','FrameVision')
+                self._persist_settings = tool_preferences('txt2img')
             except Exception:
-                self._persist_settings = QSettings()
+                self._persist_settings = tool_preferences('txt2img')
 
         # Determine default LoRA root folder (relative to app root)
         def _default_lora_root():
@@ -3001,6 +3216,11 @@ class Txt2ImgPane(QWidget):
         except Exception:
             pass
         try:
+            if hasattr(self, "txt2img_tabs") and self.txt2img_tabs is not None:
+                self.txt2img_tabs.currentChanged.connect(lambda *_: self._sync_zimg_sel_edit_footer_visibility())
+        except Exception:
+            pass
+        try:
             if hasattr(self, "lora_combo") and self.lora_combo is not None:
                 self.lora_combo.currentIndexChanged.connect(self._maybe_apply_qwen_small_step_lora_default)
         except Exception:
@@ -3252,10 +3472,12 @@ class Txt2ImgPane(QWidget):
 
         btns = QHBoxLayout()
         self.add_to_queue = QPushButton("Add to Queue")
+        # Legacy action buttons are kept for signal compatibility but are not shown in the footer.
         self.add_and_run = QPushButton("Add & Run")
         self.add_and_run.hide()
         self.generate_now = QPushButton("Generate image(s)")
-        # Batch controls moved next to Generate button on the same line
+        self.generate_now.hide()
+        # Batch controls stay next to the visible queue action.
         self.batch_label_bottom = QLabel("Batch:")
         # Enlarge the main action buttons (+3 px) and keep hover style for Generate
         try:
@@ -3281,8 +3503,10 @@ class Txt2ImgPane(QWidget):
         except Exception:
             pass
         btns.addWidget(self.add_to_queue)
-        self.add_to_queue.hide()
-        btns.addWidget(self.generate_now)
+        try:
+            self.add_to_queue.show()
+        except Exception:
+            pass
         btns.addWidget(self.batch_label_bottom)
         btns.addWidget(self.batch)
         # Open output folder button (same row as Generate/Batch)
@@ -3305,10 +3529,9 @@ class Txt2ImgPane(QWidget):
             pass
         btns.addWidget(self.chroma_offload_cpu)
         btns.addStretch(1)
-        btns.addWidget(self.add_and_run)
         self._txt2img_footer_widgets = [
-            self.add_to_queue, self.generate_now, self.batch_label_bottom,
-            self.batch, self.open_folder_btn, self.chroma_offload_cpu, self.add_and_run,
+            self.add_to_queue, self.batch_label_bottom,
+            self.batch, self.open_folder_btn, self.chroma_offload_cpu,
         ]
         outer.addLayout(btns)
 
@@ -3632,7 +3855,7 @@ class Txt2ImgPane(QWidget):
             # txt2img tabs/footer after Chroma just hid them.
             if not bool(visible):
                 try:
-                    if self._engine_key_selected() in ("chroma", "ideogram4_gguf"):
+                    if self._engine_key_selected() in ("chroma", "ideogram4_gguf", "krea2", "boogu_image", "mage_image"):
                         lh = getattr(self, "_lens_embed_host", None)
                         if lh is not None:
                             lh.setVisible(False)
@@ -3840,7 +4063,7 @@ class Txt2ImgPane(QWidget):
             # txt2img tabs/footer after Lens just hid them.
             if not bool(visible):
                 try:
-                    if self._engine_key_selected() in ("lens_turbo_u4", "ideogram4_gguf"):
+                    if self._engine_key_selected() in ("lens_turbo_u4", "ideogram4_gguf", "krea2", "boogu_image", "mage_image"):
                         ch = getattr(self, "_chroma_embed_host", None)
                         if ch is not None:
                             ch.setVisible(False)
@@ -3850,6 +4073,8 @@ class Txt2ImgPane(QWidget):
             root = getattr(self, "_txt2img_root_layout", None)
             chroma_host = getattr(self, "_chroma_embed_host", None)
             lens_host = getattr(self, "_lens_embed_host", None)
+            krea2_host = getattr(self, "_krea2_embed_host", None)
+            boogu_host = getattr(self, "_boogu_embed_host", None)
             if root is None:
                 return
 
@@ -3898,11 +4123,12 @@ class Txt2ImgPane(QWidget):
                     chroma_host.setVisible(bool(visible))
             except Exception:
                 pass
-            try:
-                if lens_host is not None:
-                    lens_host.setVisible(False)
-            except Exception:
-                pass
+            for _host in (lens_host, krea2_host, boogu_host):
+                try:
+                    if _host is not None:
+                        _host.setVisible(False)
+                except Exception:
+                    pass
 
             for i in range(root.count()):
                 item = root.itemAt(i)
@@ -3915,9 +4141,10 @@ class Txt2ImgPane(QWidget):
                         chroma_host.setVisible(bool(visible))
                     except Exception:
                         pass
-                elif w is lens_host:
+                elif w is lens_host or w is krea2_host or w is boogu_host:
                     try:
-                        lens_host.setVisible(False)
+                        if w is not None:
+                            w.setVisible(False)
                     except Exception:
                         pass
                 else:
@@ -4052,7 +4279,7 @@ class Txt2ImgPane(QWidget):
         try:
             if not bool(visible):
                 try:
-                    if self._engine_key_selected() in ("lens_turbo_u4", "chroma"):
+                    if self._engine_key_selected() in ("lens_turbo_u4", "chroma", "krea2", "boogu_image", "mage_image"):
                         ih = getattr(self, "_ideogram4_embed_host", None)
                         if ih is not None:
                             ih.setVisible(False)
@@ -4063,6 +4290,8 @@ class Txt2ImgPane(QWidget):
             ideogram_host = getattr(self, "_ideogram4_embed_host", None)
             lens_host = getattr(self, "_lens_embed_host", None)
             chroma_host = getattr(self, "_chroma_embed_host", None)
+            krea2_host = getattr(self, "_krea2_embed_host", None)
+            boogu_host = getattr(self, "_boogu_embed_host", None)
             if root is None:
                 return
 
@@ -4106,7 +4335,7 @@ class Txt2ImgPane(QWidget):
             except Exception:
                 pass
 
-            for _host in (lens_host, chroma_host):
+            for _host in (lens_host, chroma_host, krea2_host, boogu_host):
                 try:
                     if _host is not None:
                         _host.setVisible(False)
@@ -4129,7 +4358,7 @@ class Txt2ImgPane(QWidget):
                         ideogram_host.setVisible(bool(visible))
                     except Exception:
                         pass
-                elif w is lens_host or w is chroma_host:
+                elif w is lens_host or w is chroma_host or w is krea2_host or w is boogu_host:
                     try:
                         if w is not None:
                             w.setVisible(False)
@@ -4171,6 +4400,857 @@ class Txt2ImgPane(QWidget):
                         ideogram_host.setVisible(False)
                 except Exception:
                     pass
+        except Exception:
+            pass
+
+    def _open_krea2_ui(self):
+        """Show the Krea 2 GGUF helper UI embedded inside the txt2img tab."""
+        try:
+            host = getattr(self, "_krea2_embed_host", None)
+            lay = getattr(self, "_krea2_embed_layout", None)
+            if host is None or lay is None:
+                return None
+
+            self._krea2_open_pending = False
+            win = getattr(self, "_krea2_window", None)
+            if win is None:
+                try:
+                    loading = getattr(self, "_krea2_loading_label", None)
+                    if loading is not None:
+                        loading.setVisible(True)
+                        loading.setText("Loading Krea 2 GGUF UI...")
+                    host.setVisible(True)
+                    QApplication.processEvents()
+                except Exception:
+                    pass
+                try:
+                    from helpers.krea2 import Krea2Widget  # type: ignore
+                except Exception:
+                    from krea2 import Krea2Widget  # type: ignore
+
+                win = Krea2Widget(parent=host)
+                self._krea2_window = win
+                try:
+                    win.setParent(host)
+                except Exception:
+                    pass
+                try:
+                    win.setWindowFlags(Qt.Widget)
+                except Exception:
+                    pass
+                try:
+                    win.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+                except Exception:
+                    pass
+                try:
+                    loading = getattr(self, "_krea2_loading_label", None)
+                    if loading is not None:
+                        loading.setVisible(False)
+                except Exception:
+                    pass
+                try:
+                    lay.addWidget(win, 1)
+                except Exception:
+                    pass
+                try:
+                    win.destroyed.connect(lambda *_: setattr(self, "_krea2_window", None))
+                except Exception:
+                    pass
+
+            try:
+                host.setVisible(True)
+            except Exception:
+                pass
+            try:
+                win.show()
+            except Exception:
+                pass
+            try:
+                if hasattr(self, "status"):
+                    self.status.setText("Krea 2 GGUF UI shown inside TXT to IMG")
+            except Exception:
+                pass
+            return win
+        except Exception as exc:
+            self._krea2_open_pending = False
+            try:
+                loading = getattr(self, "_krea2_loading_label", None)
+                if loading is not None:
+                    loading.setVisible(True)
+                    loading.setText(f"Could not load Krea 2 GGUF UI:\n{exc}")
+            except Exception:
+                pass
+            try:
+                QMessageBox.warning(self, "Krea 2 GGUF", f"Could not show Krea 2 GGUF UI:\n{exc}")
+            except Exception:
+                pass
+            try:
+                if hasattr(self, "status"):
+                    self.status.setText(f"Could not show Krea 2 GGUF UI: {exc}")
+            except Exception:
+                pass
+            return None
+
+    def _set_krea2_embedded_visible(self, visible: bool):
+        """Toggle Krea 2 embedded view and hide txt2img controls/footer/tabs while Krea owns the page."""
+        try:
+            if not bool(visible):
+                try:
+                    if self._engine_key_selected() in ("lens_turbo_u4", "chroma", "ideogram4_gguf", "boogu_image", "mage_image"):
+                        kh = getattr(self, "_krea2_embed_host", None)
+                        if kh is not None:
+                            kh.setVisible(False)
+                        return
+                except Exception:
+                    pass
+            root = getattr(self, "_txt2img_root_layout", None)
+            krea2_host = getattr(self, "_krea2_embed_host", None)
+            lens_host = getattr(self, "_lens_embed_host", None)
+            chroma_host = getattr(self, "_chroma_embed_host", None)
+            ideogram_host = getattr(self, "_ideogram4_embed_host", None)
+            boogu_host = getattr(self, "_boogu_embed_host", None)
+            if root is None:
+                return
+
+            def _set_item_visible(item, show: bool):
+                try:
+                    w = item.widget()
+                except Exception:
+                    w = None
+                if w is not None:
+                    try:
+                        w.setVisible(show)
+                    except Exception:
+                        pass
+                    return
+                try:
+                    l = item.layout()
+                except Exception:
+                    l = None
+                if l is not None:
+                    for ii in range(l.count()):
+                        try:
+                            _set_item_visible(l.itemAt(ii), show)
+                        except Exception:
+                            pass
+
+            try:
+                tabs = getattr(self, "txt2img_tabs", None)
+                if tabs is not None:
+                    try:
+                        tabs.setCurrentIndex(0)
+                    except Exception:
+                        pass
+                    try:
+                        tabs.setVisible(not bool(visible))
+                    except Exception:
+                        pass
+                    try:
+                        tabs.tabBar().setVisible(True)
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+
+            for _host in (lens_host, chroma_host, ideogram_host, boogu_host):
+                try:
+                    if _host is not None:
+                        _host.setVisible(False)
+                except Exception:
+                    pass
+            try:
+                if krea2_host is not None:
+                    krea2_host.setVisible(bool(visible))
+            except Exception:
+                pass
+
+            for i in range(root.count()):
+                item = root.itemAt(i)
+                try:
+                    w = item.widget()
+                except Exception:
+                    w = None
+                if w is krea2_host:
+                    try:
+                        krea2_host.setVisible(bool(visible))
+                    except Exception:
+                        pass
+                elif w is lens_host or w is chroma_host or w is ideogram_host or w is boogu_host:
+                    try:
+                        if w is not None:
+                            w.setVisible(False)
+                    except Exception:
+                        pass
+                else:
+                    _set_item_visible(item, not bool(visible))
+
+            for _w in list(getattr(self, "_txt2img_progress_widgets", []) or []) + list(getattr(self, "_txt2img_footer_widgets", []) or []):
+                try:
+                    if _w is not None:
+                        _w.setVisible(not bool(visible))
+                except Exception:
+                    pass
+
+            if visible:
+                try:
+                    loading = getattr(self, "_krea2_loading_label", None)
+                    if loading is not None and getattr(self, "_krea2_window", None) is None:
+                        loading.setVisible(True)
+                        loading.setText("Loading Krea 2 GGUF UI...")
+                except Exception:
+                    pass
+                if getattr(self, "_krea2_window", None) is None and not bool(getattr(self, "_krea2_open_pending", False)):
+                    self._krea2_open_pending = True
+                    try:
+                        QTimer.singleShot(40, self._open_krea2_ui)
+                    except Exception:
+                        self._open_krea2_ui()
+                else:
+                    try:
+                        self._open_krea2_ui()
+                    except Exception:
+                        pass
+            else:
+                self._krea2_open_pending = False
+                try:
+                    if krea2_host is not None:
+                        krea2_host.setVisible(False)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    def _open_boogu_ui(self):
+        """Show the Boogu Image helper UI embedded inside the txt2img tab."""
+        try:
+            host = getattr(self, "_boogu_embed_host", None)
+            lay = getattr(self, "_boogu_embed_layout", None)
+            if host is None or lay is None:
+                return None
+
+            self._boogu_open_pending = False
+            win = getattr(self, "_boogu_window", None)
+            if win is None:
+                try:
+                    loading = getattr(self, "_boogu_loading_label", None)
+                    if loading is not None:
+                        loading.setVisible(True)
+                        loading.setText("Loading Boogu Image UI...")
+                    host.setVisible(True)
+                    QApplication.processEvents()
+                except Exception:
+                    pass
+                try:
+                    from helpers.boogu_ui import BooguUI  # type: ignore
+                except Exception:
+                    from boogu_ui import BooguUI  # type: ignore
+
+                win = BooguUI(parent=host)
+                self._boogu_window = win
+                try:
+                    win.setParent(host)
+                except Exception:
+                    pass
+                try:
+                    win.setWindowFlags(Qt.Widget)
+                except Exception:
+                    pass
+                try:
+                    win.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+                except Exception:
+                    pass
+                try:
+                    loading = getattr(self, "_boogu_loading_label", None)
+                    if loading is not None:
+                        loading.setVisible(False)
+                except Exception:
+                    pass
+                try:
+                    lay.addWidget(win, 1)
+                except Exception:
+                    pass
+                try:
+                    win.destroyed.connect(lambda *_: setattr(self, "_boogu_window", None))
+                except Exception:
+                    pass
+
+            try:
+                host.setVisible(True)
+            except Exception:
+                pass
+            try:
+                win.show()
+            except Exception:
+                pass
+            try:
+                if hasattr(self, "status"):
+                    self.status.setText("Boogu Image UI shown inside TXT to IMG")
+            except Exception:
+                pass
+            return win
+        except Exception as exc:
+            self._boogu_open_pending = False
+            try:
+                loading = getattr(self, "_boogu_loading_label", None)
+                if loading is not None:
+                    loading.setVisible(True)
+                    loading.setText(f"Could not load Boogu Image UI:\n{exc}")
+            except Exception:
+                pass
+            try:
+                QMessageBox.warning(self, "Boogu Image", f"Could not show Boogu Image UI:\n{exc}")
+            except Exception:
+                pass
+            try:
+                if hasattr(self, "status"):
+                    self.status.setText(f"Could not show Boogu Image UI: {exc}")
+            except Exception:
+                pass
+            return None
+
+    def _set_boogu_embedded_visible(self, visible: bool):
+        """Toggle Boogu embedded view and hide txt2img controls/footer/tabs while Boogu owns the page."""
+        try:
+            if not bool(visible):
+                try:
+                    if self._engine_key_selected() in ("lens_turbo_u4", "chroma", "ideogram4_gguf", "krea2", "mage_image"):
+                        bh = getattr(self, "_boogu_embed_host", None)
+                        if bh is not None:
+                            bh.setVisible(False)
+                        return
+                except Exception:
+                    pass
+            root = getattr(self, "_txt2img_root_layout", None)
+            boogu_host = getattr(self, "_boogu_embed_host", None)
+            lens_host = getattr(self, "_lens_embed_host", None)
+            chroma_host = getattr(self, "_chroma_embed_host", None)
+            ideogram_host = getattr(self, "_ideogram4_embed_host", None)
+            krea2_host = getattr(self, "_krea2_embed_host", None)
+            boogu_host = getattr(self, "_boogu_embed_host", None)
+            if root is None:
+                return
+
+            def _set_item_visible(item, show: bool):
+                try:
+                    w = item.widget()
+                except Exception:
+                    w = None
+                if w is not None:
+                    try:
+                        w.setVisible(show)
+                    except Exception:
+                        pass
+                    return
+                try:
+                    l = item.layout()
+                except Exception:
+                    l = None
+                if l is not None:
+                    for ii in range(l.count()):
+                        try:
+                            _set_item_visible(l.itemAt(ii), show)
+                        except Exception:
+                            pass
+
+            try:
+                tabs = getattr(self, "txt2img_tabs", None)
+                if tabs is not None:
+                    try:
+                        tabs.setCurrentIndex(0)
+                    except Exception:
+                        pass
+                    try:
+                        tabs.setVisible(not bool(visible))
+                    except Exception:
+                        pass
+                    try:
+                        tabs.tabBar().setVisible(True)
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+
+            for _host in (lens_host, chroma_host, ideogram_host, krea2_host):
+                try:
+                    if _host is not None:
+                        _host.setVisible(False)
+                except Exception:
+                    pass
+            try:
+                if boogu_host is not None:
+                    boogu_host.setVisible(bool(visible))
+            except Exception:
+                pass
+
+            for i in range(root.count()):
+                item = root.itemAt(i)
+                try:
+                    w = item.widget()
+                except Exception:
+                    w = None
+                if w is boogu_host:
+                    try:
+                        boogu_host.setVisible(bool(visible))
+                    except Exception:
+                        pass
+                elif w is lens_host or w is chroma_host or w is ideogram_host or w is krea2_host:
+                    try:
+                        if w is not None:
+                            w.setVisible(False)
+                    except Exception:
+                        pass
+                else:
+                    _set_item_visible(item, not bool(visible))
+
+            for _w in list(getattr(self, "_txt2img_progress_widgets", []) or []) + list(getattr(self, "_txt2img_footer_widgets", []) or []):
+                try:
+                    if _w is not None:
+                        _w.setVisible(not bool(visible))
+                except Exception:
+                    pass
+
+            if visible:
+                try:
+                    loading = getattr(self, "_boogu_loading_label", None)
+                    if loading is not None and getattr(self, "_boogu_window", None) is None:
+                        loading.setVisible(True)
+                        loading.setText("Loading Boogu Image UI...")
+                except Exception:
+                    pass
+                if getattr(self, "_boogu_window", None) is None and not bool(getattr(self, "_boogu_open_pending", False)):
+                    self._boogu_open_pending = True
+                    try:
+                        QTimer.singleShot(40, self._open_boogu_ui)
+                    except Exception:
+                        self._open_boogu_ui()
+                else:
+                    try:
+                        self._open_boogu_ui()
+                    except Exception:
+                        pass
+            else:
+                self._boogu_open_pending = False
+                try:
+                    if boogu_host is not None:
+                        boogu_host.setVisible(False)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    def _open_mage_ui(self):
+        """Show the Mage Image helper UI embedded inside the txt2img tab."""
+        try:
+            host = getattr(self, "_mage_embed_host", None)
+            lay = getattr(self, "_mage_embed_layout", None)
+            if host is None or lay is None:
+                return None
+
+            self._mage_open_pending = False
+            win = getattr(self, "_mage_window", None)
+            if win is None:
+                try:
+                    loading = getattr(self, "_mage_loading_label", None)
+                    if loading is not None:
+                        loading.setVisible(True)
+                        loading.setText("Loading Mage Image UI...")
+                    host.setVisible(True)
+                    QApplication.processEvents()
+                except Exception:
+                    pass
+                try:
+                    from helpers.mage import MageUI  # type: ignore
+                except Exception:
+                    from mage import MageUI  # type: ignore
+
+                win = MageUI(parent=host)
+                self._mage_window = win
+                try:
+                    win.setParent(host)
+                except Exception:
+                    pass
+                try:
+                    win.setWindowFlags(Qt.Widget)
+                except Exception:
+                    pass
+                try:
+                    win.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+                except Exception:
+                    pass
+                try:
+                    if hasattr(win, "generated"):
+                        win.generated.connect(self.fileReady.emit)
+                except Exception:
+                    pass
+                try:
+                    loading = getattr(self, "_mage_loading_label", None)
+                    if loading is not None:
+                        loading.setVisible(False)
+                except Exception:
+                    pass
+                try:
+                    lay.addWidget(win, 1)
+                except Exception:
+                    pass
+                try:
+                    win.destroyed.connect(lambda *_: setattr(self, "_mage_window", None))
+                except Exception:
+                    pass
+
+            try:
+                host.setVisible(True)
+            except Exception:
+                pass
+            try:
+                win.show()
+            except Exception:
+                pass
+            try:
+                if hasattr(self, "status"):
+                    self.status.setText("Mage Image UI shown inside TXT to IMG")
+            except Exception:
+                pass
+            return win
+        except Exception as exc:
+            self._mage_open_pending = False
+            try:
+                loading = getattr(self, "_mage_loading_label", None)
+                if loading is not None:
+                    loading.setVisible(True)
+                    loading.setText(f"Could not load Mage Image UI:\n{exc}")
+            except Exception:
+                pass
+            try:
+                QMessageBox.warning(self, "Mage Image", f"Could not show Mage Image UI:\n{exc}")
+            except Exception:
+                pass
+            try:
+                if hasattr(self, "status"):
+                    self.status.setText(f"Could not show Mage Image UI: {exc}")
+            except Exception:
+                pass
+            return None
+
+    def _set_mage_embedded_visible(self, visible: bool):
+        """Toggle Mage embedded view and hide txt2img controls/footer/tabs while Mage owns the page."""
+        try:
+            if not bool(visible):
+                try:
+                    if self._engine_key_selected() in ("lens_turbo_u4", "chroma", "ideogram4_gguf", "krea2", "boogu_image"):
+                        mh = getattr(self, "_mage_embed_host", None)
+                        if mh is not None:
+                            mh.setVisible(False)
+                        return
+                except Exception:
+                    pass
+            root = getattr(self, "_txt2img_root_layout", None)
+            mage_host = getattr(self, "_mage_embed_host", None)
+            lens_host = getattr(self, "_lens_embed_host", None)
+            chroma_host = getattr(self, "_chroma_embed_host", None)
+            ideogram_host = getattr(self, "_ideogram4_embed_host", None)
+            krea2_host = getattr(self, "_krea2_embed_host", None)
+            boogu_host = getattr(self, "_boogu_embed_host", None)
+            if root is None:
+                return
+
+            def _set_item_visible(item, show: bool):
+                try:
+                    w = item.widget()
+                except Exception:
+                    w = None
+                if w is not None:
+                    try:
+                        w.setVisible(show)
+                    except Exception:
+                        pass
+                    return
+                try:
+                    l = item.layout()
+                except Exception:
+                    l = None
+                if l is not None:
+                    for ii in range(l.count()):
+                        try:
+                            _set_item_visible(l.itemAt(ii), show)
+                        except Exception:
+                            pass
+
+            try:
+                tabs = getattr(self, "txt2img_tabs", None)
+                if tabs is not None:
+                    try:
+                        tabs.setCurrentIndex(0)
+                    except Exception:
+                        pass
+                    try:
+                        tabs.setVisible(not bool(visible))
+                    except Exception:
+                        pass
+                    try:
+                        tabs.tabBar().setVisible(True)
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+
+            for _host in (lens_host, chroma_host, ideogram_host, krea2_host, boogu_host):
+                try:
+                    if _host is not None:
+                        _host.setVisible(False)
+                except Exception:
+                    pass
+            try:
+                if mage_host is not None:
+                    mage_host.setVisible(bool(visible))
+            except Exception:
+                pass
+
+            for i in range(root.count()):
+                item = root.itemAt(i)
+                try:
+                    w = item.widget()
+                except Exception:
+                    w = None
+                if w is mage_host:
+                    try:
+                        mage_host.setVisible(bool(visible))
+                    except Exception:
+                        pass
+                elif w is lens_host or w is chroma_host or w is ideogram_host or w is krea2_host or w is boogu_host:
+                    try:
+                        if w is not None:
+                            w.setVisible(False)
+                    except Exception:
+                        pass
+                else:
+                    _set_item_visible(item, not bool(visible))
+
+            for _w in list(getattr(self, "_txt2img_progress_widgets", []) or []) + list(getattr(self, "_txt2img_footer_widgets", []) or []):
+                try:
+                    if _w is not None:
+                        _w.setVisible(not bool(visible))
+                except Exception:
+                    pass
+
+            if visible:
+                try:
+                    loading = getattr(self, "_mage_loading_label", None)
+                    if loading is not None and getattr(self, "_mage_window", None) is None:
+                        loading.setVisible(True)
+                        loading.setText("Loading Mage Image UI...")
+                except Exception:
+                    pass
+                if getattr(self, "_mage_window", None) is None and not bool(getattr(self, "_mage_open_pending", False)):
+                    self._mage_open_pending = True
+                    try:
+                        QTimer.singleShot(40, self._open_mage_ui)
+                    except Exception:
+                        self._open_mage_ui()
+                else:
+                    try:
+                        self._open_mage_ui()
+                    except Exception:
+                        pass
+            else:
+                self._mage_open_pending = False
+                try:
+                    if mage_host is not None:
+                        mage_host.setVisible(False)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+
+    def _sync_zimg_sel_edit_footer_visibility(self):
+        """Hide the main txt2img footer while the Z-Image selective-edit tab is active."""
+        try:
+            tabs = getattr(self, "txt2img_tabs", None)
+            sel_tab = getattr(self, "_zimg_sel_edit_tab", None)
+            active = bool(tabs is not None and sel_tab is not None and tabs.currentWidget() is sel_tab)
+            for _w in list(getattr(self, "_txt2img_progress_widgets", []) or []) + list(getattr(self, "_txt2img_footer_widgets", []) or []):
+                try:
+                    if _w is not None:
+                        _w.setVisible(not active)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    def _zimg_sel_edit_current_gguf_settings(self) -> dict:
+        """Return the currently selected GGUF settings from txt2img's existing GGUF section."""
+        data = {"gguf_model_path": "", "gguf_instruct_path": "", "gguf_vae_path": "", "sd_cli_path": ""}
+        try:
+            if hasattr(self, "gguf_model_combo") and self.gguf_model_combo is not None:
+                data["gguf_model_path"] = str(self.gguf_model_combo.currentData() or "")
+        except Exception:
+            pass
+        try:
+            if hasattr(self, "gguf_instruct_combo") and self.gguf_instruct_combo is not None:
+                data["gguf_instruct_path"] = str(self.gguf_instruct_combo.currentData() or "")
+        except Exception:
+            pass
+        try:
+            if hasattr(self, "gguf_vae_combo") and self.gguf_vae_combo is not None:
+                data["gguf_vae_path"] = str(self.gguf_vae_combo.currentData() or "")
+        except Exception:
+            pass
+        try:
+            if hasattr(self, "sd_cli_path") and self.sd_cli_path is not None:
+                data["sd_cli_path"] = str(self.sd_cli_path.text() or "").strip()
+        except Exception:
+            pass
+        return data
+
+    def _open_zimage_sel_edit_ui(self):
+        """Show the Z-Image GGUF selective-edit helper embedded as a txt2img tab."""
+        try:
+            host = getattr(self, "_zimg_sel_edit_tab", None)
+            lay = getattr(self, "_zimg_sel_edit_tab_layout", None)
+            if host is None or lay is None:
+                return None
+
+            self._zimg_sel_edit_open_pending = False
+            win = getattr(self, "_zimg_sel_edit_window", None)
+            if win is None:
+                try:
+                    loading = getattr(self, "_zimg_sel_edit_loading_label", None)
+                    if loading is not None:
+                        loading.setVisible(True)
+                        loading.setText("Loading Z-Image selective edit UI...")
+                    QApplication.processEvents()
+                except Exception:
+                    pass
+                try:
+                    from helpers.zimage_sel_edit import ZImageSelectiveEditWidget  # type: ignore
+                except Exception:
+                    from zimage_sel_edit import ZImageSelectiveEditWidget  # type: ignore
+
+                try:
+                    win = ZImageSelectiveEditWidget(parent=host, embedded=True, gguf_provider=self._zimg_sel_edit_current_gguf_settings)
+                except TypeError:
+                    win = ZImageSelectiveEditWidget(host)
+                    try:
+                        win.gguf_provider = self._zimg_sel_edit_current_gguf_settings
+                    except Exception:
+                        pass
+                self._zimg_sel_edit_window = win
+                try:
+                    win.setParent(host)
+                except Exception:
+                    pass
+                try:
+                    win.setWindowFlags(Qt.Widget)
+                except Exception:
+                    pass
+                try:
+                    win.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+                except Exception:
+                    pass
+                try:
+                    if hasattr(win, "output_path") and hasattr(self, "output_path"):
+                        _out = self.output_path.text().strip()
+                        if _out:
+                            win.output_path.setText(_out)
+                except Exception:
+                    pass
+                try:
+                    if hasattr(win, "fileReady"):
+                        win.fileReady.connect(self._on_zimg_sel_edit_file_ready)
+                except Exception:
+                    pass
+                try:
+                    loading = getattr(self, "_zimg_sel_edit_loading_label", None)
+                    if loading is not None:
+                        loading.setVisible(False)
+                except Exception:
+                    pass
+                try:
+                    lay.addWidget(win, 1)
+                except Exception:
+                    pass
+                try:
+                    win.destroyed.connect(lambda *_: setattr(self, "_zimg_sel_edit_window", None))
+                except Exception:
+                    pass
+
+            try:
+                win.show()
+            except Exception:
+                pass
+            try:
+                if hasattr(self, "status"):
+                    self.status.setText("Z-Image GGUF selective-edit tab ready")
+            except Exception:
+                pass
+            return win
+        except Exception as exc:
+            self._zimg_sel_edit_open_pending = False
+            try:
+                loading = getattr(self, "_zimg_sel_edit_loading_label", None)
+                if loading is not None:
+                    loading.setVisible(True)
+                    loading.setText(f"Could not load Z-Image selective edit UI:\n{exc}")
+            except Exception:
+                pass
+            try:
+                QMessageBox.warning(self, "Z-Image selective edit", f"Could not show Z-Image selective edit UI:\n{exc}")
+            except Exception:
+                pass
+            try:
+                if hasattr(self, "status"):
+                    self.status.setText(f"Could not show Z-Image selective edit UI: {exc}")
+            except Exception:
+                pass
+            return None
+
+    def _set_zimg_sel_edit_tab_visible(self, visible: bool):
+        """Add/remove the Selective Edit tab for Z-Image GGUF only."""
+        try:
+            tabs = getattr(self, "txt2img_tabs", None)
+            tab = getattr(self, "_zimg_sel_edit_tab", None)
+            if tabs is None or tab is None:
+                return
+            idx = tabs.indexOf(tab)
+            if bool(visible):
+                if idx < 0:
+                    try:
+                        tabs.insertTab(1, tab, "Selective Edit")
+                    except Exception:
+                        tabs.addTab(tab, "Selective Edit")
+                if getattr(self, "_zimg_sel_edit_window", None) is None and not bool(getattr(self, "_zimg_sel_edit_open_pending", False)):
+                    self._zimg_sel_edit_open_pending = True
+                    try:
+                        QTimer.singleShot(40, self._open_zimage_sel_edit_ui)
+                    except Exception:
+                        self._open_zimage_sel_edit_ui()
+            else:
+                self._zimg_sel_edit_open_pending = False
+                if idx >= 0:
+                    try:
+                        if tabs.currentIndex() == idx:
+                            tabs.setCurrentIndex(0)
+                    except Exception:
+                        pass
+                    try:
+                        tabs.removeTab(idx)
+                    except Exception:
+                        pass
+            try:
+                self._sync_zimg_sel_edit_footer_visibility()
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+    def _on_zimg_sel_edit_file_ready(self, path: str):
+        try:
+            self.fileReady.emit(str(path))
+        except Exception:
+            pass
+        try:
+            if hasattr(self, "status"):
+                self.status.setText(f"Selective edit created: {path}")
         except Exception:
             pass
 
@@ -4230,6 +5310,12 @@ class Txt2ImgPane(QWidget):
                     key = "lens_turbo_u4"
                 elif "ideogram" in text:
                     key = "ideogram4_gguf"
+                elif "krea" in text:
+                    key = "krea2"
+                elif "boogu" in text:
+                    key = "boogu_image"
+                elif "mage" in text:
+                    key = "mage_image"
                 elif "gguf" in text:
                     key = "zimage_gguf"
                 elif "z-image" in text or "zimage" in text:
@@ -4246,26 +5332,24 @@ class Txt2ImgPane(QWidget):
         is_chroma = (key == "chroma")
         is_lens = (key == "lens_turbo_u4")
         is_ideogram4 = (key == "ideogram4_gguf")
+        is_krea2 = (key == "krea2")
+        is_boogu = (key == "boogu_image")
+        is_mage = (key == "mage_image")
 
-        # Z-Image-only UI: init-image (img2img) row (FP16 only; GGUF does not support init images)
+        # Generic img2img/init-image row is hidden globally and forced off.
+        # GGUF selective edit still lives in its own dedicated tab.
         try:
-            _show_i2i = bool(key == "zimage")
-            for _w in (getattr(self, "zimg_i2i_label", None), getattr(self, "zimg_i2i_wrap", None)):
-                if _w is not None:
-                    _w.setVisible(_show_i2i)
+            self._force_hide_img2img_section()
+        except Exception:
+            pass
 
-            # Safety: if user previously enabled init-image, force-disable it for GGUF / qwen (no init-image support)
-            if bool(key in ("zimage_gguf", "qwen2512", "lens_turbo_u4", "chroma", "ideogram4_gguf")):
-                try:
-                    if getattr(self, "zimg_init_enable", None) is not None:
-                        self.zimg_init_enable.setChecked(False)
-                except Exception:
-                    pass
+        try:
+            self._set_zimg_sel_edit_tab_visible(bool(is_gguf))
         except Exception:
             pass
 
         # If switching to Z-Image / qwen, aggressively try to free CUDA VRAM
-        if is_zimage or is_qwen or is_lens or is_chroma or is_ideogram4:
+        if is_zimage or is_qwen or is_lens or is_chroma or is_ideogram4 or is_krea2 or is_boogu or is_mage:
             try:
                 _aggressive_free_cuda_vram()
             except Exception:
@@ -4288,6 +5372,12 @@ class Txt2ImgPane(QWidget):
                     self.banner.setText("Text to image with Chroma")
                 elif is_ideogram4:
                     self.banner.setText("Text to image with Ideogram 4 GGUF")
+                elif is_krea2:
+                    self.banner.setText("Text to image with Krea 2 GGUF")
+                elif is_boogu:
+                    self.banner.setText("Text to image with Boogu Image")
+                elif is_mage:
+                    self.banner.setText("Text to image with Mage Image")
                 else:
                     self.banner.setText(base or "Text to Image with SDXL Loader")
         except Exception:
@@ -4301,12 +5391,12 @@ class Txt2ImgPane(QWidget):
         try:
             if picker is not None:
                 # Hide the empty picker for Chroma, otherwise keep it visible.
-                picker.setVisible(not (is_chroma or is_ideogram4))
+                picker.setVisible(not (is_chroma or is_ideogram4 or is_krea2 or is_boogu or is_mage))
                 # Update the disclosure title: 'Model' for SD engines, 'LoRA' for Z-Image
                 try:
                     btn = getattr(picker, "_btn", None)
                     if btn is not None:
-                        btn.setText("Lens UI" if is_lens else ("qwen models" if is_qwen else ("GGUF" if is_gguf else ("LoRA" if is_zimage else ("Ideogram" if is_ideogram4 else ("Chroma" if is_chroma else "Model"))))))
+                        btn.setText("Lens UI" if is_lens else ("Boogu Image" if is_boogu else ("Mage Image" if is_mage else ("Krea 2" if is_krea2 else ("qwen models" if is_qwen else ("GGUF" if is_gguf else ("LoRA" if is_zimage else ("Ideogram" if is_ideogram4 else ("Chroma" if is_chroma else "Model")))))))))
                 except Exception:
                     pass
         except Exception:
@@ -4321,15 +5411,15 @@ class Txt2ImgPane(QWidget):
                        getattr(self, "model_refresh", None),
                        getattr(self, "model_browse", None)):
                 if _w is not None:
-                    _w.setVisible(not (is_zimage or is_qwen or is_lens or is_chroma or is_ideogram4))
+                    _w.setVisible(not (is_zimage or is_qwen or is_lens or is_chroma or is_ideogram4 or is_krea2 or is_boogu or is_mage))
 
             # LoRA labels: show engine-specific text
             lora_label = getattr(self, "lora_label", None)
             if lora_label is not None:
-                lora_label.setText("LoRA (Z-Image)" if is_zimage else ("LoRA (Qwen)" if is_qwen else ("Lens UI" if is_lens else ("Ideogram UI" if is_ideogram4 else "LoRA (SDXL)"))))
+                lora_label.setText("LoRA (Z-Image)" if is_zimage else ("LoRA (Qwen)" if is_qwen else ("Lens UI" if is_lens else ("Boogu Image UI" if is_boogu else ("Mage Image UI" if is_mage else ("Krea 2 UI" if is_krea2 else ("Ideogram UI" if is_ideogram4 else "LoRA (SDXL)")))))))
             lora2_label = getattr(self, "lora2_label", None)
             if lora2_label is not None:
-                lora2_label.setText("LoRA 2 (Z-Image)" if is_zimage else ("LoRA 2 (Qwen)" if is_qwen else ("" if (is_lens or is_ideogram4) else "LoRA 2 (SDXL)")))
+                lora2_label.setText("LoRA 2 (Z-Image)" if is_zimage else ("LoRA 2 (Qwen)" if is_qwen else ("" if (is_lens or is_ideogram4 or is_krea2 or is_boogu or is_mage) else "LoRA 2 (SDXL)")))
 
             # GGUF selectors: visible only for GGUF engine
             for _w in (
@@ -4389,7 +5479,7 @@ class Txt2ImgPane(QWidget):
         try:
             lab = getattr(self, "preset_label", None)
             combo = getattr(self, "preset_combo", None)
-            visible = not (is_zimage or is_qwen or is_lens or is_chroma or is_ideogram4)
+            visible = not (is_zimage or is_qwen or is_lens or is_chroma or is_ideogram4 or is_krea2 or is_boogu or is_mage)
             if lab is not None:
                 lab.setVisible(visible)
             if combo is not None:
@@ -4397,20 +5487,66 @@ class Txt2ImgPane(QWidget):
         except Exception:
             pass
 
-        # Lens and Chroma use their existing helper UIs, embedded inside this tab.
-        # Do not route those through the generic txt2img controls.
-        try:
-            self._set_lens_embedded_visible(bool(is_lens))
-        except Exception:
-            pass
-        try:
-            self._set_chroma_embedded_visible(bool(is_chroma))
-        except Exception:
-            pass
-        try:
-            self._set_ideogram4_embedded_visible(bool(is_ideogram4))
-        except Exception:
-            pass
+        if not self._images_managed:
+            # Lens and Chroma use their existing helper UIs, embedded inside this tab.
+            # Do not route those through the generic txt2img controls.
+            try:
+                self._set_lens_embedded_visible(bool(is_lens))
+            except Exception:
+                pass
+            try:
+                self._set_chroma_embedded_visible(bool(is_chroma))
+            except Exception:
+                pass
+            try:
+                self._set_ideogram4_embedded_visible(bool(is_ideogram4))
+            except Exception:
+                pass
+            try:
+                self._set_krea2_embedded_visible(bool(is_krea2))
+            except Exception:
+                pass
+            try:
+                self._set_boogu_embedded_visible(bool(is_boogu))
+            except Exception:
+                pass
+            try:
+                self._set_mage_embedded_visible(bool(is_mage))
+            except Exception:
+                pass
+        if is_mage:
+            try:
+                self._last_engine_key = "mage_image"
+            except Exception:
+                pass
+            try:
+                if saved_fmt is not None and hasattr(self, "format_combo"):
+                    self.format_combo.setCurrentText(str(saved_fmt))
+            except Exception:
+                pass
+            return
+        if is_boogu:
+            try:
+                self._last_engine_key = "boogu_image"
+            except Exception:
+                pass
+            try:
+                if saved_fmt is not None and hasattr(self, "format_combo"):
+                    self.format_combo.setCurrentText(str(saved_fmt))
+            except Exception:
+                pass
+            return
+        if is_krea2:
+            try:
+                self._last_engine_key = "krea2"
+            except Exception:
+                pass
+            try:
+                if saved_fmt is not None and hasattr(self, "format_combo"):
+                    self.format_combo.setCurrentText(str(saved_fmt))
+            except Exception:
+                pass
+            return
         if is_ideogram4:
             try:
                 self._last_engine_key = "ideogram4_gguf"
@@ -4945,7 +6081,7 @@ class Txt2ImgPane(QWidget):
 
         try:
 
-            QSettings('FrameVision','FrameVision').setValue("txt2img_prompt_preset", self._current_prompt_preset())
+            tool_preferences('txt2img').setValue("txt2img_prompt_preset", self._current_prompt_preset())
 
         except Exception:
 
@@ -5561,9 +6697,9 @@ class Txt2ImgPane(QWidget):
             "engine": engine_key,
             "prompt": self.prompt.toPlainText().strip(),
             "negative": self.negative.toPlainText().strip(),
-            "init_image_enabled": bool(getattr(self, "zimg_init_enable", None).isChecked()) if getattr(self, "zimg_init_enable", None) is not None else False,
-            "init_image": (getattr(self, "zimg_init_path", None).text().strip() if getattr(self, "zimg_init_path", None) is not None else ""),
-            "img2img_strength": float(getattr(self, "zimg_strength", None).value()) if getattr(self, "zimg_strength", None) is not None else 0.35,
+            "init_image_enabled": False,
+            "init_image": "",
+            "img2img_strength": 0.35,
             "seed": seed,
             "seed_policy": ["fixed","random","increment"][self.seed_policy.currentIndex()],
             "batch": int(self.batch.value()),
@@ -5571,7 +6707,8 @@ class Txt2ImgPane(QWidget):
             "output": self.output_path.text().strip(),
             "show_in_player": self.show_in_player.isChecked(),
             "use_queue": bool(self.use_queue.isChecked()),
-            "vram_profile": self.vram_profile.currentText(),
+            # Compatibility only: old queue/result readers may still expect this key.
+            "vram_profile": getattr(self, "_vram_profile_compat", "Auto"),
             "sd_cli_path": (self.sd_cli_path.text().strip() if hasattr(self, "sd_cli_path") else ""),
             "sampler": self.sampler.currentText(),
             "flow_shift": (int(self.qwen_flow_shift.value()) if hasattr(self, "qwen_flow_shift") else 3),
@@ -5761,7 +6898,6 @@ class Txt2ImgPane(QWidget):
         except Exception:
             pass
         try:
-            if hasattr(self, 'vram_profile'): self.vram_profile.setCurrentText(s['vram_profile']) if 'vram_profile' in s else None
             if hasattr(self, 'sampler'): self.sampler.setCurrentText(s['sampler']) if 'sampler' in s else None
             if hasattr(self, 'attn_slicing'): self.attn_slicing.setChecked(bool(s['attn_slicing'])) if 'attn_slicing' in s else None
             if hasattr(self, 'vae_device'): self.vae_device.setCurrentText(str(s['vae_device'])) if 'vae_device' in s else None
@@ -5805,11 +6941,11 @@ class Txt2ImgPane(QWidget):
         except Exception: pass
         try: d["negative"] = self.negative.toPlainText().strip()
         except Exception: pass
-        try: d["init_image_enabled"] = bool(getattr(self, "zimg_init_enable", None).isChecked()) if getattr(self, "zimg_init_enable", None) is not None else False
+        try: d["init_image_enabled"] = False
         except Exception: pass
-        try: d["init_image"] = getattr(self, "zimg_init_path", None).text().strip() if getattr(self, "zimg_init_path", None) is not None else ""
+        try: d["init_image"] = ""
         except Exception: pass
-        try: d["img2img_strength"] = float(getattr(self, "zimg_strength", None).value()) if getattr(self, "zimg_strength", None) is not None else 0.35
+        try: d["img2img_strength"] = 0.35
         except Exception: pass
         try: d["seed"] = int(self.seed.value())
         except Exception: pass
@@ -5896,8 +7032,6 @@ class Txt2ImgPane(QWidget):
         except Exception: pass
         try: d["show_in_player"] = bool(self.show_in_player.isChecked())
         except Exception: pass
-        try: d["vram_profile"] = self.vram_profile.currentText()
-        except Exception: pass
         try: d["output"] = self.output_path.text().strip()
         except Exception: pass
         try: d["a1111_url"] = self._a1111_url_removed.text().strip()
@@ -5951,6 +7085,8 @@ class Txt2ImgPane(QWidget):
         for obj, sig in [
             (self.seed, 'valueChanged'),
             (self.seed_policy, 'currentIndexChanged'),
+            # Save engine changes immediately so the selected backend survives restart.
+            (getattr(self, 'engine_combo', None), 'currentIndexChanged'),
             (self.batch, 'valueChanged'),
             (self.size_combo, 'currentIndexChanged'),
             (getattr(self,'size_manual_w', None), 'valueChanged'),
@@ -5975,7 +7111,6 @@ class Txt2ImgPane(QWidget):
             (self.fit_check, 'toggled'),
             (self.use_queue, 'toggled'),
             (self.show_in_player, 'toggled'),
-            (self.vram_profile, 'currentIndexChanged'),
             (self.output_path, 'textChanged'),
             (getattr(self, '_a1111_url_removed', None), 'textChanged'),
             (getattr(self, '_qwen_cli_template_removed', None), 'textChanged'),
@@ -6750,24 +7885,23 @@ def _gen_via_zimage(job: dict, out_dir: Path, progress_cb=None, cancel_event=Non
         "--filename_template", fname_tmpl,
     ]
 
-    # Optional: image-to-image (init image) for Z-Image (FP16 only) to keep identity/composition
+    # Optional img2img / selective edit support for Z-Image.
+    # If a mask image is also present, pass it through to the helper CLI as --mask-image.
     try:
-        init_img = (job.get("init_image") or "").strip()
+        init_img = (job.get("init_image") or job.get("source_image") or "").strip()
     except Exception:
         init_img = ""
+    try:
+        mask_img = (job.get("mask_image") or "").strip()
+    except Exception:
+        mask_img = ""
     try:
         init_enabled = bool(job.get("init_image_enabled", True))
     except Exception:
         init_enabled = True
-    # GGUF backend: init images are not supported; force-disable
-    try:
-        if str(job.get("engine") or "").strip().lower() == "zimage_gguf":
-            init_enabled = False
-    except Exception:
-        pass
     if init_enabled and init_img:
         try:
-            strength = float(job.get("img2img_strength", 0.35))
+            strength = float(job.get("img2img_strength", job.get("strength", 0.35)))
         except Exception:
             strength = 0.35
         # Clamp to sane range
@@ -6776,6 +7910,17 @@ def _gen_via_zimage(job: dict, out_dir: Path, progress_cb=None, cancel_event=Non
         except Exception:
             strength = 0.35
         args += ["--init-image", str(init_img), "--strength", str(strength)]
+        if mask_img:
+            args += ["--mask-image", str(mask_img)]
+    try:
+        if str(job.get("gguf_model_path") or "").strip():
+            args += ["--gguf-model", str(job.get("gguf_model_path") or "").strip()]
+        if str(job.get("gguf_instruct_path") or "").strip():
+            args += ["--gguf-instruct", str(job.get("gguf_instruct_path") or "").strip()]
+        if str(job.get("gguf_vae_path") or "").strip():
+            args += ["--gguf-vae", str(job.get("gguf_vae_path") or "").strip()]
+    except Exception:
+        pass
 
     # Backend switch: Diffusers (default) vs GGUF (stable-diffusion.cpp)
     try:
@@ -7854,7 +8999,7 @@ def _t2i_apply_from_dict(self, s: dict):
         'steps_slider','cfg_scale','sampler','model_combo','lora_combo','lora_strength',
         'lora2_combo','lora2_strength','attn_slicing','vae_device','gpu_index','threads',
         'format_combo','filename_template','hires_helper','fit_check',
-        'chroma_offload_cpu','use_queue','show_in_player','vram_profile','output_path'
+        'chroma_offload_cpu','use_queue','show_in_player','output_path'
     ]
     blocked = []
     for name in widgets:

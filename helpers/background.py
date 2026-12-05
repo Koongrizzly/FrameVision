@@ -6,8 +6,8 @@ Design goals:
 - Can be imported as a widget (BgRemovePane) into a larger app later.
 - Standalone main() available for quick testing.
 - Uses ONNX models stored under: root/models/bg/
-    - BiRefNet-COD-epoch_125.onnx
-    - modnet.onnx
+    - BiRefNet-COD-epoch_125.onnx (or another BiRefNet*.onnx alias)
+    - modnet.onnx (or another modnet*.onnx alias)
 - Persists settings to: root/presets/setsave/bg_remove.json
 
 Notes:
@@ -35,50 +35,14 @@ from PySide6 import QtCore, QtGui, QtWidgets
 # -------------------------
 
 def _remove_hide_state_path() -> str:
-    """Match helpers/remove_hide.py storage location (AppDataLocation)."""
-    try:
-        env_dir = os.environ.get("FRAMEVISION_STATE_DIR", "").strip()
-        if env_dir:
-            try:
-                os.makedirs(env_dir, exist_ok=True)
-            except Exception:
-                pass
-            return str(Path(env_dir) / "remove_hide_state.json")
-    except Exception:
-        pass
-
-    try:
-        base = QtCore.QStandardPaths.writableLocation(QtCore.QStandardPaths.AppDataLocation)
-        if base:
-            try:
-                os.makedirs(base, exist_ok=True)
-            except Exception:
-                pass
-            return str(Path(base) / "remove_hide_state.json")
-    except Exception:
-        pass
-
-    # Fallback: project root
-    try:
-        return str(_project_root() / "remove_hide_state.json")
-    except Exception:
-        return os.path.abspath("remove_hide_state.json")
-
+    return str(_project_root() / "presets" / "setsave" / "remove_hide_state.json")
 
 def _hidden_ids() -> set:
-    """Return hidden ids set; best-effort (never raises)."""
-    sp = _remove_hide_state_path()
     try:
-        if not os.path.exists(sp):
-            return set()
-        raw = Path(sp).read_text(encoding="utf-8", errors="replace")
-        data = json.loads(raw) if raw.strip() else {}
-        ids = data.get("hidden_ids", []) if isinstance(data, dict) else []
-        if not isinstance(ids, list):
-            return set()
-        return set(str(x) for x in ids)
-    except Exception:
-        return set()
+        from helpers.remove_hide import runtime_hidden_ids
+    except ImportError:
+        from remove_hide import runtime_hidden_ids
+    return set(runtime_hidden_ids())
 
 
 # -------------------------
@@ -86,12 +50,137 @@ def _hidden_ids() -> set:
 # -------------------------
 
 def _project_root() -> Path:
-    # helpers/bg_remove.py -> root
-    return Path(__file__).resolve().parents[1]
+    # helpers/background.py -> root. If this file is ever run/copied from the
+    # project root directly, use that folder instead of stepping one level too far.
+    p = Path(__file__).resolve()
+    if p.parent.name.lower() == "helpers":
+        return p.parent.parent
+    return p.parent
 
 
 def _ensure_dir(p: Path) -> None:
     p.mkdir(parents=True, exist_ok=True)
+
+
+def _onnx_file_ok(path: Path, min_bytes: int = 1024) -> bool:
+    """Return True for a real, complete-looking ONNX file. Never accepts temp files."""
+    try:
+        if not path.exists() or not path.is_file():
+            return False
+        name = path.name.lower()
+        if name.endswith((".part", ".tmp", ".download", ".crdownload")):
+            return False
+        if path.suffix.lower() != ".onnx":
+            return False
+        return int(path.stat().st_size) >= int(min_bytes)
+    except Exception:
+        return False
+
+
+def _iter_onnx_files(models_dir: Path):
+    try:
+        for p in sorted(Path(models_dir).iterdir(), key=lambda x: x.name.lower()):
+            if p.is_file() and p.suffix.lower() == ".onnx":
+                yield p
+    except Exception:
+        return
+
+
+def _find_onnx_model(models_dir: Path, preferred_names, name_markers, min_bytes: int) -> Path:
+    """Find a model by exact filename first, then by safe filename markers.
+
+    This avoids the old problem where a folder being non-empty could be treated as
+    success, while still accepting downloaded aliases like BiRefNet*.onnx.
+    """
+    models_dir = Path(models_dir)
+
+    for name in preferred_names:
+        p = models_dir / str(name)
+        if _onnx_file_ok(p, min_bytes):
+            return p
+
+    markers = tuple(str(m).lower() for m in name_markers if str(m).strip())
+    for p in _iter_onnx_files(models_dir):
+        n = p.name.lower()
+        if any(m in n for m in markers) and _onnx_file_ok(p, min_bytes):
+            return p
+
+    # Missing fallback keeps the UI error stable and tells the user the canonical name.
+    return models_dir / str(preferred_names[0])
+
+
+def _birefnet_model_path(models_dir: Path) -> Path:
+    return _find_onnx_model(
+        models_dir,
+        preferred_names=(
+            "BiRefNet-COD-epoch_125.onnx",
+            "BiRefNet.onnx",
+            "birefnet.onnx",
+        ),
+        name_markers=("birefnet", "biref"),
+        # The COD model is roughly 900 MB. A low floor avoids accepting broken stubs.
+        min_bytes=100 * 1024 * 1024,
+    )
+
+
+def _modnet_model_path(models_dir: Path) -> Path:
+    return _find_onnx_model(
+        models_dir,
+        preferred_names=(
+            "modnet.onnx",
+            "modnet_photographic_portrait_matting.onnx",
+            "model.onnx",
+        ),
+        name_markers=("modnet", "portrait_matting"),
+        min_bytes=1 * 1024 * 1024,
+    )
+
+
+def _rmbg14_model_path(models_dir: Path, *, fp16: bool = False) -> Path:
+    if fp16:
+        return _find_onnx_model(
+            models_dir,
+            preferred_names=(
+                "RMBG-14_fp16.onnx",
+                "RMBG-1.4_fp16.onnx",
+                "model_fp16.onnx",
+            ),
+            name_markers=("rmbg-14_fp16", "rmbg_14_fp16", "rmbg-1.4_fp16", "model_fp16"),
+            min_bytes=40 * 1024 * 1024,
+        )
+    return _find_onnx_model(
+        models_dir,
+        preferred_names=(
+            "RMBG-14.onnx",
+            "RMBG-1.4.onnx",
+        ),
+        name_markers=("rmbg-14", "rmbg_14", "rmbg-1.4"),
+        min_bytes=80 * 1024 * 1024,
+    )
+
+
+def _friendly_onnx_label(path: Path) -> str:
+    name = path.name
+    low = name.lower()
+    if "biref" in low:
+        return "BiRefNet (general objects, slow)"
+    if "modnet" in low or "portrait" in low:
+        return "MODNet (portraits, fast)"
+    if "rmbg" in low:
+        if "fp16" in low:
+            return "RMBG-1.4 FP16 (test)"
+        return "RMBG-1.4 (test)"
+    return f"ONNX: {path.stem}"
+
+
+def _unique_model_label(base: str, existing: Dict[str, OnnxModel] | set[str]) -> str:
+    used = set(existing.keys()) if isinstance(existing, dict) else set(existing)
+    if base not in used:
+        return base
+    i = 2
+    while f"{base} #{i}" in used:
+        i += 1
+    return f"{base} #{i}"
 
 
 class SettingsStore(QtCore.QObject):
@@ -219,6 +308,7 @@ class OnnxModel:
         self._session = None
         self._input_name = None
         self._input_shape = None
+        self._input_type = None
 
     def is_available(self) -> bool:
         return self.path.exists()
@@ -244,6 +334,7 @@ class OnnxModel:
             raise RuntimeError(f"Model has no inputs: {self.path.name}")
         self._input_name = inputs[0].name
         self._input_shape = inputs[0].shape
+        self._input_type = getattr(inputs[0], "type", None)
 
     @property
     def input_name(self) -> str:
@@ -260,6 +351,13 @@ class OnnxModel:
     def run(self, input_tensor: np.ndarray) -> np.ndarray:
         self.ensure_loaded()
         assert self._session is not None
+        try:
+            if self._input_type and "float16" in str(self._input_type).lower():
+                input_tensor = input_tensor.astype(np.float16, copy=False)
+            else:
+                input_tensor = input_tensor.astype(np.float32, copy=False)
+        except Exception:
+            pass
         out = self._session.run(None, {self.input_name: input_tensor})
         if not out:
             raise RuntimeError(f"No outputs from model: {self.path.name}")
@@ -683,13 +781,10 @@ class BgRemovePane(QtWidgets.QWidget):
         except Exception:
             pass
 
-        self.models: Dict[str, OnnxModel] = {
-            "BiRefNet (general objects, slow)": OnnxModel(self._models_dir / "BiRefNet-COD-epoch_125.onnx", "BiRefNet"),
-            "MODNet (portraits, fast)": OnnxModel(self._models_dir / "modnet.onnx", "MODNet"),
-        }
+        self.models: Dict[str, OnnxModel] = self._discover_onnx_models()
 
         defaults = {
-            "model_key": "BiRefNet (general objects)",
+            "model_key": "BiRefNet (general objects, slow)",
             "ref_long_side": 1024,
             "normalize": "-1..1",
             "cutoff": 0.15,
@@ -747,6 +842,87 @@ class BgRemovePane(QtWidgets.QWidget):
         self._wire()
         self._apply_settings_to_ui(self.settings.data)
         self._refresh_model_status()
+
+        # Fancy banner: shared working QLabel style and per-tab default palette.
+        try:
+            from helpers.fancy_banner import install_fancy_banner
+        except ModuleNotFoundError:
+            from fancy_banner import install_fancy_banner
+        install_fancy_banner(self, 'Background Remover / SDXL Mask Inpaint', 'images')
+        
+
+    def showEvent(self, event: QtGui.QShowEvent) -> None:
+        super().showEvent(event)
+        self._refresh_model_status()
+
+    def _discover_onnx_models(self) -> Dict[str, OnnxModel]:
+        """Build the model dropdown from installed ONNX files.
+
+        Known models get friendly names. Any other .onnx file in models/bg is also
+        shown as a test entry so new one-file ONNX background removers can be tried
+        without patching the dropdown again.
+        """
+        models: Dict[str, OnnxModel] = {}
+        used_paths: set[str] = set()
+
+        def add(label: str, path: Path, model_label: str) -> None:
+            try:
+                rp = str(Path(path).resolve()).lower()
+            except Exception:
+                rp = str(path).lower()
+            if rp in used_paths:
+                return
+            used_paths.add(rp)
+            models[_unique_model_label(label, models)] = OnnxModel(Path(path), model_label)
+
+        known = (
+            ("BiRefNet (general objects, slow)", _birefnet_model_path(self._models_dir), "BiRefNet"),
+            ("MODNet (portraits, fast)", _modnet_model_path(self._models_dir), "MODNet"),
+            ("RMBG-1.4 (test)", _rmbg14_model_path(self._models_dir, fp16=False), "RMBG-1.4"),
+            ("RMBG-1.4 FP16 (test)", _rmbg14_model_path(self._models_dir, fp16=True), "RMBG-1.4 FP16"),
+        )
+        for label, path, model_label in known:
+            if _onnx_file_ok(Path(path), min_bytes=1 * 1024 * 1024):
+                add(label, Path(path), model_label)
+
+        for p in _iter_onnx_files(self._models_dir):
+            if not _onnx_file_ok(p, min_bytes=1 * 1024 * 1024):
+                continue
+            label = _friendly_onnx_label(p)
+            model_label = label.replace(" (test)", "").replace("ONNX: ", "")
+            add(label, p, model_label)
+
+        if not models:
+            # Stable fallback when no ONNX files are installed yet.
+            add("BiRefNet (general objects, slow)", _birefnet_model_path(self._models_dir), "BiRefNet")
+            add("MODNet (portraits, fast)", _modnet_model_path(self._models_dir), "MODNet")
+        return models
+
+    def _sync_model_paths(self) -> None:
+        """Refresh model list in case ONNX files were added while the pane was open."""
+        old_key = str(self.settings.data.get("model_key", ""))
+        current = self.cmb_model.currentText() if hasattr(self, "cmb_model") else old_key
+        old_available = {k: str(m.path) for k, m in self.models.items()}
+        new_models = self._discover_onnx_models()
+        new_available = {k: str(m.path) for k, m in new_models.items()}
+        if old_available == new_available:
+            return
+        self.models = new_models
+        if hasattr(self, "cmb_model"):
+            blocker = QtCore.QSignalBlocker(self.cmb_model)
+            _ = blocker
+            self.cmb_model.clear()
+            self.cmb_model.addItems(list(self.models.keys()))
+            target = current if current in self.models else old_key
+            idx = self.cmb_model.findText(target)
+            if idx < 0 and self.cmb_model.count() > 0:
+                idx = 0
+            if idx >= 0:
+                self.cmb_model.setCurrentIndex(idx)
+                try:
+                    self.settings.set("model_key", self.cmb_model.currentText())
+                except Exception:
+                    pass
 
     # ---- UI
 
@@ -1666,8 +1842,12 @@ class BgRemovePane(QtWidgets.QWidget):
 
         model_key = str(s.get("model_key", ""))
         idx = self.cmb_model.findText(model_key)
+        if idx < 0 and model_key == "BiRefNet (general objects)":
+            idx = self.cmb_model.findText("BiRefNet (general objects, slow)")
         if idx >= 0:
             self.cmb_model.setCurrentIndex(idx)
+        elif self.cmb_model.count() > 0:
+            self.cmb_model.setCurrentIndex(0)
 
         self.sp_ref.setValue(int(s.get("ref_long_side", 1024)))
 
@@ -1806,19 +1986,30 @@ class BgRemovePane(QtWidgets.QWidget):
     # ---- Model status
 
     def _refresh_model_status(self) -> None:
-        missing = [k for k, m in self.models.items() if not m.is_available()]
-        if missing:
+        self._sync_model_paths()
+        model_key = str(self.settings.data.get("model_key") or self.cmb_model.currentText())
+        model = self.models.get(model_key)
+        if model is None and self.cmb_model.count() > 0:
+            model_key = self.cmb_model.currentText()
+            model = self.models.get(model_key)
+        if model is None or not model.is_available():
+            missing_name = model.path.name if model is not None else "no ONNX model selected"
             self.lbl_info.setText(
-                "Missing model files:\n"
-                + "\n".join(f"- {self.models[k].path.name}" for k in missing)
-                + "\n\nExpected location: models/bg/"
+                "Missing selected model file:\n"
+                f"- {missing_name}\n\n"
+                "Expected location: models/bg/"
             )
             self.lbl_info.setStyleSheet("color: #b66;")
             self.btn_run.setEnabled(False)
-        else:
-            self.lbl_info.setText("Tip: Start with MODNet for portraits, BiRefNet for general objects.")
-            self.lbl_info.setStyleSheet("color: #888;")
-            self.btn_run.setEnabled(True)
+            return
+
+        count = len([m for m in self.models.values() if m.is_available()])
+        self.lbl_info.setText(
+            f"Detected {count} ONNX background model(s). "
+            "Known files get friendly names; unknown .onnx files are shown as test entries."
+        )
+        self.lbl_info.setStyleSheet("color: #888;")
+        self.btn_run.setEnabled(True)
 
     # ---- Load/Save
 
@@ -2052,14 +2243,25 @@ class BgRemovePane(QtWidgets.QWidget):
         if self._pil_original is None:
             self._set_status("Open an image first.")
             return
-        model_key = self.settings.data.get("model_key")
-        model = self.models.get(str(model_key))
+        self._sync_model_paths()
+        model_key = str(self.settings.data.get("model_key"))
+        model = self.models.get(model_key)
+        if model is None and model_key == "BiRefNet (general objects)":
+            model_key = "BiRefNet (general objects, slow)"
+            model = self.models.get(model_key)
+        if model is None:
+            model_key = self.cmb_model.currentText()
+            model = self.models.get(str(model_key))
         if model is None:
             self._set_status("Invalid model selection.")
             return
         if not model.is_available():
             self._refresh_model_status()
             return
+        try:
+            self.settings.set("model_key", str(model_key))
+        except Exception:
+            pass
 
         self.progress.setVisible(True)
         self.btn_run.setEnabled(False)
@@ -2543,8 +2745,8 @@ def remove_background_file(
         pass
 
     models_dir = ROOT / "models" / "bg"
-    mod_modnet = OnnxModel(models_dir / "modnet.onnx", "MODNet")
-    mod_biref = OnnxModel(models_dir / "BiRefNet-COD-epoch_125.onnx", "BiRefNet")
+    mod_modnet = OnnxModel(_modnet_model_path(models_dir), "MODNet")
+    mod_biref = OnnxModel(_birefnet_model_path(models_dir), "BiRefNet")
 
     eng = (engine or "auto").lower().strip()
     if eng in {"modnet", "portrait"}:

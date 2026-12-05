@@ -48,7 +48,7 @@ import datetime
 import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 try:
     import numpy as _np  # optional fast path for PNG transition mask compositing
@@ -125,7 +125,19 @@ MAX_PREVIEW_ZOOM = 50.0
 TIMELINE_HANDOFF_TOLERANCE = 0.10
 TIMELINE_RIGHT_PADDING_PX = 180.0
 
+# Splitter comfort floors.
+# These are only used while panels are open. Collapse buttons still shrink a
+# section to its 34px header, but normal splitter dragging should feel like
+# show more / show less instead of snapping to "almost gone".
+TIMELINE_SPLITTER_HEADER_ONLY_SIZE = 34
+TIMELINE_SPLITTER_TIMELINE_MIN_OPEN = 90    # soft fallback only; do not fight manual splitter drags
+TIMELINE_SPLITTER_PREVIEW_MIN_OPEN = 90
+TIMELINE_SPLITTER_TOP_BAND_MIN_OPEN = 90
+TIMELINE_SPLITTER_LOG_MIN_OPEN = 34
+
 TRANSITION_ASSET_FOLDER = "assets/transitions"
+TRANSITION_ASSET_DOWNLOAD_MARKER_NAME = ".timeline_transitions_downloaded.flag"
+TRANSITION_ASSET_GITHUB_API_URL = "https://api.github.com/repos/Koongrizzly/FrameVision-Video-Timeline-Editor/contents/assets/transitions?ref=main"
 TEXT_ASSET_FOLDER = "assets/text"
 TEXT_ASSET_JSON_NAME = "text.json"
 TEXT_ASSET_PREVIEW_NAME = "preview.png"
@@ -266,7 +278,7 @@ AUDIO_SYNC_TOLERANCE_SECONDS = 0.35
 VISUAL_MASTER_DRIFT_CORRECTION_SECONDS = 0.18
 
 DEFAULT_EDITOR_FONT_SIZE = 9
-MIN_EDITOR_FONT_SIZE = 7
+MIN_EDITOR_FONT_SIZE = 6
 MAX_EDITOR_FONT_SIZE = 14
 
 EDITOR_THEME_DARK = "dark"
@@ -297,6 +309,7 @@ LAYOUT_PRESET_EDITING = "editing"
 LAYOUT_PRESET_TIMELINE_TOP = "timeline_top"
 LAYOUT_PRESET_MEDIA_TOP = "media_top"
 LAYOUT_PRESET_CLASSIC = "classic"
+LAYOUT_PRESET_TIMELINE_MIDDLE = "timeline_middle"
 # Legacy names are kept as aliases only so older project/settings JSON loads safely.
 LAYOUT_PRESET_PREVIEW_TOP = LAYOUT_PRESET_MEDIA_TOP
 LAYOUT_PRESET_PREVIEW_LEFT = LAYOUT_PRESET_EDITING
@@ -306,13 +319,15 @@ LAYOUT_PRESET_LABELS: Dict[str, str] = {
     LAYOUT_PRESET_EDITING: "Editing",
     LAYOUT_PRESET_TIMELINE_TOP: "Timeline Top",
     LAYOUT_PRESET_MEDIA_TOP: "Media Top",
+    LAYOUT_PRESET_TIMELINE_MIDDLE: "Timeline Middle",
     LAYOUT_PRESET_CLASSIC: "Classic",
 }
 LAYOUT_PRESET_TOOLTIPS: Dict[str, str] = {
     LAYOUT_PRESET_EDITING: "Timeline-only editing workspace; Media Bin, Transitions, Preview, and Logs stay collapsed.",
     LAYOUT_PRESET_TIMELINE_TOP: "Timeline full width on top; Media Bin, Transitions, and Preview below.",
-    LAYOUT_PRESET_MEDIA_TOP: "Media Bin, Transitions, and Preview on top with a slightly larger media band.",
-    LAYOUT_PRESET_CLASSIC: "Classic layout: Media Bin and Transitions on the left; Timeline above Preview on the right.",
+    LAYOUT_PRESET_MEDIA_TOP: "Media Bin, Transitions, Effects, and Preview on top with a slightly larger media band.",
+    LAYOUT_PRESET_TIMELINE_MIDDLE: "Timeline in the middle; Media Bin and Preview on the left; Transitions and Effects on the right.",
+    LAYOUT_PRESET_CLASSIC: "Classic layout: Media Bin, Transitions, and Effects on the left; Timeline above Preview on the right.",
 }
 VALID_LAYOUT_PRESETS = set(LAYOUT_PRESET_LABELS.keys())
 
@@ -339,6 +354,9 @@ def normalize_layout_preset(value: Any) -> str:
         "preview_top": LAYOUT_PRESET_MEDIA_TOP,
         "top_preview": LAYOUT_PRESET_MEDIA_TOP,
         "preview_above": LAYOUT_PRESET_MEDIA_TOP,
+        "timeline_middle": LAYOUT_PRESET_TIMELINE_MIDDLE,
+        "middle_timeline": LAYOUT_PRESET_TIMELINE_MIDDLE,
+        "timeline_center": LAYOUT_PRESET_TIMELINE_MIDDLE,
         "classic": LAYOUT_PRESET_CLASSIC,
         "legacy": LAYOUT_PRESET_CLASSIC,
     }
@@ -361,15 +379,18 @@ def default_layout_state_for_preset(value: Any) -> Dict[str, Any]:
         # v37: logs are still one click away, but they no longer steal editor space by default.
         "logs_collapsed": True,
         "main_splitter_sizes": [1, 1200],
-        "right_splitter_sizes": [360, 520, 34],
-        "preview_left_top_splitter_sizes": [520, 300, 900],
-        "preview_left_outer_splitter_sizes": [360, 520, 34],
+        "right_splitter_sizes": [340, 560, 34],
+        "preview_left_top_splitter_sizes": [460, 260, 260, 900],
+        "preview_left_outer_splitter_sizes": [340, 560, 34],
+        "timeline_middle_left_splitter_sizes": [360, 360],
+        "timeline_middle_right_splitter_sizes": [360, 360],
     }
     if preset == LAYOUT_PRESET_EDITING:
         state.update({
             "media_collapsed": True,
             "preview_collapsed": True,
             "transitions_collapsed": True,
+            "effects_collapsed": True,
             "logs_collapsed": True,
             "right_splitter_sizes": [900, 34],
             "preview_left_outer_splitter_sizes": [900, 34],
@@ -379,19 +400,28 @@ def default_layout_state_for_preset(value: Any) -> Dict[str, Any]:
         # first view shows about two tracks instead of only one-and-a-half.
         # User-adjusted splitter sizes still save/restore normally; this only
         # changes the default used when switching layouts or resetting layout.
-        state["right_splitter_sizes"] = [560, 320, 34]
-        state["preview_left_outer_splitter_sizes"] = [560, 320, 34]
+        state["right_splitter_sizes"] = [620, 300, 34]
+        state["preview_left_outer_splitter_sizes"] = [620, 300, 34]
     elif preset == LAYOUT_PRESET_MEDIA_TOP:
         # Default splitter position: keep the top Media/Transitions/Preview
         # band useful, but give a little more height to the Timeline by default.
-        state["right_splitter_sizes"] = [390, 490, 34]
-        state["preview_left_outer_splitter_sizes"] = [390, 490, 34]
-        state["preview_left_top_splitter_sizes"] = [520, 300, 900]
+        state["right_splitter_sizes"] = [320, 580, 34]
+        state["preview_left_outer_splitter_sizes"] = [320, 580, 34]
+        state["preview_left_top_splitter_sizes"] = [460, 260, 260, 900]
+    elif preset == LAYOUT_PRESET_TIMELINE_MIDDLE:
+        state.update({
+            "main_splitter_sizes": [360, 900, 360],
+            "right_splitter_sizes": [640, 34],
+            "preview_left_outer_splitter_sizes": [640, 34],
+            "timeline_middle_left_splitter_sizes": [360, 360],
+            "timeline_middle_right_splitter_sizes": [360, 360],
+        })
     elif preset == LAYOUT_PRESET_CLASSIC:
         state.update({
             "main_splitter_sizes": [330, 900],
-            "right_splitter_sizes": [430, 330, 34],
-            "preview_left_outer_splitter_sizes": [430, 330, 34],
+            "right_splitter_sizes": [500, 260, 34],
+            "preview_left_outer_splitter_sizes": [500, 260, 34],
+            "timeline_middle_right_splitter_sizes": [360, 360],
         })
     return state
 
@@ -417,10 +447,12 @@ def sanitize_layout_state(data: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     state["transitions_collapsed"] = bool_from_project_value(source.get("transitions_collapsed", state["transitions_collapsed"]), state["transitions_collapsed"])
     state["effects_collapsed"] = bool_from_project_value(source.get("effects_collapsed", state["effects_collapsed"]), state["effects_collapsed"])
     state["logs_collapsed"] = bool_from_project_value(source.get("logs_collapsed", state["logs_collapsed"]), state["logs_collapsed"])
-    state["main_splitter_sizes"] = _sanitize_int_list(source.get("main_splitter_sizes"), list(state["main_splitter_sizes"]), 2, 2)
+    state["main_splitter_sizes"] = _sanitize_int_list(source.get("main_splitter_sizes"), list(state["main_splitter_sizes"]), 2, 3)
     state["right_splitter_sizes"] = _sanitize_int_list(source.get("right_splitter_sizes"), list(state["right_splitter_sizes"]), 2, 3)
-    state["preview_left_top_splitter_sizes"] = _sanitize_int_list(source.get("preview_left_top_splitter_sizes"), list(state["preview_left_top_splitter_sizes"]), 3, 3)
+    state["preview_left_top_splitter_sizes"] = _sanitize_int_list(source.get("preview_left_top_splitter_sizes"), list(state["preview_left_top_splitter_sizes"]), 3, 4)
     state["preview_left_outer_splitter_sizes"] = _sanitize_int_list(source.get("preview_left_outer_splitter_sizes"), list(state["preview_left_outer_splitter_sizes"]), 2, 2)
+    state["timeline_middle_left_splitter_sizes"] = _sanitize_int_list(source.get("timeline_middle_left_splitter_sizes"), list(state["timeline_middle_left_splitter_sizes"]), 2, 2)
+    state["timeline_middle_right_splitter_sizes"] = _sanitize_int_list(source.get("timeline_middle_right_splitter_sizes"), list(state["timeline_middle_right_splitter_sizes"]), 2, 2)
     return state
 
 VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v", ".wmv"}
@@ -534,15 +566,10 @@ def timeline_editor_is_real_project_save_path(path_value: Any, app_root: Optiona
 
 
 def timeline_editor_resolve_autosave_target(last_project_path: Any, app_root: Optional[Path] = None) -> Tuple[Path, str]:
-    if timeline_editor_is_real_project_save_path(last_project_path, app_root):
-        try:
-            candidate = Path(str(last_project_path)).expanduser()
-            if not candidate.is_absolute():
-                root = Path(app_root).resolve() if app_root is not None else framevision_root()
-                candidate = root / candidate
-            return candidate.resolve(), "project"
-        except Exception:
-            pass
+    # Autosave is a recovery system, not a silent manual save.
+    # Always write dirty working state to the recovery file so a saved project
+    # is not overwritten every minute. A real Save still writes the project file
+    # and removes the recovery file, so the next startup begins fresh.
     return timeline_editor_autosave_path(app_root), "recovery"
 
 
@@ -3102,6 +3129,125 @@ class TimelineTransition:
 def transition_assets_dir(root: Optional[Path] = None) -> Path:
     base = Path(root) if root is not None else framevision_root()
     return base / "assets" / "transitions"
+
+
+def transition_assets_marker_path(root: Optional[Path] = None) -> Path:
+    base = Path(root) if root is not None else framevision_root()
+    return base / "assets" / TRANSITION_ASSET_DOWNLOAD_MARKER_NAME
+
+
+def transition_assets_have_png(root: Optional[Path] = None) -> bool:
+    folder = transition_assets_dir(root)
+    try:
+        return folder.exists() and folder.is_dir() and any(path.is_file() and path.suffix.lower() == ".png" for path in folder.iterdir())
+    except Exception:
+        return False
+
+
+def download_transition_png_assets_from_github(root: Optional[Path] = None) -> Tuple[bool, str, int]:
+    """Download timeline transition PNG masks from the external Timeline Editor repo.
+
+    This is a small runtime repair path for users who already have the editor but
+    did not run the newer FrameVision installer. It only writes into
+    root/assets/transitions and creates a marker in root/assets after a successful
+    PNG download/presence check.
+    """
+    import urllib.error
+    import urllib.request
+
+    base = Path(root) if root is not None else framevision_root()
+    assets_dir = base / "assets"
+    target_dir = transition_assets_dir(base)
+    marker = transition_assets_marker_path(base)
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    headers = {"User-Agent": "FrameVision-TimelineEditor"}
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+
+    try:
+        req = urllib.request.Request(TRANSITION_ASSET_GITHUB_API_URL, headers=headers)
+        with urllib.request.urlopen(req, timeout=45) as response:
+            data = json.loads(response.read().decode("utf-8", errors="replace"))
+    except Exception as exc:
+        return False, f"Transition download failed: could not read GitHub file list ({exc})", 0
+
+    if not isinstance(data, list):
+        return False, "Transition download failed: GitHub file list had an unexpected format.", 0
+
+    downloaded = 0
+    skipped = 0
+    failed = 0
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip()
+        if not name.lower().endswith(".png"):
+            continue
+        raw_url = str(item.get("download_url") or "").strip()
+        if not raw_url:
+            continue
+        # Keep writes locked to assets/transitions even if GitHub ever returns a strange name.
+        safe_name = Path(name).name
+        dest = target_dir / safe_name
+        try:
+            remote_size = int(item.get("size") or 0)
+        except Exception:
+            remote_size = 0
+        try:
+            if dest.exists() and remote_size > 0 and int(dest.stat().st_size) == remote_size:
+                skipped += 1
+                continue
+        except Exception:
+            pass
+        tmp = dest.with_suffix(dest.suffix + ".part")
+        try:
+            req = urllib.request.Request(raw_url, headers=headers)
+            with urllib.request.urlopen(req, timeout=120) as response, open(tmp, "wb") as out:
+                shutil.copyfileobj(response, out)
+            if tmp.stat().st_size <= 0:
+                raise RuntimeError("empty file")
+            os.replace(str(tmp), str(dest))
+            downloaded += 1
+        except Exception:
+            failed += 1
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except Exception:
+                pass
+
+    png_count = 0
+    try:
+        png_count = sum(1 for path in target_dir.iterdir() if path.is_file() and path.suffix.lower() == ".png")
+    except Exception:
+        png_count = 0
+
+    if png_count > 0:
+        try:
+            marker.write_text(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "downloaded_at": datetime.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "source": TRANSITION_ASSET_GITHUB_API_URL,
+                        "png_count": png_count,
+                        "downloaded": downloaded,
+                        "skipped": skipped,
+                        "failed": failed,
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+        if failed:
+            return True, f"Transitions ready: {png_count} PNG file(s). {failed} download(s) failed/skipped by error.", png_count
+        return True, f"Transitions ready: {png_count} PNG file(s).", png_count
+    return False, "Transition download failed: no PNG files were downloaded.", 0
 
 
 def transition_display_name_from_filename(path_or_name: Any) -> str:
@@ -10665,6 +10811,117 @@ def default_timeline_export_output_path(root: Optional[Path] = None) -> Path:
     return folder / f"timeline_export_{stamp}.mp4"
 
 
+def timeline_export_queue_payload_folder(root: Optional[Path] = None) -> Path:
+    base = Path(root) if root is not None else framevision_root()
+    return base / "temp" / "timeline_editor_queue"
+
+
+def timeline_enqueue_export_job(
+    render_map: Dict[str, Any],
+    options: TimelineExportOptions,
+    *,
+    root: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Queue a Timeline Editor export through FrameVision's normal worker.
+
+    The heavy export work runs in a worker process by launching this same helper
+    with --run-export-render-map. That keeps the editor responsive and lets the
+    main FrameVision queue show progress/cancel/result buttons like other tools.
+    """
+    root_path = Path(root) if root is not None else framevision_root()
+    options = options.normalized(root_path)
+    output_path = Path(options.output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    payload_dir = timeline_export_queue_payload_folder(root_path)
+    payload_dir.mkdir(parents=True, exist_ok=True)
+    jobs_pending = root_path / "jobs" / "pending"
+    jobs_pending.mkdir(parents=True, exist_ok=True)
+
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    job_id = f"timeline_export_{stamp}_{uuid.uuid4().hex[:8]}"
+    render_map_path = payload_dir / f"{job_id}_render_map.json"
+    options_path = payload_dir / f"{job_id}_options.json"
+    save_json(render_map_path, render_map)
+    save_json(options_path, options.to_dict())
+
+    py = sys.executable or "python"
+    helper = Path(__file__).resolve()
+    cmd = [
+        str(py),
+        str(helper),
+        "--run-export-render-map",
+        str(render_map_path),
+        "--export-options-json",
+        str(options_path),
+    ]
+
+    job = {
+        "id": job_id,
+        "type": "tools_ffmpeg",
+        "title": "Timeline Export",
+        "input": str(render_map_path),
+        "out_dir": str(output_path.parent),
+        "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "status": "pending",
+        "priority": 600,
+        "args": {
+            "cmd": cmd,
+            "cwd": str(root_path),
+            "outfile": str(output_path),
+            "scan_dir": str(output_path.parent),
+            "scan_ext": ".mp4",
+            "label": "Timeline Export",
+            "title": "Timeline Export",
+            "timeline_render_map": str(render_map_path),
+            "timeline_export_options": str(options_path),
+        },
+    }
+
+    tmp_path = jobs_pending / f"{job_id}.json.tmp"
+    final_path = jobs_pending / f"{job_id}.json"
+    tmp_path.write_text(json.dumps(job, indent=2), encoding="utf-8")
+    os.replace(str(tmp_path), str(final_path))
+    return {
+        "ok": True,
+        "job_id": job_id,
+        "job_path": str(final_path),
+        "output_path": str(output_path),
+        "render_map_path": str(render_map_path),
+        "options_path": str(options_path),
+    }
+
+
+def run_timeline_export_cli_from_files(render_map_path: Path, options_path: Path) -> int:
+    """Headless worker entry point for queued Timeline Editor exports."""
+    try:
+        render_map = load_json(Path(render_map_path))
+        option_data = load_json(Path(options_path))
+        options = TimelineExportOptions.from_dict(option_data, framevision_root())
+    except Exception as exc:
+        print(f"Timeline export setup failed: {exc}", flush=True)
+        return 1
+
+    def _log(text: str) -> None:
+        try:
+            print(str(text), flush=True)
+        except Exception:
+            pass
+
+    result = run_timeline_export_from_render_map(
+        render_map,
+        options,
+        root=framevision_root(),
+        log=_log,
+        runtime=TimelineExportRuntime(),
+    )
+    try:
+        print("__RESULT__" + json.dumps(result, ensure_ascii=False), flush=True)
+    except Exception:
+        pass
+    return 0 if isinstance(result, dict) and bool(result.get("ok")) else 1
+
+
 def resolve_timeline_export_ffmpeg_path(root: Optional[Path] = None, path_value: Optional[str] = None) -> Optional[Path]:
     return resolve_tool_path("ffmpeg", app_root=root, path_value=path_value)
 
@@ -11778,6 +12035,7 @@ def default_project_editor_state() -> Dict[str, Any]:
         "scroll_x": 0.0,
         "vertical_scroll": 0,
         "snap_enabled": True,
+        "follow_playhead": False,
         "target_track_id": "",
         "selected_clip_id": "",
         "selected_media_id": "",
@@ -11799,8 +12057,10 @@ def default_project_editor_state() -> Dict[str, Any]:
         "logs_collapsed": True,
         "main_splitter_sizes": [1, 1200],
         "right_splitter_sizes": [360, 520, 34],
-        "preview_left_top_splitter_sizes": [520, 300, 900],
+        "preview_left_top_splitter_sizes": [460, 260, 260, 900],
         "preview_left_outer_splitter_sizes": [360, 520, 34],
+        "timeline_middle_left_splitter_sizes": [360, 360],
+        "timeline_middle_right_splitter_sizes": [360, 360],
         "embed_preview_enabled": True,
         "preview_view_mode": "fit",
         "preview_zoom": 1.0,
@@ -11815,6 +12075,7 @@ def sanitize_project_editor_state(data: Optional[Dict[str, Any]]) -> Dict[str, A
     state["scroll_x"] = max(0.0, safe_float(source.get("scroll_x", source.get("horizontal_scroll")), state["scroll_x"]))
     state["vertical_scroll"] = max(0, safe_int(source.get("vertical_scroll", source.get("scroll_y", 0)), 0))
     state["snap_enabled"] = bool_from_project_value(source.get("snap_enabled", source.get("snap", state["snap_enabled"])), state["snap_enabled"])
+    state["follow_playhead"] = bool_from_project_value(source.get("follow_playhead", source.get("follow_playhead_enabled", state["follow_playhead"])), state["follow_playhead"])
     state["target_track_id"] = str(source.get("target_track_id") or source.get("selected_track_id") or state["target_track_id"])
     state["selected_clip_id"] = str(source.get("selected_clip_id") or "")
     state["selected_media_id"] = str(source.get("selected_media_id") or "")
@@ -11840,6 +12101,8 @@ def sanitize_project_editor_state(data: Optional[Dict[str, Any]]) -> Dict[str, A
         "right_splitter_sizes",
         "preview_left_top_splitter_sizes",
         "preview_left_outer_splitter_sizes",
+        "timeline_middle_left_splitter_sizes",
+        "timeline_middle_right_splitter_sizes",
     ):
         state[key] = layout_state[key]
     state["embed_preview_enabled"] = bool_from_project_value(source.get("embed_preview_enabled", state["embed_preview_enabled"]), state["embed_preview_enabled"])
@@ -12363,7 +12626,7 @@ def run_self_tests() -> Tuple[bool, List[str]]:
             real_project.parent.mkdir(parents=True, exist_ok=True)
             real_project.write_text("{}", encoding="utf-8")
             target_path, target_kind = timeline_editor_resolve_autosave_target(real_project, fake_root)
-            check(_timeline_editor_same_path(target_path, real_project) and target_kind == "project", "existing saved project autosaves to real project file")
+            check(_timeline_editor_same_path(target_path, expected_autosave) and target_kind == "recovery", "existing saved project dirty state autosaves to recovery file without overwriting the manual save")
             payload = timeline_project_save_payload(TimelineProject(), default_project_editor_state())
             payload["autosave"] = {"enabled": True, "target_kind": "recovery", "app": APP_NAME}
             loaded = load_timeline_project_payload(payload)
@@ -14965,7 +15228,7 @@ def run_self_tests() -> Tuple[bool, List[str]]:
         check(old_settings_state.get("layout_preset") == LAYOUT_PRESET_MEDIA_TOP, "old settings JSON without layout preset loads to Media Top safely")
         invalid_layout_state = sanitize_project_editor_state({"layout_preset": "banana", "media_collapsed": True})
         check(invalid_layout_state.get("layout_preset") == LAYOUT_PRESET_MEDIA_TOP, "invalid layout preset falls back to Media Top")
-        check(list(LAYOUT_PRESET_LABELS.values()) == ["Editing", "Timeline Top", "Media Top", "Classic"], "layout preset list contains the useful v37 layout names")
+        check(list(LAYOUT_PRESET_LABELS.values()) == ["Editing", "Timeline Top", "Media Top", "Timeline Middle", "Classic"], "layout preset list contains the useful layout names")
         check("Preview Left" not in LAYOUT_PRESET_LABELS.values() and "Timeline Focus" not in LAYOUT_PRESET_LABELS.values() and "Media Focus" not in LAYOUT_PRESET_LABELS.values(), "old broken layout names are not exposed")
         legacy_preview_left_state = sanitize_project_editor_state({
             "layout_preset": "Preview Left",
@@ -14976,13 +15239,15 @@ def run_self_tests() -> Tuple[bool, List[str]]:
         })
         check(legacy_preview_left_state.get("layout_preset") == LAYOUT_PRESET_EDITING and bool(legacy_preview_left_state.get("preview_collapsed")), "legacy Preview Left settings remap safely to Editing")
         reset_state = default_layout_state_for_preset(LAYOUT_PRESET_EDITING)
-        check(reset_state.get("layout_preset") == LAYOUT_PRESET_EDITING and bool(reset_state.get("media_collapsed")) and bool(reset_state.get("transitions_collapsed")) and bool(reset_state.get("preview_collapsed")) and bool(reset_state.get("logs_collapsed")), "Editing layout is timeline-only with extra panels collapsed")
+        check(reset_state.get("layout_preset") == LAYOUT_PRESET_EDITING and bool(reset_state.get("media_collapsed")) and bool(reset_state.get("transitions_collapsed")) and bool(reset_state.get("effects_collapsed")) and bool(reset_state.get("preview_collapsed")) and bool(reset_state.get("logs_collapsed")), "Editing layout is timeline-only with extra panels collapsed")
         timeline_top_state = default_layout_state_for_preset(LAYOUT_PRESET_TIMELINE_TOP)
         check(timeline_top_state.get("right_splitter_sizes", [])[0] > timeline_top_state.get("right_splitter_sizes", [0, 0])[1], "Timeline Top gives the timeline band priority")
         media_top_state = default_layout_state_for_preset(LAYOUT_PRESET_MEDIA_TOP)
-        check(media_top_state.get("right_splitter_sizes", [])[0] >= 360 and media_top_state.get("right_splitter_sizes", [0, 0])[1] > media_top_state.get("right_splitter_sizes", [0, 0])[0] and bool(media_top_state.get("logs_collapsed")), "Media Top keeps a useful top media band while giving the timeline default height priority")
+        check(media_top_state.get("right_splitter_sizes", [])[0] >= 300 and media_top_state.get("right_splitter_sizes", [0, 0])[1] > media_top_state.get("right_splitter_sizes", [0, 0])[0] and bool(media_top_state.get("logs_collapsed")), "Media Top keeps a useful top media band while giving the timeline default height priority")
         media_top_widths = list(media_top_state.get("preview_left_top_splitter_sizes", []))
-        check(len(media_top_widths) == 3 and media_top_widths[2] > media_top_widths[1] and media_top_widths[1] < media_top_widths[0], "Media Top default gives Transitions less width and Preview more width")
+        check(len(media_top_widths) == 4 and media_top_widths[3] > media_top_widths[1] and media_top_widths[3] > media_top_widths[2], "Media Top default gives Transitions/Effects their own widths and Preview more width")
+        middle_state = default_layout_state_for_preset(LAYOUT_PRESET_TIMELINE_MIDDLE)
+        check(middle_state.get("layout_preset") == LAYOUT_PRESET_TIMELINE_MIDDLE and len(middle_state.get("main_splitter_sizes", [])) == 3, "Timeline Middle has left, timeline, and right splitter columns")
         classic_state = default_layout_state_for_preset(LAYOUT_PRESET_CLASSIC)
         check(classic_state.get("layout_preset") == LAYOUT_PRESET_CLASSIC and classic_state.get("main_splitter_sizes", [0])[0] >= 260, "Classic remains available and safe")
         check(not bool(classic_state.get("transitions_collapsed")) and not bool(classic_state.get("media_collapsed")), "Classic opens Media Bin and Transitions together")
@@ -15110,7 +15375,7 @@ def run_self_tests() -> Tuple[bool, List[str]]:
         new_state = new_project_editor_state_preserving_ui(preserved_ui_state)
         check(float(new_state.get("playhead_time") or 0.0) == 0.0 and float(new_state.get("scroll_x") or 0.0) == 0.0, "New Project reset returns playhead and scroll to zero")
         check(str(new_state.get("selected_clip_id") or "") == "" and str(new_state.get("selected_media_id") or "") == "", "New Project clears saved preview/selection state")
-        check(new_state.get("layout_preset") == LAYOUT_PRESET_EDITING and bool(new_state.get("media_collapsed")) and bool(new_state.get("show_timeline_thumbnails")), "New Project does not wipe UI layout or visual-aid preferences")
+        check(new_state.get("layout_preset") == LAYOUT_PRESET_MEDIA_TOP and bool(new_state.get("media_collapsed")) and bool(new_state.get("show_timeline_thumbnails")), "New Project does not wipe UI layout or visual-aid preferences")
         check("preview_qt_active" not in new_state and "timeline_playback_active" not in new_state, "New Project does not preserve transient playback state")
 
         # v32 PNG mask transition engine foundation.
@@ -15673,6 +15938,7 @@ def run_self_tests() -> Tuple[bool, List[str]]:
             "Manual v37 checklist: Editing layout opens correctly.",
             "Manual v37 checklist: Timeline Top layout opens correctly.",
             "Manual v37 checklist: Media Top layout opens correctly.",
+            "Manual v37 checklist: Timeline Middle layout opens correctly.",
             "Manual v37 checklist: Classic layout opens correctly.",
             "Manual v37 checklist: Collapse/open each panel after switching layouts.",
             "Manual v37 checklist: Play timeline after switching layout.",
@@ -15823,7 +16089,7 @@ def timeline_editor_bootstrap_pyside6_or_exit(argv: Optional[List[str]] = None) 
 
 
 try:
-    from PySide6.QtCore import QEvent, QMimeData, QPoint, QRect, QRectF, QSize, Qt, QTimer, QUrl
+    from PySide6.QtCore import QEvent, QMimeData, QModelIndex, QPoint, QRect, QRectF, QSize, Qt, QTimer, QUrl
     from PySide6.QtGui import QColor, QBrush, QDesktopServices, QDrag, QFont, QIcon, QImage, QKeySequence, QPainter, QPen, QPixmap, QShortcut, QTransform
     from PySide6.QtWidgets import (
         QAbstractItemView,
@@ -15845,6 +16111,7 @@ try:
         QMessageBox,
         QPushButton,
         QProgressBar,
+        QFrame,
         QScrollArea,
         QSlider,
         QScrollBar,
@@ -16843,7 +17110,7 @@ if QT_AVAILABLE:
             self._sort_reverse = False
             self.setHorizontalHeaderLabels(["★", "", "Preview", "Name", "Type", "Duration", "Path"])
             self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-            self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+            self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
             self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
             self.verticalHeader().setVisible(False)
             self.verticalHeader().setDefaultSectionSize(44)
@@ -16866,7 +17133,7 @@ if QT_AVAILABLE:
             self.setDragEnabled(True)
             self.setDragDropMode(QAbstractItemView.DragDropMode.DragOnly)
             self.setDefaultDropAction(Qt.DropAction.CopyAction)
-            self.doubleClicked.connect(lambda *_: self.editor.open_selected_source_preview())
+            self.doubleClicked.connect(lambda *_: self.editor.add_selected_media_to_timeline_auto())
             self.itemSelectionChanged.connect(self.editor.on_media_selection_changed)
 
         def _sort_key_for_column(self, column: int) -> str:
@@ -16901,17 +17168,28 @@ if QT_AVAILABLE:
             return table_item
 
         def selected_media_id(self) -> Optional[str]:
-            row = self.currentRow()
-            if row < 0:
-                return None
-            for column in (self.COL_NAME, self.COL_FAVORITE, self.COL_DOT, self.COL_THUMB, self.COL_TYPE, self.COL_DURATION, self.COL_PATH):
-                item = self.item(row, column)
-                if item is None:
+            ids = self.selected_media_ids()
+            return ids[0] if ids else None
+
+        def selected_media_ids(self) -> List[str]:
+            media_ids: List[str] = []
+            seen: Set[str] = set()
+            rows = sorted({index.row() for index in self.selectionModel().selectedRows()} if self.selectionModel() is not None else set())
+            if not rows and self.currentRow() >= 0:
+                rows = [self.currentRow()]
+            for row in rows:
+                if row < 0:
                     continue
-                media_id = item.data(Qt.ItemDataRole.UserRole)
-                if media_id:
-                    return str(media_id)
-            return None
+                for column in (self.COL_NAME, self.COL_FAVORITE, self.COL_DOT, self.COL_THUMB, self.COL_TYPE, self.COL_DURATION, self.COL_PATH):
+                    item = self.item(row, column)
+                    if item is None:
+                        continue
+                    media_id = str(item.data(Qt.ItemDataRole.UserRole) or "")
+                    if media_id and media_id not in seen:
+                        seen.add(media_id)
+                        media_ids.append(media_id)
+                        break
+            return media_ids
 
         def mimeData(self, items: List[QTableWidgetItem]) -> QMimeData:  # type: ignore[override]
             mime = QMimeData()
@@ -17058,7 +17336,13 @@ if QT_AVAILABLE:
         def _media_item_at_context_pos(self, pos: QPoint) -> Tuple[Optional[str], Optional[MediaItem]]:
             row = self.rowAt(pos.y())
             if row >= 0:
-                self.selectRow(row)
+                keep_existing = False
+                try:
+                    keep_existing = self.selectionModel() is not None and self.selectionModel().isRowSelected(row, QModelIndex())
+                except Exception:
+                    keep_existing = False
+                if not keep_existing:
+                    self.selectRow(row)
             media_id = self.selected_media_id()
             media_item = self.editor.project.get_media(media_id) if media_id else None
             return media_id, media_item
@@ -17107,8 +17391,10 @@ if QT_AVAILABLE:
             media_id, media_item = self._media_item_at_context_pos(pos)
             media_type = str(getattr(media_item, "media_type", "") or "").lower() if media_item is not None else ""
             menu = QMenu(self)
+            add_media_action = menu.addAction("Add Media")
+            menu.addSeparator()
             preview_action = menu.addAction("Preview source")
-            add_action = menu.addAction("Add to timeline at playhead")
+            add_action = menu.addAction("Add to selected timeline")
             edit_text_action = None
             if media_type == TEXT_MEDIA_TYPE:
                 edit_text_action = menu.addAction("Edit Text Asset")
@@ -17134,10 +17420,12 @@ if QT_AVAILABLE:
                 info_action.setEnabled(False)
                 copy_info_action.setEnabled(False)
             chosen = menu.exec(self.mapToGlobal(pos))
-            if chosen == preview_action:
+            if chosen == add_media_action:
+                self.editor.add_media_dialog()
+            elif chosen == preview_action:
                 self.editor.open_selected_source_preview()
             elif chosen == add_action:
-                self.editor.add_selected_media_to_timeline()
+                self.editor.add_selected_media_to_timeline_auto()
             elif edit_text_action is not None and chosen == edit_text_action:
                 self.editor.edit_selected_text_media_asset()
             elif chosen == rename_action and media_item is not None:
@@ -17367,6 +17655,24 @@ if QT_AVAILABLE:
                 except Exception:
                     pass
                 QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
+
+
+
+    class PreviewSurfaceLabel(QLabel):
+        """QLabel that does not let preview pixmaps control splitter height.
+
+        Normal QLabel uses the current pixmap as its sizeHint. During timeline
+        playback the preview pixmap is repainted every tick at the visible pane
+        size, and Qt can then treat that painted size as a preferred splitter
+        size. In an embedded tab this made the Preview pane slowly reclaim space
+        from the Timeline while playback crossed clips.
+        """
+
+        def sizeHint(self) -> QSize:
+            return QSize(320, 180)
+
+        def minimumSizeHint(self) -> QSize:
+            return QSize(64, 80)
 
 
 
@@ -18089,7 +18395,7 @@ if QT_AVAILABLE:
                             self.editor.log("Edit finished.")
                     edit_reason = "clip trim" if self.drag_mode in ("trim_left", "trim_right") else "clip group move" if self.drag_mode == "clip" and len(getattr(self, "drag_group_originals", {}) or {}) > 1 else "clip move" if self.drag_mode == "clip" else "timeline edit"
                     if self.drag_mode in ("trim_left", "trim_right") and clip is not None:
-                        self.editor.sync_overlap_transitions_after_clip_edit(clip)
+                        self.editor.sync_overlap_transitions_after_clip_edit(clip, create_missing=True)
                     elif self.drag_mode == "clip":
                         sync_ids = list((getattr(self, "drag_group_originals", {}) or {}).keys()) or ([self.drag_clip_id] if self.drag_clip_id else [])
                         seen_sync: set[str] = set()
@@ -18099,7 +18405,7 @@ if QT_AVAILABLE:
                             seen_sync.add(str(sync_id))
                             moved_clip = self.editor.project.get_clip(str(sync_id))
                             if moved_clip is not None:
-                                self.editor.sync_overlap_transitions_after_clip_edit(moved_clip)
+                                self.editor.sync_overlap_transitions_after_clip_edit(moved_clip, create_missing=True)
                     self.editor.update_after_timeline_change(save_state=True, reason=edit_reason)
             self.drag_mode = None
             self.drag_clip_id = None
@@ -18831,11 +19137,26 @@ if QT_AVAILABLE:
 
 
     class TimelineEditorWindow(QMainWindow):
-        def __init__(self) -> None:
-            super().__init__()
+        def __init__(self, parent: Optional[QWidget] = None, *, embedded: bool = False) -> None:
+            super().__init__(parent)
+            self._embedded_in_framevision = bool(embedded)
             self._title_base = APP_NAME
             self.setWindowTitle(APP_NAME)
-            self.resize(1250, 700)
+            if self._embedded_in_framevision:
+                try:
+                    self.setWindowFlags(Qt.Widget)
+                except Exception:
+                    pass
+                try:
+                    self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+                except Exception:
+                    pass
+                try:
+                    self.setMinimumSize(1, 1)
+                except Exception:
+                    pass
+            else:
+                self.resize(1250, 700)
 
             self._loading_settings = True
             self.project = TimelineProject()
@@ -18843,6 +19164,20 @@ if QT_AVAILABLE:
             self.project_dirty = False
             self._autosave_busy = False
             self.autosave_timer: Optional[QTimer] = None
+            self.autosave_dirty_timer: Optional[QTimer] = None
+            self._autosave_last_ok_time = 0.0
+            self._transition_live_skip_log_key = ""
+            # Embedded FrameVision stability guard:
+            # the full app already owns Qt multimedia objects. Keep this editor on
+            # the normal QLabel/QVideoSink preview path, but throttle/serialize the
+            # risky Qt media operations so the shared GUI event loop is not locked
+            # by rapid stop/setSource/seek bursts during timeline playback.
+            self._embedded_qt_preview_safe_mode = bool(self._embedded_in_framevision)
+            self._embedded_qt_restart_pending = False
+            self._embedded_qt_frame_last_ts = 0.0
+            self._embedded_qt_audio_guard_logged = False
+            self._embedded_qt_timer_guard_logged = False
+            self._embedded_qt_switch_guard_logged = False
             self.timeline_math = TimelineMath()
             self.playhead_time = 0.0
             self.hover_time: Optional[float] = None
@@ -18850,13 +19185,18 @@ if QT_AVAILABLE:
             self.selected_clip_ids: List[str] = []
             self.selection_anchor_clip_id: Optional[str] = None
             self.snap_enabled = True
+            self.follow_playhead_enabled = False
             self._last_project_path = str(default_project_path())
             self.layout_preset = LAYOUT_PRESET_MEDIA_TOP
             self.main_splitter_sizes: List[int] = [1, 1200]
             self.right_splitter_sizes: List[int] = [390, 490, 34]
-            self.preview_left_top_splitter_sizes: List[int] = [520, 300, 900]
+            self.preview_left_top_splitter_sizes: List[int] = [460, 260, 260, 900]
             self.preview_left_outer_splitter_sizes: List[int] = [390, 490, 34]
+            self.timeline_middle_left_splitter_sizes: List[int] = [360, 360]
+            self.timeline_middle_right_splitter_sizes: List[int] = [360, 360]
             self.classic_left_splitter: Optional[QSplitter] = None
+            self.timeline_middle_left_splitter: Optional[QSplitter] = None
+            self.timeline_middle_right_splitter: Optional[QSplitter] = None
             self._layout_switching = False
             self._timeline_layout_refresh_pending = False
             self.media_collapsed = False
@@ -18868,7 +19208,7 @@ if QT_AVAILABLE:
             self.active_effect_preset_id = ""
             self.embed_preview_enabled = True
             self.logs_collapsed = False
-            self.target_track_id = self.project.default_track_id_for_media_type("video")
+            self.target_track_id = self.project.track_id_from_index(0)
             self.preview_process: Optional[subprocess.Popen[Any]] = None
             self.preview_job_handle: Optional[int] = None
             self.preview_timer: Optional[QTimer] = None
@@ -19065,6 +19405,14 @@ if QT_AVAILABLE:
             self._update_undo_redo_buttons()
             self.preview_timer = QTimer(self)
             self.preview_timer.setInterval(TRANSITION_PREVIEW_TIMER_MS)
+            if bool(getattr(self, "_embedded_qt_preview_safe_mode", False)):
+                # The embedded tab shares the main FrameVision GUI thread. A 20 FPS
+                # timeline tick is fine standalone, but inside the host it can pile
+                # up with QMediaPlayer frame delivery, audio sync, autosave and the
+                # rest of FrameVision. 12.5 FPS keeps scrubbing/playhead responsive
+                # without starving the host event loop.
+                self.preview_timer.setInterval(max(80, TRANSITION_PREVIEW_TIMER_MS))
+                self._embedded_qt_timer_guard_logged = True
             self.preview_timer.timeout.connect(self._tick_preview_playback)
             self.timeline_inspection_debounce_timer = QTimer(self)
             self.timeline_inspection_debounce_timer.setSingleShot(True)
@@ -19077,15 +19425,27 @@ if QT_AVAILABLE:
             self.autosave_timer.setInterval(TIMELINE_AUTOSAVE_INTERVAL_MS)
             self.autosave_timer.timeout.connect(lambda: self._autosave_project(reason="timer"))
             self.autosave_timer.start()
+            # A second, single-shot safety timer is used only after real edits.
+            # It keeps the original once-per-minute autosave, but prevents losing
+            # almost a full minute when the embedded FrameVision tab crashes.
+            self.autosave_dirty_timer = QTimer(self)
+            self.autosave_dirty_timer.setSingleShot(True)
+            self.autosave_dirty_timer.setInterval(5000)
+            self.autosave_dirty_timer.timeout.connect(lambda: self._autosave_project(reason="edit safety"))
             app = QApplication.instance()
             if app is not None:
                 try:
                     app.aboutToQuit.connect(self._cleanup_preview_before_close)
                 except Exception:
                     pass
+                try:
+                    app.aboutToQuit.connect(lambda: self._autosave_project(reason="app quit"))
+                except Exception:
+                    pass
             self.load_editor_state()
             self._loading_settings = False
             self.refresh_transition_masks(create_missing=True, log_result=True)
+            self._maybe_auto_download_transition_assets()
             self.refresh_effect_presets(create_missing=True, log_result=True)
             self.refresh_text_assets_from_disk(log_result=True)
 
@@ -19108,6 +19468,14 @@ if QT_AVAILABLE:
             self._set_project_dirty(False, refresh_clean=True)
             QTimer.singleShot(0, self._check_autosave_recovery_on_startup)
 
+            # Fancy banner: shared working QLabel style and per-tab default palette.
+            try:
+                from helpers.fancy_banner import install_fancy_banner
+            except ModuleNotFoundError:
+                from fancy_banner import install_fancy_banner
+            install_fancy_banner(self, 'Timeline Editor', 'production')
+            
+
         def _build_ui(self) -> None:
             root = QWidget(self)
             root.setObjectName("timelineEditorRoot")
@@ -19115,6 +19483,10 @@ if QT_AVAILABLE:
             outer.setContentsMargins(8, 8, 8, 8)
             outer.setSpacing(6)
 
+            # Keep the project/action row fixed at the top.  The editor is now
+            # also embedded as a FrameVision tab, where the available height can
+            # be much smaller than the standalone window.  Only the workspace
+            # between this bar and the playback footer should scroll vertically.
             outer.addWidget(self._build_project_actions_bar())
 
             self.main_splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -19126,7 +19498,35 @@ if QT_AVAILABLE:
             self.main_splitter.addWidget(self.right_panel)
             self.main_splitter.setStretchFactor(0, 1)
             self.main_splitter.setSizes([1200])
-            outer.addWidget(self.main_splitter, 1)
+
+            # Workspace scroll test: prevent the splitter/panel stack from being
+            # squeezed until rows overlap.  When FrameVision gives this tab too
+            # little height, a vertical scrollbar appears for the workspace while
+            # the top project row and bottom playback footer stay visible.
+            self.workspace_scroll_area = QScrollArea(root)
+            self.workspace_scroll_area.setObjectName("timelineWorkspaceScrollArea")
+            self.workspace_scroll_area.setWidgetResizable(True)
+            self.workspace_scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            self.workspace_scroll_area.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+            try:
+                self.workspace_scroll_area.setFrameShape(QFrame.Shape.NoFrame)
+            except Exception:
+                pass
+            self.workspace_scroll_content = QWidget(self.workspace_scroll_area)
+            self.workspace_scroll_content.setObjectName("timelineWorkspaceScrollContent")
+            workspace_layout = QVBoxLayout(self.workspace_scroll_content)
+            workspace_layout.setContentsMargins(0, 0, 0, 0)
+            workspace_layout.setSpacing(0)
+            workspace_layout.addWidget(self.main_splitter, 1)
+            try:
+                self.workspace_scroll_content.setMinimumHeight(620)
+                self.main_splitter.setMinimumHeight(620)
+            except Exception:
+                pass
+            self.workspace_scroll_area.setWidget(self.workspace_scroll_content)
+            outer.addWidget(self.workspace_scroll_area, 1)
+
+            # Keep playback controls fixed at the bottom.
             outer.addWidget(self._build_playback_footer())
             self.setCentralWidget(root)
             self.apply_layout_preset(self.layout_preset, save=False, log_change=False)
@@ -19167,11 +19567,28 @@ if QT_AVAILABLE:
             self.footer_start_btn.clicked.connect(self.go_to_start)
             self.footer_end_btn.clicked.connect(self.go_to_end)
 
+            # Theme selector is intentionally hidden: Timeline Editor is dark-only in FrameVision.
+            # Keep the attribute for compatibility with refresh/theme code.
             self.theme_toggle_btn = QPushButton("🌙 Dark", footer)
             self.theme_toggle_btn.setObjectName("themeToggleButton")
             self.theme_toggle_btn.setCheckable(True)
-            self.theme_toggle_btn.setToolTip("Switch between the light/day and dark/night editor themes")
-            self.theme_toggle_btn.clicked.connect(self.toggle_editor_theme)
+            self.theme_toggle_btn.setVisible(False)
+
+            # Audio master controls live in the fixed footer now, close to playback controls.
+            self.master_volume_label = QLabel("Master", footer)
+            self.master_volume_label.setToolTip("Master Volume: Final output level for all audio")
+            self.master_volume_label.setFixedWidth(48)
+            self.master_volume_spin = QSpinBox(footer)
+            self.master_volume_spin.setRange(0, 200)
+            self.master_volume_spin.setSuffix("%")
+            self.master_volume_spin.setValue(int(round(clamp_master_volume_percent(self.master_volume))))
+            self.master_volume_spin.setFixedWidth(72)
+            self.master_volume_spin.setToolTip("Master Volume: Final output level for all audio")
+            self.master_volume_spin.valueChanged.connect(self._master_volume_changed)
+            self.master_mute_box = QCheckBox("Mute", footer)
+            self.master_mute_box.setChecked(bool(self.master_muted))
+            self.master_mute_box.setToolTip("Silence all audio without changing clip or track volumes")
+            self.master_mute_box.toggled.connect(self._master_mute_changed)
 
             self.preview_play_btn.setText("▶ Play")
             self.preview_pause_btn.setText("Pause")
@@ -19181,10 +19598,12 @@ if QT_AVAILABLE:
                 button.setMinimumHeight(34)
                 button.setMinimumWidth(112)
                 button.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-            self.theme_toggle_btn.setFont(control_font)
-            self.theme_toggle_btn.setMinimumHeight(34)
-            self.theme_toggle_btn.setMinimumWidth(112)
-            self.theme_toggle_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+            self.master_volume_label.setFont(control_font)
+            self.master_mute_box.setFont(control_font)
+            self.master_volume_spin.setMinimumHeight(34)
+            self.master_mute_box.setMinimumHeight(34)
+            self.master_volume_spin.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+            self.master_mute_box.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
 
             footer_position_label = QLabel("Position:", footer)
             footer_position_label.setFont(control_font)
@@ -19203,11 +19622,13 @@ if QT_AVAILABLE:
             row.addWidget(self.preview_stop_btn)
             row.addWidget(self.footer_end_btn)
             row.addSpacing(8)
+            row.addWidget(self.master_volume_label)
+            row.addWidget(self.master_volume_spin)
+            row.addWidget(self.master_mute_box)
+            row.addSpacing(8)
             row.addWidget(footer_position_label)
             row.addWidget(self.preview_time_slider, 1)
             row.addWidget(self.preview_time_label)
-            row.addSpacing(8)
-            row.addWidget(self.theme_toggle_btn)
 
             outer_row.addStretch(1)
             outer_row.addWidget(center, 1)
@@ -19690,7 +20111,10 @@ if QT_AVAILABLE:
             self.theme_toggle_btn.blockSignals(False)
 
         def set_editor_theme(self, theme: Any, save: bool = True) -> None:
-            self.editor_theme = normalize_editor_theme(theme)
+            # FrameVision embedded timeline editor is dark-only now.
+            # Keep the method so older saved settings / callers stay compatible,
+            # but ignore light/theme-toggle requests.
+            self.editor_theme = EDITOR_THEME_DARK
             try:
                 self.setStyleSheet(self._editor_theme_stylesheet(self.editor_theme))
             except Exception:
@@ -19708,8 +20132,8 @@ if QT_AVAILABLE:
                 self.save_editor_state()
 
         def toggle_editor_theme(self) -> None:
-            current = normalize_editor_theme(getattr(self, "editor_theme", DEFAULT_EDITOR_THEME))
-            self.set_editor_theme(EDITOR_THEME_LIGHT if current == EDITOR_THEME_DARK else EDITOR_THEME_DARK, save=True)
+            # Dark-only: keep the public method for compatibility, but do not switch.
+            self.set_editor_theme(EDITOR_THEME_DARK, save=True)
 
         def _build_project_actions_bar(self) -> QWidget:
             bar = QWidget(self)
@@ -19752,7 +20176,7 @@ if QT_AVAILABLE:
             self.layout_preset_combo.currentIndexChanged.connect(self._layout_preset_combo_changed)
 
             self.reset_layout_btn = QPushButton("Reset layout", bar)
-            self.reset_layout_btn.setToolTip("Restore the Editing layout and sensible splitter sizes.")
+            self.reset_layout_btn.setToolTip("Restore the default Timeline Middle workspace with compact side panels and Logs open.")
             self.reset_layout_btn.clicked.connect(self.reset_layout)
 
             self.font_size_label = QLabel("Font:", bar)
@@ -19783,20 +20207,6 @@ if QT_AVAILABLE:
                 self.preview_quality_combo.addItem(label_text, key)
             self.preview_quality_combo.setToolTip("Preview quality controls display/composite size; proxy decoding may be added later.")
             self.preview_quality_combo.currentIndexChanged.connect(self._preview_quality_combo_changed)
-            self.master_volume_label = QLabel("Master", bar)
-            self.master_volume_label.setToolTip("Master Volume: Final output level for all audio")
-            self.master_volume_label.setFixedWidth(48)
-            self.master_volume_spin = QSpinBox(bar)
-            self.master_volume_spin.setRange(0, 200)
-            self.master_volume_spin.setSuffix("%")
-            self.master_volume_spin.setValue(int(round(clamp_master_volume_percent(self.master_volume))))
-            self.master_volume_spin.setFixedWidth(72)
-            self.master_volume_spin.setToolTip("Master Volume: Final output level for all audio")
-            self.master_volume_spin.valueChanged.connect(self._master_volume_changed)
-            self.master_mute_box = QCheckBox("Mute", bar)
-            self.master_mute_box.setChecked(bool(self.master_muted))
-            self.master_mute_box.setToolTip("Silence all audio without changing clip or track volumes")
-            self.master_mute_box.toggled.connect(self._master_mute_changed)
             self.clip_protection_box = QCheckBox("Clip", bar)
             self.clip_protection_box.setChecked(bool(self.clip_protection_enabled))
             self.clip_protection_box.setToolTip("Clip Protection: Lowers combined audio when many sources play together")
@@ -19823,8 +20233,6 @@ if QT_AVAILABLE:
             self.layout_preset_combo.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
             self.font_size_slider.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
             self.preview_quality_combo.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
-            self.master_volume_spin.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-            self.master_mute_box.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
             self.clip_protection_box.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
 
             layout.addWidget(self.new_project_btn)
@@ -19834,9 +20242,6 @@ if QT_AVAILABLE:
             layout.addWidget(self.cancel_export_btn)
             layout.addWidget(self.project_settings_btn)
             layout.addSpacing(8)
-            layout.addWidget(self.master_volume_label)
-            layout.addWidget(self.master_volume_spin)
-            layout.addWidget(self.master_mute_box)
             layout.addWidget(self.clip_protection_box)
             layout.addSpacing(10)
             layout.addWidget(layout_label)
@@ -20054,16 +20459,14 @@ if QT_AVAILABLE:
             btn_row.setSpacing(6)
             btn_add = QPushButton("Add Media")
             btn_remove = QPushButton("Remove")
-            btn_to_timeline = QPushButton("Add")
             btn_add.clicked.connect(self.add_media_dialog)
             btn_remove.clicked.connect(self.remove_selected_media)
-            btn_to_timeline.clicked.connect(self.add_selected_media_to_timeline)
             btn_row.addWidget(btn_add)
             btn_row.addWidget(btn_remove)
-            btn_row.addWidget(btn_to_timeline)
             layout.addWidget(self.media_button_row_widget)
 
             self.media_target_row_widget = QWidget(panel)
+            self.media_target_row_widget.setVisible(False)
             target_row = QHBoxLayout(self.media_target_row_widget)
             target_row.setContentsMargins(0, 0, 0, 0)
             target_row.setSpacing(6)
@@ -20072,21 +20475,25 @@ if QT_AVAILABLE:
             self.target_track_combo.currentIndexChanged.connect(self._target_track_combo_changed)
             target_row.addWidget(target_label)
             target_row.addWidget(self.target_track_combo, 1)
-            layout.addWidget(self.media_target_row_widget)
 
             self.media_table = MediaBinTable(self)
             layout.addWidget(self.media_table, 1)
 
-            self.media_hint_label = QLabel("Double-click/Add uses Target track. Drag media directly onto any timeline track.")
-            self.media_hint_label.setWordWrap(True)
-            self.media_hint_label.setStyleSheet("color: #9aa3b6;")
-            layout.addWidget(self.media_hint_label)
+            self.media_hint_label = QLabel("")
+            self.media_hint_label.setVisible(False)
+            self.media_hint_label.setToolTip(
+                "Double-click media to add it to the first free spot on the selected timeline track. "
+                "Drag media directly onto any timeline track."
+            )
+            try:
+                self.media_table.setToolTip(self.media_hint_label.toolTip())
+                panel.setToolTip(self.media_hint_label.toolTip())
+            except Exception:
+                pass
 
             self.media_content_widgets = [
                 self.media_button_row_widget,
-                self.media_target_row_widget,
                 self.media_table,
-                self.media_hint_label,
             ]
             return panel
 
@@ -20164,7 +20571,8 @@ if QT_AVAILABLE:
 
             self.effect_table = EffectPresetTable(self)
             effects_layout.addWidget(self.effect_table, 1)
-            layout.addWidget(self.effects_section, 1)
+            # Effects is a real standalone panel now. Layout presets can place it
+            # beside Transitions instead of forcing both sections into one cramped column.
 
             self.effects_content_widgets = [
                 self.refresh_effects_btn,
@@ -20187,16 +20595,25 @@ if QT_AVAILABLE:
             main.setSpacing(6)
 
             self.right_splitter = QSplitter(Qt.Orientation.Vertical)
+            try:
+                self.right_splitter.setChildrenCollapsible(False)
+                # Embedded FrameVision tabs can be height-limited. Non-opaque
+                # vertical dragging avoids the preview/timeline fighting each
+                # other live while the handle is being moved.
+                self.right_splitter.setOpaqueResize(False)
+                self.right_splitter.setHandleWidth(max(10, self.right_splitter.handleWidth()))
+            except Exception:
+                pass
             self.timeline_section = self._build_timeline_section()
             self.preview_section = self._build_preview_section()
             self.log_section = self._build_log_section()
             self.right_splitter.addWidget(self.timeline_section)
             self.right_splitter.addWidget(self.preview_section)
             self.right_splitter.addWidget(self.log_section)
-            self.right_splitter.setStretchFactor(0, 3)
-            self.right_splitter.setStretchFactor(1, 1)
-            self.right_splitter.setStretchFactor(2, 1)
-            self.right_splitter.setSizes([360, 270, 150])
+            self.right_splitter.setStretchFactor(0, 4)
+            self.right_splitter.setStretchFactor(1, 2)
+            self.right_splitter.setStretchFactor(2, 0)
+            self.right_splitter.setSizes([500, 260, 34])
             self.right_splitter.splitterMoved.connect(lambda *_args: self._schedule_preview_surface_resize_burst("splitter moved", log_first=True))
             self.right_splitter.installEventFilter(self)
             self.preview_section.installEventFilter(self)
@@ -20205,6 +20622,15 @@ if QT_AVAILABLE:
 
         def _new_workspace_splitter(self, orientation: Qt.Orientation) -> QSplitter:
             splitter = QSplitter(orientation, self.right_panel)
+            try:
+                splitter.setChildrenCollapsible(False)
+                if orientation == Qt.Orientation.Vertical:
+                    # For up/down workspace splitters, resize on release instead
+                    # of continuously rebuilding the embedded tab while dragging.
+                    splitter.setOpaqueResize(False)
+                splitter.setHandleWidth(max(10, splitter.handleWidth()))
+            except Exception:
+                pass
             splitter.splitterMoved.connect(lambda *_args: self._on_layout_splitter_moved())
             splitter.installEventFilter(self)
             return splitter
@@ -20252,7 +20678,7 @@ if QT_AVAILABLE:
                 pass
 
         def _detach_reusable_layout_widgets(self) -> None:
-            for name in ("media_panel", "transitions_panel", "timeline_section", "preview_section", "log_section"):
+            for name in ("media_panel", "transitions_panel", "effects_section", "timeline_section", "preview_section", "log_section"):
                 self._detach_layout_widget(getattr(self, name, None))
 
         def _clear_classic_left_splitter(self) -> None:
@@ -20273,6 +20699,28 @@ if QT_AVAILABLE:
                 pass
             self.classic_left_splitter = None
 
+        def _clear_timeline_middle_side_splitters(self) -> None:
+            for attr in ("timeline_middle_left_splitter", "timeline_middle_right_splitter"):
+                splitter = getattr(self, attr, None)
+                if splitter is None:
+                    continue
+                try:
+                    splitter.hide()
+                except Exception:
+                    pass
+                try:
+                    splitter.setParent(None)
+                except Exception:
+                    pass
+                try:
+                    splitter.deleteLater()
+                except Exception:
+                    pass
+                try:
+                    setattr(self, attr, None)
+                except Exception:
+                    pass
+
         def _middle_effects_column_collapsed(self) -> bool:
             """The shared Transitions/Effects column collapses only when both sections are collapsed."""
             return bool(getattr(self, "transitions_collapsed", False)) and bool(getattr(self, "effects_collapsed", False))
@@ -20280,7 +20728,8 @@ if QT_AVAILABLE:
         def _top_band_collapsed_flags(self) -> List[bool]:
             return [
                 bool(getattr(self, "media_collapsed", False)),
-                self._middle_effects_column_collapsed(),
+                bool(getattr(self, "transitions_collapsed", False)),
+                bool(getattr(self, "effects_collapsed", False)),
                 bool(getattr(self, "preview_collapsed", False)),
             ]
 
@@ -20300,7 +20749,8 @@ if QT_AVAILABLE:
         def _top_band_panel_specs(self) -> List[Tuple[QWidget, bool, int]]:
             return [
                 (self.media_panel, bool(getattr(self, "media_collapsed", False)), 220),
-                (self.transitions_panel, self._middle_effects_column_collapsed(), 180),
+                (self.transitions_panel, bool(getattr(self, "transitions_collapsed", False)), 180),
+                (self.effects_section, bool(getattr(self, "effects_collapsed", False)), 180),
                 (self.preview_section, bool(getattr(self, "preview_collapsed", False)), 260),
             ]
 
@@ -20353,24 +20803,38 @@ if QT_AVAILABLE:
                 current = [int(x) for x in top.sizes()]
             except Exception:
                 current = []
+            count = 0
+            try:
+                count = int(top.count())
+            except Exception:
+                count = 4
+            count = max(1, count)
             if preferred_sizes is not None:
-                base = [max(1, int(x)) for x in list(preferred_sizes)[:3]]
+                base = [max(1, int(x)) for x in list(preferred_sizes)[:count]]
             else:
-                base = [int(x) for x in current[:3]]
-            if len(base) != 3 or sum(base) <= 0:
-                base = list(default_layout_state_for_preset(getattr(self, "layout_preset", LAYOUT_PRESET_MEDIA_TOP)).get("preview_left_top_splitter_sizes", [520, 300, 900]))
-            if len(base) != 3 or sum(base) <= 0:
-                base = [520, 300, 900]
+                base = [int(x) for x in current[:count]]
+            if len(base) != count or sum(base) <= 0:
+                default_top = list(default_layout_state_for_preset(getattr(self, "layout_preset", LAYOUT_PRESET_MEDIA_TOP)).get("preview_left_top_splitter_sizes", [460, 260, 260, 900]))
+                base = default_top[:count]
+            if len(base) != count or sum(base) <= 0:
+                base = [260 for _ in range(count)]
             all_collapsed = self._top_band_is_collapsed_for_vertical_layout()
             if all_collapsed:
                 try:
                     available = int(top.width())
                 except Exception:
                     available = 0
-                available = max(available, sum(base), 34 * 3)
-                sizes = [34, 34, max(34, available - 68)]
+                available = max(available, sum(base), TIMELINE_SPLITTER_HEADER_ONLY_SIZE * count)
+                sizes = [TIMELINE_SPLITTER_HEADER_ONLY_SIZE for _ in range(count)]
+                sizes[-1] = max(TIMELINE_SPLITTER_HEADER_ONLY_SIZE, available - (TIMELINE_SPLITTER_HEADER_ONLY_SIZE * max(0, count - 1)))
             else:
-                sizes = [34 if collapsed else max(160, int(value)) for value, collapsed in zip(base, self._top_band_collapsed_flags())]
+                # Horizontal top-band panels should also resize gradually. Keep
+                # collapsed sections narrow, but do not let an open panel fall
+                # into a near-invisible width during splitter dragging.
+                sizes = [
+                    TIMELINE_SPLITTER_HEADER_ONLY_SIZE if collapsed else max(160, int(value))
+                    for value, collapsed in zip(base, self._top_band_collapsed_flags()[:count])
+                ]
             try:
                 top.setSizes(sizes)
             except Exception:
@@ -20378,6 +20842,11 @@ if QT_AVAILABLE:
 
         def _force_timeline_workspace_when_top_band_collapsed(self, reason: str = "") -> None:
             """Give Timeline the workspace when Media/Transitions/Preview are collapsed."""
+            try:
+                if time.monotonic() - float(getattr(self, "_last_manual_splitter_move_ts", 0.0) or 0.0) < 0.35:
+                    return
+            except Exception:
+                pass
             preset = normalize_layout_preset(getattr(self, "layout_preset", LAYOUT_PRESET_MEDIA_TOP))
             if preset not in (LAYOUT_PRESET_MEDIA_TOP, LAYOUT_PRESET_TIMELINE_TOP):
                 return
@@ -20512,6 +20981,10 @@ if QT_AVAILABLE:
         def _on_layout_splitter_moved(self) -> None:
             if getattr(self, "_layout_switching", False):
                 return
+            try:
+                self._last_manual_splitter_move_ts = time.monotonic()
+            except Exception:
+                self._last_manual_splitter_move_ts = 0.0
             self._capture_layout_splitter_sizes()
             self._schedule_preview_surface_resize_burst("layout splitter moved", log_first=False)
             QTimer.singleShot(0, self.update_after_resize)
@@ -20540,6 +21013,16 @@ if QT_AVAILABLE:
                     self.preview_left_outer_splitter_sizes = [int(x) for x in self.preview_left_outer_splitter.sizes()]
             except Exception:
                 pass
+            try:
+                if hasattr(self, "timeline_middle_left_splitter") and self.timeline_middle_left_splitter is not None:
+                    self.timeline_middle_left_splitter_sizes = [int(x) for x in self.timeline_middle_left_splitter.sizes()]
+            except Exception:
+                pass
+            try:
+                if hasattr(self, "timeline_middle_right_splitter") and self.timeline_middle_right_splitter is not None:
+                    self.timeline_middle_right_splitter_sizes = [int(x) for x in self.timeline_middle_right_splitter.sizes()]
+            except Exception:
+                pass
 
         def _ordered_vertical_sections_for_layout(self, preset: Optional[str] = None) -> List[Tuple[QWidget, bool, int]]:
             preset = normalize_layout_preset(preset or getattr(self, "layout_preset", LAYOUT_PRESET_MEDIA_TOP))
@@ -20551,28 +21034,59 @@ if QT_AVAILABLE:
             if preset == LAYOUT_PRESET_TIMELINE_TOP:
                 top_band_collapsed = self._top_band_is_collapsed_for_vertical_layout()
                 return [
-                    (self.timeline_section, self.timeline_collapsed, 520),
-                    (getattr(self, "top_band_splitter", self.preview_section), top_band_collapsed, 360),
+                    (self.timeline_section, self.timeline_collapsed, 560),
+                    (getattr(self, "top_band_splitter", self.preview_section), top_band_collapsed, 300),
                     (self.log_section, self.logs_collapsed, 34),
                 ]
             if preset == LAYOUT_PRESET_MEDIA_TOP:
                 top_band_collapsed = self._top_band_is_collapsed_for_vertical_layout()
                 return [
-                    (getattr(self, "top_band_splitter", self.preview_section), top_band_collapsed, 410),
-                    (self.timeline_section, self.timeline_collapsed, 470),
+                    (getattr(self, "top_band_splitter", self.preview_section), top_band_collapsed, 300),
+                    (self.timeline_section, self.timeline_collapsed, 560),
+                    (self.log_section, self.logs_collapsed, 34),
+                ]
+            if preset == LAYOUT_PRESET_TIMELINE_MIDDLE:
+                return [
+                    (self.timeline_section, self.timeline_collapsed, 640),
                     (self.log_section, self.logs_collapsed, 34),
                 ]
             return [
-                (self.timeline_section, self.timeline_collapsed, 430),
-                (self.preview_section, self.preview_collapsed, 330),
+                (self.timeline_section, self.timeline_collapsed, 500),
+                (self.preview_section, self.preview_collapsed, 260),
                 (self.log_section, self.logs_collapsed, 34),
             ]
+
+        def _open_splitter_min_from_fallback(self, fallback_value: Any, index: int = 0) -> int:
+            """Return a practical open-panel minimum for vertical timeline splitters.
+
+            Saved splitter sizes from older builds could contain tiny values (for
+            example 80px), which made dragging feel like a binary show/hide toggle.
+            These floors only apply while a panel is open; explicit collapsed
+            panels still use the compact header size.
+            """
+            fallback_int = safe_int(fallback_value, 0)
+            if fallback_int <= 60:
+                return TIMELINE_SPLITTER_LOG_MIN_OPEN
+            if fallback_int >= 430:
+                return TIMELINE_SPLITTER_TIMELINE_MIN_OPEN
+            if fallback_int >= 360:
+                return TIMELINE_SPLITTER_TOP_BAND_MIN_OPEN
+            if fallback_int >= 250:
+                return TIMELINE_SPLITTER_PREVIEW_MIN_OPEN
+            return 120
 
         def _sizes_with_collapsed(self, base: List[int], collapsed_flags: List[bool], fallback: List[int]) -> List[int]:
             values = list(base) if len(base) == len(collapsed_flags) else list(fallback)
             out: List[int] = []
-            for value, collapsed in zip(values, collapsed_flags):
-                out.append(34 if collapsed else max(80, int(value)))
+            for idx, (value, collapsed) in enumerate(zip(values, collapsed_flags)):
+                if collapsed:
+                    out.append(TIMELINE_SPLITTER_HEADER_ONLY_SIZE)
+                else:
+                    # Preserve the user's manual up/down splitter position.
+                    # Older patches clamped open panels to large minimums here,
+                    # which made dragging look like show/hide flicker and then
+                    # snap back on release.
+                    out.append(max(1, int(value)))
             return out
 
         def _show_layout_widget(self, widget: Optional[QWidget]) -> None:
@@ -20594,6 +21108,7 @@ if QT_AVAILABLE:
 
         def _ensure_right_panel_only_in_main_splitter(self) -> None:
             self._clear_classic_left_splitter()
+            self._clear_timeline_middle_side_splitters()
             try:
                 if self.media_panel.parent() is self.main_splitter:
                     self.media_panel.hide()
@@ -20619,6 +21134,7 @@ if QT_AVAILABLE:
             # layouts are separate and do not mutate Classic.
             self._detach_reusable_layout_widgets()
             self._clear_classic_left_splitter()
+            self._clear_timeline_middle_side_splitters()
             self._clear_right_panel_layout()
             self.preview_left_top_splitter = None
             self.preview_left_outer_splitter = None
@@ -20631,9 +21147,11 @@ if QT_AVAILABLE:
                     left.installEventFilter(self)
                     left.addWidget(self.media_panel)
                     left.addWidget(self.transitions_panel)
+                    left.addWidget(self.effects_section)
                     left.setStretchFactor(0, 1)
                     left.setStretchFactor(1, 1)
-                    left.setSizes([1, 1])
+                    left.setStretchFactor(2, 1)
+                    left.setSizes([1, 1, 1])
                     self.classic_left_splitter = left
                     self.main_splitter.insertWidget(0, left)
                     if self.right_panel.parent() is not self.main_splitter:
@@ -20644,17 +21162,57 @@ if QT_AVAILABLE:
                     pass
                 self._show_layout_widget(self.media_panel)
                 self._show_layout_widget(self.transitions_panel)
+                self._show_layout_widget(self.effects_section)
                 self._show_layout_widget(self.right_panel)
                 splitter = self._new_workspace_splitter(Qt.Orientation.Vertical)
                 splitter.addWidget(self.timeline_section)
                 splitter.addWidget(self.preview_section)
                 splitter.addWidget(self.log_section)
-                splitter.setStretchFactor(0, 2)
-                splitter.setStretchFactor(1, 1)
+                splitter.setStretchFactor(0, 4)
+                splitter.setStretchFactor(1, 2)
                 splitter.setStretchFactor(2, 0)
                 self.right_splitter = splitter
                 self.right_panel_layout.addWidget(splitter, 1)
                 for widget in (self.timeline_section, self.preview_section, self.log_section):
+                    self._show_layout_widget(widget)
+
+            elif preset == LAYOUT_PRESET_TIMELINE_MIDDLE:
+                # Three-column workspace:
+                # left = Media Bin + Preview, middle = Timeline, right = Transitions + Effects.
+                try:
+                    left = self._new_workspace_splitter(Qt.Orientation.Vertical)
+                    left.addWidget(self.media_panel)
+                    left.addWidget(self.preview_section)
+                    left.setStretchFactor(0, 1)
+                    left.setStretchFactor(1, 1)
+                    self.timeline_middle_left_splitter = left
+
+                    tools = self._new_workspace_splitter(Qt.Orientation.Vertical)
+                    tools.addWidget(self.transitions_panel)
+                    tools.addWidget(self.effects_section)
+                    tools.setStretchFactor(0, 1)
+                    tools.setStretchFactor(1, 1)
+                    self.timeline_middle_right_splitter = tools
+
+                    self.main_splitter.insertWidget(0, left)
+                    if self.right_panel.parent() is not self.main_splitter:
+                        self.main_splitter.addWidget(self.right_panel)
+                    self.main_splitter.addWidget(tools)
+                    self.main_splitter.setStretchFactor(0, 0)
+                    self.main_splitter.setStretchFactor(1, 1)
+                    self.main_splitter.setStretchFactor(2, 0)
+                except Exception:
+                    pass
+
+                middle = self._new_workspace_splitter(Qt.Orientation.Vertical)
+                middle.addWidget(self.timeline_section)
+                middle.addWidget(self.log_section)
+                middle.setStretchFactor(0, 1)
+                middle.setStretchFactor(1, 0)
+                self.right_splitter = middle
+                self.preview_left_outer_splitter = middle
+                self.right_panel_layout.addWidget(middle, 1)
+                for widget in (self.media_panel, self.preview_section, self.timeline_section, self.log_section, self.transitions_panel, self.effects_section):
                     self._show_layout_widget(widget)
 
             elif preset == LAYOUT_PRESET_EDITING:
@@ -20678,10 +21236,12 @@ if QT_AVAILABLE:
                 top = self._new_workspace_splitter(Qt.Orientation.Horizontal)
                 top.addWidget(self.media_panel)
                 top.addWidget(self.transitions_panel)
+                top.addWidget(self.effects_section)
                 top.addWidget(self.preview_section)
                 top.setStretchFactor(0, 1)
                 top.setStretchFactor(1, 0)
-                top.setStretchFactor(2, 2)
+                top.setStretchFactor(2, 0)
+                top.setStretchFactor(3, 2)
                 self.top_band_splitter = top
                 self.preview_left_top_splitter = top
 
@@ -20689,19 +21249,19 @@ if QT_AVAILABLE:
                 if preset == LAYOUT_PRESET_TIMELINE_TOP:
                     outer.addWidget(self.timeline_section)
                     outer.addWidget(top)
-                    outer.setStretchFactor(0, 2)
-                    outer.setStretchFactor(1, 1)
+                    outer.setStretchFactor(0, 4)
+                    outer.setStretchFactor(1, 2)
                 else:
                     outer.addWidget(top)
                     outer.addWidget(self.timeline_section)
-                    outer.setStretchFactor(0, 1)
-                    outer.setStretchFactor(1, 2)
+                    outer.setStretchFactor(0, 2)
+                    outer.setStretchFactor(1, 4)
                 outer.addWidget(self.log_section)
                 outer.setStretchFactor(2, 0)
                 self.right_splitter = outer
                 self.preview_left_outer_splitter = outer
                 self.right_panel_layout.addWidget(outer, 1)
-                for widget in (self.media_panel, self.transitions_panel, self.preview_section, self.timeline_section, self.log_section):
+                for widget in (self.media_panel, self.transitions_panel, self.effects_section, self.preview_section, self.timeline_section, self.log_section):
                     self._show_layout_widget(widget)
 
             try:
@@ -20720,22 +21280,39 @@ if QT_AVAILABLE:
             preset = normalize_layout_preset(state.get("layout_preset", getattr(self, "layout_preset", LAYOUT_PRESET_MEDIA_TOP)))
             if hasattr(self, "main_splitter"):
                 if preset == LAYOUT_PRESET_CLASSIC:
-                    main_sizes = list(state.get("main_splitter_sizes") or default_layout_state_for_preset(preset)["main_splitter_sizes"])
+                    main_sizes = list(state.get("main_splitter_sizes") or default_layout_state_for_preset(preset)["main_splitter_sizes"])[:2]
                     if self.media_collapsed:
                         total = max(sum(main_sizes), self.width() or 1000)
                         main_sizes = [34, max(600, total - 34)]
                     self.main_splitter.setSizes(main_sizes)
+                elif preset == LAYOUT_PRESET_TIMELINE_MIDDLE:
+                    main_sizes = list(state.get("main_splitter_sizes") or default_layout_state_for_preset(preset)["main_splitter_sizes"])[:3]
+                    if len(main_sizes) != 3:
+                        main_sizes = list(default_layout_state_for_preset(preset)["main_splitter_sizes"])
+                    self.main_splitter.setSizes(main_sizes)
                 else:
-                    # Two-band layouts keep Media Bin inside the workspace, not in a left side rail.
+                    # Two-band layouts keep side panels inside the workspace, not in a main side rail.
                     self.main_splitter.setSizes([max(900, self.width() or 900)])
             if hasattr(self, "top_band_splitter") and self.top_band_splitter is not None:
                 top_sizes = list(state.get("preview_left_top_splitter_sizes") or default_layout_state_for_preset(preset).get("preview_left_top_splitter_sizes", [520, 300, 900]))
                 self._refresh_top_band_splitter_sizes(top_sizes)
+            if preset == LAYOUT_PRESET_TIMELINE_MIDDLE:
+                try:
+                    if getattr(self, "timeline_middle_left_splitter", None) is not None:
+                        self.timeline_middle_left_splitter.setSizes(list(state.get("timeline_middle_left_splitter_sizes") or default_layout_state_for_preset(preset)["timeline_middle_left_splitter_sizes"]))
+                except Exception:
+                    pass
+                try:
+                    if getattr(self, "timeline_middle_right_splitter", None) is not None:
+                        self.timeline_middle_right_splitter.setSizes(list(state.get("timeline_middle_right_splitter_sizes") or default_layout_state_for_preset(preset)["timeline_middle_right_splitter_sizes"]))
+                except Exception:
+                    pass
             if preset == LAYOUT_PRESET_CLASSIC and getattr(self, "classic_left_splitter", None) is not None:
                 try:
                     left_sizes = [
                         34 if bool(getattr(self, "media_collapsed", False)) else 1,
-                        34 if self._middle_effects_column_collapsed() else 1,
+                        34 if bool(getattr(self, "transitions_collapsed", False)) else 1,
+                        34 if bool(getattr(self, "effects_collapsed", False)) else 1,
                     ]
                     self.classic_left_splitter.setSizes(left_sizes)
                 except Exception:
@@ -20784,9 +21361,19 @@ if QT_AVAILABLE:
                 self.save_editor_state()
 
         def reset_layout(self) -> None:
-            state = default_layout_state_for_preset(LAYOUT_PRESET_MEDIA_TOP)
-            self.apply_layout_preset(LAYOUT_PRESET_MEDIA_TOP, save=True, layout_state=state, log_change=True)
-            self.log("Layout reset: Media Top")
+            # Default view: Timeline Middle with compact left/right tool rails,
+            # a large central timeline, and Logs open but kept short.
+            state = default_layout_state_for_preset(LAYOUT_PRESET_TIMELINE_MIDDLE)
+            state.update({
+                "logs_collapsed": False,
+                "main_splitter_sizes": [280, 1200, 240],
+                "right_splitter_sizes": [680, 120],
+                "preview_left_outer_splitter_sizes": [680, 120],
+                "timeline_middle_left_splitter_sizes": [300, 420],
+                "timeline_middle_right_splitter_sizes": [360, 420],
+            })
+            self.apply_layout_preset(LAYOUT_PRESET_TIMELINE_MIDDLE, save=True, layout_state=state, log_change=True)
+            self.log("Layout reset: Timeline Middle")
 
         def _build_timeline_section(self) -> QWidget:
             section = QWidget(self)
@@ -20829,6 +21416,11 @@ if QT_AVAILABLE:
             self.snap_box.setChecked(self.snap_enabled)
             self.snap_box.setToolTip("Snap rounds edits to the timeline grid.")
             self.snap_box.stateChanged.connect(self._snap_changed)
+
+            self.follow_playhead_box = QCheckBox("Follow playhead")
+            self.follow_playhead_box.setChecked(bool(self.follow_playhead_enabled))
+            self.follow_playhead_box.setToolTip("Keep the yellow playhead ruler visible while timeline playback moves.")
+            self.follow_playhead_box.stateChanged.connect(self._follow_playhead_changed)
 
             self.show_thumbnails_box = QCheckBox("Show thumbnails", section)
             self.show_thumbnails_box.setChecked(bool(self.show_timeline_thumbnails))
@@ -20917,6 +21509,7 @@ if QT_AVAILABLE:
                 edit_row.addWidget(widget)
             edit_row.addStretch(1)
             edit_row.addWidget(self.timeline_view_btn)
+            edit_row.addWidget(self.follow_playhead_box)
             edit_row.addWidget(self.snap_box)
             self.timeline_nav_widget.setVisible(False)
 
@@ -20990,17 +21583,27 @@ if QT_AVAILABLE:
             self.preview_body_widget = QWidget(section)
             self.preview_body_widget.setObjectName("previewBody")
             self.preview_body_widget.setAutoFillBackground(False)
+            # The Preview body should obey the user's vertical splitter, not the
+            # current frame/pixmap size. This prevents the pane from growing by
+            # itself during playback when different clips repaint the preview.
+            try:
+                self.preview_body_widget.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Ignored)
+            except Exception:
+                pass
             preview_body_layout = QVBoxLayout(self.preview_body_widget)
             preview_body_layout.setContentsMargins(0, 0, 0, 0)
             preview_body_layout.setSpacing(6)
 
-            self.preview_display_label = QLabel("No clip selected", self.preview_body_widget)
+            self.preview_display_label = PreviewSurfaceLabel("No clip selected", self.preview_body_widget)
             self.preview_display_label.setObjectName("previewSurface")
             self.preview_display_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            self.preview_display_label.setMinimumHeight(220)
+            self.preview_display_label.setMinimumHeight(80)
             self.preview_display_label.setMinimumWidth(64)
             self.preview_display_label.setScaledContents(False)
-            self.preview_display_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+            # Important: QLabel's default pixmap sizeHint can fight the vertical
+            # splitter. Ignored keeps Fit/Fill rendering alive without letting
+            # preview frames resize the Timeline/Preview panes.
+            self.preview_display_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
             self.preview_display_label.setWordWrap(True)
             self.preview_display_label.setContentsMargins(0, 0, 0, 0)
             self.preview_display_label.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
@@ -21648,17 +22251,53 @@ if QT_AVAILABLE:
         def _qt_preview_is_available(self) -> bool:
             return self.preview_qt_player is not None and self.preview_qt_sink is not None
 
+        def _embedded_defer_qt_preview_restart(
+            self,
+            plan: Dict[str, Any],
+            timeline_mode: bool,
+            resume_timeline: bool,
+            selected_duration: float,
+            start_offset: float,
+            play_duration: float,
+        ) -> None:
+            """Restart Qt preview on the next event-loop turn in embedded mode.
+
+            The freeze pattern inside FrameVision is usually not one specific
+            transition: it is rapid stop/setSource/setPosition/play on a
+            QMediaPlayer while the same GUI process is also receiving video frames
+            and audio callbacks from other FrameVision tabs. Serializing source
+            switches gives QtMultimedia time to unwind the old decoder before the
+            next one is attached.
+            """
+            if not bool(getattr(self, "_embedded_qt_preview_safe_mode", False)):
+                self._start_qt_preview_playback(plan, timeline_mode, resume_timeline, selected_duration, start_offset, play_duration)
+                return
+            if not bool(getattr(self, "_embedded_qt_switch_guard_logged", False)):
+                self._embedded_qt_switch_guard_logged = True
+                self.log("FrameVision embedded safe preview: serializing Qt media source switches.")
+            self._embedded_qt_restart_pending = False
+            self._start_qt_preview_playback(plan, timeline_mode, resume_timeline, selected_duration, start_offset, play_duration)
+
         def _on_qt_preview_frame(self, frame: Any) -> None:
             if bool(getattr(self, "_suppress_qt_preview_frames", False)):
                 return
+            if bool(getattr(self, "_embedded_qt_preview_safe_mode", False)):
+                now_ts = time.monotonic()
+                # Do not copy/scale every decoder frame while embedded. QLabel
+                # painting is still smooth enough for editing, but the host app no
+                # longer gets hammered by 30/60 FPS QImage copies during playback.
+                if now_ts - float(getattr(self, "_embedded_qt_frame_last_ts", 0.0) or 0.0) < (1.0 / 18.0):
+                    return
+                self._embedded_qt_frame_last_ts = now_ts
             try:
                 image = frame.toImage()
                 if image is not None and not image.isNull():
                     self.preview_current_frame = image.copy()
-                    # During PNG transitions, the timer drives a throttled composite
-                    # preview. Do not repaint on every decoder frame and do not let
-                    # the normal active-clip frame overwrite the transition composite.
-                    if transition_preview_state(self.project, getattr(self, "playhead_time", 0.0)) is not None:
+                    # In standalone, PNG transitions own the preview while active.
+                    # In embedded FrameVision playback, transitions are timeline/export
+                    # metadata only; keep normal frames painting and avoid transition
+                    # state/compositor calls from the decoder callback.
+                    if (not self._embedded_live_transition_passthrough_active()) and transition_preview_state(self.project, getattr(self, "playhead_time", 0.0)) is not None:
                         return
                     self._refresh_preview_pixmap()
             except Exception:
@@ -22129,6 +22768,19 @@ if QT_AVAILABLE:
             self.log(f"Transition preview failed: {reason}")
 
         def _transition_preview_state_for_current_time(self) -> Optional[Dict[str, Any]]:
+            if self._embedded_live_transition_passthrough_active():
+                # Leave transition objects/timeline blocks alone, but do not let live
+                # embedded playback enter transition preview state.
+                if getattr(self, "_active_transition_preview_id", ""):
+                    self._active_transition_preview_id = ""
+                    self._last_transition_preview_bucket = ""
+                    self._last_transition_frame_plan_log_key = ""
+                    self._last_transition_composite_log_key = ""
+                    try:
+                        self._transition_role_last_frame_cache.clear()
+                    except Exception:
+                        pass
+                return None
             state = transition_preview_state(self.project, getattr(self, "playhead_time", 0.0))
             if not state:
                 if getattr(self, "_active_transition_preview_id", ""):
@@ -23221,13 +23873,60 @@ if QT_AVAILABLE:
                 self.log(f"Preview redraw failed: {exc}")
                 return False
 
+        def _skip_live_transition_compositor_for_embedded_playback(self, state: Optional[Dict[str, Any]]) -> bool:
+            """Avoid heavy PNG transition compositing while the editor is embedded and playing.
+
+            Standalone can spend a little time drawing transition previews, but inside
+            FrameVision the same GUI thread owns the whole app. During live playback
+            we prefer keeping the clock and normal video frame moving over freezing
+            the tab on a transition boundary. Paused/scrub/test preview still uses
+            the compositor.
+            """
+            if not bool(getattr(self, "_embedded_in_framevision", False)):
+                return False
+            if not state:
+                return False
+            if bool(getattr(self, "debug_transitions", False)):
+                return False
+            if bool(getattr(self, "timeline_playback_paused", False) or getattr(self, "preview_paused", False)):
+                return False
+            return bool(getattr(self, "timeline_playback_active", False) and not getattr(self, "selected_preview_active", False))
+
+        def _embedded_live_transition_passthrough_active(self) -> bool:
+            """True only while the editor is embedded in FrameVision and live playback is running.
+
+            In this mode transition blocks must still exist and draw on the timeline,
+            but the Preview pane must not enter any transition-preview/compositor/audio
+            special paths. Those paths use extra QImage/QPixmap work plus QtMultimedia
+            state changes inside the same host GUI process, which is what freezes the
+            full FrameVision app at the first transition frame.
+            """
+            return bool(
+                getattr(self, "_embedded_in_framevision", False)
+                and getattr(self, "timeline_playback_active", False)
+                and not getattr(self, "timeline_playback_paused", False)
+                and not getattr(self, "preview_paused", False)
+                and not getattr(self, "selected_preview_active", False)
+                and not getattr(self, "debug_transitions", False)
+            )
+
         def _paint_transition_preview_to_label(self, label: QLabel) -> bool:
             if label is None:
                 return False
-            self._transition_flush_async_decodes()
+            if self._embedded_live_transition_passthrough_active():
+                return False
             state = self._transition_preview_state_for_current_time()
             if not state:
                 return False
+            if self._skip_live_transition_compositor_for_embedded_playback(state):
+                transition = state.get("transition") if isinstance(state, dict) else None
+                transition_id = str(getattr(transition, "transition_id", "") or "")
+                log_key = f"embedded-live-skip|{transition_id}"
+                if log_key != getattr(self, "_transition_live_skip_log_key", ""):
+                    self._transition_live_skip_log_key = log_key
+                    self.log("Embedded playback: skipping live transition compositor to keep FrameVision responsive.")
+                return False
+            self._transition_flush_async_decodes()
             transition = state.get("transition")
             outgoing = state.get("outgoing_clip")
             incoming = state.get("incoming_clip")
@@ -23355,7 +24054,7 @@ if QT_AVAILABLE:
         def _paint_preview_image_to_label(self, label: QLabel, image: Optional[QImage]) -> None:
             if label is None or image is None or image.isNull():
                 return
-            if transition_preview_state(self.project, getattr(self, "playhead_time", 0.0)):
+            if (not self._embedded_live_transition_passthrough_active()) and transition_preview_state(self.project, getattr(self, "playhead_time", 0.0)):
                 warning_key = f"{getattr(self, '_active_transition_preview_id', '')}|{safe_float(getattr(self, 'playhead_time', 0.0), 0.0):.2f}"
                 if warning_key != getattr(self, "_last_transition_overwrite_warning_key", ""):
                     self._last_transition_overwrite_warning_key = warning_key
@@ -23512,6 +24211,8 @@ if QT_AVAILABLE:
         def _paint_transition_preview_fallback(self, painter: QPainter, pane_w: int, pane_h: int) -> None:
             if not bool(getattr(self, "timeline_playback_active", False) or getattr(self, "timeline_playback_paused", False)):
                 return
+            if self._embedded_live_transition_passthrough_active():
+                return
             state = transition_preview_state(self.project, getattr(self, "playhead_time", 0.0))
             if not state:
                 return
@@ -23569,6 +24270,8 @@ if QT_AVAILABLE:
                 self._paint_preview_image_to_label(self.preview_fullscreen_label, image)
 
         def _refresh_transition_preview_or_repaint_after_exit(self) -> bool:
+            if self._embedded_live_transition_passthrough_active():
+                return False
             """Keep live preview from holding a stale transition composite.
 
             Image clips are timer-clock visuals, so the QLabel can otherwise keep
@@ -23952,7 +24655,27 @@ if QT_AVAILABLE:
             if self.timeline_gap_active or self.timeline_playback_paused:
                 return False
             current_id = str(self.timeline_playback_clip_id or "")
-            switch = timeline_visual_switch_plan(self.project, current_id, self.playhead_time)
+            if self._embedded_live_transition_passthrough_active():
+                # Do not use transition_visual_hold_clip_at_time() in embedded live
+                # preview. Holding the outgoing clip is only useful for the PNG
+                # compositor; with passthrough it delays/complicates source switches
+                # exactly at the transition boundary inside the FrameVision host.
+                active = timeline_top_visual_clip_at_time(self.project, self.playhead_time)
+                if active is None:
+                    gap = timeline_visual_gap_plan_under_playhead(self.project, self.playhead_time)
+                    switch = {"ok": False, "reason": "No active visual clip", "gap_plan": gap}
+                elif str(active.clip_id) == str(current_id or ""):
+                    switch = {"ok": False, "reason": "Current clip still top priority", "clip": active}
+                else:
+                    plan = timeline_playback_plan_for_clip(self.project, active, self.playhead_time)
+                    if plan:
+                        plan["top_track_priority"] = True
+                        plan["is_visual_timeline_playback"] = True
+                        switch = {"ok": True, "reason": "Switch visual clip", "clip": active, "plan": plan}
+                    else:
+                        switch = {"ok": False, "reason": "No playable visual clip under playhead", "clip": active}
+            else:
+                switch = timeline_visual_switch_plan(self.project, current_id, self.playhead_time)
             if bool(switch.get("ok")):
                 plan = switch.get("plan")
                 next_clip = switch.get("clip")
@@ -24490,6 +25213,15 @@ if QT_AVAILABLE:
 
         def _sync_timeline_audio_to_time(self, timeline_time: float, force: bool = False, visual_switch: bool = False) -> None:
             mode = normalize_audio_mode(getattr(self, "audio_mode", AUDIO_MODE_MIX_ALL))
+            if bool(getattr(self, "_embedded_qt_preview_safe_mode", False)) and mode in (AUDIO_MODE_MIX_ALL, AUDIO_MODE_TRACK):
+                # Keep embedded preview to one Qt video/audio pipeline. Multiple
+                # extra QMediaPlayer audio mixers are useful standalone, but inside
+                # FrameVision they increase the chance of QtMultimedia backend
+                # deadlocks while the main app owns its own players too.
+                if not bool(getattr(self, "_embedded_qt_audio_guard_logged", False)):
+                    self._embedded_qt_audio_guard_logged = True
+                    self.log("FrameVision embedded safe preview: audio mixer disabled during live playback; using visual clip audio for stability.")
+                mode = AUDIO_MODE_VIDEO
             last_mode = normalize_audio_mode(getattr(self, "timeline_audio_last_mode", AUDIO_MODE_MIX_ALL))
             mode_changed = mode != last_mode
             self.timeline_audio_last_mode = mode
@@ -24516,7 +25248,7 @@ if QT_AVAILABLE:
 
             active_visual = self._active_visual_clip_for_audio() if timeline_active else None
             plan = timeline_audio_follow_plan(self.project, timeline_time, mode, active_visual)
-            transition_audio_state = transition_preview_state(self.project, timeline_time) if timeline_active else None
+            transition_audio_state = None if self._embedded_live_transition_passthrough_active() else (transition_preview_state(self.project, timeline_time) if timeline_active else None)
 
             if mode == AUDIO_MODE_VIDEO:
                 if force or mode_changed:
@@ -26038,9 +26770,30 @@ if QT_AVAILABLE:
                     self.log("Reverse preview proxy unavailable; holding static reverse frame instead of playing original source from the end.")
                     return
 
+            if bool(getattr(self, "_embedded_qt_preview_safe_mode", False)):
+                previous_source = str(getattr(self, "preview_qt_source_path", "") or "")
+                previous_active = bool(getattr(self, "preview_qt_active", False))
+                try:
+                    same_source = bool(previous_source) and Path(previous_source).resolve() == Path(source_path).resolve()
+                except Exception:
+                    same_source = bool(previous_source) and previous_source == source_path
+                if previous_active and previous_source and not same_source and not bool(getattr(self, "_embedded_qt_restart_pending", False)):
+                    self._embedded_qt_restart_pending = True
+                    try:
+                        self._stop_qt_preview_player()
+                    except Exception:
+                        pass
+                    restart_plan = dict(plan)
+                    QTimer.singleShot(
+                        120,
+                        lambda p=restart_plan, tm=bool(timeline_mode), rt=bool(resume_timeline), sd=float(selected_duration), so=float(start_offset), pd=float(play_duration):
+                            self._embedded_defer_qt_preview_restart(p, tm, rt, sd, so, pd),
+                    )
+                    return
+
             transition_switch_active = False
             transition_switch_time = safe_float(plan.get("timeline_start", getattr(self, "playhead_time", 0.0)), getattr(self, "playhead_time", 0.0))
-            if timeline_mode:
+            if timeline_mode and not self._embedded_live_transition_passthrough_active():
                 transition_switch_active = transition_preview_state(self.project, transition_switch_time) is not None
                 if transition_switch_active:
                     previous_clip = self.project.get_clip(str(getattr(self, "timeline_playback_clip_id", "") or ""))
@@ -26218,10 +26971,11 @@ if QT_AVAILABLE:
             parent = self.media_panel.parent()
             in_top_band = parent is getattr(self, "top_band_splitter", None)
             in_classic_left = parent is getattr(self, "classic_left_splitter", None)
+            in_middle_left = parent is getattr(self, "timeline_middle_left_splitter", None)
             if in_top_band:
                 self._set_horizontal_panel_collapsed(self.media_panel, collapsed, min_open_width=220)
                 self._set_vertical_panel_collapsed(self.media_panel, False)
-            elif in_classic_left:
+            elif in_classic_left or in_middle_left:
                 self._set_vertical_panel_collapsed(self.media_panel, collapsed)
                 self._set_horizontal_panel_collapsed(self.media_panel, False, min_open_width=220)
             else:
@@ -26251,13 +27005,18 @@ if QT_AVAILABLE:
             middle_collapsed = transitions_collapsed and effects_collapsed
             try:
                 if hasattr(self, "transition_table"):
-                    self.transition_table.setMaximumHeight(16777215 if effects_collapsed else 210)
+                    self.transition_table.setMaximumHeight(16777215)
             except Exception:
                 pass
             try:
                 if hasattr(self, "effects_section"):
-                    self._set_vertical_panel_collapsed(self.effects_section, effects_collapsed, min_open_height=0)
-                    self._set_horizontal_panel_collapsed(self.effects_section, False, min_open_width=180)
+                    parent = self.effects_section.parent()
+                    if parent is getattr(self, "top_band_splitter", None):
+                        self._set_horizontal_panel_collapsed(self.effects_section, effects_collapsed, min_open_width=180)
+                        self._set_vertical_panel_collapsed(self.effects_section, False)
+                    else:
+                        self._set_vertical_panel_collapsed(self.effects_section, effects_collapsed, min_open_height=0)
+                        self._set_horizontal_panel_collapsed(self.effects_section, False, min_open_width=180)
             except Exception:
                 pass
             try:
@@ -26266,13 +27025,13 @@ if QT_AVAILABLE:
                     in_top_band = parent is getattr(self, "top_band_splitter", None)
                     in_classic_left = parent is getattr(self, "classic_left_splitter", None)
                     if in_top_band:
-                        self._set_horizontal_panel_collapsed(self.transitions_panel, middle_collapsed, min_open_width=180)
+                        self._set_horizontal_panel_collapsed(self.transitions_panel, transitions_collapsed, min_open_width=180)
                         self._set_vertical_panel_collapsed(self.transitions_panel, False)
                     elif in_classic_left:
-                        self._set_vertical_panel_collapsed(self.transitions_panel, middle_collapsed)
+                        self._set_vertical_panel_collapsed(self.transitions_panel, transitions_collapsed)
                         self._set_horizontal_panel_collapsed(self.transitions_panel, False, min_open_width=220)
                     else:
-                        self._set_vertical_panel_collapsed(self.transitions_panel, middle_collapsed)
+                        self._set_vertical_panel_collapsed(self.transitions_panel, transitions_collapsed)
                         self._set_horizontal_panel_collapsed(self.transitions_panel, False, min_open_width=180)
             except Exception:
                 pass
@@ -26321,11 +27080,16 @@ if QT_AVAILABLE:
             button.setText("▼" if collapsed else "▲")
             button.setToolTip(f"Expand {name}" if collapsed else f"Collapse {name}")
             parent = section.parent()
+            # Do not set hard open minimum heights here. In embedded mode the
+            # FrameVision tab can be shorter than the preferred layout, and hard
+            # mins make the vertical splitter feel like it is snapping/glitching.
+            # Collapsed panels still use the 34px header-only height below.
+            open_min_height = 0
             if parent is getattr(self, "top_band_splitter", None):
                 self._set_horizontal_panel_collapsed(section, collapsed)
                 self._set_vertical_panel_collapsed(section, False)
             else:
-                self._set_vertical_panel_collapsed(section, collapsed)
+                self._set_vertical_panel_collapsed(section, collapsed, min_open_height=open_min_height)
                 self._set_horizontal_panel_collapsed(section, False)
 
         def _refresh_right_splitter_sizes(self) -> None:
@@ -26377,7 +27141,7 @@ if QT_AVAILABLE:
 
             if hasattr(self, "preview_display_label"):
                 try:
-                    self.preview_display_label.setMinimumHeight(0 if collapsed else 220)
+                    self.preview_display_label.setMinimumHeight(0)
                     self.preview_display_label.setMaximumHeight(0 if collapsed else 16777215)
                 except Exception:
                     pass
@@ -26405,7 +27169,7 @@ if QT_AVAILABLE:
                 else:
                     self._refresh_top_band_splitter_sizes()
             else:
-                self._set_vertical_panel_collapsed(self.preview_section, collapsed)
+                self._set_vertical_panel_collapsed(self.preview_section, collapsed, min_open_height=0)
                 self._set_horizontal_panel_collapsed(self.preview_section, False, min_open_width=260)
                 if collapsed:
                     self._force_splitter_child_span(getattr(self, "right_splitter", None), self.preview_section, 34, min_other=120)
@@ -26565,6 +27329,19 @@ if QT_AVAILABLE:
             self._set_project_dirty(None)
             if getattr(self, "project_dirty", False):
                 self.log(f"Project changed: {reason}")
+                self._schedule_autosave_after_edit(reason)
+
+        def _schedule_autosave_after_edit(self, reason: str = "project edit") -> None:
+            """Queue a small recovery save after edits without saving during drags/playback ticks."""
+            timer = getattr(self, "autosave_dirty_timer", None)
+            if timer is None:
+                return
+            if not getattr(self, "project_dirty", False):
+                return
+            try:
+                timer.start()
+            except Exception:
+                pass
 
         def _project_state_for_history(self) -> str:
             return timeline_project_edit_state(self.project)
@@ -26643,6 +27420,98 @@ if QT_AVAILABLE:
                 return
             project, reason = self.undo_history.redo(self.project)
             self._restore_project_from_history_state(project, "Redo", reason)
+
+        def _show_editor_notification_bubble(self, text: str, timeout_ms: int = 0) -> None:
+            try:
+                parent = self.centralWidget() or self
+                bubble = getattr(self, "_editor_notification_bubble", None)
+                if bubble is None:
+                    bubble = QWidget(parent)
+                    bubble.setObjectName("timelineEditorNotificationBubble")
+                    bubble.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+                    bubble.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+                    bubble.setStyleSheet(
+                        "#timelineEditorNotificationBubble {"
+                        "background: rgba(20, 24, 36, 235); color: white;"
+                        "border: 1px solid rgba(120,160,255,180); border-radius: 10px;"
+                        "}"
+                        "#timelineEditorNotificationBubble QLabel { color: white; }"
+                    )
+                    row = QHBoxLayout(bubble)
+                    row.setContentsMargins(12, 8, 12, 8)
+                    row.setSpacing(8)
+                    label = QLabel(bubble)
+                    label.setObjectName("timelineEditorNotificationText")
+                    label.setWordWrap(True)
+                    label.setMinimumWidth(260)
+                    label.setMaximumWidth(520)
+                    row.addWidget(label)
+                    self._editor_notification_bubble = bubble
+                    self._editor_notification_label = label
+                label = getattr(self, "_editor_notification_label", None)
+                if label is not None:
+                    label.setText(str(text or ""))
+                bubble.adjustSize()
+                bw = max(280, min(int(bubble.sizeHint().width()), max(300, int(parent.width()) - 36)))
+                bh = int(bubble.sizeHint().height())
+                bubble.resize(bw, bh)
+                x = max(12, int(parent.width()) - bw - 18)
+                y = 18
+                bubble.move(x, y)
+                bubble.show()
+                bubble.raise_()
+                if int(timeout_ms or 0) > 0:
+                    QTimer.singleShot(int(timeout_ms), self._hide_editor_notification_bubble)
+            except Exception:
+                pass
+
+        def _hide_editor_notification_bubble(self) -> None:
+            try:
+                bubble = getattr(self, "_editor_notification_bubble", None)
+                if bubble is not None:
+                    bubble.hide()
+            except Exception:
+                pass
+
+        def _maybe_auto_download_transition_assets(self) -> None:
+            if bool(getattr(self, "_transition_assets_download_started", False)):
+                return
+            # The normal transition scan already checks the folder. Only go online when
+            # assets/transitions is missing or contains no PNG masks.
+            if transition_assets_have_png(framevision_root()):
+                return
+            self._transition_assets_download_started = True
+            self._transition_assets_download_result: Optional[Tuple[bool, str, int]] = None
+            self._show_editor_notification_bubble(
+                "Downloading transitions, please wait until the PNG files are downloaded and the app auto refreshes to show them.",
+                timeout_ms=0,
+            )
+            self.log("Downloading timeline transition PNG files...")
+
+            def _worker() -> None:
+                try:
+                    self._transition_assets_download_result = download_transition_png_assets_from_github(framevision_root())
+                except Exception as exc:
+                    self._transition_assets_download_result = (False, f"Transition download failed: {exc}", 0)
+
+            thread = threading.Thread(target=_worker, name="FrameVisionTransitionAssetDownload", daemon=True)
+            self._transition_assets_download_thread = thread
+            thread.start()
+            QTimer.singleShot(350, self._poll_transition_asset_download)
+
+        def _poll_transition_asset_download(self) -> None:
+            thread = getattr(self, "_transition_assets_download_thread", None)
+            if thread is not None and thread.is_alive():
+                QTimer.singleShot(350, self._poll_transition_asset_download)
+                return
+            ok, message, count = getattr(self, "_transition_assets_download_result", (False, "Transition download failed.", 0))
+            if ok:
+                self.refresh_transition_masks(create_missing=True, log_result=True)
+                self._show_editor_notification_bubble("Transitions downloaded. Timeline editor refreshed.", timeout_ms=2600)
+                self.log(str(message or f"Transitions ready: {count} PNG file(s)."))
+            else:
+                self._show_editor_notification_bubble(str(message or "Transition download failed."), timeout_ms=6500)
+                self.log(str(message or "Transition download failed."))
 
         def refresh_transition_masks(self, create_missing: bool = True, log_result: bool = True) -> List[Dict[str, Any]]:
             self._transition_scan_count = int(getattr(self, "_transition_scan_count", 0)) + 1
@@ -26743,16 +27612,21 @@ if QT_AVAILABLE:
             if path_text == str(getattr(self, "active_transition_mask_path", "") or ""):
                 return
             self.active_transition_mask_path = path_text
-            for cache_name in ("_transition_composite_cache", "_transition_canvas_cache"):
-                try:
-                    getattr(self, cache_name).clear()
-                except Exception:
-                    pass
+            live_embedded = bool(getattr(self, "_embedded_in_framevision", False) and getattr(self, "timeline_playback_active", False) and not getattr(self, "timeline_playback_paused", False))
+            # Selecting a library transition must not flush active preview caches while
+            # the embedded timeline is playing; that cache churn was enough to freeze
+            # the parent FrameVision event loop on some systems.
+            if not live_embedded:
+                for cache_name in ("_transition_composite_cache", "_transition_canvas_cache"):
+                    try:
+                        getattr(self, cache_name).clear()
+                    except Exception:
+                        pass
             if log_result and path_text:
                 asset = self._transition_asset_for_path(path_text)
                 label = str(asset.get("display_name") if asset else transition_display_name_from_filename(path_text))
                 self.log(f"Selected transition mask: {label}")
-            if not getattr(self, "_loading_settings", False):
+            if not getattr(self, "_loading_settings", False) and not live_embedded:
                 self.save_editor_state()
 
         def selected_transition_asset(self) -> Optional[Dict[str, Any]]:
@@ -26810,6 +27684,18 @@ if QT_AVAILABLE:
             if clip is None or not clip_is_visual(clip):
                 return
             asset = self.selected_transition_asset() if bool(create_missing) else None
+            # Timeline drag/trim release should be able to recreate an overlap transition
+            # after the old one was removed when clips were pulled apart. If the
+            # Transitions table has no current row selection, fall back to the active
+            # mask path and then to the first scanned mask. This keeps auto-overlap
+            # transitions reliable from both Media Bin drops and timeline moves.
+            if bool(create_missing) and not asset:
+                try:
+                    masks = list(getattr(self, "transition_masks", []) or [])
+                    if masks:
+                        asset = masks[0]
+                except Exception:
+                    asset = None
             mask_path = str(asset.get("path") if asset else "")
             mask_name = str(asset.get("name") if asset else "")
             changed, messages = self.project.sync_overlap_transitions_for_clip(
@@ -27021,6 +27907,9 @@ if QT_AVAILABLE:
             self.update_labels()
             if save_state and not self._loading_settings:
                 self.save_editor_state()
+            if bool(getattr(self, "follow_playhead_enabled", False)):
+                live_playback = bool(getattr(self, "timeline_playback_active", False) and not getattr(self, "timeline_playback_paused", False))
+                self._ensure_playhead_visible(margin_px=96.0 if live_playback else 72.0, center_if_outside=not live_playback, save_state=False)
             self.canvas.update()
             if self._main_preview_uses_timeline_time() and not bool(getattr(self, "_timeline_playhead_user_seeking", False)):
                 self._set_timeline_preview_time_ui()
@@ -27295,6 +28184,12 @@ if QT_AVAILABLE:
 
         def selected_media_id(self) -> Optional[str]:
             return self.media_table.selected_media_id()
+
+        def selected_media_ids(self) -> List[str]:
+            if hasattr(self.media_table, "selected_media_ids"):
+                return self.media_table.selected_media_ids()
+            one = self.selected_media_id()
+            return [one] if one else []
 
         def refresh_media_bin(self) -> None:
             self.media_table.refresh()
@@ -28383,6 +29278,7 @@ if QT_AVAILABLE:
             # Main Play always means Timeline Playback. Selected media/clip preview
             # must be requested explicitly with Preview Selected.
             if (not selected_preview) and self.timeline_active and not fullscreen:
+                self._ensure_playhead_visible(margin_px=96.0, center_if_outside=True, save_state=False)
                 timeline_plan = timeline_visual_playback_plan_under_playhead(self.project, self.playhead_time)
                 if not bool(timeline_plan.get("ok")):
                     audio_only_plan = timeline_audio_only_playback_plan_under_playhead(self.project, self.playhead_time, getattr(self, "audio_mode", AUDIO_MODE_MIX_ALL))
@@ -29306,7 +30202,8 @@ if QT_AVAILABLE:
                     position = float(clock.get("position") or 0.0)
                     self._set_preview_position(position, duration=self.preview_playback_duration, update_slider=True)
                     self._sync_timeline_audio_to_time(self.playhead_time)
-                    self._refresh_transition_preview_or_repaint_after_exit()
+                    if not self._embedded_live_transition_passthrough_active():
+                        self._refresh_transition_preview_or_repaint_after_exit()
                     if getattr(self, "preview_image_source_path", "") == "":
                         self._show_black_preview_frame()
                     if self._maybe_switch_top_track_visual_clip():
@@ -29324,7 +30221,8 @@ if QT_AVAILABLE:
                     if not bool(getattr(self, "preview_qt_active", False)):
                         return
                     self._sync_timeline_audio_to_time(self.playhead_time)
-                    self._refresh_transition_preview_or_repaint_after_exit()
+                    if not self._embedded_live_transition_passthrough_active():
+                        self._refresh_transition_preview_or_repaint_after_exit()
                     if self._maybe_switch_top_track_visual_clip():
                         return
                 return
@@ -29431,6 +30329,62 @@ if QT_AVAILABLE:
             self.preview_display_label.setText(info["title"] + "\nSelect media or a timeline clip.")
             self._reset_preview_position(0.0)
 
+        def _media_bin_default_track_index(self) -> int:
+            if self.project.track_count() <= 0:
+                return 0
+            resolved = self.project.track_index_for_id(str(getattr(self, "target_track_id", "") or ""))
+            if resolved is not None:
+                can_add, _message = self.project.can_add_to_track(int(resolved))
+                if can_add:
+                    return int(resolved)
+            for index in range(self.project.track_count()):
+                can_add, _message = self.project.can_add_to_track(index)
+                if can_add:
+                    return int(index)
+            return 0
+
+        def _first_free_time_on_track(self, track_index: int, duration: Any, minimum_start: float = 0.0) -> float:
+            needed = max(0.05, safe_float(duration, 0.05))
+            cursor = max(0.0, safe_float(minimum_start, 0.0))
+            track_id = self.project.track_id_from_index(track_index)
+            clips = []
+            for clip in list(getattr(self.project, "clips", []) or []):
+                try:
+                    if int(self.project.clip_track_index(clip)) == int(track_index) or str(getattr(clip, "track_id", "") or "") == str(track_id):
+                        clips.append(clip)
+                except Exception:
+                    pass
+            clips.sort(key=lambda c: (float(getattr(c, "start", 0.0) or 0.0), float(getattr(c, "end", 0.0) or 0.0)))
+            for clip in clips:
+                start = max(0.0, float(getattr(clip, "start", 0.0) or 0.0))
+                end = max(start, float(getattr(clip, "end", start) or start))
+                if end <= cursor + 1e-6:
+                    continue
+                if start - cursor >= needed - 1e-6:
+                    return cursor
+                cursor = max(cursor, end)
+            return cursor
+
+        def add_media_to_timeline_auto_free(
+            self,
+            media_id: str,
+            track_index: Optional[int] = None,
+            minimum_start: float = 0.0,
+            source: str = "media_bin_double_click",
+        ) -> Optional[Clip]:
+            item = self.project.get_media(media_id)
+            if not item:
+                self.log("Add to timeline skipped: selected media not found.")
+                return None
+            resolved_track = self._media_bin_default_track_index() if track_index is None else int(track_index)
+            can_add, message = self.project.can_add_to_track(int(resolved_track))
+            if not can_add:
+                self.log(f"Add to timeline skipped: {message}")
+                return None
+            duration = max(0.05, float(getattr(item, "duration", 0.0) or default_duration_for_media_type(getattr(item, "media_type", "video"))))
+            start_time = self._first_free_time_on_track(int(resolved_track), duration, minimum_start=minimum_start)
+            return self.add_media_to_timeline(media_id, start_time=start_time, track_index=int(resolved_track), source=source)
+
         def add_media_to_timeline(
             self,
             media_id: str,
@@ -29473,11 +30427,36 @@ if QT_AVAILABLE:
             return clip
 
         def add_selected_media_to_timeline(self, track_index: Optional[int] = None) -> None:
-            media_id = self.selected_media_id()
-            if not media_id:
+            media_ids = self.selected_media_ids()
+            if not media_ids:
                 self.log("Add to timeline skipped: no media selected.")
                 return
-            self.add_media_to_timeline(media_id, start_time=self.playhead_time, track_index=track_index, source="button")
+            added: List[Clip] = []
+            start_time = float(self.playhead_time)
+            resolved_track = self._media_bin_default_track_index() if track_index is None else int(track_index)
+            for media_id in media_ids:
+                clip = self.add_media_to_timeline(media_id, start_time=start_time, track_index=resolved_track, source="button")
+                if clip is not None:
+                    added.append(clip)
+                    start_time = float(clip.end)
+            if len(added) > 1:
+                self.log(f"Added {len(added)} media items at playhead on {self.project.track_label_by_index(resolved_track)}.")
+
+        def add_selected_media_to_timeline_auto(self, track_index: Optional[int] = None) -> None:
+            media_ids = self.selected_media_ids()
+            if not media_ids:
+                self.log("Add to timeline skipped: no media selected.")
+                return
+            resolved_track = self._media_bin_default_track_index() if track_index is None else int(track_index)
+            added: List[Clip] = []
+            minimum_start = 0.0
+            for media_id in media_ids:
+                clip = self.add_media_to_timeline_auto_free(media_id, track_index=resolved_track, minimum_start=minimum_start)
+                if clip is not None:
+                    added.append(clip)
+                    minimum_start = float(clip.end)
+            if len(added) > 1:
+                self.log(f"Added {len(added)} media items to first free spots on {self.project.track_label_by_index(resolved_track)}.")
 
         def _sorted_selected_clips_for_group_ops(self) -> List[Clip]:
             clips = self.selected_clips()
@@ -30792,7 +31771,14 @@ if QT_AVAILABLE:
                 viewport_width = int(self.canvas.width()) if hasattr(self, "canvas") else 900
                 viewport_height = int(self.canvas_scroll_area.height()) if hasattr(self, "canvas_scroll_area") else 240
             width = max(1, viewport_width)
-            height = max(1, int(self.canvas.content_height()))
+            content_height = max(1, int(self.canvas.content_height()))
+            # When the vertical splitter gives the timeline more room, the
+            # scroll-area viewport can become taller than the real track content.
+            # Keep the canvas at least as tall as the viewport so the timeline
+            # repaint/fill follows the new available space immediately instead
+            # of leaving a stale blank area until the next track edit forces a
+            # full layout refresh.
+            height = max(content_height, max(1, viewport_height))
             if self.canvas.width() != width or self.canvas.height() != height:
                 self.canvas.resize(width, height)
             self.canvas.setMinimumSize(width, height)
@@ -31067,12 +32053,51 @@ if QT_AVAILABLE:
             self.log(f"Snap {'enabled' if self.snap_enabled else 'disabled'}.")
             self.save_editor_state()
 
+        def _follow_playhead_changed(self, state: int) -> None:
+            self.follow_playhead_enabled = bool(self.follow_playhead_box.isChecked())
+            if self.follow_playhead_enabled:
+                self._ensure_playhead_visible(margin_px=80.0, center_if_outside=True, save_state=True)
+            self.log("Follow playhead enabled." if self.follow_playhead_enabled else "Follow playhead disabled.")
+            self.save_editor_state()
+
         def _scrollbar_changed(self, value: int) -> None:
             self.timeline_math.scroll_x = float(value)
             self.update_labels()
             if not self._loading_settings:
                 self.save_editor_state()
             self.canvas.update()
+
+        def _ensure_playhead_visible(self, margin_px: float = 80.0, center_if_outside: bool = False, save_state: bool = False) -> bool:
+            if not bool(getattr(self, "follow_playhead_enabled", False)):
+                return False
+            if not hasattr(self, "canvas") or not hasattr(self, "timeline_math"):
+                return False
+            visible_width = float(self.visible_timeline_width())
+            if visible_width <= 1.0:
+                return False
+            playhead_x = float(self.timeline_math.time_to_x(float(getattr(self, "playhead_time", 0.0) or 0.0)))
+            margin = float(clamp(margin_px, 12.0, max(12.0, visible_width * 0.45)))
+            target_scroll = float(self.timeline_math.scroll_x)
+            if playhead_x < margin:
+                if center_if_outside or playhead_x < 0.0:
+                    target_scroll = float(self.playhead_time) * float(self.timeline_math.pixels_per_second) - visible_width * 0.35
+                else:
+                    target_scroll = float(self.timeline_math.scroll_x) - (margin - playhead_x)
+            elif playhead_x > visible_width - margin:
+                if center_if_outside or playhead_x > visible_width:
+                    target_scroll = float(self.playhead_time) * float(self.timeline_math.pixels_per_second) - visible_width * 0.35
+                else:
+                    target_scroll = float(self.timeline_math.scroll_x) + (playhead_x - (visible_width - margin))
+            target_scroll = clamp(target_scroll, 0.0, self.max_scroll_x())
+            if abs(target_scroll - float(self.timeline_math.scroll_x)) < 0.5:
+                return False
+            self.timeline_math.scroll_x = float(target_scroll)
+            self.update_scrollbar()
+            self.update_labels()
+            if save_state and not bool(getattr(self, "_loading_settings", False)):
+                self.save_editor_state()
+            self.canvas.update()
+            return True
 
         def visible_timeline_width(self) -> int:
             return max(1, self.canvas.timeline_width())
@@ -31416,10 +32441,11 @@ if QT_AVAILABLE:
                 self.log("Export cancelled before start.")
 
         def start_timeline_export(self, options: TimelineExportOptions, progress_dialog: Optional[TimelineExportDialog] = None) -> None:
+            """Queue the full timeline export instead of rendering inside the editor UI."""
             try:
                 if progress_dialog is not None:
                     progress_dialog.set_export_progress(2, "Building render map...")
-                self.log("Building render map")
+                self.log("Building render map for queued export")
                 render_map = build_timeline_render_map(
                     self.project,
                     preview_quality=getattr(self, "preview_quality", DEFAULT_PREVIEW_QUALITY),
@@ -31441,43 +32467,35 @@ if QT_AVAILABLE:
                     if progress_dialog is not None:
                         progress_dialog.finish_export({"ok": False, "error": "; ".join(errors) or "export refused"})
                     return
-                self._timeline_export_queue = queue.Queue()
-                self._timeline_export_runtime = TimelineExportRuntime()
-                self._timeline_export_result = None
-                self._timeline_export_progress_dialog = progress_dialog
-                self.export_video_btn.setEnabled(False)
-                self.export_dry_run_btn.setEnabled(False)
-                self.cancel_export_btn.setEnabled(False)
-                if progress_dialog is not None:
-                    progress_dialog.set_export_progress(5, "Export started...")
-                self.log(f"Export started: {options.output_path}")
 
-                def _thread_main() -> None:
-                    def _thread_log(text: str) -> None:
-                        try:
-                            self._timeline_export_queue.put(("log", str(text)))
-                        except Exception:
-                            pass
-                    result = run_timeline_export_from_render_map(
-                        render_map,
-                        options,
-                        root=framevision_root(),
-                        log=_thread_log,
-                        runtime=self._timeline_export_runtime,
-                    )
+                result = timeline_enqueue_export_job(render_map, options, root=framevision_root())
+                job_id = str(result.get("job_id") or "")
+                output_path = str(result.get("output_path") or getattr(options, "output_path", ""))
+                self.log(f"Timeline export queued: {job_id}")
+                if output_path:
+                    self.log(f"Queued export output: {output_path}")
+                try:
+                    self.export_video_btn.setEnabled(True)
+                    self.export_dry_run_btn.setEnabled(True)
+                    self.cancel_export_btn.setEnabled(False)
+                except Exception:
+                    pass
+                if progress_dialog is not None:
+                    progress_dialog.finish_export({
+                        "ok": True,
+                        "output_path": output_path,
+                        "render_map_path": str(result.get("render_map_path") or ""),
+                    })
                     try:
-                        self._timeline_export_queue.put(("done", result))
+                        progress_dialog.status_label.setText(f"Export added to FrameVision queue. Job: {job_id}")
                     except Exception:
                         pass
-
-                self._timeline_export_thread = threading.Thread(target=_thread_main, name="TimelineExportWorker", daemon=True)
-                self._timeline_export_thread.start()
-                if not hasattr(self, "_timeline_export_poll_timer"):
-                    self._timeline_export_poll_timer = QTimer(self)
-                    self._timeline_export_poll_timer.timeout.connect(self._poll_timeline_export_queue)
-                self._timeline_export_poll_timer.start(200)
+                try:
+                    QMessageBox.information(self, "Queued", f"Timeline export added to FrameVision queue.\n\n{job_id}")
+                except Exception:
+                    pass
             except Exception as exc:
-                self.log(f"Export failed to start: {exc}")
+                self.log(f"Export failed to queue: {exc}")
                 try:
                     self.export_video_btn.setEnabled(True)
                     self.export_dry_run_btn.setEnabled(True)
@@ -31630,7 +32648,7 @@ if QT_AVAILABLE:
             self.timeline_media_cache_pending.clear()
             self._last_project_path = str(default_project_path())
             selected_clip_id, selected_media_id = self._apply_loaded_project_editor_state(preserved_state)
-            self.target_track_id = self.project.default_track_id_for_media_type("video")
+            self.target_track_id = self.project.track_id_from_index(0)
             self.refresh_target_track_combo()
             self.refresh_media_bin()
             self.refresh_timeline_layout()
@@ -31643,6 +32661,7 @@ if QT_AVAILABLE:
             self.update_labels()
             self.canvas.update()
             self._set_project_dirty(False, refresh_clean=True)
+            self._delete_autosave_recovery_file()
             self.save_editor_state()
             self._refresh_canvas_label()
             self.log(f"New project initialized with canvas: {project_canvas_label(self.project.canvas_width, self.project.canvas_height)}")
@@ -31664,6 +32683,7 @@ if QT_AVAILABLE:
             self.timeline_math.scroll_x = max(0.0, safe_float(state.get("scroll_x"), 0.0))
             self.playhead_time = max(0.0, safe_float(state.get("playhead_time"), 0.0))
             self.snap_enabled = bool_from_project_value(state.get("snap_enabled"), True)
+            self.follow_playhead_enabled = bool_from_project_value(state.get("follow_playhead"), False)
             self.layout_preset = normalize_layout_preset(state.get("layout_preset", LAYOUT_PRESET_MEDIA_TOP))
             self.media_collapsed = bool_from_project_value(state.get("media_collapsed"), False)
             self.timeline_collapsed = bool_from_project_value(state.get("timeline_collapsed"), False)
@@ -31673,8 +32693,10 @@ if QT_AVAILABLE:
             self.logs_collapsed = bool_from_project_value(state.get("logs_collapsed"), False)
             self.main_splitter_sizes = list(state.get("main_splitter_sizes", [330, 900]))
             self.right_splitter_sizes = list(state.get("right_splitter_sizes", [420, 300, 150]))
-            self.preview_left_top_splitter_sizes = list(state.get("preview_left_top_splitter_sizes", [520, 300, 900]))
+            self.preview_left_top_splitter_sizes = list(state.get("preview_left_top_splitter_sizes", [460, 260, 260, 900]))
             self.preview_left_outer_splitter_sizes = list(state.get("preview_left_outer_splitter_sizes", [390, 490, 34]))
+            self.timeline_middle_left_splitter_sizes = list(state.get("timeline_middle_left_splitter_sizes", [360, 360]))
+            self.timeline_middle_right_splitter_sizes = list(state.get("timeline_middle_right_splitter_sizes", [360, 360]))
             self.embed_preview_enabled = bool_from_project_value(state.get("embed_preview_enabled"), True)
             self.preview_external_forced = not self.embed_preview_enabled
             self.preview_view_mode = "fill" if str(state.get("preview_view_mode", "fit")).lower() == "fill" else "fit"
@@ -31697,6 +32719,10 @@ if QT_AVAILABLE:
             self.snap_box.blockSignals(True)
             self.snap_box.setChecked(self.snap_enabled)
             self.snap_box.blockSignals(False)
+            if hasattr(self, "follow_playhead_box"):
+                self.follow_playhead_box.blockSignals(True)
+                self.follow_playhead_box.setChecked(bool(self.follow_playhead_enabled))
+                self.follow_playhead_box.blockSignals(False)
             if hasattr(self, "show_thumbnails_box"):
                 self.show_thumbnails_box.blockSignals(True)
                 self.show_thumbnails_box.setChecked(bool(self.show_timeline_thumbnails))
@@ -31782,6 +32808,7 @@ if QT_AVAILABLE:
                     "app": APP_NAME,
                 }
                 timeline_editor_atomic_save_json(target, payload)
+                self._autosave_last_ok_time = time.time()
                 if target_kind == "project":
                     self._last_project_path = str(target)
                     self._set_project_dirty(False, refresh_clean=True)
@@ -31852,30 +32879,13 @@ if QT_AVAILABLE:
                 self.log(f"Autosave recovery ignored: {exc}")
                 return
 
-            box = QMessageBox(self)
-            box.setWindowTitle("Timeline Editor autosave")
-            box.setIcon(QMessageBox.Icon.Warning)
-            box.setText("A Timeline Editor autosave was found. Restore it?")
-            box.setInformativeText("Restore loads the recovery project and keeps it marked unsaved. Delete removes the recovery file. Ignore leaves it for later.")
-            restore_button = box.addButton("Restore", QMessageBox.ButtonRole.AcceptRole)
-            delete_button = box.addButton("Delete", QMessageBox.ButtonRole.DestructiveRole)
-            ignore_button = box.addButton("Ignore", QMessageBox.ButtonRole.RejectRole)
-            box.setDefaultButton(restore_button)
-            box.exec()
-            clicked = box.clickedButton()
-            if clicked == restore_button:
-                if self._restore_autosave_recovery_payload(payload):
-                    try:
-                        path.unlink()
-                    except Exception as exc:
-                        self.log(f"Autosave recovery restored, but cleanup failed: {exc}")
-                return
-            if clicked == delete_button:
-                self._delete_autosave_recovery_file()
-                return
-            if clicked == ignore_button:
-                self.log("Autosave recovery ignored by user.")
-                return
+            # No restore popup: the recovery file is the user's last dirty
+            # working session, so restore it automatically. Keep the file on
+            # disk until the user explicitly saves, loads another project, or
+            # starts a new project; this protects against a second crash right
+            # after startup.
+            if self._restore_autosave_recovery_payload(payload):
+                self.log("Autosave recovery auto-restored. Save the project to clear recovery state.")
 
         def save_project(self, path: Path) -> bool:
             try:
@@ -31931,6 +32941,7 @@ if QT_AVAILABLE:
                     f"repairs/warnings={result.repair_count}"
                 )
                 self.log(f"Project canvas set: {project_canvas_label(self.project.canvas_width, self.project.canvas_height)}")
+                self._delete_autosave_recovery_file()
                 self.save_editor_state()
                 return True
             except Exception as exc:
@@ -31952,11 +32963,14 @@ if QT_AVAILABLE:
                 "vertical_scroll": vertical_scroll,
                 "playhead_time": self.playhead_time,
                 "snap_enabled": self.snap_enabled,
+                "follow_playhead": bool(getattr(self, "follow_playhead_enabled", False)),
                 "layout_preset": normalize_layout_preset(getattr(self, "layout_preset", LAYOUT_PRESET_MEDIA_TOP)),
                 "main_splitter_sizes": list(getattr(self, "main_splitter_sizes", [330, 900])),
                 "right_splitter_sizes": list(getattr(self, "right_splitter_sizes", [420, 300, 150])),
-                "preview_left_top_splitter_sizes": list(getattr(self, "preview_left_top_splitter_sizes", [520, 300, 900])),
+                "preview_left_top_splitter_sizes": list(getattr(self, "preview_left_top_splitter_sizes", [460, 260, 260, 900])),
                 "preview_left_outer_splitter_sizes": list(getattr(self, "preview_left_outer_splitter_sizes", [390, 490, 34])),
+                "timeline_middle_left_splitter_sizes": list(getattr(self, "timeline_middle_left_splitter_sizes", [360, 360])),
+                "timeline_middle_right_splitter_sizes": list(getattr(self, "timeline_middle_right_splitter_sizes", [360, 360])),
                 "media_collapsed": self.media_collapsed,
                 "timeline_collapsed": self.timeline_collapsed,
                 "preview_collapsed": self.preview_collapsed,
@@ -31986,6 +33000,8 @@ if QT_AVAILABLE:
             path = settings_path()
             if not path.exists():
                 self.snap_box.setChecked(self.snap_enabled)
+                if hasattr(self, "follow_playhead_box"):
+                    self.follow_playhead_box.setChecked(bool(self.follow_playhead_enabled))
                 if hasattr(self, "show_thumbnails_box"):
                     self.show_thumbnails_box.blockSignals(True)
                     self.show_thumbnails_box.setChecked(bool(self.show_timeline_thumbnails))
@@ -32023,6 +33039,7 @@ if QT_AVAILABLE:
                 saved_vertical_scroll = max(0, safe_int(data.get("vertical_scroll", 0), 0))
                 self.playhead_time = max(0.0, float(data.get("playhead_time", 0.0)))
                 self.snap_enabled = bool(data.get("snap_enabled", True))
+                self.follow_playhead_enabled = bool_from_project_value(data.get("follow_playhead", data.get("follow_playhead_enabled", self.follow_playhead_enabled)), False)
                 layout_state = sanitize_layout_state(data)
                 self.layout_preset = normalize_layout_preset(layout_state.get("layout_preset"))
                 self.media_collapsed = bool(layout_state.get("media_collapsed", False))
@@ -32033,8 +33050,10 @@ if QT_AVAILABLE:
                 self.logs_collapsed = bool(layout_state.get("logs_collapsed", False))
                 self.main_splitter_sizes = list(layout_state.get("main_splitter_sizes", [330, 900]))
                 self.right_splitter_sizes = list(layout_state.get("right_splitter_sizes", [420, 300, 150]))
-                self.preview_left_top_splitter_sizes = list(layout_state.get("preview_left_top_splitter_sizes", [520, 300, 900]))
+                self.preview_left_top_splitter_sizes = list(layout_state.get("preview_left_top_splitter_sizes", [460, 260, 260, 900]))
                 self.preview_left_outer_splitter_sizes = list(layout_state.get("preview_left_outer_splitter_sizes", [390, 490, 34]))
+                self.timeline_middle_left_splitter_sizes = list(layout_state.get("timeline_middle_left_splitter_sizes", [360, 360]))
+                self.timeline_middle_right_splitter_sizes = list(layout_state.get("timeline_middle_right_splitter_sizes", [360, 360]))
                 self.embed_preview_enabled = bool(data.get("embed_preview_enabled", True))
                 self.preview_view_mode = "fill" if str(data.get("preview_view_mode", "fit")).lower() == "fill" else "fit"
                 # Preview zoom/pan are transient viewer controls. Always start sane.
@@ -32055,6 +33074,10 @@ if QT_AVAILABLE:
                 self.audio_mix_protection_scale = 1.0
                 self._last_project_path = str(data.get("last_project_path", default_project_path()))
                 self.snap_box.setChecked(self.snap_enabled)
+                if hasattr(self, "follow_playhead_box"):
+                    self.follow_playhead_box.blockSignals(True)
+                    self.follow_playhead_box.setChecked(bool(self.follow_playhead_enabled))
+                    self.follow_playhead_box.blockSignals(False)
                 if hasattr(self, "show_thumbnails_box"):
                     self.show_thumbnails_box.blockSignals(True)
                     self.show_thumbnails_box.setChecked(bool(self.show_timeline_thumbnails))
@@ -32190,14 +33213,14 @@ if QT_AVAILABLE:
                     hasattr(self, "canvas_scroll_area")
                     and watched is self.canvas_scroll_area.viewport()
                 ):
-                    # Do not schedule timeline scrollbar refreshes from resize
-                    # events; that can create a layout/update loop. Qt's normal
-                    # resize path and explicit layout-preset refresh handle this.
-                    try:
-                        if hasattr(self, "canvas"):
-                            self.canvas.update()
-                    except Exception:
-                        pass
+                    # Splitter drags inside a FrameVision tab resize the scroll-area
+                    # viewport without necessarily triggering the editor window's
+                    # resizeEvent. Refresh the canvas geometry once on the next
+                    # event-loop turn so the timeline fills the newly available
+                    # space immediately. The pending guard inside
+                    # _schedule_timeline_scrollbar_refresh prevents resize/update
+                    # loops while the user is dragging.
+                    self._schedule_timeline_scrollbar_refresh("timeline viewport resize")
             elif hasattr(self, "preview_time_slider") and watched is self.preview_time_slider:
                 if event.type() == QEvent.Type.MouseButtonPress:
                     self._preview_user_is_seeking = True
@@ -32251,6 +33274,8 @@ if QT_AVAILABLE:
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=APP_NAME)
     parser.add_argument("--self-test", action="store_true", help="Run timeline math/model self-tests and exit.")
+    parser.add_argument("--run-export-render-map", type=str, default="", help="Worker mode: render a saved timeline render-map JSON and exit.")
+    parser.add_argument("--export-options-json", type=str, default="", help="Worker mode: TimelineExportOptions JSON file.")
     args = parser.parse_args(argv)
 
     if args.self_test:
@@ -32258,6 +33283,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         for line in logs:
             print(line)
         return 0 if ok else 1
+
+    if args.run_export_render_map:
+        if not args.export_options_json:
+            print("Missing --export-options-json for queued timeline export.", flush=True)
+            return 1
+        return run_timeline_export_cli_from_files(Path(args.run_export_render_map), Path(args.export_options_json))
 
     if not QT_AVAILABLE:
         return timeline_editor_bootstrap_pyside6_or_exit(argv)

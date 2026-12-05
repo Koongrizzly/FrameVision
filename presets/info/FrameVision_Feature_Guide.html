@@ -208,6 +208,19 @@
       <button class="btn-more" data-modal="m-describe">More info</button>
     </div>
 
+
+
+    <div class="card" style="animation-delay:.16s">
+      <h3>💬 LLM Chat</h3>
+      <ul>
+        <li>Local chat workspace with a GGUF LLM loader powered by <b>llama-server.exe</b>.</li>
+        <li>Useful for brainstorming, writing help, prompt support and quick questions without leaving FrameVision.</li>
+        <li>Exclusive FrameVision actions can create images, videos and music, edit or upscale results, and keep finished files in the chat.</li>
+        <li>Right-click menus and in-chat players make it fast to continue, edit, upscale, delete or review generated media.</li>
+      </ul>
+      <button class="btn-more" data-modal="m-llm-chat">More info</button>
+    </div>
+
     <div class="card" style="animation-delay:.17s">
       <h3>🖌️ TXT→IMG</h3>
       <ul>
@@ -250,6 +263,17 @@
         <li>Great for practical day-to-day jobs that do not need a full generation pipeline.</li>
       </ul>
       <button class="btn-more" data-modal="m-tools">More info</button>
+    </div>
+
+    <div class="card" style="animation-delay:.285s">
+      <h3>🎞️ Video Timeline Editor</h3>
+      <ul>
+        <li>Mini OpenShot-style local editor for building videos from clips, images, audio and text/title assets.</li>
+        <li>Multi-track timeline with trim, split, move, copy/paste, duplicate, snap, track mute/solo/lock and multi-selection.</li>
+        <li>Visual transforms, keyframes, fades, transitions, reverse playback, text animations and audio mixing tools.</li>
+        <li>Project JSON save/load, autosave recovery, preview quality controls and final MP4 export with FFmpeg.</li>
+      </ul>
+      <button class="btn-more" data-modal="m-timeline-editor">More info</button>
     </div>
 
     <div class="card" style="animation-delay:.29s">
@@ -330,14 +354,25 @@
     </div>
 
     <div class="card" style="animation-delay:.50s">
-      <h3>🎬 Media Player &amp; Explorer</h3>
+      <h3>🎬 Media Player</h3>
       <ul>
         <li>Offline player for video, image and audio with fullscreen, zoom, pan and compare.</li>
-        <li>Media Explorer for search, sort, preview, rename, delete and favorites.</li>
-        <li>Useful for browsing all your generated results without leaving the app.</li>
+        <li>Built-in music player with playlist and 250+ beat-synced visuals.</li>
         <li>Player-first workflow helps keep tools connected to the same media view.</li>
+        <li>Good for previewing, comparing and checking generated results directly inside FrameVision.</li>
       </ul>
       <button class="btn-more" data-modal="m-media">More info</button>
+    </div>
+
+    <div class="card" style="animation-delay:.515s">
+      <h3>🗂️ Media Explorer</h3>
+      <ul>
+        <li>Dedicated browser for generated images, videos, audio and project result folders.</li>
+        <li>Search, sort, preview, rename, delete and favorite media without leaving the app.</li>
+        <li>Useful for keeping large output folders organized after many model runs.</li>
+        <li>Works alongside the player so results can be opened and checked quickly.</li>
+      </ul>
+      <button class="btn-more" data-modal="m-explorer">More info</button>
     </div>
 
     <div class="card" style="animation-delay:.53s">
@@ -429,7 +464,7 @@
   <div class="sep"></div>
 
   <div class="footer">
-    Built by <b>Contrinsan</b>. Feature guidance and polish support by <b>ChatGPT</b>.<br/>
+    Built by <b>Contrinsan</b>. Bugfix help and polish support by <b>ChatGPT</b>.<br/>
     <span style="opacity:.75">This guide is a living overview and should evolve with each major FrameVision release.</span>
   </div>
 </main>
@@ -445,6 +480,9 @@
 
 <div class="modal" id="m-describe"><div class="pop"><button class="x" data-close>Close</button><h3>Describe (AI) — more info</h3><div class="meta">Local describing • Prompt support • Current-frame friendly</div><ul><li>Qwen3-VL provides rich descriptions while BLIP gives quicker compact captions.</li><li>Good for prompt generation, scene analysis, quick OCR-like reading and troubleshooting what is inside an image.</li><li>Helpful presets keep it beginner-friendly, so the user can choose a style instead of rewriting the task every time.</li><li>Folder use makes it practical for reviewing many images at once.</li></ul></div></div>
 
+
+<div class="modal" id="m-llm-chat"><div class="pop"><button class="x" data-close>Close</button><h3>LLM Chat — more info</h3><div class="meta">Local GGUF chat • FrameVision media actions • Fast result workflow</div><ul><li>The chat can load local GGUF language models through <b>llama-server.exe</b>, giving FrameVision a built-in assistant workspace.</li><li>It is useful for everyday chat, creative planning, prompt help, writing support and working through ideas while staying inside the app.</li><li>FrameVision-specific actions let the chat help create images, videos and music, edit images, upscale results and keep generated media close to the conversation.</li><li>Generated images, music and videos can be reviewed directly in the chat workflow, with in-chat players and popup playback where useful.</li><li>Right-click menus make common follow-up actions faster, such as editing an image, creating a video from an image, continuing a video, upscaling media or removing a file from disk.</li></ul></div></div>
+
 <div class="modal" id="m-txt2img"><div class="pop"><button class="x" data-close>Close</button><h3>TXT→IMG — more info</h3><div class="meta">Local image-generation hub • Queue-native • Flexible prompting</div><ul><li>Acts as the central home for FrameVision image models, from classic SDXL / SD1.5 to newer model integrations.</li><li>Includes prompt fields, negative prompts, size presets, manual width/height, aspect lock, seed control and rerun-friendly behavior.</li><li>Queue support, player preview and JSON sidecars help keep experiments organized.</li><li>Especially useful when users want one familiar UI while switching between multiple image backends.</li></ul></div></div>
 
 <div class="modal" id="m-image-models"><div class="pop"><button class="x" data-close>Close</button><h3>New Image Models — more info</h3><div class="meta">Optional installs • Newer image quality • Multiple backends</div><ul><li><b>Qwen-Image-2512 (GGUF)</b> adds stronger realism, faces, natural textures and text rendering, with optional LoRA support and CPU offload.</li><li><b>Ideogram 4 GGUF</b> uses Turbo / Default / HQ modes and a conditional + unconditional GGUF setup.</li><li><b>Lens</b> and <b>Chroma</b> expand the modern image stack and are intended to work cleanly inside the FrameVision workflow.</li><li><b>Z-Image Turbo GGUF</b> remains useful for fast local generations on a wide range of systems.</li></ul><div class="mini-grid"><div class="mini-box"><strong>Classic base</strong>SDXL, SD1.5</div><div class="mini-box"><strong>GGUF / fast options</strong>Z-Image Turbo, Qwen-Image, Ideogram 4 GGUF</div><div class="mini-box"><strong>Newer image tools</strong>Lens, Chroma</div></div></div></div>
@@ -452,6 +490,8 @@
 <div class="modal" id="m-background"><div class="pop"><button class="x" data-close>Close</button><h3>Background &amp; Inpaint — more info</h3><div class="meta">Masking, replacement and SDXL editing in one practical workflow</div><ul><li>The background remover has its own workspace with preview, brush tools, zoom support and undo/redo.</li><li>It can remove a background or prepare an image for replacement/editing workflows.</li><li>The SDXL inpaint side covers local masked edits, with helpers like invert mask, size matching and VRAM-related options.</li><li>Useful for both quick cleanup and more creative image repair or replacement tasks.</li></ul></div></div>
 
 <div class="modal" id="m-tools"><div class="pop"><button class="x" data-close>Close</button><h3>Multi Tool — more info</h3><div class="meta">Practical utility toolbox • Video, image, audio and file helpers</div><ul><li>Current multi-tool direction includes utilities such as <b>Upscale Video and images</b>, <b>Rife interpolation</b>, <b>Sound Mixer</b>, <b>Video Split and glue together</b>, <b>Video Trim Lab</b> and <b>Extract frames</b>.</li><li>It also includes <b>Resize/convert - Images/Video</b>, <b>Background Remover / SDXL Mask Inpaint</b>, <b>Sound Edit</b>, <b>Slow motion - Speedup Video</b> and <b>Qwen 3 Text to Speech</b>.</li><li>More creative/utility tools in the list include <b>Prompt Enhancement</b>, <b>Transition Video</b>, <b>Beat-synced visuals</b>, <b>Describe anything with Qwen3 VL</b> and <b>Thumbnail / Meme Creator</b>.</li><li>Extra helpers also include <b>Reverse video - Boomerang</b>, <b>Cropping</b>, <b>Video Text Overlay</b>, <b>Create animated gifs from images or video</b>, <b>Whisper Lab</b>, <b>Multi Rename/Replace</b> and <b>Metadata editor</b>.</li></ul></div></div>
+
+<div class="modal" id="m-timeline-editor"><div class="pop"><button class="x" data-close>Close</button><h3>Video Timeline Editor — more info</h3><div class="meta">Local timeline editing • Multi-track projects • Text, transitions, keyframes and FFmpeg export</div><ul><li>Build a normal edit by adding videos, images, audio and reusable Text assets to a multi-track timeline.</li><li>Drag clips to move them, drag edges to trim, split at the playhead, duplicate/copy/paste sections, and use Shift-click multi-selection for grouped edits.</li><li>Visual clips can be moved, resized, rotated, mirrored/flipped, faded and animated with transform keyframes for zooms, pans, picture-in-picture and motion effects.</li><li>The Text/Title engine supports reusable title assets, clip-specific placement, fades, typewriter/reveal, slide/zoom, scroll credits, rotation and pop/bounce style animations.</li><li>Transitions are made from overlapping visual clips and PNG mask files; optimized grayscale masks keep live preview smoother.</li><li>Project save/load keeps the edit structure, while autosave can recover unsaved work. Export creates the final MP4, so short test exports are the best way to judge heavy transitions or stacked effects.</li></ul><div class="mini-grid"><div class="mini-box"><strong>Best start</strong>Add media → rough cut → text/fades → transitions → export.</div><div class="mini-box"><strong>Preview tip</strong>Lower preview quality when live playback gets heavy; final export quality is separate.</div><div class="mini-box"><strong>Good habit</strong>Save named project versions before risky changes.</div></div></div></div>
 
 <div class="modal" id="m-video"><div class="pop"><button class="x" data-close>Close</button><h3>Video Generation — more info</h3><div class="meta">Local video models • Growing workflow depth • Optional large-model installs</div><ul><li><b>LTX 2.3</b> support includes the newer model-loader direction, FP16 with VRAM Lab, experimental FP8, updated distilled 1.1 model support and advanced start/end guidance options.</li><li><b>Wan 2.2</b> remains part of the stack, with the user’s direction leaning toward <b>Wan 2.2 Turbo</b> as the preferred practical path for some workflows.</li><li><b>HunyuanVideo 1.5</b> is available for TXT→Video, IMG→Video, Video→Video and extender-style flows.</li><li>These tools are intended to benefit from queue support, result playback and memory-management helpers instead of feeling like separate outside apps.</li></ul></div></div>
 
@@ -465,7 +505,9 @@
 
 <div class="modal" id="m-queue"><div class="pop"><button class="x" data-close>Close</button><h3>Queue — more info</h3><div class="meta">Central job handling • Rich rows • Safer file/result logic</div><ul><li>Supports running, pending, finished and failed states, plus cleanup and recovery actions.</li><li>Rows can show titles, subtitles, progress, ETA and output-related actions.</li><li>Internal player is preferred for quick result viewing; OS fallback can still be used when needed.</li><li>The queue makes FrameVision feel like one connected app rather than many isolated tools.</li></ul></div></div>
 
-<div class="modal" id="m-media"><div class="pop"><button class="x" data-close>Close</button><h3>Media Player &amp; Explorer — more info</h3><div class="meta">Playback, preview, browsing and comparison</div><ul><li>The internal player supports video, audio and images with fullscreen, zoom/pan and compare-friendly behavior.</li><li>Media Explorer helps users search, sort, preview, rename, delete and favorite results folders/files.</li><li>This makes it much easier to manage growing AI output libraries without leaving FrameVision.</li></ul></div></div>
+<div class="modal" id="m-media"><div class="pop"><button class="x" data-close>Close</button><h3>Media Player — more info</h3><div class="meta">Playback, preview and comparison</div><ul><li>The internal player supports video, audio and images with fullscreen, zoom/pan and compare-friendly behavior.</li><li>The built-in music player includes playlist support and 250+ beat-synced visuals.</li><li>Player-first workflow keeps many tools connected to the same preview area, so users can check outputs without constantly opening external apps.</li><li>Useful for quick before/after checking, generated-video review and image browsing from inside FrameVision.</li></ul></div></div>
+
+<div class="modal" id="m-explorer"><div class="pop"><button class="x" data-close>Close</button><h3>Media Explorer — more info</h3><div class="meta">Search, sort, preview and manage generated media</div><ul><li>Media Explorer is a separate browser for generated output folders and media libraries.</li><li>It helps users search, sort, preview, rename, delete and favorite results folders/files.</li><li>This is especially useful when many model runs create a large number of images, videos or audio files.</li><li>It works alongside the internal player, so selected results can be opened and checked quickly.</li></ul></div></div>
 
 <div class="modal" id="m-vram"><div class="pop"><button class="x" data-close>Close</button><h3>VRAM Lab &amp; DDR Manager — more info</h3><div class="meta">Model-agnostic memory-management direction for heavy local AI workflows</div><ul><li><b>VRAM Lab</b> is a reusable backend direction rather than a single-model hack. It aims to help LTX, Wan, Hunyuan and future large models stay more manageable under local hardware limits.</li><li>Current focus includes reducing shared-memory spill, using safer memory profiles and improving practical large-model runs.</li><li><b>DDR Manager</b> is the paired idea for RAM/pagefile/commit preflight checks and safer heavy-run decisions.</li><li>These systems are especially important for users running advanced video models on limited or mid-range VRAM.</li></ul></div></div>
 

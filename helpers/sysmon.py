@@ -1,9 +1,9 @@
 # helpers/sysmon.py — System monitor with versions, sizes, uptimes, tools check + UI tweaks
 from __future__ import annotations
-import os, shutil, subprocess, platform, re, time, glob, json
-from typing import Optional, List, Tuple, Dict
+import os, shutil, subprocess, platform, re, time, glob, json, stat, threading, queue
+from typing import Optional, List, Tuple, Dict, Any
 
-from PySide6.QtCore import Qt, QTimer, QSettings, Signal, QObject, QThread, QUrl
+from PySide6.QtCore import Qt, QTimer, QSettings, QUrl
 from PySide6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QCheckBox,
     QPushButton, QSizePolicy, QToolButton, QFrame, QStyle, QScrollArea
@@ -57,16 +57,6 @@ K_HUD_ENABLED    = "hud_enabled"
 K_FIRST_RUN_TS   = "first_run_epoch"
 DDR_MANAGER_REL_PATH = os.path.join("tools", "vram_lab", "ddrmanager.py")
 DDR_MANAGER_SETTINGS_REL_PATH = os.path.join("presets", "setsave", "ddr_manager.json")
-
-# Other envs to probe for CUDA/Torch/TVision/Transformers (relative to ROOT)
-# NOTE: We keep this list Windows-friendly, but we still probe common POSIX venv layouts.
-OTHER_ENV_DEFS: List[Tuple[str, str]] = [
-    ("Ace Music", r"environments\.ace_15"),
-    ("Images models", r"environments\.images_models"),
-    ("Wan 2.2", r"environments\.wan22_i2v"),
-    ("HunyuanVideo 1.5", r"environments\.hunyuan15_official"),
-    ("LTX 2.3", r"environments\.ltx23"),
-]
 
 def _fmt_pair_gib(a_bytes: float, b_bytes: float) -> str:
     a = a_bytes / (1024**3)
@@ -202,403 +192,105 @@ def _core_counts() -> Tuple[int,int]:
 
 # ---- Versions line ----------------------------------------------------------
 def _versions_line() -> str:
-    cuda = None; torch_v = None; tv = None; tf = None
+    from importlib.metadata import version
+    def pkg(name):
+        try: return version(name)
+        except Exception: return "N/A"
+    torch_v = pkg("torch")
+    m = re.search(r"\+cu(\d+)", torch_v)
+    cuda = f"{m[1][:-1]}.{m[1][-1]}" if m else "N/A"
+    return (f"Python: {platform.python_version()}  •  CUDA (Torch): {cuda}  •  Torch: {torch_v}  •  "
+            f"TVision: {pkg('torchvision')}  •  Transformers: {pkg('transformers')}  •  PySide6: {pkg('PySide6')}")
+
+
+def _environment_inventory():
+    def valid(path):
+        return os.path.isfile(os.path.join(path, "pyvenv.cfg")) and any(
+            os.path.isfile(os.path.join(path, *parts)) for parts in
+            [("Scripts", "python.exe"), ("bin", "python"), ("Scripts", "python")])
+    main = os.path.join(ROOT, ".venv")
+    if not valid(main):
+        main = os.path.join(ROOT, ".env")
+    main_ok = valid(main)
+    seen = {os.path.normcase(os.path.realpath(main))} if main_ok else set()
+    names = []
+    base = os.path.join(ROOT, "environments")
     try:
-        import torch as _torch  # type: ignore
-        torch_v = getattr(_torch, "__version__", None)
-        cuda = getattr(_torch.version, "cuda", None)
-    except Exception:
+        for entry in sorted(os.scandir(base), key=lambda e: e.name.lower()):
+            if not entry.is_dir() or not valid(entry.path): continue
+            key = os.path.normcase(os.path.realpath(entry.path))
+            if key not in seen:
+                seen.add(key)
+                names.append(entry.name)
+    except OSError:
         pass
-    if not cuda:
-        try:
-            out = subprocess.check_output(["nvidia-smi"], text=True, stderr=subprocess.DEVNULL, timeout=1.5)
-            m = re.search(r"CUDA Version:\s*([0-9.]+)", out)
-            if m:
-                cuda = m.group(1)
-        except Exception:
-            pass
-    try:
-        import torchvision as _tv  # type: ignore
-        tv = getattr(_tv, "__version__", None)
-    except Exception:
-        pass
-    try:
-        import transformers as _tf  # type: ignore
-        tf = getattr(_tf, "__version__", None)
-    except Exception:
-        pass
-    cuda = cuda or "N/A"; torch_v = torch_v or "N/A"; tv = tv or "N/A"; tf = tf or "N/A"
-    return f"CUDA: {cuda}  •  Torch: {torch_v}  •  TVision: {tv}  •  Transformers: {tf}"
+    return int(main_ok), names
 
 
-# ---- Other environments versions probe -------------------------------------
-def _norm_rel(rel: str) -> str:
-    rel = (rel or "").strip().replace("/", os.sep).replace("\\", os.sep)
-    while rel.startswith(os.sep):
-        rel = rel[1:]
-    return rel
-
-
-def _env_python_path(env_dir: str) -> Optional[str]:
-    if not env_dir:
-        return None
-    try:
-        if not os.path.isdir(env_dir):
-            return None
-    except Exception:
-        return None
-    cands = [
-        os.path.join(env_dir, "Scripts", "python.exe"),
-        os.path.join(env_dir, "Scripts", "python"),
-        os.path.join(env_dir, "bin", "python"),
-        os.path.join(env_dir, "python.exe"),
-        os.path.join(env_dir, "python"),
+def _core_inventory(stop=None):
+    bin_dir = os.path.join(ROOT, "presets", "bin")
+    def locate(name, dirs, allow_path=False):
+        for directory in dirs:
+            for ext in (".exe", ""):
+                path = os.path.join(directory, name + ext)
+                if os.path.isfile(path): return path
+        return shutil.which(name) if allow_path else None
+    ff_dirs = [bin_dir, os.path.join(ROOT, "bin"), ROOT, os.path.join(ROOT, "externals", "ffmpeg")]
+    ff = locate("ffmpeg", ff_dirs, True)
+    fp = locate("ffprobe", ff_dirs, True)
+    components = [
+        ("FFmpeg bundle", ff, "-version"),
+        ("sd-cli", locate("sd-cli", [bin_dir]), "--version"),
+        ("llama.cpp", locate("llama-server", [os.path.join(bin_dir, "llama"), bin_dir]), "--version"),
+        ("audio.cpp", locate("audiocpp_cli", [os.path.join(bin_dir, "audio")]), "--version"),
     ]
-    for p in cands:
-        try:
-            if p and os.path.isfile(p):
-                return p
-        except Exception:
+    rows = []
+    details = []
+    for name, path, flag in components:
+        if stop is not None and stop.is_set():
+            break
+        if not path:
+            rows.append(f"{name} ❌")
             continue
-    return None
+        ver = ""
+        try:
+            proc = subprocess.run([path, flag], cwd=os.path.dirname(path), capture_output=True,
+                                  text=True, errors="replace", timeout=3,
+                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            if proc.returncode == 0:
+                for line in (proc.stdout + "\n" + proc.stderr).splitlines():
+                    line = line.strip()
+                    if re.search(r"(?i)\bversion\b|^v?\d+\.\d+", line) and len(line) <= 180:
+                        ver = line
+                        break
+                if name == "FFmpeg bundle" and ver:
+                    ver = re.sub(r"^ffmpeg version\s+", "", ver, flags=re.I).split(" Copyright")[0].strip()
+        except (OSError, subprocess.SubprocessError):
+            pass
+        status = "✅" if name != "FFmpeg bundle" or fp else "⚠ FFprobe missing"
+        rows.append(f"{name} {status}" + (f" ({ver})" if ver else ""))
+        details.append(f"{name}: {path}")
+    if fp: details.append(f"FFprobe: {fp}")
+    return "  •  ".join(rows), "\n".join(details)
 
 
-def _probe_env_versions_line(env_dir: str) -> Optional[str]:
-    """Return the versions line for the given venv dir, or None if not probeable.
-
-    This probe uses importlib.metadata (or the importlib_metadata backport) instead of
-    importing torch/torchvision/transformers to avoid slow cold-start imports.
-    """
-    py = _env_python_path(env_dir)
-    if not py:
-        return None
-
-    # Try to infer CUDA version from the torch wheel tag (e.g. 2.3.1+cu121 -> 12.1).
-    # If that's unavailable, fall back to nvidia-smi parsing.
-    code = (
-        "import re, subprocess\n"
-        "try:\n"
-        " from importlib import metadata\n"
-        "except Exception:\n"
-        " import importlib_metadata as metadata\n"
-        "def _v(pkg):\n"
-        " try: return metadata.version(pkg)\n"
-        " except Exception: return None\n"
-        "torch_v=_v('torch')\n"
-        "tv=_v('torchvision')\n"
-        "tf=_v('transformers')\n"
-        "cuda=None\n"
-        "if torch_v:\n"
-        " m=re.search(r'\\+cu(\\d+)', torch_v)\n"
-        " if m:\n"
-        "  n=m.group(1)\n"
-        "  try:\n"
-        "   major=int(n[:-1])\n"
-        "   minor=int(n[-1])\n"
-        "   cuda=f'{major}.{minor}'\n"
-        "  except Exception:\n"
-        "   cuda=None\n"
-        "if not cuda:\n"
-        " try:\n"
-        "  out=subprocess.check_output(['nvidia-smi'],text=True,stderr=subprocess.DEVNULL,timeout=1.5)\n"
-        "  m=re.search(r'CUDA Version:\\s*([0-9.]+)',out)\n"
-        "  cuda=m.group(1) if m else None\n"
-        " except Exception:\n"
-        "  pass\n"
-        "cuda=cuda or 'N/A'\n"
-        "torch_v=torch_v or 'N/A'\n"
-        "tv=tv or 'N/A'\n"
-        "tf=tf or 'N/A'\n"
-        "print(f'CUDA: {cuda}  •  Torch: {torch_v}  •  TVision: {tv}  •  Transformers: {tf}')\n"
-    )
-    try:
-        out = subprocess.check_output(
-            [py, "-c", code],
-            stderr=subprocess.DEVNULL,
-            text=True,
-            timeout=8.0,
-            cwd=ROOT,
-        ).strip()
-        return out or None
-    except Exception:
-        return None
-
-
-class EnvVersionsWorker(QObject):
-    result = Signal(list)  # List[Tuple[str,str]]
-
-    def __init__(self, env_defs: List[Tuple[str, str]]):
-        super().__init__()
-        self.env_defs = env_defs
-        self._stop = False
+class EnvVersionsWorker:
+    def __init__(self):
+        self._stop = threading.Event()
 
     def stop(self):
-        self._stop = True
+        self._stop.set()
 
     def run(self):
-        found: List[Tuple[str, str]] = []
-        for name, rel in (self.env_defs or []):
-            if self._stop:
-                break
-            try:
-                env_dir = os.path.join(ROOT, _norm_rel(rel))
-                line = _probe_env_versions_line(env_dir)
-                if line:
-                    found.append((name, line))
-            except Exception:
-                continue
-        self.result.emit(found)
-
-# ---- Tools ready check ------------------------------------------------------
-def _exists_any(paths: List[str]) -> Optional[str]:
-    for p in paths:
         try:
-            if p and (os.path.isfile(p) or os.path.isdir(p)):
-                return p
+            main, names = _environment_inventory()
+            if self._stop.is_set():
+                return None
+            tools, details = _core_inventory(self._stop)
+            return None if self._stop.is_set() else (main, names, tools, details)
         except Exception:
-            continue
-    return None
-
-def _tool_ready_status(models_dir: str) -> Dict[str, Optional[str]]:
-    # Executable names
-    rife_names = ["rife-ncnn-vulkan.exe", "rife-ncnn-vulkan"]
-    realesr_names = ["realesrgan-ncnn-vulkan.exe", "realesrgan-ncnn-vulkan"]
-    waifu_names = ["waifu2x-ncnn-vulkan.exe", "waifu2x-ncnn-vulkan"]
-    upscayl_names = ["upscayler.exe", "upscaler.exe", "upscayl.exe"]
-
-    # FFmpeg
-    ff = shutil.which("ffmpeg") or _exists_any([
-        os.path.join(ROOT, "bin", "ffmpeg.exe"),
-        os.path.join(ROOT, "ffmpeg.exe"),
-        os.path.join(ROOT, "externals", "ffmpeg", "ffmpeg.exe"),
-        os.path.join(ROOT, "presets", "bin", "ffmpeg.exe"),
-    ])
-
-    # Qwen2 (image model path)
-    qwen = _exists_any([
-        os.path.join(models_dir, "describe", "default", "qwen3vl2b"),
-    ])
-
-    # RIFE (models tree + presets\bin + externals + root/bin)
-    rife = None
-    for base in [
-        os.path.join(models_dir, "rife-ncnn-vulkan"),
-        os.path.join(ROOT, "presets", "bin"),
-        os.path.join(ROOT, "externals", "rife"),
-        os.path.join(ROOT, "bin"),
-        ROOT,
-    ]:
-        for n in rife_names:
-            if not rife:
-                rife = _exists_any([os.path.join(base, n)])
-
-    # Real-ESRGAN (models tree + externals + root/bin)
-    realsr = None
-    for base in [
-        os.path.join(models_dir, "realesrgan"),
-        os.path.join(ROOT, "externals", "realesrgan"),
-        os.path.join(ROOT, "bin"),
-        ROOT,
-    ]:
-        for n in realesr_names:
-            if not realsr:
-                realsr = _exists_any([os.path.join(base, n)])
-
-    # Waifu2x (models tree + externals + root/bin)
-    waifu = None
-    for base in [
-        os.path.join(models_dir, "waifu2x"),
-        os.path.join(ROOT, "externals", "waifu2x"),
-        os.path.join(ROOT, "bin"),
-        ROOT,
-    ]:
-        for n in waifu_names:
-            if not waifu:
-                waifu = _exists_any([os.path.join(base, n)])
-
-
-    # UpScayl(er) — info-only (accept exe OR models folder)
-    upscayl = None
-    upscayl_bases = [
-        os.path.join(models_dir, "upscayl"),
-        os.path.join(models_dir, "upscayler"),
-        os.path.join(models_dir, "upscaler"),
-        os.path.join(ROOT, "externals", "upscayl"),
-    ]
-    for base in upscayl_bases:
-        if upscayl:
-            break
-        # 1) Prefer an executable in common places
-        for n in upscayl_names:
-            if not upscayl:
-                upscayl = _exists_any([os.path.join(base, n)])
-        # 2) Otherwise, treat a populated models folder as "present"
-        if not upscayl and os.path.isdir(base):
-            has_models = False
-            # Typical structure: .../upscayl/models/*
-            check_path = os.path.join(base, "models") if os.path.isdir(os.path.join(base, "models")) else base
-            try:
-                for _r, _d, _f in os.walk(check_path):
-                    if _f:
-                        has_models = True
-                        break
-            except Exception:
-                pass
-            if has_models:
-                upscayl = base
-
-    # Ace Music — checks if ROOT/environments/.ace_15 exists (folder)
-    ace_music = os.path.isdir(os.path.join(ROOT, "environments", ".ace_15"))
-
-    # Z-image — checks if any folder/file matching models/z-image*.* exists
-    z_image = None
-    try:
-        candidates = glob.glob(os.path.join(models_dir, "z-image*.*")) + glob.glob(os.path.join(models_dir, "z-image*"))
-        for p in candidates:
-            if p and (os.path.isdir(p) or os.path.isfile(p)):
-                z_image = p
-                break
-    except Exception:
-        z_image = None
-
-    # Wan 2.2 — current install uses ROOT/environments/.wan22_i2v.
-    # Keep the old /models fallback so older installs do not suddenly show as missing.
-    wan22 = _exists_any([
-        os.path.join(ROOT, "environments", ".wan22_i2v"),
-    ])
-    if not wan22:
-        try:
-            candidates = glob.glob(os.path.join(models_dir, "wan22*")) + glob.glob(os.path.join(models_dir, "wan2.2*"))
-            for p in candidates:
-                if p and (os.path.isdir(p) or os.path.isfile(p)):
-                    wan22 = p
-                    break
-        except Exception:
-            wan22 = None
-
-    # HunyuanVideo 1.5 — current install uses ROOT/environments/.hunyuan15_official.
-    # Keep the old root env fallback for older installs.
-    hunyuan15 = _exists_any([
-        os.path.join(ROOT, "environments", ".hunyuan15_official"),
-        os.path.join(ROOT, ".hunyuan15_env"),
-    ])
-
-    # LTX 2.3 — current native LTX install uses ROOT/environments/.ltx23.
-    ltx23 = _exists_any([
-        os.path.join(ROOT, "environments", ".ltx23"),
-    ])
-    return {
-        "FFmpeg": ff,
-        "Qwen3-VL 2B": qwen,
-        "RIFE": rife,
-        "Real-ESRGAN": realsr,
-        "Waifu2x": waifu,
-        "UpScayl": upscayl,
-        "Ace Music": ace_music,
-        "Z-image": z_image,
-        "Wan 2.2": wan22,
-        "HunyuanVideo 1.5": hunyuan15,
-        "LTX 2.3": ltx23,
-    }
-
-def _tools_line(status: Dict[str, Optional[str]]) -> str:
-    group1 = ["FFmpeg","Qwen3-VL 2B","RIFE","Real-ESRGAN","Waifu2x","UpScayl"]
-    group2 = ["Ace Music","Z-image","Wan 2.2","HunyuanVideo 1.5","LTX 2.3"]
-
-    def _fmt(group: List[str]) -> str:
-        parts: List[str] = []
-        for name in group:
-            ok = bool(status.get(name))
-            check = "✅" if ok else "❌"
-            parts.append(f"{name} {check}")
-        return " • ".join(parts)
-
-    return _fmt(group1) + "\n" + _fmt(group2)
-
-
-
-# ---- Qwen Edit/Image models check --------------------------------------------
-
-def _find_models_subdir(models_dir: str, preferred_names: List[str], fallback_tokens: List[str]) -> Optional[str]:
-    """Find a matching subdirectory under models_dir.
-
-    1) Exact folder names (case-insensitive) from preferred_names.
-    2) Any folder name containing any fallback token (case-insensitive).
-    """
-    try:
-        if not models_dir or not os.path.isdir(models_dir):
             return None
-    except Exception:
-        return None
 
-    try:
-        entries = list(os.listdir(models_dir))
-    except Exception:
-        entries = []
-
-    lower_map = {e.lower(): e for e in entries}
-
-    # 1) Preferred names (exact / case-insensitive)
-    for name in (preferred_names or []):
-        if not name:
-            continue
-        try:
-            cand = os.path.join(models_dir, name)
-            if os.path.isdir(cand):
-                return cand
-        except Exception:
-            pass
-        real = lower_map.get(str(name).lower())
-        if real:
-            cand2 = os.path.join(models_dir, real)
-            try:
-                if os.path.isdir(cand2):
-                    return cand2
-            except Exception:
-                pass
-
-    # 2) Fallback token scan (e.g. '2511', '2512')
-    toks = [str(t).lower() for t in (fallback_tokens or []) if t]
-    if toks:
-        for e in entries:
-            try:
-                full = os.path.join(models_dir, e)
-                if not os.path.isdir(full):
-                    continue
-                el = e.lower()
-                if any(t in el for t in toks):
-                    return full
-            except Exception:
-                continue
-    return None
-
-
-def _qwen_models_status(models_dir: str) -> Dict[str, Optional[str]]:
-    """Check presence of Qwen Edit 2511 and Qwen Image 2512 (GGUF) folders in /models."""
-    qwen_edit_2511 = _find_models_subdir(
-        models_dir,
-        preferred_names=['qwen2511gguf'],
-        fallback_tokens=['2511'],
-    )
-    qwen_img_2512 = _find_models_subdir(
-        models_dir,
-        preferred_names=['Qwen-Image-2512 GGUF'],
-        fallback_tokens=['2512'],
-    )
-    return {
-        'Qwen Edit 2511': qwen_edit_2511,
-        'Qwen Image 2512': qwen_img_2512,
-    }
-
-
-def _qwen_models_line(status: Dict[str, Optional[str]]) -> str:
-    order = ['Qwen Edit 2511', 'Qwen Image 2512']
-    parts = []
-    for name in order:
-        ok = bool(status.get(name))
-        check = '✅' if ok else '❌'
-        parts.append(f'{name} {check}')
-    return ' • '.join(parts)
 
 # ---- HUD visibility helpers --------------------------------------------------
 def _apply_hud_visibility(enable: bool):
@@ -706,29 +398,195 @@ def _ddr_manager_status_line(enabled: bool) -> str:
 
 # ----------------------------------------------------------------------------
 
-class DirSizerWorker(QObject):
-    result = Signal(dict)
-    def __init__(self, targets: Dict[str, str]):
+def _path_key(path: str) -> str:
+    try:
+        return os.path.normcase(os.path.abspath(os.path.realpath(path)))
+    except Exception:
+        try:
+            return os.path.normcase(os.path.abspath(path))
+        except Exception:
+            return str(path or "")
+
+
+def _path_is_inside(path: str, parent: str) -> bool:
+    """True when path is parent itself or a child of parent."""
+    try:
+        p = _path_key(path)
+        base = _path_key(parent)
+        if not p or not base:
+            return False
+        return p == base or p.startswith(base.rstrip(os.sep) + os.sep)
+    except Exception:
+        return False
+
+
+def _unique_existing_dirs(paths: List[str]) -> List[str]:
+    """Return existing directories with nested duplicates removed."""
+    good: List[str] = []
+    for p in (paths or []):
+        try:
+            if p and os.path.isdir(p):
+                good.append(os.path.abspath(p))
+        except Exception:
+            continue
+    good.sort(key=lambda x: len(_path_key(x)))
+    out: List[str] = []
+    for p in good:
+        try:
+            if any(_path_is_inside(p, existing) for existing in out):
+                continue
+            out.append(p)
+        except Exception:
+            continue
+    return out
+
+
+def _default_env_roots() -> List[str]:
+    # Current FrameVision convention is /environments/.<env_name>.
+    # Keep the old root-level .venv/.env fallbacks so older installs still count correctly.
+    return _unique_existing_dirs([
+        os.path.join(ROOT, "environments"),
+        os.path.join(ROOT, ".venv"),
+        os.path.join(ROOT, ".env"),
+    ])
+
+
+def _is_reparse_or_link(entry) -> bool:
+    """Skip symlinks/junctions while sizing so linked model folders are not double-counted."""
+    try:
+        if entry.is_symlink():
+            return True
+    except Exception:
+        pass
+    try:
+        attrs = getattr(entry.stat(follow_symlinks=False), "st_file_attributes", 0)
+        return bool(attrs & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0))
+    except Exception:
+        return False
+
+
+class DirSizerWorker:
+    def __init__(self, targets: Dict[str, Any]):
         super().__init__()
         self.targets = targets
-        self._stop = False
-    def stop(self): self._stop = True
-    def _dir_size(self, path: str) -> int:
-        total = 0
-        for root, dirs, files in os.walk(path):
-            if self._stop: break
-            for f in files:
-                try: total += os.path.getsize(os.path.join(root, f))
-                except Exception: continue
-        return total
-    def run(self):
-        out = {}
-        for key, path in self.targets.items():
+        self._stop = threading.Event()
+    def stop(self): self._stop.set()
+
+    def _dir_size(self, path: str, excludes: Optional[List[str]] = None) -> int:
+        if not path:
+            return 0
+        try:
+            if not os.path.isdir(path):
+                return 0
+        except Exception:
+            return 0
+
+        exclude_keys = []
+        for p in (excludes or []):
             try:
-                if path and os.path.isdir(path): out[key] = self._dir_size(path)
-                else: out[key] = 0
-            except Exception: out[key] = 0
-        self.result.emit(out)
+                if p and os.path.isdir(p):
+                    exclude_keys.append(_path_key(p))
+            except Exception:
+                continue
+
+        def _excluded(p: str) -> bool:
+            if not exclude_keys:
+                return False
+            try:
+                k = _path_key(p)
+                return any(k == ex or k.startswith(ex.rstrip(os.sep) + os.sep) for ex in exclude_keys)
+            except Exception:
+                return False
+
+        total = 0
+        stack = [path]
+        while stack:
+            if self._stop.is_set():
+                break
+            root = stack.pop()
+            if _excluded(root):
+                continue
+            try:
+                with os.scandir(root) as it:
+                    for entry in it:
+                        if self._stop.is_set():
+                            break
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                if not _is_reparse_or_link(entry) and not _excluded(entry.path):
+                                    stack.append(entry.path)
+                            elif entry.is_file(follow_symlinks=False):
+                                if not _is_reparse_or_link(entry):
+                                    total += int(entry.stat(follow_symlinks=False).st_size)
+                        except Exception:
+                            continue
+            except Exception:
+                continue
+        return int(total)
+
+    def _target_size(self, target: Any) -> int:
+        try:
+            if isinstance(target, dict):
+                mode = target.get("mode")
+                if mode == "dir_excluding":
+                    return self._dir_size(str(target.get("path") or ""), list(target.get("exclude") or []))
+                if mode == "aggregate":
+                    total = 0
+                    for p in _unique_existing_dirs(list(target.get("paths") or [])):
+                        if self._stop.is_set():
+                            break
+                        total += self._dir_size(p)
+                    return int(total)
+                return self._dir_size(str(target.get("path") or ""))
+            if isinstance(target, (list, tuple)):
+                total = 0
+                for p in _unique_existing_dirs([str(x) for x in target]):
+                    if self._stop.is_set():
+                        break
+                    total += self._dir_size(p)
+                return int(total)
+            return self._dir_size(str(target or ""))
+        except Exception:
+            return 0
+
+    def run(self):
+        out: Dict[str, int] = {}
+        for key, target in (self.targets or {}).items():
+            if str(key).startswith("_"):
+                continue
+            if self._stop.is_set():
+                return None
+            out[key] = self._target_size(target)
+
+        # Derive the root folder total from the already-scanned buckets instead of
+        # doing another expensive full recursive scan. This keeps Models/Output/Envs
+        # separate while making the total FrameVision folder size accurate.
+        try:
+            total = int(out.get("app", 0))
+            root = str((self.targets or {}).get("_root") or ROOT)
+            models_path = str((self.targets or {}).get("_models_path") or "")
+            output_path = str((self.targets or {}).get("_output_path") or "")
+            env_paths = list((self.targets or {}).get("_env_paths") or [])
+
+            if models_path and _path_is_inside(models_path, root):
+                total += int(out.get("models", 0))
+            if output_path and _path_is_inside(output_path, root) and not (models_path and _path_is_inside(output_path, models_path)):
+                total += int(out.get("output", 0))
+            # /environments, .venv and .env are excluded from app files, so add them back.
+            # They are not added if someone has placed them under the models/output folder.
+            for env_path in env_paths:
+                if not env_path or not _path_is_inside(str(env_path), root):
+                    continue
+                if models_path and _path_is_inside(str(env_path), models_path):
+                    continue
+                if output_path and _path_is_inside(str(env_path), output_path):
+                    continue
+            total += int(out.get("envs", 0))
+            out["framevision_total"] = int(total)
+        except Exception:
+            out["framevision_total"] = int(out.get("app", 0))
+
+        return out if not self._stop.is_set() else None
 
 class CollapsibleSection(QWidget):
     def __init__(self, title: str, parent: QWidget | None = None, expanded: bool = False):
@@ -760,19 +618,39 @@ class CollapsibleSection(QWidget):
     def setContentLayout(self, layout: QVBoxLayout):
         self._content.setLayout(layout)
 
-def _settings_paths() -> Dict[str,str]:
+def _settings_paths() -> Dict[str, Any]:
     s = QSettings(ORG, APP)
     models = s.value("models_dir", "", str) or os.path.join(ROOT, "models")
     output = s.value("output_dir", "", str) or os.path.join(ROOT, "output")
-    appdir = ROOT
-    venvdir = os.path.join(ROOT, ".venv")
-    return {"app": appdir, "venv": venvdir, "models": models, "output": output}
+    env_roots = _default_env_roots()
+
+    # "App files" should not include the heavy buckets shown separately below.
+    # The old display used ROOT recursively for "App folder", so it also counted
+    # /models, /output and env folders and made the numbers look wrong.
+    app_excludes = _unique_existing_dirs([models, output] + env_roots)
+
+    return {
+        "app": {"mode": "dir_excluding", "path": ROOT, "exclude": app_excludes},
+        "envs": {"mode": "aggregate", "paths": env_roots},
+        "models": models,
+        "output": output,
+        "_root": ROOT,
+        "_models_path": models,
+        "_output_path": output,
+        "_env_paths": env_roots,
+    }
 
 def _format_sizes_block(sizes: Dict[str,int]) -> List[str]:
     def line(key, label):
         b = sizes.get(key, 0); g = b/(1024**3)
         return f"{label}: {g:.1f} GiB"
-    return [line("app","App folder"), line("venv","Venv"), line("models","Models"), line("output","Output")]
+    return [
+        line("framevision_total", "FrameVision folder"),
+        line("app", "App files"),
+        line("envs", "Envs"),
+        line("models", "Models"),
+        line("output", "Output"),
+    ]
 
 class SysMonPanel(QWidget):
     def __init__(self, parent=None):
@@ -825,12 +703,8 @@ class SysMonPanel(QWidget):
             "Experimental. "
         )
         self.ddr_manager.toggled.connect(self._on_ddr_manager)
-        self.lbl_ddr_manager = QLabel(_ddr_manager_status_line(self.ddr_manager_enabled))
-        self.lbl_ddr_manager.setWordWrap(True)
-        self.lbl_ddr_manager.setTextFormat(Qt.PlainText)
-        self.lbl_ddr_manager.setToolTip(
-            "Keep Windows page file enabled and set to automatic. "
-        )
+        self.ddr_manager.setToolTip(_ddr_manager_status_line(self.ddr_manager_enabled) +
+                                    "\nKeep Windows page file enabled and set to automatic.")
 
         top = QHBoxLayout(); top.setContentsMargins(0,0,0,0); top.setSpacing(12)
         top.addWidget(self.toggle); top.addWidget(self.low); top.addWidget(self.hud); top.addWidget(self.ddr_manager); top.addStretch(1)
@@ -852,33 +726,26 @@ class SysMonPanel(QWidget):
         self.lbl_versions = QLabel(_versions_line())
         self.lbl_versions.setTextFormat(Qt.PlainText)
 
-        # Collapsible: probe other (optional) envs for the same versions line
-        self.other_env_section = CollapsibleSection("Other environments", self, expanded=False)
-        self._other_env_layout = QVBoxLayout()
-        self._other_env_layout.setContentsMargins(8, 2, 8, 6)
-        self._other_env_layout.setSpacing(2)
-        self.other_env_section.setContentLayout(self._other_env_layout)
-
-        # Tools ready line
-        paths = _settings_paths()
-        self._tools_status = _tool_ready_status(paths["models"])
-        self.lbl_tools = QLabel(_tools_line(self._tools_status))
+        self.lbl_versions.setWordWrap(True)
+        self.lbl_env_count = QLabel("Environments: —")
+        self.lbl_env_count.setWordWrap(True)
+        self.lbl_tools = QLabel("Core components: —")
         self.lbl_tools.setTextFormat(Qt.PlainText)
         self.lbl_tools.setWordWrap(True)
-        self.lbl_tools.setToolTip("Checks if models are installed in the app")
-
-        self._qwen_status = _qwen_models_status(paths["models"]) 
-        self.lbl_bg = QLabel(" " + _qwen_models_line(self._qwen_status))
-        self.lbl_bg.setTextFormat(Qt.PlainText)
-        self.lbl_bg.setToolTip("Checks /models for Qwen Edit 2511 (qwen2511gguf) and Qwen Image 2512 (Qwen-Image-2512 GGUF)")
+        self.lbl_tools.setToolTip("Executable presence and reported version, not an inference test.")
 
         # Uptime lines
         self.lbl_uptime_session = QLabel("Time online (this session): —")
         self.lbl_uptime_total = QLabel("Time online (since first run): —")
+        self.lbl_startups = QLabel("Total app startups: —")
+        self.lbl_startups.setToolTip("Recorded application sessions, including restarts, since this counter was introduced.")
+        self.lbl_eggs = QLabel("Total Easter eggs unlocked: —")
+        self.lbl_eggs.setToolTip("Unlocked Easter eggs out of the current available catalogue.")
 
         self.lbl_disk = QLabel("Available space on installation disk: —/— GiB free"); self.lbl_disk.setTextFormat(Qt.PlainText)
 
-        self.lbl_sizes = QLabel("App/Venv/Models/Output sizes: scanning…"); self.lbl_sizes.setWordWrap(True)
+        self.lbl_sizes = QLabel("Folder sizes: —"); self.lbl_sizes.setWordWrap(True)
+        self.lbl_sizes.setToolTip("FrameVision folder = full app root total. App files excludes Models, Output, /environments, .venv and .env. Envs includes /environments plus old .venv/.env folders.")
 
         self.btn_rescan = QPushButton("Rescan")
         self.btn_rescan.setIcon(self.style().standardIcon(QStyle.SP_BrowserReload))
@@ -886,11 +753,9 @@ class SysMonPanel(QWidget):
         self.btn_rescan.setMinimumWidth(100); self.btn_rescan.setMinimumHeight(22)
         self.btn_rescan.setAutoDefault(False); self.btn_rescan.setFlat(False)
         self.btn_rescan.clicked.connect(self._kick_dir_scan)
-        self.btn_rescan.clicked.connect(self._refresh_tools)
         self.btn_rescan.clicked.connect(self._refresh_disk)
         self.btn_rescan.clicked.connect(self._kick_env_probe)
 
-        self.btn_rescan.clicked.connect(self._refresh_qwen_models)
         # Reset session timer button
         self.btn_reset = QPushButton("Reset session timer")
         self.btn_reset.setToolTip("Reset the 'Time online (this session)' counter to 0.")
@@ -932,7 +797,6 @@ class SysMonPanel(QWidget):
 
         v = QVBoxLayout(self); v.setContentsMargins(8,8,8,8); v.setSpacing(6)
         v.addLayout(top)
-        v.addWidget(self.lbl_ddr_manager)
         v.addWidget(self.lbl_cpu_info)
         v.addWidget(self.lbl_cpu)
         v.addWidget(self.lbl_ram)
@@ -940,36 +804,83 @@ class SysMonPanel(QWidget):
         v.addWidget(self.gpu_container)
         v.addWidget(self.lbl_gpu_load)
         v.addWidget(self.lbl_versions)
-        v.addWidget(self.other_env_section)
+        v.addWidget(self.lbl_env_count)
         v.addWidget(self.lbl_tools)
-        v.addWidget(self.lbl_bg)
         v.addWidget(self.lbl_uptime_session)
         v.addWidget(self.lbl_uptime_total)
+        v.addWidget(self.lbl_startups)
+        v.addWidget(self.lbl_eggs)
         v.addWidget(self.lbl_disk)
         v.addWidget(self.lbl_sizes)
         v.addLayout(row2)
 
         self.seconds_timer = QTimer(self)
-        self.seconds_timer.setTimerType(Qt.PreciseTimer)
         self.seconds_timer.setInterval(1000)
         self.seconds_timer.timeout.connect(self._tick_seconds)
-        self.seconds_timer.start()
         self.timer = QTimer(self)
-        self.timer.setTimerType(Qt.PreciseTimer); self.timer.timeout.connect(self._tick)
+        self.timer.timeout.connect(self._tick)
         self._apply_interval()
-        if self.enabled: self.timer.start()
 
-        self._dir_thread: Optional[QThread] = None
-        self._dir_worker: Optional[DirSizerWorker] = None
-        self._last_sizes: Dict[str,int] = {}
-        if self.enabled: self._kick_dir_scan()
+        self._dir_thread = None
+        self._dir_worker = None
+        self._env_thread = None
+        self._env_worker = None
+        self._last_sizes = {}
+        self._env_loaded = False
+        self._closing = False
+        self._results = queue.Queue()
+        self._result_timer = QTimer(self)
+        self._result_timer.setInterval(200)
+        self._result_timer.timeout.connect(self._collect_results)
 
-        self._env_thread: Optional[QThread] = None
-        self._env_worker: Optional[EnvVersionsWorker] = None
-        if self.enabled:
+        app = QApplication.instance()
+        if app is not None:
+            app.aboutToQuit.connect(self._finish_inventory_on_exit)
+        QTimer.singleShot(0, _load_hud_setting_and_apply)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._refresh_usage_counts()
+        if not self._closing and self.enabled:
+            self._activate_visible_monitor()
+
+    def hideEvent(self, event):
+        self.timer.stop()
+        self.seconds_timer.stop()
+        super().hideEvent(event)
+
+    def _activate_visible_monitor(self):
+        if self._closing or not self.isVisible():
+            return
+        self.timer.start()
+        self.seconds_timer.start()
+        self._refresh_disk()
+        self._tick_seconds()
+        if not self._last_sizes:
+            self._kick_dir_scan()
+        if not self._env_loaded:
             self._kick_env_probe()
 
-        QTimer.singleShot(0, _load_hud_setting_and_apply)
+    def _finish_inventory_on_exit(self):
+        self._closing = True
+        self.timer.stop()
+        self.seconds_timer.stop()
+        self._result_timer.stop()
+        if self._dir_worker is not None:
+            self._dir_worker.stop()
+        if self._env_worker is not None:
+            self._env_worker.stop()
+        # Jobs contain no Qt objects or GUI callbacks. A blocked filesystem
+        # operation must not hold up application exit or destroy a live QThread.
+        # Daemon threads can finish independently; no new work is scheduled.
+
+    @staticmethod
+    def _run_inventory_job(worker, kind, results):
+        try:
+            result = worker.run()
+        except Exception:
+            result = None
+        results.put((kind, result))
 
     def _apply_interval(self):
         self.timer.setInterval(2500 if self.low_impact else  1000)
@@ -984,9 +895,12 @@ class SysMonPanel(QWidget):
         QSettings(ORG, APP).setValue(K_SYSMON_ENABLED, self.enabled)
         if self.enabled:
             self.session_start_ts = time.time()
-            self.timer.start(); self._kick_dir_scan(); self._kick_env_probe(); self._refresh_tools(); self._refresh_disk(); self._refresh_qwen_models()
+            self._activate_visible_monitor()
         else:
             self.timer.stop()
+            self.seconds_timer.stop()
+            if self._dir_worker is not None:
+                self._dir_worker.stop()
 
     def _on_hud(self, b: bool):
         self.hud_enabled = bool(b)
@@ -998,90 +912,72 @@ class SysMonPanel(QWidget):
         _save_ddr_manager_enabled(self.ddr_manager_enabled)
         _apply_ddr_manager_env(self.ddr_manager_enabled)
         try:
-            self.lbl_ddr_manager.setText(_ddr_manager_status_line(self.ddr_manager_enabled))
+            self.ddr_manager.setToolTip(_ddr_manager_status_line(self.ddr_manager_enabled) + "\nKeep Windows page file enabled and set to automatic.")
         except Exception:
             pass
 
     def _kick_dir_scan(self):
-        if self._dir_thread:
-            try:
-                self._dir_worker.stop(); self._dir_thread.quit(); self._dir_thread.wait(50)
-            except Exception: pass
-        paths = _settings_paths()
-        self.lbl_sizes.setText("App/Venv/Models/Output sizes: scanning…")
-        self._dir_thread = QThread(self)
-        self._dir_worker = DirSizerWorker(paths)
-        self._dir_worker.moveToThread(self._dir_thread)
-        self._dir_thread.started.connect(self._dir_worker.run)
-        self._dir_worker.result.connect(self._on_sizes_ready)
-        self._dir_thread.start()
-
-    def _clear_other_env_lines(self):
-        try:
-            lay = self._other_env_layout
-        except Exception:
+        if self._closing or self._dir_thread is not None:
             return
-        while lay.count():
-            it = lay.takeAt(0)
-            w = it.widget()
-            if w:
-                w.deleteLater()
+        self._dir_worker = DirSizerWorker(_settings_paths())
+        self.lbl_sizes.setText("Folder sizes: scanning…")
+        self._dir_thread = threading.Thread(
+            target=SysMonPanel._run_inventory_job,
+            args=(self._dir_worker, "dir", self._results),
+            name="FV-SysMon-Directory", daemon=True)
+        self._dir_thread.start()
+        self.btn_rescan.setEnabled(False)
+        self._result_timer.start()
 
     def _kick_env_probe(self):
-        # No placeholders: if nothing is found, the section simply stays empty.
-        if self._env_thread:
-            try:
-                if self._env_worker:
-                    self._env_worker.stop()
-                self._env_thread.quit()
-                self._env_thread.wait(80)
-            except Exception:
-                pass
-        self._clear_other_env_lines()
-        self._env_thread = QThread(self)
-        self._env_worker = EnvVersionsWorker(OTHER_ENV_DEFS)
-        self._env_worker.moveToThread(self._env_thread)
-        self._env_thread.started.connect(self._env_worker.run)
-        self._env_worker.result.connect(self._on_env_probe_ready)
+        if self._closing or self._env_thread is not None:
+            return
+        self._env_worker = EnvVersionsWorker()
+        self._env_thread = threading.Thread(
+            target=SysMonPanel._run_inventory_job,
+            args=(self._env_worker, "env", self._results),
+            name="FV-SysMon-Inventory", daemon=True)
         self._env_thread.start()
+        self.btn_rescan.setEnabled(False)
+        self._result_timer.start()
 
-    def _on_env_probe_ready(self, items: List[Tuple[str, str]]):
-        self._clear_other_env_lines()
-        for name, line in (items or []):
+    def _collect_results(self):
+        if self._closing:
+            return
+        while True:
             try:
-                lab = QLabel(f"{name}: {line}")
-                lab.setTextFormat(Qt.PlainText)
-                lab.setWordWrap(True)
-                self._other_env_layout.addWidget(lab)
-            except Exception:
-                continue
-        try:
-            self._env_thread.quit(); self._env_thread.wait(80)
-        except Exception:
-            pass
-        self._env_thread = None
-        self._env_worker = None
+                kind, result = self._results.get_nowait()
+            except queue.Empty:
+                break
+            if kind == "dir":
+                self._dir_thread = None
+                self._dir_worker = None
+                if result is not None:
+                    self._on_sizes_ready(result)
+                else:
+                    self.lbl_sizes.setText("Folder sizes: scan cancelled or unavailable")
+            elif kind == "env":
+                self._env_thread = None
+                self._env_worker = None
+                self._env_loaded = result is not None
+                self._on_env_probe_ready(result)
+        if self._dir_thread is None and self._env_thread is None:
+            self._result_timer.stop()
+            self.btn_rescan.setEnabled(True)
+
+    def _on_env_probe_ready(self, result):
+        if result is None:
+            self.lbl_tools.setText("Core components: scan unavailable")
+            return
+        main, names, tools, details = result
+        self.lbl_env_count.setText(f"FrameVision: {main} main + {len(names)} model-specific environments installed")
+        self.lbl_env_count.setToolTip("Detected virtual environments under environments/ (presence only):\n" + "\n".join(names))
+        self.lbl_tools.setText(tools)
+        self.lbl_tools.setToolTip("Executable presence and reported version, not an inference test.\n" + details)
 
     def _on_sizes_ready(self, sizes: Dict[str,int]):
         self._last_sizes = sizes or {}
         self.lbl_sizes.setText(" • ".join(_format_sizes_block(self._last_sizes)))
-        try:
-            self._dir_thread.quit(); self._dir_thread.wait(50)
-        except Exception: pass
-        self._dir_thread = None; self._dir_worker = None
-
-    def _refresh_tools(self):
-        models_dir = _settings_paths()["models"]
-        self._tools_status = _tool_ready_status(models_dir)
-        self.lbl_tools.setText(_tools_line(self._tools_status))
-    def _refresh_qwen_models(self):
-        models_dir = _settings_paths()["models"]
-        self._qwen_status = _qwen_models_status(models_dir)
-        try:
-            self.lbl_bg.setText(" " + _qwen_models_line(self._qwen_status))
-        except Exception:
-            pass
-
 
     def _refresh_disk(self):
         free_d, total_d = _disk_free_total(ROOT)
@@ -1091,8 +987,20 @@ class SysMonPanel(QWidget):
         self.session_start_ts = time.time()
         self.lbl_uptime_session.setText("Time online (this session): 0m")
 
+    def _refresh_usage_counts(self):
+        try:
+            from helpers.settings_more import get_total_startups, get_easter_egg_counts
+            count = get_total_startups()
+            unlocked, total = get_easter_egg_counts()
+            self.lbl_startups.setText(f"Total app startups: {count} time(s)")
+            self.lbl_eggs.setText(f"Total Easter eggs unlocked: {unlocked}/{total}")
+        except Exception:
+            self.lbl_startups.setText("Total app startups: unavailable")
+            self.lbl_eggs.setText("Total Easter eggs unlocked: unavailable")
+
     def _tick_seconds(self):
         if not self.enabled: return
+        self._refresh_usage_counts()
         now = time.time()
         try: self.lbl_uptime_session.setText(f"Time online (this session): {_fmt_dur(now - self.session_start_ts)}")
         except Exception: pass
@@ -1161,30 +1069,30 @@ def _find_settings_content() -> Optional[QWidget]:
     except Exception: pass
     return None
 
-def auto_install_sysmon_settings(retries: int = 14, delay_ms:int = 350):
-    content = _find_settings_content()
+def auto_install_sysmon_settings(retries: int = 14, delay_ms: int = 350, *, content: Optional[QWidget] = None):
+    # Settings can supply its finished content directly; legacy callers may discover it.
     if content is None:
-        if retries <= 0: return
-        QTimer.singleShot(delay_ms, lambda: auto_install_sysmon_settings(retries-1, delay_ms))
+        content = _find_settings_content()
+    lay = content.layout() if content is not None else None
+    if not isinstance(lay, QVBoxLayout) or content.objectName() != "FvSettingsContent":
+        if retries > 0:
+            QTimer.singleShot(delay_ms, lambda: auto_install_sysmon_settings(retries-1, delay_ms))
         return
-    if getattr(content, "_fv_sysmon_wired_v14", False):
-        return
-    content._fv_sysmon_wired_v14 = True
-
+    # Check the actual layout, not a stale flag left by a previous rebuild.
+    for i in range(lay.count()):
+        widget = lay.itemAt(i).widget()
+        if widget is not None and widget.findChild(SysMonPanel) is not None:
+            return
     section = CollapsibleSection("System monitor", content, expanded=False)
-    inner = QVBoxLayout(); inner.setContentsMargins(8,8,8,8); inner.setSpacing(6)
-    inner.addWidget(SysMonPanel(section))
-    section.setContentLayout(inner)
-
-    lay = getattr(content, "layout", lambda: None)()
-    if lay:
-        # Insert System monitor just below the top banner (index 1),
-        # falling back to appending if something unexpected happens.
-        try:
-            lay.insertWidget(1, section)
-        except Exception:
-            lay.addWidget(section)
-    else:
-        section.setParent(content); section.show()
-
+    section.setObjectName("FvSystemMonitorSection")
+    try:
+        inner = QVBoxLayout(); inner.setContentsMargins(8,8,8,8); inner.setSpacing(6)
+        inner.addWidget(SysMonPanel(section))
+        section.setContentLayout(inner)
+        lay.insertWidget(1, section)
+    except Exception:
+        section.setParent(None)
+        section.deleteLater()
+        raise
+    content._fv_sysmon_wired_v14 = True
     QTimer.singleShot(0, _load_hud_setting_and_apply)

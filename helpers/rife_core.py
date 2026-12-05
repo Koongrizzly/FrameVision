@@ -6,9 +6,19 @@ rife_core.py — Zero-config bootstrap + device pick for RIFE.
 - ensure_bootstrap(root): run on tab open or app start.
   - Ensure bundled models are extracted via model_assets.ensure_rife_models.
   - Pick device using ONNX Runtime providers if available.
-  - Persist choices to QSettings so the UI/worker can read them.
+  - Persist choices to presets/setsave/rife_preferences.json.
 """
 from __future__ import annotations
+
+try:
+    from runtime.tool_preferences import tool_preferences
+except ModuleNotFoundError:
+    # Also support launching this helper directly from its own directory.
+    import sys as _tool_pref_sys
+    from pathlib import Path as _ToolPrefPath
+    _tool_pref_sys.path.insert(0, str(_ToolPrefPath(__file__).resolve().parents[1]))
+    from runtime.tool_preferences import tool_preferences
+
 from pathlib import Path
 import os
 
@@ -21,13 +31,12 @@ def ensure_bootstrap(root: Path | str):
     except Exception:
         mdir = None
 
-    # Persist to QSettings if available (UI side)
+    # Persist portable tool preferences (UI side).
     try:
-        from PySide6.QtCore import QSettings
-        s = QSettings("FrameVision","FrameVision")
+        s = tool_preferences('rife')
         if mdir and str(mdir):
             if s.value("rife/models_dir", "", str) in ("", None):
-            s.setValue("rife/models_dir", str(mdir))
+                s.setValue("rife/models_dir", str(mdir))
     except Exception:
         pass
 
@@ -46,8 +55,7 @@ def ensure_bootstrap(root: Path | str):
         label = "CPU"
 
     try:
-        from PySide6.QtCore import QSettings
-        s = QSettings("FrameVision","FrameVision")
+        s = tool_preferences('rife')
         if s.value("rife/device_label", "", str) in ("", None):
             s.setValue("rife/device_label", label)
     except Exception:

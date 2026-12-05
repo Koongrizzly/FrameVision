@@ -3,7 +3,7 @@ from __future__ import annotations
 import os, random, hashlib
 from urllib.request import urlopen, Request
 
-from PySide6.QtCore import Qt, QSettings, QTimer, QEventLoop, QRect, QSize
+from PySide6.QtCore import Qt, QSettings, QTimer, QEventLoop, QRect, QSize, Signal
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import QApplication, QSplashScreen, QWidget, QDialog, QVBoxLayout, QLabel, QPushButton, QHBoxLayout
 # --- Boot overlay animation support ---
@@ -131,6 +131,8 @@ def _get_random_joke_text() -> str:
         return "I used to be a banker but I lost interest."
 
 class EggSplash(QSplashScreen):
+    closed = Signal()
+
     def __init__(self, pixmap: QPixmap, on_time_ms: int, fullscreen: bool):
         super().__init__(pixmap, Qt.WindowStaysOnTopHint | Qt.SplashScreen | Qt.FramelessWindowHint)
         self.setAttribute(Qt.WA_TransparentForMouseEvents, False)
@@ -143,6 +145,22 @@ class EggSplash(QSplashScreen):
         self._timer.timeout.connect(self.close)
 
         self._joke_keep = None
+        self._closed = False
+
+    def closeEvent(self, event):
+        if not self._closed:
+            self._closed = True
+            for timer in self.findChildren(QTimer):
+                timer.stop()
+            if stop_overlay is not None:
+                try:
+                    stop_overlay(self)
+                except Exception:
+                    pass
+            super().closeEvent(event)
+            self.closed.emit()
+        else:
+            super().closeEvent(event)
 
     def mousePressEvent(self, ev):
         if ev.buttons() & Qt.LeftButton:
@@ -164,12 +182,6 @@ def show_intro_if_enabled(main_window: QWidget | None = None):
     try:
         # Startup maintenance + UI installers
         run_startup_cleanup()
-        QTimer.singleShot(0, auto_install_cleanup_settings)
-        QTimer.singleShot(0, auto_install_sysmon_settings)
-        QTimer.singleShot(0, auto_install_hud_colorizer)
-        QTimer.singleShot(0, auto_wrap_settings_scroll)
-        QTimer.singleShot(0, install_settings_spacing)
-        QTimer.singleShot(0, auto_wire_theme_combo)  # <-- new
 
         s = QSettings(ORG, APP)
         if not bool(s.value("intro_enabled", True)): return None
@@ -200,7 +212,7 @@ def show_intro_if_enabled(main_window: QWidget | None = None):
         scr = QApplication.primaryScreen(); geo = scr.availableGeometry() if scr else QRect(0,0,1280,720)
         sz: QSize = sp.pixmap().size(); x = geo.center().x() - sz.width()//2; y = geo.center().y() - sz.height()//2
         sp.move(max(geo.left(), x), max(geo.top(), y))
-        sp.show(); QApplication.processEvents()
+        sp.show()
         # Start overlay on splash according to settings (safe try)
         if apply_intro_overlay_from_settings:
             try:
@@ -212,12 +224,21 @@ def show_intro_if_enabled(main_window: QWidget | None = None):
     except Exception:
         return None
 
+def _schedule_startup_installers():
+    # Let the caller finish startup before dispatching these GUI installers.
+    for callback in (auto_install_cleanup_settings, auto_install_sysmon_settings,
+                     auto_install_hud_colorizer, auto_wrap_settings_scroll,
+                     install_settings_spacing, auto_wire_theme_combo):
+        QTimer.singleShot(0, callback)
+
+
 def run_intro_if_enabled(main_window: QWidget | None = None):
     sp = show_intro_if_enabled(main_window)
     if sp is None:
+        _schedule_startup_installers()
         return None
 
-    # Pre-show the main window shortly before the splash ends to avoid any flicker.
+    # Reveal the main window only after the splash has closed.
     def _fv_preschedule_main_show():
         try:
             if main_window is not None and not main_window.isVisible():
@@ -268,12 +289,13 @@ def run_intro_if_enabled(main_window: QWidget | None = None):
         except Exception:
             interval = 2000  # reasonable default
         dim_duration = 500  # lengthen the transition a little
-        pre_ms = 250        # show main ~250ms before the splash ends
         dim_at = max(0, interval - dim_duration)
-        pre_at = max(0, interval - pre_ms)
 
-        QTimer.singleShot(dim_at, lambda: _fv_start_dim(dim_duration))
-        QTimer.singleShot(pre_at, _fv_preschedule_main_show)
+        dim_timer = QTimer(sp)
+        dim_timer.setSingleShot(True)
+        dim_timer.timeout.connect(lambda: _fv_start_dim(dim_duration))
+        dim_timer.start(dim_at)
+        # Do not expose the main window while the splash is still active.
 
         # Drive the splash lifetime (unchanged)
         loop = QEventLoop()

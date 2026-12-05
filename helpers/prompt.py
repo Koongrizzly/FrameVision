@@ -1245,6 +1245,14 @@ class PromptToolPane(QWidget):
         self.max_new.valueChanged.connect(lambda *_: setattr(self, "_user_touched_tokens", True))
         self.combo_len.currentIndexChanged.connect(self._maybe_adjust_tokens)
 
+        # Fancy banner: shared working QLabel style and per-tab default palette.
+        try:
+            from helpers.fancy_banner import install_fancy_banner
+        except ModuleNotFoundError:
+            from fancy_banner import install_fancy_banner
+        install_fancy_banner(self, 'Prompt Enhancement', 'tools')
+        
+
     # ---------- Favorites & categories ----------
     def _on_category_changed(self):
         self.state["preset_category"] = self.combo_category.currentText()

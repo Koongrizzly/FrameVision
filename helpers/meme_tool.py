@@ -1,5 +1,15 @@
 from __future__ import annotations
 
+try:
+    from runtime.tool_preferences import tool_preferences
+except ModuleNotFoundError:
+    # Also support launching this helper directly from its own directory.
+    import sys as _tool_pref_sys
+    from pathlib import Path as _ToolPrefPath
+    _tool_pref_sys.path.insert(0, str(_ToolPrefPath(__file__).resolve().parents[1]))
+    from runtime.tool_preferences import tool_preferences
+
+
 import os, io, json
 import math
 import pathlib
@@ -665,14 +675,23 @@ class MemeToolPane(QWidget):
 
     def __init__(self, main=None, parent=None):
         super().__init__(parent)
+        self.setProperty("_fv_own_settings", True)
         self.main = main
-        self.settings = QSettings("FrameVision","FrameVision")
+        self.settings = tool_preferences('meme')
         self._last_dir = self.settings.value("meme/last_dir","") or ""
         self._pending_batch: List[str] = []
         self._init_defaults()
         self._load_extra_fonts_from_settings()
         self._build_ui()
         self._connect()
+
+        # Fancy banner: shared working QLabel style and per-tab default palette.
+        try:
+            from helpers.fancy_banner import install_fancy_banner
+        except ModuleNotFoundError:
+            from fancy_banner import install_fancy_banner
+        install_fancy_banner(self, 'Thumbnail / Meme Creator', 'images')
+        
 
     # ---- persistence ----
     def _init_defaults(self):

@@ -58,8 +58,8 @@ def beat_drive(bands, rms, t):
     e = _midhi(bands); f = _flux(bands); lo = _low(bands)
     target = 0.58*e + 1.30*f + 0.18*rms + 0.22*lo*TUNE_BOOM
     target = target/(1+0.7*target)
-    if target > _env: _env = 0.72*_env + 0.28*target
-    else: _env = 0.92*_env + 0.08*target
+    if target > _env: _env = 0.15*_env + 0.85*target
+    else: _env = 0.60*_env + 0.40*target
     hi, lo_thr = 0.30, 0.18
     g = 1.0 if f > hi else (0.0 if f < lo_thr else _gate)
     _gate = 0.82*_gate + 0.18*g
@@ -87,6 +87,28 @@ def spring_to(key, target, t, k=SPR_K, c=SPR_C, lo=0.25, hi=SPR_MAX):
     return s
 
 # Astra Mask
+def _kick(self, bands, rms, t):
+    # Detect fresh low-frequency rises, rather than sustained loudness.
+    n = len(bands) if bands else 0
+    low = sum(bands[:max(1,n//8)]) / max(1,n//8) if n else 0.0
+    low = max(0.0, min(1.0, float(low)))
+    prev, baseline, pulse, last, hit_at, count = getattr(self, '_fv_kick_state', (low, low, 0.0, t-1/30, -1e9, 0))
+    dt = t-last
+    if dt < 0 or dt > 0.25:
+        prev, baseline, pulse, hit_at, dt = low, low, 0.0, -1e9, 1/30
+    dt = max(0.0, dt)
+    rise = max(0.0, low-prev)
+    threshold = max(0.012, 0.065*baseline)
+    hit = rise > threshold and t-hit_at >= 0.105
+    pulse *= 0.5 ** (dt/0.055)
+    if hit:
+        pulse = max(pulse, min(1.0, 0.45 + 0.55*rise/max(threshold*3, 0.035)))
+        hit_at, count = t, count+1
+    baseline += (low-baseline)*(1-0.5**(dt/0.45))
+    self._fv_kick_state = (low, baseline, pulse, t, hit_at, count)
+    return pulse, hit, count, dt
+
+
 @register_visualizer
 class AstraMask(BaseVisualizer):
     display_name = "Astra Mask"
@@ -96,8 +118,8 @@ class AstraMask(BaseVisualizer):
         p.fillRect(r, QBrush(QColor(8,8,12)))
         env, gate, boom, punch = beat_drive(bands, rms, t)
         cx, cy = r.center().x(), r.center().y()
-        target = 1.0 + 0.9*env + TUNE_KICK*punch + 1.0*boom
-        amp = spring_to("astra", target, t, hi=4.0)
+        punch, _, _, _ = _kick(self, bands, rms, t)
+        amp = 0.90 + 0.22*env + 0.65*punch + 0.10*boom
         face_w = min(w,h)*0.35*amp
         face_h = min(w,h)*0.46*amp
         g = QRadialGradient(QPointF(cx, cy), face_h*1.2)

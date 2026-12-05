@@ -240,6 +240,14 @@ class RenamPane(QWidget):
         self.btn_apply.clicked.connect(self._apply_rename)
         self.btn_undo.clicked.connect(self._undo_last)
 
+        # Fancy banner: shared working QLabel style and per-tab default palette.
+        try:
+            from helpers.fancy_banner import install_fancy_banner
+        except ModuleNotFoundError:
+            from fancy_banner import install_fancy_banner
+        install_fancy_banner(self, 'Multi Rename / Replace', 'tools')
+        
+
     # ---------- Helpers ----------
     def _current_base_dir(self) -> Path:
         try:

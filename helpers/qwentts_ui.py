@@ -288,6 +288,14 @@ class MainWindow(QtWidgets.QMainWindow):
         self._update_env_status()
         self._refresh_gpu_info_async()
 
+        # Fancy banner: shared working QLabel style and per-tab default palette.
+        try:
+            from helpers.fancy_banner import install_fancy_banner
+        except ModuleNotFoundError:
+            from fancy_banner import install_fancy_banner
+        install_fancy_banner(self, 'Text to Speech with Qwen 3 TTS', 'sound')
+        
+
     # ---------- UI ----------
     def _build_ui(self):
         outer = QtWidgets.QWidget()

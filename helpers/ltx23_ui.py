@@ -6,11 +6,12 @@ from __future__ import annotations
 Drop this file in:
     FrameVision/helpers/ltx23_ui.py
 
-Expected companion file:
-    FrameVision/helpers/ltx23_vram_lab_cli.py
+Expected companion files:
+    FrameVision/helpers/ltx23_vram_lab_cli.py  (FP16/FP8 only)
+    FrameVision/helpers/ltx_int4_cli.py         (isolated INT4 backend)
 
-The widget intentionally drives the existing CLI instead of editing or duplicating
-VRAM Lab / LTX logic. It can be imported into FrameVision or launched directly
+The widget keeps the proven FP16/FP8 CLI untouched and routes INT4 to a
+separate helper instead of mixing quant code into native VRAM Lab / LTX logic. It can be imported into FrameVision or launched directly
 for testing:
     python helpers/ltx23_ui.py
 """
@@ -31,11 +32,12 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from PySide6.QtCore import QProcess, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QAction, QDesktopServices, QFont, QTextCursor
+from PySide6.QtGui import QAction, QDesktopServices, QFont, QTextCursor, QPixmap, QImage
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
+    QDialog,
     QFileDialog,
     QFormLayout,
     QFrame,
@@ -65,6 +67,9 @@ from PySide6.QtCore import QUrl
 HERE = Path(__file__).resolve().parent
 APP_ROOT = HERE.parent if HERE.name.lower() == "helpers" else HERE
 DEFAULT_CLI_PATH = APP_ROOT / "helpers" / "ltx23_vram_lab_cli.py"
+INT4_CLI_PATH = APP_ROOT / "helpers" / "ltx_int4_cli.py"
+INT4_MODEL_RELATIVE = Path("models") / "ltx23_int4"
+INT8_MODEL_RELATIVE = Path("models") / "ltx23_int8"
 DEFAULT_LTX_ROOT = APP_ROOT
 OLD_DEFAULT_LTX_ROOTS = {str(Path(r"C:\ltx23")).lower(), str(Path(r"C:\ltx")).lower()}
 DEFAULT_PYTHON = DEFAULT_LTX_ROOT / "environments" / ".ltx23" / "python.exe"
@@ -83,7 +88,7 @@ QUANTIZATION_MODE_CHOICES = ["None", "Auto", "fp8-scaled-mm", "fp8-cast"]
 QUANTIZATION_MODE_AUTO = "Auto"
 QUANTIZATION_MODE_NONE = "None"
 LTX_STANDARD_FRAME_LIMIT = 241
-LTX_EXTENDED_FRAME_LIMIT = 481
+LTX_EXTENDED_FRAME_LIMIT = 1201
 
 
 def fixed_settings_path() -> Path:
@@ -128,8 +133,8 @@ LTX_MAIN_HOT_WINDOW_DEFAULTS_GB = {
     "12": 4.4,
 }
 
-# One-stage uses a lighter default hot window than the two-stage workflows.
-# User asked for each one-stage profile default to be 2 GB lower, while still
+# one-phase uses a lighter default hot window than the two-phase workflows.
+# User asked for each one-phase profile default to be 2 GB lower, while still
 # preserving separate last-used values when switching workflows.
 LTX_ONE_STAGE_MAIN_HOT_WINDOW_DEFAULTS_GB = {
     key: max(0.0, float(value) - 2.0)
@@ -200,9 +205,9 @@ LTX_OLD_MAIN_HOT_WINDOW_DEFAULT_VALUES_GB = {
 
 # Auto VRAM profile values for LTX 2.3.
 # Values are tuned anchors from real testing. Do not apply extra hidden safety
-# reductions here. Two-stage uses Stage 1 for the first denoise and Stage 2
-# for refinement. One-stage behaves closer to the two-stage Stage-2/refine
-# pressure profile, so one-stage Auto uses the Stage-2 anchor value for both
+# reductions here. two-phase uses Stage 1 for the first denoise and Stage 2
+# for refinement. one-phase behaves closer to the two-phase Stage-2/refine
+# pressure profile, so one-phase Auto uses the Stage-2 anchor value for both
 # main hotset and Stage-1 block size.
 LTX_AUTO_STAGE2_SURVIVAL_FLOOR_GB = 1.5
 LTX_AUTO_HOTSET_SURVIVAL_FLOOR_GB = 1.5
@@ -210,17 +215,28 @@ LTX_AUTO_RESOLUTION_ANCHORS = {
     "480p": {
         "label": "480p",
         "size": "832x512",
-        "max_frames_24gb": 481,
+        # Per-profile Auto ceilings for 480p.
+        "max_frames_24gb": 1201,
+        "max_frames_16gb": 901,
+        "max_frames_12gb": 601,
+        "max_frames_default": 481,
         "anchors": [
             (121, 21.0, 21.0, 18.5),
             (241, 19.5, 19.5, 17.0),
             (481, 16.5, 16.5, 14.5),
+            (601, 15.5, 15.5, 12.5),
+            (721, 14.5, 14.5, 11.0),
+            (901, 13.0, 13.0, 9.5),
+            (1140, 11.0, 11.0, 7.0),
+            (1201, 11.0, 11.0, 1.5),
         ],
     },
     "704p": {
         "label": "704p",
         "size": "1280x704",
-        "max_frames_24gb": 481,
+        "max_frames_24gb": 577,
+        "max_frames_16gb": 433,
+        "max_frames_12gb": 289,
         "anchors": [
             (24, 20.3, 20.3, 19.0),
             (73, 19.0, 19.0, 17.5),
@@ -229,20 +245,28 @@ LTX_AUTO_RESOLUTION_ANCHORS = {
             (217, 17.5, 17.5, 14.0),
             (241, 17.5, 17.5, 13.0),
             (265, 17.0, 17.0, 13.0),
+            (289, 17.0, 17.0, 12.5),
             (313, 17.0, 17.0, 12.5),
             (361, 16.0, 16.0, 10.8),
             (409, 15.0, 15.0, 9.7),
+            (433, 14.5, 14.5, 9.5),
             (481, 14.0, 14.0, 6.5),
+            (521, 13.5, 13.5, 5.5),
+            (577, 13.0, 13.0, 3.0),
         ],
     },
     "1088p": {
         "label": "1088p",
         "size": "1920x1088",
         "max_frames_24gb": 265,
+        "max_frames_16gb": 199,
+        "max_frames_12gb": 133,
         "anchors": [
             (73, 18.0, 18.0, 15.5),
             (121, 17.0, 17.0, 13.0),
-            (185, 15.3, 15.3, 7.5),
+            (133, 16.8, 16.8, 12.5),
+            (185, 15.3, 15.3, 10.5),
+            (199, 15.0, 15.0, 9.5),
             (265, 13.2, 13.2, 1.5),
         ],
     },
@@ -307,8 +331,8 @@ def _ltx_auto_scaled_values_at_frame(anchors: List[Tuple[int, float, float, floa
     two_stage_stage1 = two_stage_hotset
     two_stage_stage2 = max(0.0, float(values[2]) - subtract)
     if str(workflow_group).strip().lower() == "one_stage":
-        # One-stage combines pressure that behaves closer to the two-stage
-        # refine/Stage-2 limit.  Use the Stage-2 value as the whole one-stage
+        # one-phase combines pressure that behaves closer to the two-phase
+        # refine/Stage-2 limit.  Use the Stage-2 value as the whole one-phase
         # budget so external callers using --vram-profile auto get the same
         # stable workflow as the UI.
         return two_stage_stage2, two_stage_stage2, two_stage_stage2
@@ -320,8 +344,25 @@ def _ltx_auto_survival_value_at_frame(anchors: List[Tuple[int, float, float, flo
     return hotset if str(workflow_group).strip().lower() == "one_stage" else stage2
 
 
-def _ltx_auto_survival_floor_for_workflow(workflow_group: str) -> float:
-    return LTX_AUTO_HOTSET_SURVIVAL_FLOOR_GB if str(workflow_group).strip().lower() == "one_stage" else LTX_AUTO_STAGE2_SURVIVAL_FLOOR_GB
+def _ltx_auto_survival_floor_for_workflow(workflow_group: str, vram_profile_gb: int | None = None) -> float:
+    workflow = str(workflow_group).strip().lower()
+    if workflow == "one_stage":
+        return LTX_AUTO_HOTSET_SURVIVAL_FLOOR_GB
+    try:
+        profile = int(float(vram_profile_gb or 24))
+    except Exception:
+        profile = 24
+    if profile < 16:
+        return 0.5
+    return LTX_AUTO_STAGE2_SURVIVAL_FLOOR_GB
+
+
+def _ltx_auto_hard_max_frames_for_profile(table: Dict[str, Any], anchors: List[Tuple[int, float, float, float]], vram_profile_gb: int) -> int:
+    if int(vram_profile_gb) >= 24:
+        return int(table.get("max_frames_24gb", anchors[-1][0]))
+    if int(vram_profile_gb) >= 16:
+        return int(table.get("max_frames_16gb", table.get("max_frames_default", min(table.get("max_frames_24gb", anchors[-1][0]), 481))))
+    return int(table.get("max_frames_12gb", table.get("max_frames_default", min(table.get("max_frames_24gb", anchors[-1][0]), 481))))
 
 
 def _ltx_auto_max_frames_for_profile(anchors: List[Tuple[int, float, float, float]], vram_profile_gb: int, hard_max_frames: int, workflow_group: str = "two_stage") -> int:
@@ -329,7 +370,7 @@ def _ltx_auto_max_frames_for_profile(anchors: List[Tuple[int, float, float, floa
     ordered = sorted(anchors, key=lambda item: int(item[0]))
     if not ordered:
         return 0
-    floor = _ltx_auto_survival_floor_for_workflow(workflow_group)
+    floor = _ltx_auto_survival_floor_for_workflow(workflow_group, vram_profile_gb)
     first_frame = int(ordered[0][0])
     first_value = _ltx_auto_survival_value_at_frame(ordered, int(vram_profile_gb), first_frame, workflow_group)
     if first_value < floor:
@@ -352,14 +393,19 @@ def calculate_ltx_auto_vram_settings(vram_profile_gb: int, resolution_key: str, 
         profile = 24
     profile = 24 if profile >= 24 else 16 if profile >= 16 else 12
     workflow = "one_stage" if str(workflow_group).strip().lower() == "one_stage" else "two_stage"
-    workflow_label = "one-stage" if workflow == "one_stage" else "two-stage"
+    workflow_label = "one-phase" if workflow == "one_stage" else "two-phase"
     key = str(resolution_key or "704p").strip().lower()
     if key not in LTX_AUTO_RESOLUTION_ANCHORS:
         key = "704p"
     table = LTX_AUTO_RESOLUTION_ANCHORS[key]
     anchors = list(table["anchors"])
-    hard_max = int(table.get("max_frames_24gb", anchors[-1][0]))
+    hard_max = _ltx_auto_hard_max_frames_for_profile(table, anchors, profile)
     max_frames = _ltx_auto_max_frames_for_profile(anchors, profile, hard_max, workflow)
+    # Per-profile frame ceilings are user-facing limits, not only survival
+    # suggestions from the anchor scan. Keep the full hard max so the tuned
+    # 12/16/24 GB caps remain reachable without the old generic 481-frame gate
+    # blocking the run.
+    max_frames = max(int(max_frames), int(hard_max))
     frames = int(frame_count)
     if max_frames <= 0:
         return {
@@ -390,7 +436,7 @@ def calculate_ltx_auto_vram_settings(vram_profile_gb: int, resolution_key: str, 
     lower, upper, _base_values = _interpolate_ltx_auto_anchor_value(anchors, frames)
     hotset, stage1, stage2 = _ltx_auto_scaled_values_at_frame(anchors, profile, frames, workflow)
     survival_value = hotset if workflow == "one_stage" else stage2
-    floor = _ltx_auto_survival_floor_for_workflow(workflow)
+    floor = _ltx_auto_survival_floor_for_workflow(workflow, profile)
     if survival_value < floor:
         return {
             "supported": False,
@@ -468,7 +514,7 @@ LORA_CACHE_MODE_COMPAT_MAP = {
 }
 
 
-# Official LTX 2.3 two-stage assets, from the bundled LTX-2 README.
+# Official LTX 2.3 two-phase assets, from the bundled LTX-2 README.
 # Keep downloads portable inside the selected LTX root; never rely on HF cache, AppData,
 # temp folders, or hidden Windows user locations.
 TWO_STAGE_ASSETS = {
@@ -654,6 +700,7 @@ class PathRow(QWidget):
         mode: str = "file",
         file_filter: str = "All files (*.*)",
         save_file: bool = False,
+        open_action: str = "open",
     ) -> None:
         super().__init__(parent)
         self.label_text = label
@@ -667,8 +714,14 @@ class PathRow(QWidget):
         self.edit.textChanged.connect(self._on_text_changed)
         self.browse_btn = QPushButton("Browse")
         self.browse_btn.clicked.connect(self.browse)
-        self.open_btn = QPushButton("Open")
-        self.open_btn.clicked.connect(self.open_location)
+        self.open_action = str(open_action or "open").strip().lower()
+        if self.open_action == "clear":
+            self.open_btn = QPushButton("Clear")
+            self.open_btn.setToolTip("Clear this path.")
+            self.open_btn.clicked.connect(self.clear)
+        else:
+            self.open_btn = QPushButton("Open")
+            self.open_btn.clicked.connect(self.open_location)
 
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -725,6 +778,10 @@ class PathRow(QWidget):
     def path(self) -> Path:
         return Path(self.text()).expanduser()
 
+    def clear(self) -> None:
+        self.edit.clear()
+
+
     def browse(self) -> None:
         start = self._dialog_start_path()
         selected = ""
@@ -744,6 +801,44 @@ class PathRow(QWidget):
         if target.exists():
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
 
+
+class MediaPathRow(PathRow):
+    """PathRow variant for media inputs: same PathRow, plus a Use Current button."""
+
+    def __init__(
+        self,
+        label: str,
+        default: str = "",
+        parent: Optional[QWidget] = None,
+        *,
+        mode: str = "file",
+        file_filter: str = "All files (*.*)",
+        save_file: bool = False,
+        open_action: str = "open",
+    ) -> None:
+        super().__init__(label, default, parent, mode=mode, file_filter=file_filter, save_file=save_file, open_action=open_action)
+        self.use_current_btn = QPushButton("Use Current")
+        self.use_current_btn.setToolTip("Use the current image, frame, or video from the FrameVision Media Player.")
+        try:
+            self.edit.setMinimumWidth(260)
+            self.edit.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        except Exception:
+            pass
+
+        layout = self.layout()
+        if isinstance(layout, QHBoxLayout):
+            try:
+                layout.setSpacing(6)
+                layout.removeWidget(self.edit)
+                layout.removeWidget(self.browse_btn)
+                layout.removeWidget(self.open_btn)
+            except Exception:
+                pass
+            # Only the labels are aligned later by the owner. Buttons keep their natural size.
+            layout.addWidget(self.browse_btn, 0)
+            layout.addWidget(self.use_current_btn, 0)
+            layout.addWidget(self.open_btn, 0)
+            layout.addWidget(self.edit, 1)
 
 class TwoStageAssetDownloadWorker(QThread):
     progressChanged = Signal(str, int, str)
@@ -808,7 +903,7 @@ class TwoStageAssetDownloadWorker(QThread):
                 resolved[key] = str(target)
                 self.progressChanged.emit(label, 100, f"Finished {target.name}")
 
-            self.finishedWithResult.emit(True, "Two-stage assets are ready.", resolved)
+            self.finishedWithResult.emit(True, "two-phase assets are ready.", resolved)
         except Exception as exc:
             self.finishedWithResult.emit(False, f"{type(exc).__name__}: {exc}", resolved)
 
@@ -817,6 +912,7 @@ class TwoStageAssetDownloadWorker(QThread):
 class LTX23UISettings:
     pipeline: str = "two_stages"
     vram_lab: str = "safe"
+    fast_iclora_route: bool = True
     vram_profile: str = "24"
     main_hot_window_gb: float = 16.5
     stage2_block_size_limit_gb: float = 12.5
@@ -831,6 +927,12 @@ class LTX23UISettings:
     vram_profile_block_size_limits_two_stage: Dict[str, float] = field(default_factory=dict)
     prompt: str = "A tiny silver robot walks through a neon spaceship corridor, cinematic lighting, smooth motion, highly detailed."
     negative_prompt: str = ""
+    latent_preview_enabled: bool = False
+    latent_preview_mode: str = "Fast Latent RGB"
+    latent_preview_rate: int = 8
+    latent_preview_upscale: bool = False
+    latent_preview_tae_decode: bool = False
+    keep_latents: bool = False
     resolution: str = "1280x704"
     width: int = 1280
     height: int = 704
@@ -884,7 +986,7 @@ class LTX23UISettings:
     remux_shortest: bool = True
     remux_replace_output: bool = False
     safe_ltx_audio_load: bool = True
-    video_cfg_guidance_scale: float = 2.0
+    video_cfg_guidance_scale: float = 3.0
     scheduler_shift: float = 5.0
     video_stg_guidance_scale: float = 0.0
     video_rescale_scale: float = 0.7
@@ -906,6 +1008,7 @@ class LTX23UISettings:
     cli_path: str = str(DEFAULT_CLI_PATH)
     checkpoint_path: str = str(DEFAULT_CHECKPOINT)
     gemma_root: str = str(DEFAULT_GEMMA_ROOT)
+    external_sdnq_text_encoder_root: str = ""
     output_dir: str = str(DEFAULT_OUTPUT_DIR)
     output_name: str = ""
     report_path: str = str(DEFAULT_REPORT_PATH)
@@ -945,15 +1048,37 @@ class LTX23RunnerWidget(QWidget):
         self._prepared_start_video_source = ""
         self._prepared_end_frame_path = ""
         self._prepared_end_video_source = ""
+        # Every queued Continue/End-video job must own its extracted boundary
+        # frame. A deterministic source-video cache lets an earlier queued job
+        # delete the PNG while a later job still needs it.
+        self._video_frame_job_counter = 0
+        self._fast_iclora_user_preference = True
+        self._fast_iclora_auto_forced_off = False
+        self._fast_iclora_base_tooltip = (
+            "Uses a faster native ltx_pipeline route for regular two-phase runs by feeding a tiny dummy conditioning clip. "
+            "This can speed up runs a lot, but if start images / image-to-video are not respected correctly, turn this OFF to fall back to the original route."
+        )
         self._save_timer = QTimer(self)
         self._save_timer.setSingleShot(True)
         self._save_timer.setInterval(650)
         self._save_timer.timeout.connect(lambda: self._save_settings(silent=True))
+        self._vram_profile_autofill_timer = QTimer(self)
+        self._vram_profile_autofill_timer.setSingleShot(True)
+        self._vram_profile_autofill_timer.setInterval(650)
+        self._vram_profile_autofill_timer.timeout.connect(lambda: self._apply_auto_vram_settings(update_hint=True, overwrite_manual=True))
         self._build_ui()
         self._load_settings()
         self._update_pipeline_dependent_controls()
         self._connect_auto_save()
         self._refresh_command_preview()
+
+        # Fancy banner: shared working QLabel style and per-tab default palette.
+        try:
+            from helpers.fancy_banner import install_fancy_banner
+        except ModuleNotFoundError:
+            from fancy_banner import install_fancy_banner
+        install_fancy_banner(self, 'Create Video with LTX 2.3', 'video')
+        
 
     # ------------------------------------------------------------------
     # UI construction
@@ -1022,15 +1147,12 @@ class LTX23RunnerWidget(QWidget):
         self.stop_btn = QPushButton("Stop")
         self.stop_btn.clicked.connect(self.stop_generation)
         self.stop_btn.setEnabled(False)
-        self.copy_cmd_btn = QPushButton("Copy command")
-        self.copy_cmd_btn.clicked.connect(self.copy_command_to_clipboard)
-        self.open_output_btn = QPushButton("Open output folder")
-        self.open_output_btn.clicked.connect(self.open_output_folder)
+        self.view_results_btn = QPushButton("View results")
+        self.view_results_btn.clicked.connect(self.view_results)
         controls.addWidget(self.run_btn)
         controls.addWidget(self.stop_btn)
         controls.addStretch(1)
-        controls.addWidget(self.copy_cmd_btn)
-        controls.addWidget(self.open_output_btn)
+        controls.addWidget(self.view_results_btn)
         root.addLayout(controls)
 
     def _build_generation_tab(self) -> None:
@@ -1109,41 +1231,125 @@ class LTX23RunnerWidget(QWidget):
         prompt_layout.addRow("Negative", self.negative_edit)
         layout.addWidget(prompt_group)
 
+        self.latent_preview_section = CollapsibleSection("Latent Preview", open_by_default=False)
+        latent_preview_box = QWidget()
+        latent_preview_form = QFormLayout(latent_preview_box)
+        latent_preview_form.setContentsMargins(0, 0, 0, 0)
+
+        self.latent_preview_enabled_check = QCheckBox("Enable latent preview")
+        self.latent_preview_enabled_check.setChecked(False)
+        self.latent_preview_mode_combo = WheelGuardComboBox()
+        self.latent_preview_mode_combo.addItems(["Fast Latent RGB", "TAE Preview"])
+        self.latent_preview_rate_spin = self._spin(1, 30, 1, 8)
+        self.latent_preview_upscale_check = QCheckBox("Use latent upscale preview")
+        self.latent_preview_tae_decode_check = QCheckBox("Use TAE-style VAE preview when available")
+        self.keep_latents_check = QCheckBox("Keep latents")
+        self.keep_latents_check.setChecked(False)
+        self.latent_preview_hint = QLabel(
+            "Experimental. Shows rough sampling previews from latents while LTX is running. "
+            "Fast Latent RGB is the lightweight option; TAE preview is higher quality but heavier."
+        )
+        self.latent_preview_hint.setWordWrap(True)
+
+        self.latent_preview_strip_scroll = QScrollArea()
+        self.latent_preview_strip_scroll.setWidgetResizable(True)
+        self.latent_preview_strip_scroll.setMinimumHeight(104)
+        self.latent_preview_strip_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.latent_preview_strip_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.latent_preview_strip_scroll.setFrameShape(QFrame.StyledPanel)
+        self.latent_preview_strip_host = QWidget()
+        self.latent_preview_strip_layout = QHBoxLayout(self.latent_preview_strip_host)
+        self.latent_preview_strip_layout.setContentsMargins(8, 8, 8, 8)
+        self.latent_preview_strip_layout.setSpacing(8)
+        self.latent_preview_strip_layout.addStretch(1)
+        self.latent_preview_strip_scroll.setWidget(self.latent_preview_strip_host)
+        self.latent_preview_status_label = QLabel("Latent preview is off.")
+        self.latent_preview_status_label.setWordWrap(True)
+        self._latent_preview_cards = []
+        self._latent_preview_sidecar_path = ""
+        self._latent_preview_dir_path = ""
+        self._latent_preview_last_dir = ""
+        self._latent_preview_sidecar_offset = 0
+        self._latent_preview_poll_timer = QTimer(self)
+        self._latent_preview_poll_timer.setInterval(750)
+        self._latent_preview_poll_timer.timeout.connect(self._poll_latent_preview_sidecar)
+
+        self._set_tooltip(self.latent_preview_enabled_check, "Turn latent previews on or off for LTX sampling. Default is off so existing runs are unchanged.")
+        self._set_tooltip(self.latent_preview_mode_combo, "Fast Latent RGB uses LTX RGB factors for lightweight previews. TAE Preview is for a TAE-style preview path when available.")
+        self._set_tooltip(self.latent_preview_rate_spin, "Maximum preview refresh rate in frames per second. Lower values reduce UI and CPU/GPU overhead.")
+        self._set_tooltip(self.latent_preview_upscale_check, "Optional experimental latent-upscale preview. Leave off unless testing preview quality.")
+        self._set_tooltip(self.latent_preview_tae_decode_check, "Use a TAE-style VAE preview path when the runtime has a compatible preview VAE available.")
+        self._set_tooltip(self.keep_latents_check, "When off, the latent preview image folder from the previous run is deleted automatically when a new run starts. Default is off.")
+
+        latent_preview_form.addRow(self.latent_preview_enabled_check)
+        latent_preview_form.addRow("Preview type", self.latent_preview_mode_combo)
+        latent_preview_form.addRow("Preview FPS", self.latent_preview_rate_spin)
+        latent_preview_form.addRow(self.latent_preview_upscale_check)
+        latent_preview_form.addRow(self.latent_preview_tae_decode_check)
+        latent_preview_form.addRow(self.keep_latents_check)
+        latent_preview_form.addRow(self.latent_preview_hint)
+        latent_preview_form.addRow("Preview strip", self.latent_preview_strip_scroll)
+        latent_preview_form.addRow("Status", self.latent_preview_status_label)
+        self.latent_preview_section.addWidget(latent_preview_box)
+        self._reset_latent_preview_strip("Latent preview is off.")
+        layout.addWidget(self.latent_preview_section)
+
         self.tabs.addTab(tab, "Generation")
 
         self.resolution_combo.currentTextChanged.connect(self._resolution_text_changed)
         self.width_spin.valueChanged.connect(self._manual_resolution_changed)
         self.height_spin.valueChanged.connect(self._manual_resolution_changed)
         self.frames_spin.valueChanged.connect(self._frame_count_changed)
+        self._update_frame_spin_limit(clamp=True)
         self._update_extended_frames_warning()
 
+
+    def _align_path_row_labels(self, rows: Iterable[PathRow]) -> None:
+        """Make compound PathRow labels end at the same X position without forcing button widths."""
+        try:
+            valid_rows = [row for row in rows if row is not None and getattr(row, "label", None) is not None]
+            if not valid_rows:
+                return
+            width = max(row.label.sizeHint().width() for row in valid_rows) + 12
+            for row in valid_rows:
+                try:
+                    row.label.setFixedWidth(width)
+                    row.label.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+                except Exception:
+                    pass
+        except Exception:
+            pass
 
     def _build_inputs_tab(self) -> None:
         tab = QWidget()
         layout = QVBoxLayout(tab)
         layout.setSpacing(8)
 
-        media_group = QGroupBox("Images")
+        media_group = QGroupBox("Media")
         form = QFormLayout(media_group)
-        self.start_media_row = PathRow(
+        self.start_media_row = MediaPathRow(
             "Start image",
             mode="file",
             file_filter="Images (*.png *.jpg *.jpeg *.webp *.bmp);;All files (*.*)",
+            open_action="clear",
         )
-        self.end_media_row = PathRow(
-            "End image / last frame",
+        self.end_media_row = MediaPathRow(
+            "End image",
             mode="file",
             file_filter="Images (*.png *.jpg *.jpeg *.webp *.bmp);;All files (*.*)",
+            open_action="clear",
         )
-        self.start_video_row = PathRow(
+        self.start_video_row = MediaPathRow(
             "Continue video",
             mode="file",
             file_filter=VIDEO_FILE_FILTER,
+            open_action="clear",
         )
-        self.end_video_row = PathRow(
+        self.end_video_row = MediaPathRow(
             "End with video",
             mode="file",
             file_filter=VIDEO_FILE_FILTER,
+            open_action="clear",
         )
         self.glue_input_videos_check = QCheckBox("Glue videos after generation")
         self.glue_input_videos_check.setChecked(False)
@@ -1158,7 +1364,7 @@ class LTX23RunnerWidget(QWidget):
         )
         self._set_tooltip(
             self.end_media_row,
-            "Optional end image / last frame target. The UI places it at the final generated frame. "
+            "Optional end image target. The UI places it at the final generated frame. "
             "Leave empty for normal start-image or text-to-video runs.",
         )
         self._set_tooltip(
@@ -1192,6 +1398,16 @@ class LTX23RunnerWidget(QWidget):
             self.normalize_input_image_check,
             "Converts input images to clean RGB PNG copies before LTX to avoid native crashes from unusual image modes/metadata.",
         )
+
+        try:
+            self.start_media_row.use_current_btn.clicked.connect(lambda: self._use_current_for_image_row(self.start_media_row, "Start image"))
+            self.end_media_row.use_current_btn.clicked.connect(lambda: self._use_current_for_image_row(self.end_media_row, "end image"))
+            self.start_video_row.use_current_btn.clicked.connect(lambda: self._use_current_for_video_row(self.start_video_row, "Continue video"))
+            self.end_video_row.use_current_btn.clicked.connect(lambda: self._use_current_for_video_row(self.end_video_row, "End with video"))
+        except Exception:
+            pass
+
+        self._align_path_row_labels([self.start_media_row, self.end_media_row, self.start_video_row, self.end_video_row])
 
         form.addRow(self.start_media_row)
         form.addRow(self.end_media_row)
@@ -1232,12 +1448,38 @@ class LTX23RunnerWidget(QWidget):
         details.addWidget(details_host)
         layout.addWidget(details)
 
-        hint = QLabel(
-            "Normal image-to-video use: add a Start image and run. The UI builds the official LTX "
-            "--image PATH FRAME STRENGTH command internally. No command flag selection is needed."
-        )
-        hint.setWordWrap(True)
-        layout.addWidget(hint)
+        lora_group = QGroupBox("LoRAs")
+        lora_form = QFormLayout(lora_group)
+        self.user_lora_rows: List[PathRow] = []
+        self.user_lora_strength_spins: List[WheelGuardDoubleSpinBox] = []
+        self.user_lora_strength_sliders: List[WheelGuardSlider] = []
+        for index in range(4):
+            row = PathRow(f"LoRA {index + 1}", mode="file", file_filter="Safetensors (*.safetensors);;All files (*.*)", open_action="clear")
+            spin = self._double_spin(0.0, 2.0, 0.05, 1.0)
+            spin.setDecimals(2)
+            slider = WheelGuardSlider(Qt.Horizontal)
+            slider.setRange(0, 200)
+            slider.setSingleStep(5)
+            slider.setPageStep(10)
+            slider.setValue(100)
+            slider.setToolTip("LoRA strength. 1.0 is normal strength; 0 disables that LoRA.")
+            spin.setToolTip(slider.toolTip())
+            spin.valueChanged.connect(lambda value, s=slider: self._lora_strength_spin_changed(value, s))
+            slider.valueChanged.connect(lambda value, sp=spin: self._lora_strength_slider_changed(value, sp))
+            strength_layout = QHBoxLayout()
+            strength_layout.setContentsMargins(0, 0, 0, 0)
+            strength_layout.setSpacing(6)
+            strength_layout.addWidget(spin, 0)
+            strength_layout.addWidget(slider, 1)
+            strength_host = QWidget()
+            strength_host.setLayout(strength_layout)
+            lora_form.addRow(row)
+            lora_form.addRow("Strength", strength_host)
+            self.user_lora_rows.append(row)
+            self.user_lora_strength_spins.append(spin)
+            self.user_lora_strength_sliders.append(slider)
+        layout.addWidget(lora_group)
+
         layout.addStretch(1)
         self.tabs.addTab(tab, "Inputs")
 
@@ -1249,7 +1491,7 @@ class LTX23RunnerWidget(QWidget):
 
         guidance_group = QGroupBox("Video guidance")
         guidance_form = QFormLayout(guidance_group)
-        self.video_cfg_spin = self._double_spin(0.0, 20.0, 0.1, 2.0)
+        self.video_cfg_spin = self._double_spin(0.0, 20.0, 0.1, 3.0)
         self.shift_slider = WheelGuardSlider(Qt.Horizontal)
         self.shift_slider.setRange(0, 1000)
         self.shift_slider.setSingleStep(5)
@@ -1268,7 +1510,7 @@ class LTX23RunnerWidget(QWidget):
         self.enhance_prompt_check = QCheckBox("Enhance prompt")
         self._set_tooltip(
             self.video_cfg_spin,
-            "Video CFG guidance controls how strongly the prompt pulls the video. Default 1.0 for the distilled workflow. "
+            "Video CFG guidance controls how strongly the prompt pulls the video. Default 3.0 for the distilled workflow. "
             "Higher values can follow the prompt harder but may look less natural and can slow the run.",
         )
         self._set_tooltip(
@@ -1338,39 +1580,7 @@ class LTX23RunnerWidget(QWidget):
         audio_guidance.addWidget(audio_host)
         layout.addWidget(audio_guidance)
 
-        lora_group = QGroupBox("LoRAs")
-        lora_form = QFormLayout(lora_group)
-        self.user_lora_rows: List[PathRow] = []
-        self.user_lora_strength_spins: List[WheelGuardDoubleSpinBox] = []
-        self.user_lora_strength_sliders: List[WheelGuardSlider] = []
-        for index in range(4):
-            row = PathRow(f"LoRA {index + 1}", mode="file", file_filter="Safetensors (*.safetensors);;All files (*.*)")
-            spin = self._double_spin(0.0, 2.0, 0.05, 1.0)
-            spin.setDecimals(2)
-            slider = WheelGuardSlider(Qt.Horizontal)
-            slider.setRange(0, 200)
-            slider.setSingleStep(5)
-            slider.setPageStep(10)
-            slider.setValue(100)
-            slider.setToolTip("LoRA strength. 1.0 is normal strength; 0 disables that LoRA.")
-            spin.setToolTip(slider.toolTip())
-            spin.valueChanged.connect(lambda value, s=slider: self._lora_strength_spin_changed(value, s))
-            slider.valueChanged.connect(lambda value, sp=spin: self._lora_strength_slider_changed(value, sp))
-            strength_layout = QHBoxLayout()
-            strength_layout.setContentsMargins(0, 0, 0, 0)
-            strength_layout.setSpacing(6)
-            strength_layout.addWidget(spin, 0)
-            strength_layout.addWidget(slider, 1)
-            strength_host = QWidget()
-            strength_host.setLayout(strength_layout)
-            lora_form.addRow(row)
-            lora_form.addRow("Quality", strength_host)
-            self.user_lora_rows.append(row)
-            self.user_lora_strength_spins.append(spin)
-            self.user_lora_strength_sliders.append(slider)
-        layout.addWidget(lora_group)
-
-        two_stage_group = QGroupBox("Two-stage / HQ requirements")
+        two_stage_group = QGroupBox("two-phase / HQ requirements")
         form = QFormLayout(two_stage_group)
         self.distilled_lora_row = PathRow("Distilled LoRA", mode="file", file_filter="Safetensors (*.safetensors);;All files (*.*)")
         self.distilled_lora_row.setVisible(False)
@@ -1379,24 +1589,24 @@ class LTX23RunnerWidget(QWidget):
         self.spatial_upsampler_row = PathRow("Spatial upsampler", mode="file", file_filter="Safetensors (*.safetensors);;All files (*.*)")
         self._set_tooltip(
             self.spatial_upsampler_row,
-            "Required upsampler for two-stage / HQ output. Auto-download stores it in models/ltx23/spatial_upsampler.",
+            "Required upsampler for two-phase / HQ output. Auto-download stores it in models/ltx23/spatial_upsampler.",
         )
-        self.auto_download_two_stage_check = QCheckBox("Auto-download missing two-stage files on Run")
+        self.auto_download_two_stage_check = QCheckBox("Auto-download missing two-phase files on Run")
         self.auto_download_two_stage_check.setChecked(True)
         self.auto_download_two_stage_check.setToolTip("Downloads/checks only the missing spatial upsampler.")
-        self.two_stage_status_label = QLabel("Two-stage asset status: not checked yet")
+        self.two_stage_status_label = QLabel("two-phase asset status: not checked yet")
         self.two_stage_status_label.setWordWrap(True)
         self.two_stage_progress = QProgressBar()
         self.two_stage_progress.setRange(0, 100)
         self.two_stage_progress.setValue(0)
         self.two_stage_progress.setVisible(False)
-        self.two_stage_download_btn = QPushButton("Find / download missing two-stage files")
+        self.two_stage_download_btn = QPushButton("Find / download missing two-phase files")
         self.two_stage_download_btn.setToolTip(
-            "Checks the saved paths, searches the LTX model folders, then downloads only missing two-stage assets. "
+            "Checks the saved paths, searches the LTX model folders, then downloads only missing two-phase assets. "
             "A progress bar is shown while downloading."
         )
         self.two_stage_status_label.setToolTip("Shows the spatial upsampler status.")
-        self.two_stage_progress.setToolTip("Download progress for missing two-stage files.")
+        self.two_stage_progress.setToolTip("Download progress for missing two-phase files.")
         self.two_stage_download_btn.clicked.connect(lambda: self._ensure_two_stage_assets(start_after_download=False, manual=True))
         form.addRow(self.spatial_upsampler_row)
         form.addRow(self.auto_download_two_stage_check)
@@ -1405,12 +1615,6 @@ class LTX23RunnerWidget(QWidget):
         form.addRow(self.two_stage_download_btn)
         layout.addWidget(two_stage_group)
 
-        hint = QLabel(
-            "These are normal LTX controls. The UI converts them to official LTX arguments such as "
-            "--video-cfg-guidance-scale, --video-stg-guidance-scale and --video-rescale-scale."
-        )
-        hint.setWordWrap(True)
-        layout.addWidget(hint)
         layout.addStretch(1)
         self.tabs.addTab(tab, "Quality")
 
@@ -1487,11 +1691,22 @@ class LTX23RunnerWidget(QWidget):
 
         if hasattr(self, "audio_hint_label"):
             if is_a2v:
-                self.audio_hint_label.setText(
-                    "Prompt + audio file passes the audio into official LTX a2vid_two_stage using --audio-path. "
-                    "LTX should build the video around that sound and output baked audio/video. "
-                    "This mode needs the distilled LoRA and spatial upsampler paths in the Quality tab."
-                )
+                selected_variant = "FP16"
+                try:
+                    selected_variant = self._selected_model_variant()
+                except Exception:
+                    pass
+                if selected_variant in {"INT8", "INT4"}:
+                    self.audio_hint_label.setText(
+                        f"{selected_variant} uses the same a2vid_two_stage selection and audio arguments as the FP16/FP8 UI. "
+                        "Only the isolated SDNQ model loader and VRAM policy differ."
+                    )
+                else:
+                    self.audio_hint_label.setText(
+                        "Prompt + audio file passes the audio into official LTX a2vid_two_stage using --audio-path. "
+                        "LTX should build the video around that sound and output baked audio/video. "
+                        "This mode needs the distilled LoRA and spatial upsampler paths in the Quality tab."
+                    )
             elif is_remux:
                 self.audio_hint_label.setText(
                     "Prompt only ignores the audio while LTX generates the picture, then FFmpeg copies the video stream "
@@ -1581,7 +1796,7 @@ class LTX23RunnerWidget(QWidget):
         )
         self.main_hot_window_spin.setToolTip(tip)
         self.vram_profile_combo.setToolTip(
-            "Select 12/16/24 GB for manual profile defaults, or auto to calculate hotset / Stage 1 / Stage 2 from VRAM profile, resolution, and frame count. "
+            "Select 12/16/24 GB to test that VRAM profile with resolution/frame-aware hotset values, or auto to detect your GPU profile automatically. "
             + profile_defaults_tip
         )
         self.vram_profile_hint = QLabel()
@@ -1661,6 +1876,10 @@ class LTX23RunnerWidget(QWidget):
             "When disabled, it uses the old rolling strategy."
         )
 
+        self.fast_iclora_route_check = QCheckBox("Faster text to video steps for two-phase runs")
+        self.fast_iclora_route_check.setChecked(True)
+        self.fast_iclora_route_check.setToolTip(self._fast_iclora_base_tooltip)
+
         self.stage1_stable_hotset_fraction_spin = self._double_spin(0.10, 2.00, 0.01, 1.15)
         self.stage1_stable_hotset_fraction_spin.setDecimals(2)
         self.stage1_stable_hotset_fraction_spin.setToolTip(
@@ -1690,6 +1909,7 @@ class LTX23RunnerWidget(QWidget):
         self.vram_residency_hint.setWordWrap(True)
 
         vram_test_form.addRow("", self.planned_hotset_check)
+        vram_test_form.addRow("", self.fast_iclora_route_check)
         vram_test_form.addRow("Stage 1 hotset fraction", self.stage1_stable_hotset_fraction_spin)
         vram_test_form.addRow("Stage 2 hotset fraction", self.stage2_stable_hotset_fraction_spin)
         vram_test_form.addRow("Stable hotset budget", self.stable_hotset_budget_gb_spin)
@@ -1722,6 +1942,7 @@ class LTX23RunnerWidget(QWidget):
         self.refresh_lora_cache_btn = QPushButton()
 
         layout.addStretch(1)
+        self.vram_lab_tab = tab
         self.tabs.addTab(tab, "VRAM Lab")
 
     def _build_locations_section(self) -> None:
@@ -1732,6 +1953,7 @@ class LTX23RunnerWidget(QWidget):
         self.cli_row = PathRow("LTX CLI", str(DEFAULT_CLI_PATH), mode="file", file_filter="Python (*.py);;All files (*.*)")
         self.checkpoint_row = PathRow("Checkpoint", str(DEFAULT_CHECKPOINT), mode="file", file_filter="Safetensors (*.safetensors);;All files (*.*)")
         self.gemma_row = PathRow("Gemma root", str(DEFAULT_GEMMA_ROOT), mode="dir")
+        self.external_sdnq_text_encoder_row = PathRow("External SDNQ text encoder", "", mode="dir", open_action="clear")
         self.output_dir_row = PathRow("Output folder", str(DEFAULT_OUTPUT_DIR), mode="dir")
         self.output_name_edit = QLineEdit()
         self.output_name_edit.setPlaceholderText("Blank = auto name")
@@ -1739,8 +1961,9 @@ class LTX23RunnerWidget(QWidget):
         self.report_row = PathRow("Report path", str(DEFAULT_REPORT_PATH), mode="file", file_filter="Text (*.txt);;All files (*.*)", save_file=True)
         self.deep_log_row = PathRow("Deep log path", str(DEFAULT_DEEP_LOG_PATH), mode="file", file_filter="Text (*.txt);;All files (*.*)", save_file=True)
         self.ffmpeg_row = PathRow("FFmpeg", "ffmpeg", mode="file", file_filter="FFmpeg (ffmpeg.exe ffmpeg);;All files (*.*)")
+        self._align_path_row_labels([self.ltx_root_row, self.python_row, self.cli_row, self.checkpoint_row, self.gemma_row, self.external_sdnq_text_encoder_row, self.output_dir_row, self.report_row, self.deep_log_row, self.ffmpeg_row])
         self.model_variant_combo = WheelGuardComboBox()
-        self.model_variant_combo.addItems(["FP16", "FP8"])
+        self.model_variant_combo.addItems(["FP16", "FP8", "INT8", "INT4"])
         self.auto_fill_model_paths_btn = QPushButton("Auto fill selected")
         self.auto_fill_model_paths_btn.clicked.connect(self._auto_fill_selected_model_paths)
         model_preset_row = QWidget()
@@ -1753,14 +1976,15 @@ class LTX23RunnerWidget(QWidget):
         self.quantization_combo = WheelGuardComboBox()
         self.quantization_combo.addItems(QUANTIZATION_MODE_CHOICES)
         self._set_combo(self.quantization_combo, QUANTIZATION_MODE_NONE)
-        self._set_tooltip(self.model_variant_combo, "Choose which installed LTX checkpoint path to auto-fill.")
+        self._set_tooltip(self.model_variant_combo, "Choose FP16/FP8 on the untouched native VRAM Lab CLI, or INT8/INT4 on the isolated SDNQ ltx_int4_cli.py route.")
         self._set_tooltip(self.auto_fill_model_paths_btn, "Auto-fill LTX root, env, checkpoint, Gemma, output and tool paths for the selected model.")
         self._set_tooltip(self.quantization_combo, "Quantization is off by default. FP8 modes are experimental and must be selected manually.")
         self._set_tooltip(self.ltx_root_row, "Portable LTX root folder. Default is the FrameVision install root; models, outputs and portable settings stay under this root.")
         self._set_tooltip(self.python_row, "Python executable from the LTX environment, usually under the FrameVision install root: environments\\.ltx23\\python.exe.")
-        self._set_tooltip(self.cli_row, "LTX VRAM Lab wrapper script. Default is helpers\\ltx23_vram_lab_cli.py inside the FrameVision install root.")
+        self._set_tooltip(self.cli_row, "FP16/FP8 use helpers\\ltx23_vram_lab_cli.py. INT4 uses helpers\\ltx_int4_cli.py. The UI switches this path automatically.")
         self._set_tooltip(self.checkpoint_row, "Main LTX 2.3 checkpoint / safetensors file. This is the large model file.")
         self._set_tooltip(self.gemma_row, "Gemma text encoder folder. Usually leave this unchanged once it works.")
+        self._set_tooltip(self.external_sdnq_text_encoder_row, "Optional INT4/INT8 experiment. Select a complete SDNQ model folder such as models\\ltx23_int8, or select its text_encoder subfolder. Only the text encoder is replaced; the active video transformer remains unchanged.")
         self._set_tooltip(self.output_dir_row, "Folder where generated videos are saved. Default is under the LTX root output folder.")
         self._set_tooltip(self.report_row, "VRAM Lab summary report path. Keep this inside the standalone LTX tools/vram_lab folder.")
         self._set_tooltip(self.deep_log_row, "Deep lifecycle log path used when Deep lifecycle log is enabled. Keep this inside tools/vram_lab.")
@@ -1770,7 +1994,7 @@ class LTX23RunnerWidget(QWidget):
         form.addRow("Model preset", model_preset_row)
         form.addRow("Quantization", self.quantization_combo)
         self._apply_quantization_availability("FP16")
-        for row in [self.ltx_root_row, self.python_row, self.cli_row, self.checkpoint_row, self.gemma_row, self.output_dir_row, self.report_row, self.deep_log_row, self.ffmpeg_row]:
+        for row in [self.ltx_root_row, self.python_row, self.cli_row, self.checkpoint_row, self.gemma_row, self.external_sdnq_text_encoder_row, self.output_dir_row, self.report_row, self.deep_log_row, self.ffmpeg_row]:
             form.addRow(row)
         form.addRow("Output filename", self.output_name_edit)
         form.addRow(self.open_when_done_check)
@@ -1795,6 +2019,241 @@ class LTX23RunnerWidget(QWidget):
     # ------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------
+    def _find_main_with_video(self):
+        """Best-effort search for the main FrameVision window that owns the media player."""
+        try:
+            p = self.parent()
+            while p is not None:
+                if hasattr(p, "video"):
+                    return p
+                try:
+                    p = p.parent()
+                except Exception:
+                    break
+        except Exception:
+            pass
+        try:
+            for w in QApplication.topLevelWidgets():
+                if hasattr(w, "video"):
+                    return w
+        except Exception:
+            pass
+        return None
+
+    def _current_media_path(self) -> Optional[Path]:
+        main = self._find_main_with_video()
+        if main is None:
+            return None
+        try:
+            cur = getattr(main, "current_path", None)
+            if cur:
+                p = Path(str(cur)).expanduser()
+                if p.exists():
+                    return p
+        except Exception:
+            pass
+        try:
+            video = getattr(main, "video", None)
+        except Exception:
+            video = None
+        if video is None:
+            return None
+        for attr in ("current_path", "path", "file_path", "filepath", "source", "filename", "file"):
+            try:
+                val = getattr(video, attr, None)
+            except Exception:
+                val = None
+            if not val:
+                continue
+            try:
+                if hasattr(val, "toLocalFile"):
+                    val = val.toLocalFile()
+            except Exception:
+                pass
+            try:
+                p = Path(str(val)).expanduser()
+                if p.exists():
+                    return p
+            except Exception:
+                pass
+        return None
+
+    def _grab_current_qimage(self) -> Optional[QImage]:
+        try:
+            main = self._find_main_with_video()
+            if main is None:
+                return None
+            video = getattr(main, "video", None)
+            if video is None:
+                return None
+            img = getattr(video, "currentFrame", None)
+            if isinstance(img, QImage) and not img.isNull():
+                return img
+            try:
+                label = getattr(video, "label", None)
+                if label is not None and hasattr(label, "pixmap"):
+                    pm = label.pixmap()
+                    if pm is not None and not pm.isNull():
+                        return pm.toImage()
+            except Exception:
+                pass
+            try:
+                labels = main.findChildren(QLabel)
+                for lb in reversed(labels):
+                    if hasattr(lb, "pixmap"):
+                        pm = lb.pixmap()
+                        if pm is not None and not pm.isNull() and pm.width() > 32 and pm.height() > 32:
+                            return pm.toImage()
+            except Exception:
+                pass
+        except Exception:
+            pass
+        return None
+
+    def _player_position_seconds(self, video_obj) -> Optional[float]:
+        try:
+            objs = [video_obj]
+            for a in ("player", "mediaPlayer", "mp", "qplayer"):
+                try:
+                    o = getattr(video_obj, a, None)
+                except Exception:
+                    o = None
+                if o is not None:
+                    objs.append(o)
+            for o in objs:
+                if o is None:
+                    continue
+                for name in ("position", "currentPosition", "pos", "position_ms", "current_ms", "currentTime"):
+                    if not hasattr(o, name):
+                        continue
+                    try:
+                        v = getattr(o, name)
+                        v = v() if callable(v) else v
+                    except Exception:
+                        continue
+                    if not isinstance(v, (int, float)):
+                        continue
+                    v = float(v)
+                    if "ms" in name or v > 10000.0:
+                        return max(0.0, v / 1000.0)
+                    return max(0.0, v)
+        except Exception:
+            pass
+        return None
+
+    def _ffmpeg_exe_for_media(self) -> str:
+        try:
+            raw = self.ffmpeg_row.text().strip() if hasattr(self, "ffmpeg_row") else ""
+        except Exception:
+            raw = ""
+        candidates = []
+        if raw:
+            candidates.append(raw)
+        try:
+            candidates.append(str(DEFAULT_FRAME_FFMPEG))
+        except Exception:
+            pass
+        candidates.append("ffmpeg")
+        for cand in candidates:
+            if not cand:
+                continue
+            try:
+                p = Path(str(cand)).expanduser()
+                if p.exists():
+                    return str(p)
+            except Exception:
+                pass
+            if str(cand).lower() == "ffmpeg":
+                return "ffmpeg"
+        return "ffmpeg"
+
+    def _save_qimage_png(self, qimg: QImage, out_path: Path) -> bool:
+        try:
+            img = qimg
+            return bool(img.save(str(out_path), "PNG"))
+        except Exception:
+            return False
+
+    def _export_current_media_to_temp_image(self) -> Optional[Path]:
+        try:
+            DEFAULT_VIDEO_FRAME_DIR.mkdir(parents=True, exist_ok=True)
+            out_png = DEFAULT_VIDEO_FRAME_DIR / f"ltx23_current_{int(time.time())}.png"
+        except Exception:
+            return None
+        main = self._find_main_with_video()
+        try:
+            video = getattr(main, "video", None) if main is not None else None
+        except Exception:
+            video = None
+        src = self._current_media_path()
+        img_exts = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
+        vid_exts = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".mpg", ".mpeg"}
+        if src is not None:
+            ext = (src.suffix or "").lower()
+            try:
+                if ext in img_exts:
+                    return src
+                if ext in vid_exts:
+                    ff = self._ffmpeg_exe_for_media()
+                    sec = self._player_position_seconds(video) if video is not None else None
+                    cmd = [ff, "-y", "-hide_banner"]
+                    if sec is not None:
+                        cmd += ["-ss", f"{sec:.3f}"]
+                    cmd += ["-i", str(src), "-frames:v", "1", str(out_png)]
+                    try:
+                        subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
+                        q = QImage(str(out_png))
+                        if not q.isNull():
+                            return out_png
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+        qimg = self._grab_current_qimage()
+        if qimg is None or qimg.isNull():
+            return None
+        if self._save_qimage_png(qimg, out_png):
+            return out_png
+        return None
+
+    def _use_current_for_image_row(self, row: PathRow, label: str) -> None:
+        path = self._export_current_media_to_temp_image()
+        if path is None or not Path(str(path)).exists():
+            QMessageBox.warning(self, "No current image", "No current image or video frame was found.\n\nLoad an image or pause a video in the Media Player first.")
+            return
+        row.setText(str(path))
+        try:
+            self._append_log(f"Using Media Player current image/frame for {label}: {path}")
+        except Exception:
+            pass
+
+    def _use_current_for_video_row(self, row: PathRow, label: str) -> None:
+        src = self._current_media_path()
+        vid_exts = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".mpg", ".mpeg"}
+        if src is None or (src.suffix or "").lower() not in vid_exts:
+            QMessageBox.warning(self, "No current video", "No current video was found.\n\nLoad a video in the Media Player first, then click Use Current again.")
+            return
+        row.setText(str(src))
+        try:
+            self._append_log(f"Using Media Player current video for {label}: {src}")
+        except Exception:
+            pass
+
+    def view_results(self) -> None:
+        target = self.active_output_path.parent if self.active_output_path else Path(self.output_dir_row.text() or str(DEFAULT_OUTPUT_DIR))
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+        except Exception:
+            pass
+        main = self._find_main_with_video()
+        try:
+            if main is not None and hasattr(main, "open_media_explorer_folder"):
+                main.open_media_explorer_folder(str(target), preset="videos", include_subfolders=False)
+                return
+        except Exception:
+            pass
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
+
     def _spin(self, minimum: int, maximum: int, step: int, value: int) -> QSpinBox:
         w = WheelGuardSpinBox()
         w.setRange(minimum, maximum)
@@ -1848,7 +2307,7 @@ class LTX23RunnerWidget(QWidget):
             widget.setToolTip(text)
         except Exception:
             pass
-        for attr in ("label", "edit", "browse_btn", "open_btn", "toggle", "content"):
+        for attr in ("label", "edit", "browse_btn", "use_current_btn", "open_btn", "toggle", "content"):
             child = getattr(widget, attr, None)
             if child is not None:
                 try:
@@ -1865,6 +2324,47 @@ class LTX23RunnerWidget(QWidget):
         height = self.height_spin.value() if hasattr(self, "height_spin") else 704
         return _ltx_auto_resolution_key(width, height)
 
+    def _current_frame_limit(self) -> int:
+        """Return the active UI frame ceiling.
+
+        Auto frame ceilings depend on both VRAM profile and resolution
+        bucket: 12 GB = 480p/704p/1088p -> 601/289/133, 16 GB ->
+        901/433/199, and 24 GB -> 1201/577/265.
+        """
+        try:
+            profile_key = self._effective_vram_profile_key(str(self.vram_profile_combo.currentText() or "24"))
+        except Exception:
+            profile_key = "24"
+        try:
+            resolution_key = self._current_auto_vram_resolution_key()
+        except Exception:
+            resolution_key = "704p"
+        anchors = LTX_AUTO_RESOLUTION_ANCHORS.get(resolution_key) or {}
+        if profile_key == "24":
+            return int(anchors.get("max_frames_24gb", 481) or 481)
+        if profile_key == "16":
+            return int(anchors.get("max_frames_16gb", anchors.get("max_frames_default", 481)) or 481)
+        return int(anchors.get("max_frames_12gb", anchors.get("max_frames_default", 481)) or 481)
+
+    def _update_frame_spin_limit(self, *, clamp: bool = True) -> None:
+        if not hasattr(self, "frames_spin"):
+            return
+        try:
+            limit = int(self._current_frame_limit())
+            current = int(self.frames_spin.value())
+            if int(self.frames_spin.maximum()) != limit:
+                self.frames_spin.blockSignals(True)
+                self.frames_spin.setMaximum(limit)
+                if clamp and current > limit:
+                    self.frames_spin.setValue(limit)
+                self.frames_spin.blockSignals(False)
+            elif clamp and current > limit:
+                self.frames_spin.blockSignals(True)
+                self.frames_spin.setValue(limit)
+                self.frames_spin.blockSignals(False)
+        except Exception:
+            pass
+
     def _current_auto_vram_settings(self) -> Dict[str, Any]:
         profile_key = self._effective_vram_profile_key(str(self.vram_profile_combo.currentText() or "24"))
         return calculate_ltx_auto_vram_settings(
@@ -1875,6 +2375,9 @@ class LTX23RunnerWidget(QWidget):
         )
 
     def _set_auto_vram_spin_state(self, auto_mode: bool) -> None:
+        # Only the real "auto" profile locks/greys the budget fields. Manual
+        # 24/16/12 profiles still auto-fill suggested values, but must remain
+        # editable so lower-VRAM profiles and frame limits can be tested.
         for name in ("stable_hotset_budget_gb_spin", "main_hot_window_spin", "stage2_block_size_limit_spin"):
             spin = getattr(self, name, None)
             if spin is None:
@@ -1883,15 +2386,21 @@ class LTX23RunnerWidget(QWidget):
                 spin.setReadOnly(bool(auto_mode))
             except Exception:
                 pass
-            spin.setEnabled(not bool(auto_mode))
+            try:
+                spin.setEnabled(True)
+            except Exception:
+                pass
 
-    def _apply_auto_vram_settings(self, *, update_hint: bool = True) -> Optional[Dict[str, Any]]:
-        if not self._is_auto_vram_profile_mode():
-            self._set_auto_vram_spin_state(False)
-            return None
-        self._set_auto_vram_spin_state(True)
+    def _apply_auto_vram_settings(self, *, update_hint: bool = True, overwrite_manual: bool = False) -> Optional[Dict[str, Any]]:
+        # The tuning table is useful for explicit 12/16/24 GB testing too.
+        # "auto" decides the VRAM profile and locks the controls.
+        # Manual 12/16/24 profiles get one suggested autofill after profile /
+        # resolution / frame changes, but the user can freely edit afterwards.
+        auto_profile_mode = self._is_auto_vram_profile_mode()
+        self._set_auto_vram_spin_state(auto_profile_mode)
         result = self._current_auto_vram_settings()
-        if result.get("supported"):
+        should_write_values = bool(auto_profile_mode or overwrite_manual)
+        if should_write_values and result.get("supported"):
             hotset = float(result.get("hotset_gb", 0.0))
             stage1 = float(result.get("stage1_gb", hotset))
             stage2 = float(result.get("stage2_gb", 0.0))
@@ -1913,18 +2422,31 @@ class LTX23RunnerWidget(QWidget):
             self._update_vram_profile_hint()
         return result
 
+    def _schedule_vram_profile_autofill(self) -> None:
+        # Debounce frame/resolution changes so the boxes update once after the
+        # user stops changing frames. Manual edits after that are left alone
+        # until frames/resolution/profile changes again.
+        timer = getattr(self, "_vram_profile_autofill_timer", None)
+        if timer is not None:
+            timer.start(650)
+        else:
+            QTimer.singleShot(650, lambda: self._apply_auto_vram_settings(update_hint=True, overwrite_manual=True))
+
     def _ensure_auto_vram_settings_supported(self) -> bool:
-        if not self._is_auto_vram_profile_mode():
-            return True
-        result = self._apply_auto_vram_settings(update_hint=True) or {}
+        if self._is_auto_vram_profile_mode():
+            result = self._apply_auto_vram_settings(update_hint=True, overwrite_manual=True) or {}
+        else:
+            result = self._current_auto_vram_settings()
+            self._update_vram_profile_hint()
         if result.get("supported"):
             return True
-        QMessageBox.warning(self, "LTX 2.3", str(result.get("reason") or "Auto VRAM profile is unsupported for the selected resolution/frame count."))
+        QMessageBox.warning(self, "LTX 2.3", str(result.get("reason") or "The selected VRAM profile is unsupported for the selected resolution/frame count."))
         return False
 
     def _frame_count_changed(self, *args: Any) -> None:
+        self._update_frame_spin_limit(clamp=False)
         self._update_extended_frames_warning()
-        self._apply_auto_vram_settings(update_hint=True)
+        self._schedule_vram_profile_autofill()
 
     def _effective_vram_profile_key(self, profile: Optional[str] = None) -> str:
         profile_key = str(profile or self.vram_profile_combo.currentText() or "24").strip().lower()
@@ -1982,8 +2504,8 @@ class LTX23RunnerWidget(QWidget):
     def _repair_cross_workflow_limit_defaults(self) -> None:
         """Clean stale saved defaults that came from the other workflow.
 
-        Earlier test builds only had one saved block-limit map, so a one-stage
-        default such as 15.0 GB could accidentally become the saved two-stage
+        Earlier test builds only had one saved block-limit map, so a one-phase
+        default such as 15.0 GB could accidentally become the saved two-phase
         value. Do not treat those exact opposite-workflow defaults as real user
         tuning; let the active workflow fall back to its own proper default.
         """
@@ -2047,29 +2569,11 @@ class LTX23RunnerWidget(QWidget):
             return
         workflow_group = self._active_vram_limit_workflow_group_name()
         self._active_vram_limit_workflow_group = workflow_group
-        if self._is_auto_vram_profile_mode(profile):
-            self._apply_profile_residency_default(profile)
-            self._apply_auto_vram_settings(update_hint=True)
-            return
-        self._set_auto_vram_spin_state(False)
-        value = self._current_profile_block_limit(profile, workflow_group)
-        stage2_default = self._profile_default_stage2_hot_window(profile)
-        self._updating_vram_profile_controls = True
-        try:
-            self.main_hot_window_spin.blockSignals(True)
-            self.main_hot_window_spin.setValue(value)
-            self.main_hot_window_spin.blockSignals(False)
-            if hasattr(self, "stage2_block_size_limit_spin"):
-                # Stage 2 follows the selected VRAM profile. Keep it numeric and
-                # update it whenever the profile changes, so 24/16/12 switch to
-                # 12.0/4.0/2.0 GB instead of keeping the previous profile's value.
-                self.stage2_block_size_limit_spin.blockSignals(True)
-                self.stage2_block_size_limit_spin.setValue(stage2_default)
-                self.stage2_block_size_limit_spin.blockSignals(False)
-            self._apply_profile_residency_default(profile)
-        finally:
-            self._updating_vram_profile_controls = False
-        self._update_vram_profile_hint()
+        self._apply_profile_residency_default(profile)
+        # Profile changes get one immediate suggested autofill. Manual profiles
+        # remain editable after this until the next frame/resolution/profile
+        # change.
+        self._apply_auto_vram_settings(update_hint=True, overwrite_manual=True)
 
     def _vram_profile_changed(self, new_profile: str) -> None:
         if getattr(self, "_updating_vram_profile_controls", False):
@@ -2079,6 +2583,7 @@ class LTX23RunnerWidget(QWidget):
             self._store_current_vram_profile_limit()
         self._active_vram_profile = str(new_profile or "24")
         self._set_block_limit_spin_for_profile(self._active_vram_profile)
+        self._update_frame_spin_limit(clamp=True)
         self._update_extended_frames_warning()
 
     def _block_size_limit_changed(self, *args: Any) -> None:
@@ -2103,14 +2608,14 @@ class LTX23RunnerWidget(QWidget):
             result = self._current_auto_vram_settings()
             resolution_label = str(result.get("resolution_label") or self._current_auto_vram_resolution_key())
             max_frames = int(result.get("max_frames_for_profile_resolution") or 0)
-            workflow_label = "one-stage" if workflow_group == "one_stage" else "two-stage"
+            workflow_label = "one-phase" if workflow_group == "one_stage" else "two-phase"
             if result.get("supported"):
                 if workflow_group == "one_stage":
                     self.vram_profile_hint.setText(
                         f"Auto {effective_profile_key} GB / {resolution_label} / {workflow_label}: {self.frames_spin.value()} frames → "
                         f"hotset {float(result.get('hotset_gb', 0.0)):.1f} GB, "
-                        f"one-stage block size {float(result.get('stage1_gb', 0.0)):.1f} GB. "
-                        f"One-stage Auto follows the tuned Stage-2/refine budget. "
+                        f"one-phase block size {float(result.get('stage1_gb', 0.0)):.1f} GB. "
+                        f"one-phase Auto follows the tuned Stage-2/refine budget. "
                         f"Max for this profile/resolution: {max_frames} frames."
                     )
                 else:
@@ -2137,7 +2642,7 @@ class LTX23RunnerWidget(QWidget):
             shown_gb = active_gb
         stage2_gb = float(self.stage2_block_size_limit_spin.value()) if hasattr(self, "stage2_block_size_limit_spin") else self._profile_default_stage2_hot_window(raw_profile_key)
         selected_text = f"Selected {effective_profile_key} GB profile"
-        workflow_label = "One-stage" if workflow_group == "one_stage" else "Two-stage"
+        workflow_label = "one-phase" if workflow_group == "one_stage" else "two-phase"
         self.vram_profile_hint.setText(
             f"{selected_text}. {workflow_label} defaults active. "
             f"Block limits: Stage 1 {shown_gb:.1f} GB ({mode}) / Stage 2 {stage2_gb:.1f} GB."
@@ -2152,13 +2657,15 @@ class LTX23RunnerWidget(QWidget):
         except Exception:
             is_extended = False
         auto_vram_enabled = self._is_auto_vram_profile_mode() if hasattr(self, "vram_profile_combo") else False
+        if self._selected_model_variant() in {"INT8", "INT4"} and hasattr(self, "vram_lab_combo"):
+            auto_vram_enabled = self.vram_lab_combo.currentText().strip().upper() != "OFF"
         should_show_manual_warning = bool(is_extended and not auto_vram_enabled)
         self.extended_frames_warning_label.setVisible(should_show_manual_warning)
         if hasattr(self, "auto_vram_advice_label"):
             self.auto_vram_advice_label.setVisible(should_show_manual_warning)
 
     def _safe_resolution_pair(self, width: int, height: int) -> Tuple[int, int]:
-        """Return a resolution that is safe for all LTX pipelines, including two-stage."""
+        """Return a resolution that is safe for all LTX pipelines, including two-phase."""
         width = max(64, int(round(int(width) / 64) * 64))
         height = max(64, int(round(int(height) / 64) * 64))
         return width, height
@@ -2204,7 +2711,8 @@ class LTX23RunnerWidget(QWidget):
             self.resolution_combo.blockSignals(True)
             self.resolution_combo.setEditText(safe_text)
             self.resolution_combo.blockSignals(False)
-        self._apply_auto_vram_settings(update_hint=True)
+        self._update_frame_spin_limit(clamp=True)
+        self._schedule_vram_profile_autofill()
         self._refresh_command_preview()
 
     def _manual_resolution_changed(self) -> None:
@@ -2222,7 +2730,8 @@ class LTX23RunnerWidget(QWidget):
             self.resolution_combo.blockSignals(True)
             self.resolution_combo.setEditText(text)
             self.resolution_combo.blockSignals(False)
-        self._apply_auto_vram_settings(update_hint=True)
+        self._update_frame_spin_limit(clamp=True)
+        self._schedule_vram_profile_autofill()
         self._refresh_command_preview()
 
     def _browse_reference_images(self) -> None:
@@ -2277,6 +2786,7 @@ class LTX23RunnerWidget(QWidget):
         return LTX23UISettings(
             pipeline=self.pipeline_combo.currentText(),
             vram_lab=self._current_vram_lab_cli_value(),
+            fast_iclora_route=bool(getattr(self, "_fast_iclora_user_preference", True)),
             vram_profile=self.vram_profile_combo.currentText(),
             main_hot_window_gb=self.main_hot_window_spin.value(),
             stage2_block_size_limit_gb=self.stage2_block_size_limit_spin.value(),
@@ -2291,6 +2801,12 @@ class LTX23RunnerWidget(QWidget):
             vram_profile_block_size_limits_two_stage=dict(self._vram_profile_block_limits_two_stage),
             prompt=self.prompt_edit.toPlainText(),
             negative_prompt=self.negative_edit.toPlainText(),
+            latent_preview_enabled=bool(self.latent_preview_enabled_check.isChecked()),
+            latent_preview_mode=self.latent_preview_mode_combo.currentText(),
+            latent_preview_rate=int(self.latent_preview_rate_spin.value()),
+            latent_preview_upscale=bool(self.latent_preview_upscale_check.isChecked()),
+            latent_preview_tae_decode=bool(self.latent_preview_tae_decode_check.isChecked()),
+            keep_latents=bool(getattr(self, "keep_latents_check", None) and self.keep_latents_check.isChecked()),
             resolution=self.resolution_combo.currentText(),
             width=self.width_spin.value(),
             height=self.height_spin.value(),
@@ -2366,6 +2882,7 @@ class LTX23RunnerWidget(QWidget):
             cli_path=self.cli_row.text(),
             checkpoint_path=self.checkpoint_row.text(),
             gemma_root=self.gemma_row.text(),
+            external_sdnq_text_encoder_root=self.external_sdnq_text_encoder_row.text(),
             output_dir=self.output_dir_row.text(),
             output_name=self.output_name_edit.text(),
             report_path=self.report_row.text(),
@@ -2383,6 +2900,9 @@ class LTX23RunnerWidget(QWidget):
         s = {**asdict(LTX23UISettings()), **raw_data}
         self._set_combo(self.pipeline_combo, s["pipeline"])
         self._set_combo(self.vram_lab_combo, self._display_vram_lab_value(s["vram_lab"]))
+        self._fast_iclora_user_preference = bool(s.get("fast_iclora_route", True))
+        if hasattr(self, "fast_iclora_route_check"):
+            self.fast_iclora_route_check.setChecked(self._fast_iclora_user_preference)
         selected_profile = str(s.get("vram_profile", "24"))
         raw_profile_limits_legacy = s.get("vram_profile_block_size_limits", {})
         raw_profile_limits_one_stage = s.get("vram_profile_block_size_limits_one_stage", {})
@@ -2408,7 +2928,7 @@ class LTX23RunnerWidget(QWidget):
         self._vram_profile_block_limits_two_stage = _load_profile_limit_map(raw_profile_limits_two_stage, "two_stage")
 
         # Backward compatibility: if the new workflow-specific maps are missing,
-        # use the legacy single map as the two-stage source and derive one-stage
+        # use the legacy single map as the two-phase source and derive one-phase
         # defaults separately.
         if not self._vram_profile_block_limits_one_stage and not self._vram_profile_block_limits_two_stage:
             self._vram_profile_block_limits_two_stage = _load_profile_limit_map(raw_profile_limits_legacy, "two_stage")
@@ -2472,6 +2992,15 @@ class LTX23RunnerWidget(QWidget):
             self.emergency_free_vram_floor_spin.setValue(0.5)
         self.prompt_edit.setPlainText(s["prompt"])
         self.negative_edit.setPlainText(s["negative_prompt"])
+        self.latent_preview_enabled_check.setChecked(bool(s.get("latent_preview_enabled", False)))
+        self._set_combo(self.latent_preview_mode_combo, str(s.get("latent_preview_mode", "Fast Latent RGB")))
+        try:
+            self.latent_preview_rate_spin.setValue(int(s.get("latent_preview_rate", 8)))
+        except Exception:
+            self.latent_preview_rate_spin.setValue(8)
+        self.latent_preview_upscale_check.setChecked(bool(s.get("latent_preview_upscale", False)))
+        self.latent_preview_tae_decode_check.setChecked(bool(s.get("latent_preview_tae_decode", False)))
+        self.keep_latents_check.setChecked(bool(s.get("keep_latents", False)))
         saved_resolution = str(s.get("resolution", "1280x704"))
         saved_resolution = BAD_RESOLUTION_REPLACEMENTS.get(saved_resolution, saved_resolution)
         res_match = re.match(r"^\s*(\d+)\s*x\s*(\d+)\s*$", saved_resolution, re.I)
@@ -2535,7 +3064,7 @@ class LTX23RunnerWidget(QWidget):
         self.remux_shortest_check.setChecked(bool(s["remux_shortest"]))
         self.remux_replace_check.setChecked(bool(s["remux_replace_output"]))
         self._audio_mode_changed(audio_mode)
-        self.video_cfg_spin.setValue(float(s.get("video_cfg_guidance_scale", 2.0)))
+        self.video_cfg_spin.setValue(float(s.get("video_cfg_guidance_scale", 3.0)))
         self._set_shift_value(float(s.get("scheduler_shift", 5.0)))
         self.video_stg_spin.setValue(float(s.get("video_stg_guidance_scale", 0.0)))
         self.video_rescale_spin.setValue(float(s.get("video_rescale_scale", 0.7)))
@@ -2586,10 +3115,13 @@ class LTX23RunnerWidget(QWidget):
         self.cli_row.setText(s["cli_path"])
         self.checkpoint_row.setText(s["checkpoint_path"])
         if hasattr(self, "model_variant_combo"):
-            self._set_combo(self.model_variant_combo, self._infer_model_variant_from_checkpoint(s.get("checkpoint_path", "")))
+            loaded_variant = self._infer_model_variant_from_checkpoint(s.get("checkpoint_path", ""))
+            self._set_combo(self.model_variant_combo, loaded_variant)
+            self._apply_model_variant_route(loaded_variant, update_checkpoint=False)
         if hasattr(self, "quantization_combo"):
             self._apply_quantization_availability()
         self.gemma_row.setText(s["gemma_root"])
+        self.external_sdnq_text_encoder_row.setText(s.get("external_sdnq_text_encoder_root", ""))
         self.output_dir_row.setText(s["output_dir"])
         self.output_name_edit.setText(s["output_name"])
         self.report_row.setText(s["report_path"])
@@ -2601,8 +3133,11 @@ class LTX23RunnerWidget(QWidget):
         self._last_browse_dirs = dict(s.get("last_used_folders") or {})
         self._apply_last_used_folders()
         self._loading = False
+        self._update_frame_spin_limit(clamp=True)
         self._update_extended_frames_warning()
-        self._apply_auto_vram_settings(update_hint=True)
+        if self._selected_model_variant() not in {"INT8", "INT4"}:
+            self._apply_auto_vram_settings(update_hint=True)
+        self._update_fast_iclora_route_controls()
         self._update_flash_attention_status()
         self._refresh_command_preview()
 
@@ -2756,8 +3291,14 @@ class LTX23RunnerWidget(QWidget):
             args.extend(["--lora", path, f"{strength:g}"])
         return args
 
+    def _has_user_loras(self) -> bool:
+        try:
+            return any(bool(str(path).strip()) for path, _strength in self._user_lora_entries())
+        except Exception:
+            return False
+
     def _effective_distilled_lora_strength(self) -> float:
-        """Return the normal approved LoRA strength from the Quality tab."""
+        """Return the normal approved LoRA strength from the Inputs tab."""
         try:
             return float(self.distilled_lora_strength_spin.value())
         except Exception:
@@ -2782,7 +3323,7 @@ class LTX23RunnerWidget(QWidget):
             )
         else:
             self.test_lora_strength_status_label.setText(
-                f"Normal LoRA mode: active strength {value:g} from the Quality tab. Cache mode: {mode}."
+                f"Normal LoRA mode: active strength {value:g} from the Inputs tab. Cache mode: {mode}."
             )
 
     def _lora_cache_cli_args(self) -> List[str]:
@@ -2830,8 +3371,8 @@ class LTX23RunnerWidget(QWidget):
         return 2
 
     def _current_batch_size(self) -> int:
-        # One-stage should always run with batch size 1. The visible batch-size
-        # control only applies to two-stage workflows.
+        # one-phase should always run with batch size 1. The visible batch-size
+        # control only applies to two-phase workflows.
         try:
             pipeline_name = self._effective_pipeline()
         except Exception:
@@ -2850,12 +3391,12 @@ class LTX23RunnerWidget(QWidget):
         )
 
     def _sanitize_extra_for_pipeline(self, pipeline_name: str, extra: List[str]) -> List[str]:
-        """Keep one-stage from accidentally receiving the internal two-stage LoRA.
+        """Keep one-phase from accidentally receiving the internal two-phase LoRA.
 
-        Normal two-stage runs still pass the distilled LoRA through the dedicated
-        CLI option. For one-stage, stale Custom extra args such as --lora pointing
+        Normal two-phase runs still pass the distilled LoRA through the dedicated
+        CLI option. For one-phase, stale Custom extra args such as --lora pointing
         to the official distilled LoRA can trigger huge RAM-heavy fusion, so strip
-        only those internal two-stage assets.
+        only those internal two-phase assets.
         """
         if pipeline_name in TWO_STAGE_PIPELINES:
             return extra
@@ -2878,18 +3419,18 @@ class LTX23RunnerWidget(QWidget):
                     group.append(str(extra[i]))
                     i += 1
                 if any(self._looks_like_internal_two_stage_lora_token(x) for x in group[1:]):
-                    removed.append("--lora internal-distilled-two-stage-lora")
+                    removed.append("--lora internal-distilled-two-phase-lora")
                     continue
                 cleaned.extend(group)
                 continue
             cleaned.append(tok)
             i += 1
         if removed:
-            self._append_log("One-stage guard removed internal two-stage asset args from Custom extra: " + "; ".join(removed))
+            self._append_log("one-phase guard removed internal two-phase asset args from Custom extra: " + "; ".join(removed))
         return cleaned
 
     def _update_pipeline_dependent_controls(self) -> None:
-        """Update controls that only apply to two-stage style workflows."""
+        """Update controls that only apply to two-phase style workflows."""
         if not hasattr(self, "pipeline_combo"):
             return
 
@@ -2899,9 +3440,9 @@ class LTX23RunnerWidget(QWidget):
             pipeline_name = self.pipeline_combo.currentText()
         is_two_stage = pipeline_name in TWO_STAGE_PIPELINES
 
-        # Max batch size only matters for the two-stage workflows in this UI.
-        # Keep one-stage simpler by hiding the setting entirely and forcing the
-        # command value to 1 while one-stage is selected.
+        # Max batch size only matters for the two-phase workflows in this UI.
+        # Keep one-phase simpler by hiding the setting entirely and forcing the
+        # command value to 1 while one-phase is selected.
         previous_is_two_stage = getattr(self, "_last_is_two_stage_workflow", None)
         previous_group = "two_stage" if previous_is_two_stage else "one_stage" if previous_is_two_stage is not None else None
         current_group = "two_stage" if is_two_stage else "one_stage"
@@ -2964,13 +3505,22 @@ class LTX23RunnerWidget(QWidget):
             pass
         return "ffprobe"
 
-    def _video_frame_output_path(self, video_path: Path, boundary: str) -> Path:
+    def _next_video_frame_job_token(self) -> str:
+        """Return a unique token for one command/queue job's temp frames."""
+        self._video_frame_job_counter = int(getattr(self, "_video_frame_job_counter", 0)) + 1
+        return f"{os.getpid()}_{time.time_ns()}_{self._video_frame_job_counter}"
+
+    def _video_frame_output_path(self, video_path: Path, boundary: str, job_token: str) -> Path:
+        # Include the per-job token deliberately. Two queued jobs may use the
+        # exact same source video, but they must never share a temporary PNG:
+        # the queue correctly removes each job's temp files when that job ends.
         try:
             stat = video_path.stat()
-            key = f"{video_path.resolve()}|{stat.st_size}|{stat.st_mtime_ns}|{boundary}"
+            source_key = f"{video_path.resolve()}|{stat.st_size}|{stat.st_mtime_ns}"
         except Exception:
-            key = f"{video_path}|{boundary}|{time.time()}"
-        digest = hashlib.sha1(key.encode("utf-8", errors="ignore")).hexdigest()[:12]
+            source_key = str(video_path)
+        key = f"{source_key}|{boundary}|{job_token}"
+        digest = hashlib.sha1(key.encode("utf-8", errors="ignore")).hexdigest()[:16]
         safe_stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", video_path.stem).strip("._") or "video"
         return DEFAULT_VIDEO_FRAME_DIR / f"{safe_stem}_{boundary}_{digest}.png"
 
@@ -3018,12 +3568,12 @@ class LTX23RunnerWidget(QWidget):
             pass
         return 0
 
-    def _extract_video_boundary_frame(self, video_text: str, boundary: str) -> str:
+    def _extract_video_boundary_frame(self, video_text: str, boundary: str, job_token: str) -> str:
         video_path = Path(video_text).expanduser()
         if not video_path.exists():
             raise FileNotFoundError(f"Video file not found: {video_path}")
         DEFAULT_VIDEO_FRAME_DIR.mkdir(parents=True, exist_ok=True)
-        output_path = self._video_frame_output_path(video_path, boundary)
+        output_path = self._video_frame_output_path(video_path, boundary, job_token)
         if output_path.exists() and output_path.stat().st_size > 0:
             return str(output_path)
 
@@ -3134,6 +3684,9 @@ class LTX23RunnerWidget(QWidget):
 
     def _prepare_video_input_frames(self) -> Dict[str, str]:
         resolved: Dict[str, str] = {}
+        # One token is shared by the start/end boundary frames belonging to this
+        # command, while the next queued command receives a different token.
+        job_token = self._next_video_frame_job_token()
         start_video = self.start_video_row.text().strip() if hasattr(self, "start_video_row") else ""
         end_video = self.end_video_row.text().strip() if hasattr(self, "end_video_row") else ""
 
@@ -3141,7 +3694,7 @@ class LTX23RunnerWidget(QWidget):
             # "Continue video" must continue from the final decoded frame of the
             # selected start video. Using the first frame here creates a visible
             # story/time jump when the videos are glued together.
-            frame = self._extract_video_boundary_frame(start_video, "end")
+            frame = self._extract_video_boundary_frame(start_video, "end", job_token)
             self._prepared_start_frame_path = frame
             self._prepared_start_video_source = start_video
             resolved["start"] = frame
@@ -3150,7 +3703,7 @@ class LTX23RunnerWidget(QWidget):
             # "End with video" must guide the generated clip toward the first
             # decoded frame of the selected end video. Using the end video's last
             # frame makes the glued result jump when the end video begins.
-            frame = self._extract_video_boundary_frame(end_video, "start")
+            frame = self._extract_video_boundary_frame(end_video, "start", job_token)
             self._prepared_end_frame_path = frame
             self._prepared_end_video_source = end_video
             resolved["end"] = frame
@@ -3176,9 +3729,221 @@ class LTX23RunnerWidget(QWidget):
             return low
         return ""
 
+    def _has_image_or_video_conditioning_inputs(self) -> bool:
+        inputs = [
+            self.start_media_row.text().strip() if hasattr(self, "start_media_row") else "",
+            self.end_media_row.text().strip() if hasattr(self, "end_media_row") else "",
+            self.start_video_row.text().strip() if hasattr(self, "start_video_row") else "",
+            self.end_video_row.text().strip() if hasattr(self, "end_video_row") else "",
+            self.reference_images_edit.text().strip() if hasattr(self, "reference_images_edit") else "",
+        ]
+        return any(bool(value) for value in inputs)
+
+    def _effective_fast_iclora_route_enabled(self) -> bool:
+        return bool(getattr(self, "_fast_iclora_user_preference", True)) and not self._has_image_or_video_conditioning_inputs()
+
+    def _remember_fast_iclora_route_preference(self, checked: bool) -> None:
+        if getattr(self, "_loading", False):
+            return
+        if getattr(self, "_fast_iclora_auto_forced_off", False):
+            return
+        self._fast_iclora_user_preference = bool(checked)
+
+    def _update_fast_iclora_route_controls(self) -> None:
+        if not hasattr(self, "fast_iclora_route_check"):
+            return
+        forced_off = self._has_image_or_video_conditioning_inputs()
+        self._fast_iclora_auto_forced_off = forced_off
+        tooltip = str(getattr(self, "_fast_iclora_base_tooltip", "") or "")
+        if forced_off:
+            tooltip = (tooltip + "\n\nAutomatically OFF while any start / middle / end image or video conditioning input is loaded.").strip()
+        self.fast_iclora_route_check.blockSignals(True)
+        try:
+            self.fast_iclora_route_check.setToolTip(tooltip)
+            if forced_off:
+                self.fast_iclora_route_check.setChecked(False)
+                self.fast_iclora_route_check.setEnabled(False)
+            else:
+                self.fast_iclora_route_check.setEnabled(True)
+                self.fast_iclora_route_check.setChecked(bool(getattr(self, "_fast_iclora_user_preference", True)))
+        finally:
+            self.fast_iclora_route_check.blockSignals(False)
+
+    @staticmethod
+    def _timestamped_diagnostic_path(path_text: str, stamp: str) -> str:
+        """Return a per-run report/log path without changing the saved UI base path."""
+        raw = str(path_text or "").strip()
+        if not raw:
+            return raw
+        path = Path(raw)
+        suffix = path.suffix or ".txt"
+        stem = path.stem if path.suffix else path.name
+        return str(path.with_name(f"{stem}_{stamp}{suffix}"))
+
+    def _run_diagnostic_paths(self) -> Tuple[str, str]:
+        """Create matching timestamped summary and deep-lifecycle filenames."""
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        return (
+            self._timestamped_diagnostic_path(self.report_row.text(), stamp),
+            self._timestamped_diagnostic_path(self.deep_log_row.text(), stamp),
+        )
+
+    def _build_sdnq_command(self, *, prepare_video_inputs: bool = False) -> Tuple[str, List[str], Path, List[str]]:
+        """Build the isolated SDNQ INT8/INT4 command with under-the-hood VRAM automation."""
+        python_exe = self.python_row.text() or str(DEFAULT_PYTHON)
+        cli_path = str(INT4_CLI_PATH)
+        self._normalize_resolution_for_pipeline()
+        output_path = self._make_output_path()
+        report_path, deep_log_path = self._run_diagnostic_paths()
+        audio_mode = AUDIO_MODE_COMPAT_MAP.get(self.audio_mode_combo.currentText(), AUDIO_MODE_DISABLED)
+        # Keep the exact same public workflow selection used by FP16/FP8.
+        # The INT4 CLI decides only how the split SDNQ weights are loaded; it
+        # must not rename a2vid_two_stage into an unrelated workflow.
+        pipeline_name = self._effective_pipeline()
+        if pipeline_name not in {"one_stage", "two_stages", "two_stages_hq", "a2vid_two_stage"}:
+            raise RuntimeError(f"Unsupported LTX workflow: {pipeline_name}")
+        if audio_mode == AUDIO_MODE_A2V:
+            audio_path = self.audio_row.text().strip()
+            if not audio_path:
+                raise RuntimeError("Select an audio file for INT4 Prompt + audio file mode.")
+            if not Path(audio_path).is_file():
+                raise RuntimeError(f"INT4 reference audio file not found: {audio_path}")
+        if getattr(self, "latent_preview_enabled_check", None) is not None and self.latent_preview_enabled_check.isChecked():
+            raise RuntimeError("Latent Preview is not connected to the isolated INT4 CLI yet.")
+        if self.enhance_prompt_check.isChecked():
+            raise RuntimeError("Prompt enhancement is not connected to the isolated INT4 CLI yet.")
+
+        prepared_video_frames = self._prepare_video_input_frames() if prepare_video_inputs else {}
+        start_video_text = self.start_video_row.text().strip() if hasattr(self, "start_video_row") else ""
+        start_image = (
+            prepared_video_frames.get("start")
+            or self._prepared_frame_for_video("start", start_video_text)
+            or self.start_media_row.text().strip()
+        )
+        end_video_text = self.end_video_row.text().strip() if hasattr(self, "end_video_row") else ""
+        end_image = (
+            prepared_video_frames.get("end")
+            or self._prepared_frame_for_video("end", end_video_text)
+            or self.end_media_row.text().strip()
+        )
+        references = [path for path in self._split_paths(self.reference_images_edit.text()) if path]
+
+        # INT4 keeps its memory planner entirely under the hood. The visible
+        # VRAM Lab toggle only enables/disables that planner; the hidden native
+        # VRAM Lab profile controls are never forwarded to the quant CLI.
+        int4_auto_vram = self.vram_lab_combo.currentText().strip().upper() != "OFF"
+        args = [
+            cli_path,
+            "--pipeline", pipeline_name,
+            "--vram-profile", "auto",
+            "--int4-auto-vram" if int4_auto_vram else "--no-int4-auto-vram",
+            "--model-root", self.checkpoint_row.text().strip(),
+            "--prompt", self.prompt_edit.toPlainText().strip(),
+            "--output-path", str(output_path),
+            "--height", str(self.height_spin.value()),
+            "--width", str(self.width_spin.value()),
+            "--num-frames", str(self.frames_spin.value()),
+            "--frame-rate", str(self.fps_spin.value()),
+            "--num-inference-steps", str(self.steps_spin.value()),
+            "--seed", str(self.seed_spin.value()),
+            "--shift", f"{self.shift_spin.value():g}",
+            "--ltx-root", self.ltx_root_row.text(),
+            "--report-path", report_path,
+            "--attention-backend", "auto",
+        ]
+        external_text_encoder = self.external_sdnq_text_encoder_row.text().strip() if hasattr(self, "external_sdnq_text_encoder_row") else ""
+        if external_text_encoder:
+            args.extend(["--external-text-encoder-root", external_text_encoder])
+
+        negative_prompt = self.negative_edit.toPlainText().strip()
+        if negative_prompt:
+            args.extend(["--negative-prompt", negative_prompt])
+        # A normal start-image-only job uses the dedicated INT4 I2V pipeline.
+        # Start+end/middle/reference jobs use repeated official-style --image
+        # conditions. This prevents ordinary I2V from being routed through the
+        # general condition path unnecessarily.
+        simple_start_i2v = (
+            bool(start_image)
+            and not end_image
+            and not references
+            and int(self.start_image_frame_spin.value()) == 0
+            and abs(float(self.start_image_strength_spin.value()) - 1.0) < 1e-6
+        )
+        if simple_start_i2v:
+            args.extend([
+                "--i2v-image", start_image,
+                "--i2v-image-frame", str(self.start_image_frame_spin.value()),
+                "--i2v-image-strength", f"{self.start_image_strength_spin.value():g}",
+                "--i2v-image-crf", "0",
+            ])
+        else:
+            if start_image:
+                args.extend([
+                    "--image", start_image,
+                    str(self.start_image_frame_spin.value()),
+                    f"{self.start_image_strength_spin.value():g}",
+                    "0",
+                ])
+            if end_image:
+                args.extend([
+                    "--image", end_image,
+                    str(max(0, self.frames_spin.value() - 1)),
+                    f"{self.end_image_strength_spin.value():g}",
+                    "0",
+                ])
+            for ref_path in references:
+                args.extend([
+                    "--image", ref_path,
+                    "0",
+                    f"{self.reference_image_strength_spin.value():g}",
+                    "0",
+                ])
+        args.extend(self._user_lora_cli_args())
+        if hasattr(self, "normalize_input_image_check") and not self.normalize_input_image_check.isChecked():
+            args.append("--no-normalize-input-image")
+        if pipeline_name in {"two_stages", "two_stages_hq", "a2vid_two_stage"} and self.spatial_upsampler_row.text().strip():
+            args.extend(["--spatial-upsampler-path", self.spatial_upsampler_row.text().strip()])
+        if audio_mode == AUDIO_MODE_A2V:
+            args.extend([
+                "--audio-path", self.audio_row.text().strip(),
+                "--audio-start-time", f"{self.audio_start_spin.value():g}",
+            ])
+            if self.audio_max_duration_spin.value() > 0:
+                args.extend(["--audio-max-duration", f"{self.audio_max_duration_spin.value():g}"])
+        if self.no_boundary_echo_check.isChecked():
+            args.append("--no-boundary-echo")
+        if self.deep_lifecycle_check.isChecked():
+            args.extend([
+                "--deep-log-interval", str(self.deep_interval_spin.value()),
+                "--deep-log-max-events", str(self.deep_max_events_spin.value()),
+                "--deep-log-path", deep_log_path,
+                "--deep-lifecycle-log",
+            ])
+
+        extra: List[str] = [
+            "--video-cfg-guidance-scale", f"{self.video_cfg_spin.value():g}",
+            "--video-stg-guidance-scale", f"{self.video_stg_spin.value():g}",
+            "--video-rescale-scale", f"{self.video_rescale_spin.value():g}",
+            "--audio-cfg-guidance-scale", f"{self.audio_cfg_spin.value():g}",
+            "--audio-stg-guidance-scale", f"{self.audio_stg_spin.value():g}",
+            "--audio-rescale-scale", f"{self.audio_rescale_spin.value():g}",
+            "--a2v-guidance-scale", f"{self.a2v_guidance_spin.value():g}",
+            "--v2a-guidance-scale", f"{self.v2a_guidance_spin.value():g}",
+        ]
+        custom_extra = self.extra_args_edit.toPlainText().strip()
+        if custom_extra:
+            extra.extend(shlex.split(custom_extra, posix=os.name != "nt"))
+        if extra:
+            args.append("--extra")
+            args.extend(extra)
+        return python_exe, args, output_path, extra
+
     def build_command(self, *, randomize_seed: bool = False, prepare_video_inputs: bool = False) -> Tuple[str, List[str], Path, List[str]]:
         if randomize_seed and self.random_seed_check.isChecked():
             self.seed_spin.setValue(int(time.time() * 1000) % 2_147_483_647)
+
+        if self._selected_model_variant() in {"INT8", "INT4"}:
+            return self._build_sdnq_command(prepare_video_inputs=prepare_video_inputs)
 
         if self._is_auto_vram_profile_mode():
             auto_result = self._apply_auto_vram_settings(update_hint=True) or {}
@@ -3189,6 +3954,7 @@ class LTX23RunnerWidget(QWidget):
         cli_path = self.cli_row.text() or str(DEFAULT_CLI_PATH)
         self._normalize_resolution_for_pipeline()
         output_path = self._make_output_path()
+        report_path, deep_log_path = self._run_diagnostic_paths()
         pipeline_name = self._effective_pipeline()
         audio_mode = AUDIO_MODE_COMPAT_MAP.get(self.audio_mode_combo.currentText(), AUDIO_MODE_DISABLED)
         extra: List[str] = []
@@ -3197,6 +3963,32 @@ class LTX23RunnerWidget(QWidget):
         negative_prompt = self.negative_edit.toPlainText().strip()
         if negative_prompt:
             extra.extend(["--negative-prompt", negative_prompt])
+
+        if getattr(self, "latent_preview_enabled_check", None) is not None and self.latent_preview_enabled_check.isChecked():
+            args_preview_mode = str(self.latent_preview_mode_combo.currentText() or "Fast Latent RGB").strip().lower()
+            if "tae" in args_preview_mode:
+                args_preview_mode = "tae"
+            else:
+                args_preview_mode = "fast_rgb"
+            extra_preview_rate = max(1, min(30, int(self.latent_preview_rate_spin.value())))
+            # Wrapper-level arguments: the CLI consumes these before launching the official LTX module.
+            sidecar_path = output_path.with_suffix(".latent_preview.jsonl")
+            self._latent_preview_sidecar_path = str(sidecar_path)
+            self._latent_preview_dir_path = str(output_path.with_suffix(".latent_preview"))
+            extra_preview_args = [
+                "--latent-preview",
+                "--latent-preview-mode", args_preview_mode,
+                "--latent-preview-rate", str(extra_preview_rate),
+                "--latent-preview-sidecar", str(sidecar_path),
+            ]
+            if self.latent_preview_upscale_check.isChecked():
+                extra_preview_args.append("--latent-preview-upscale")
+            if self.latent_preview_tae_decode_check.isChecked():
+                extra_preview_args.append("--latent-preview-tae-decode")
+        else:
+            self._latent_preview_sidecar_path = ""
+            self._latent_preview_dir_path = ""
+            extra_preview_args = []
 
         start_video_text = self.start_video_row.text().strip() if hasattr(self, "start_video_row") else ""
         start_image = (
@@ -3267,6 +4059,7 @@ class LTX23RunnerWidget(QWidget):
             str(cli_path),
             "--pipeline", pipeline_name,
             "--vram-lab", self._current_vram_lab_cli_value(),
+            "--fast-iclora-route", "on" if self._effective_fast_iclora_route_enabled() else "off",
             "--vram-profile", self._effective_vram_profile_key(str(self.vram_profile_combo.currentText() or "24")) if self._is_auto_vram_profile_mode() else self.vram_profile_combo.currentText(),
             "--checkpoint-path", self.checkpoint_row.text(),
             "--gemma-root", self.gemma_row.text(),
@@ -3280,14 +4073,20 @@ class LTX23RunnerWidget(QWidget):
             "--seed", str(self.seed_spin.value()),
             "--shift", f"{self.shift_spin.value():g}",
             "--ltx-root", self.ltx_root_row.text(),
-            "--report-path", self.report_row.text(),
+            "--report-path", report_path,
         ]
+        if extra_preview_args:
+            args.extend(extra_preview_args)
         # Safe LTX AudioDecoder loading is now owned by the CLI and enabled by default.
 
         # Keep normal Direct Run on the same minimal modern path as the queue.
         # The CLI owns the no-LoRA path and the 24 GB fast defaults, so do not
         # pass redundant/debug/default override args unless the user explicitly
         # enables the matching debug/override controls below.
+        # Do not auto-enable main-transformer-stream-probe for normal LoRA 1-4.
+        # Tests showed this only reached the Gemma streaming builder in this repo
+        # and made denoise slow.  Normal user LoRA is handled by the CLI-side
+        # runtime forward-hook bridge.  Keep this flag manual for diagnostics only.
         if getattr(self, "main_transformer_stream_probe_check", None) is not None and self.main_transformer_stream_probe_check.isChecked():
             args.append("--main-transformer-stream-probe")
         if audio_mode == AUDIO_MODE_A2V:
@@ -3338,12 +4137,12 @@ class LTX23RunnerWidget(QWidget):
             args.extend([
                 "--deep-log-interval", str(self.deep_interval_spin.value()),
                 "--deep-log-max-events", str(self.deep_max_events_spin.value()),
-                "--deep-log-path", self.deep_log_row.text(),
+                "--deep-log-path", deep_log_path,
                 "--deep-lifecycle-log",
             ])
         if pipeline_name in ("two_stages", "two_stages_hq", "a2vid_two_stage"):
             # Distilled LoRA is intentionally not passed. The CLI makes the upstream
-            # two-stage parser optional and runs Stage 2 without the official LoRA.
+            # two-phase parser optional and runs Stage 2 without the official LoRA.
             if self.spatial_upsampler_row.text().strip():
                 args.extend(["--spatial-upsampler-path", self.spatial_upsampler_row.text().strip()])
         if extra:
@@ -3354,21 +4153,31 @@ class LTX23RunnerWidget(QWidget):
 
 
     def validate_before_run(self) -> bool:
+        selected_variant = self._selected_model_variant()
+        is_sdnq = selected_variant in {"INT8", "INT4"}
         checks = [
             (self.python_row.text(), "Python executable is empty."),
-            (self.cli_row.text(), "LTX CLI path is empty."),
-            (self.checkpoint_row.text(), "Checkpoint path is empty."),
-            (self.gemma_row.text(), "Gemma root is empty."),
+            (str(INT4_CLI_PATH) if is_sdnq else self.cli_row.text(), "LTX CLI path is empty."),
+            (self.checkpoint_row.text(), f"{selected_variant} model folder is empty." if is_sdnq else "Checkpoint path is empty."),
+            ("not-needed" if is_sdnq else self.gemma_row.text(), "Gemma root is empty."),
             (self.prompt_edit.toPlainText().strip(), "Prompt is empty."),
         ]
         for value, message in checks:
             if not str(value or "").strip():
                 QMessageBox.warning(self, "LTX 2.3", message)
                 return False
-        cli_path = Path(self.cli_row.text())
+        cli_path = INT4_CLI_PATH if is_sdnq else Path(self.cli_row.text())
         if not cli_path.exists():
             QMessageBox.warning(self, "LTX 2.3", f"CLI file not found:\n{cli_path}")
             return False
+        if is_sdnq:
+            model_root = Path(self.checkpoint_row.text().strip())
+            required = [model_root / "model_index.json", model_root / "transformer" / "config.json", model_root / "text_encoder" / "config.json"]
+            missing = [str(path) for path in required if not path.exists()]
+            if not model_root.is_dir() or missing:
+                detail = "\n".join(missing) if missing else str(model_root)
+                QMessageBox.warning(self, f"LTX 2.3 {selected_variant}", f"{selected_variant} model folder is incomplete:\n" + detail)
+                return False
 
         audio_mode = AUDIO_MODE_COMPAT_MAP.get(self.audio_mode_combo.currentText(), AUDIO_MODE_DISABLED)
         audio_path = self.audio_row.text().strip()
@@ -3393,7 +4202,7 @@ class LTX23RunnerWidget(QWidget):
                 QMessageBox.warning(self, "LTX 2.3", f"FFmpeg not found:\n{ffmpeg}")
                 return False
 
-        if not self._ensure_auto_vram_settings_supported():
+        if not is_sdnq and not self._ensure_auto_vram_settings_supported():
             return False
 
         pipeline_name = self._effective_pipeline()
@@ -3408,6 +4217,7 @@ class LTX23RunnerWidget(QWidget):
             return
         if not self.validate_before_run():
             return
+        self._cleanup_old_latent_preview_folder_before_new_run()
         try:
             program, args, output_path, _extra = self.build_command(randomize_seed=True, prepare_video_inputs=True)
         except Exception as exc:
@@ -3430,6 +4240,12 @@ class LTX23RunnerWidget(QWidget):
         self._append_log("\n" + "=" * 78)
         self._append_log("Starting LTX 2.3")
         self._append_log(self._quote_command(self._last_command))
+        if bool(getattr(self, "latent_preview_enabled_check", None) and self.latent_preview_enabled_check.isChecked()):
+            self._reset_latent_preview_strip("Latent preview enabled. Waiting for sampling updates...")
+            self._start_latent_preview_sidecar_polling(clear_existing=True)
+        else:
+            self._stop_latent_preview_sidecar_polling()
+            self._reset_latent_preview_strip("Latent preview is off.")
         self.status_label.setText("Running LTX...")
         self.run_btn.setEnabled(False)
         self.stop_btn.setEnabled(True)
@@ -3472,6 +4288,9 @@ class LTX23RunnerWidget(QWidget):
             self._append_log("LTX 2.3 job enqueued. Monitor progress in the Queue tab.")
             self._append_log(self._quote_command(self._last_command))
             self.status_label.setText("Queued in FrameVision")
+            if bool(getattr(self, "latent_preview_enabled_check", None) and self.latent_preview_enabled_check.isChecked()):
+                self._reset_latent_preview_strip("Queued. Waiting for latent preview events...")
+                self._start_latent_preview_sidecar_polling(clear_existing=True)
             self.run_btn.setEnabled(True)
             self.stop_btn.setEnabled(False)
         return ok
@@ -3491,6 +4310,7 @@ class LTX23RunnerWidget(QWidget):
         if data:
             self._append_log(data.rstrip("\n"))
             self._update_status_from_output(data)
+            self._update_latent_preview_from_output(data)
 
     def _process_error(self, error: QProcess.ProcessError) -> None:
         self._append_log(f"QProcess error: {error}")
@@ -3729,7 +4549,338 @@ class LTX23RunnerWidget(QWidget):
             self._append_log(f"Output: {output_path}")
             if self.open_when_done_check.isChecked():
                 self.open_output_folder()
+        if ok or not bool(getattr(self, "latent_preview_enabled_check", None) and self.latent_preview_enabled_check.isChecked()):
+            self._stop_latent_preview_sidecar_polling()
         self.generationFinished.emit(ok, output_path)
+
+    def _update_latent_preview_controls(self) -> None:
+        enabled = bool(getattr(self, "latent_preview_enabled_check", None) and self.latent_preview_enabled_check.isChecked())
+        for widget in (
+            getattr(self, "latent_preview_mode_combo", None),
+            getattr(self, "latent_preview_rate_spin", None),
+            getattr(self, "latent_preview_upscale_check", None),
+            getattr(self, "latent_preview_tae_decode_check", None),
+            getattr(self, "keep_latents_check", None),
+            getattr(self, "latent_preview_strip_scroll", None),
+        ):
+            if widget is not None:
+                try:
+                    widget.setEnabled(enabled)
+                except Exception:
+                    pass
+        if not enabled:
+            self._stop_latent_preview_sidecar_polling()
+            self._reset_latent_preview_strip("Latent preview is off.")
+        elif not getattr(self, "_latent_preview_cards", []):
+            self._reset_latent_preview_strip("Latent preview enabled. Run LTX to fill this strip.")
+
+    def _reset_latent_preview_strip(self, status: str = "") -> None:
+        try:
+            layout = getattr(self, "latent_preview_strip_layout", None)
+            if layout is not None:
+                while layout.count():
+                    item = layout.takeAt(0)
+                    widget = item.widget()
+                    if widget is not None:
+                        widget.deleteLater()
+                placeholder = QLabel("No latent frames yet")
+                placeholder.setAlignment(Qt.AlignCenter)
+                placeholder.setMinimumSize(160, 72)
+                placeholder.setStyleSheet("border: 1px dashed rgba(180, 190, 210, 120); border-radius: 8px; padding: 8px;")
+                layout.addWidget(placeholder)
+                layout.addStretch(1)
+            self._latent_preview_cards = []
+            self._latent_preview_sidecar_offset = 0
+            if not str(getattr(self, "_latent_preview_sidecar_path", "") or "").strip():
+                self._latent_preview_dir_path = ""
+            if getattr(self, "latent_preview_status_label", None) is not None:
+                self.latent_preview_status_label.setText(status or "Waiting for latent preview frames...")
+        except Exception:
+            pass
+
+    def _clear_latent_preview_placeholder(self) -> None:
+        try:
+            layout = getattr(self, "latent_preview_strip_layout", None)
+            if layout is None:
+                return
+            if getattr(self, "_latent_preview_cards", []):
+                return
+            while layout.count():
+                item = layout.takeAt(0)
+                widget = item.widget()
+                if widget is not None:
+                    widget.deleteLater()
+        except Exception:
+            pass
+
+    def _add_latent_preview_card(self, title: str, subtitle: str = "", image_path: str = "") -> None:
+        if not bool(getattr(self, "latent_preview_enabled_check", None) and self.latent_preview_enabled_check.isChecked()):
+            return
+        try:
+            self._clear_latent_preview_placeholder()
+            card = QLabel()
+            card.setAlignment(Qt.AlignCenter)
+            card.setMinimumSize(120, 72)
+            card.setMaximumWidth(180)
+            card.setWordWrap(True)
+            shown_image = False
+            if image_path:
+                pix = QPixmap(str(image_path))
+                if not pix.isNull():
+                    card.setPixmap(pix.scaled(160, 90, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+                    card.setToolTip(f"Click to open larger preview\n{title}\n{subtitle}\n{image_path}".strip())
+                    card.setCursor(Qt.PointingHandCursor)
+                    preview_path = str(image_path)
+                    preview_title = str(title)
+                    preview_subtitle = str(subtitle)
+                    card.mousePressEvent = lambda event, p=preview_path, t=preview_title, st=preview_subtitle: self._open_latent_preview_image(p, t, st)
+                    try:
+                        self._latent_preview_last_dir = str(Path(preview_path).parent)
+                    except Exception:
+                        pass
+                    shown_image = True
+            if not shown_image:
+                card.setText((title + ("\n" + subtitle if subtitle else "")).strip())
+                card.setToolTip((title + ("\n" + subtitle if subtitle else "")).strip())
+            card.setStyleSheet("border: 1px solid rgba(180, 190, 210, 120); border-radius: 8px; padding: 6px;")
+            layout = self.latent_preview_strip_layout
+            insert_at = max(0, layout.count() - 1)
+            layout.insertWidget(insert_at, card)
+            self._latent_preview_cards.append(card)
+            while len(self._latent_preview_cards) > 12:
+                old = self._latent_preview_cards.pop(0)
+                old.deleteLater()
+            if getattr(self, "latent_preview_status_label", None) is not None:
+                self.latent_preview_status_label.setText(subtitle or title)
+            try:
+                self.latent_preview_strip_scroll.horizontalScrollBar().setValue(self.latent_preview_strip_scroll.horizontalScrollBar().maximum())
+            except Exception:
+                pass
+        except Exception as exc:
+            try:
+                self.latent_preview_status_label.setText(f"Latent preview strip update failed: {type(exc).__name__}: {exc}")
+            except Exception:
+                pass
+
+    def _open_latent_preview_image(self, image_path: str, title: str = "Latent preview", subtitle: str = "") -> None:
+        """Open a larger in-app view of a latent preview contact sheet."""
+        try:
+            path = Path(str(image_path or ""))
+            if not path.exists():
+                if getattr(self, "latent_preview_status_label", None) is not None:
+                    self.latent_preview_status_label.setText(f"Latent preview file not found: {path}")
+                return
+            pix = QPixmap(str(path))
+            if pix.isNull():
+                if getattr(self, "latent_preview_status_label", None) is not None:
+                    self.latent_preview_status_label.setText(f"Could not open latent preview: {path}")
+                return
+
+            dlg = QDialog(self)
+            dlg.setWindowTitle(str(title or "Latent preview"))
+            dlg.resize(980, 620)
+            layout = QVBoxLayout(dlg)
+
+            header = QLabel((str(title or "Latent preview") + (" — " + str(subtitle) if subtitle else "")).strip())
+            header.setWordWrap(True)
+            layout.addWidget(header)
+
+            image_label = QLabel()
+            image_label.setAlignment(Qt.AlignCenter)
+            image_label.setBackgroundRole(self.backgroundRole())
+            image_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+
+            scroll = QScrollArea()
+            scroll.setWidgetResizable(True)
+            scroll.setFrameShape(QFrame.StyledPanel)
+            scroll.setWidget(image_label)
+            layout.addWidget(scroll, 1)
+
+            footer = QHBoxLayout()
+            info = QLabel(str(path))
+            info.setWordWrap(True)
+            close_btn = QPushButton("Close")
+            close_btn.clicked.connect(dlg.close)
+            footer.addWidget(info, 1)
+            footer.addWidget(close_btn)
+            layout.addLayout(footer)
+
+            def _rescale() -> None:
+                try:
+                    area = scroll.viewport().size()
+                    # Show a zoomed-in version, but keep it inside the available view.
+                    target_w = max(640, area.width() - 24)
+                    target_h = max(360, area.height() - 24)
+                    image_label.setPixmap(pix.scaled(target_w, target_h, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+                except Exception:
+                    image_label.setPixmap(pix)
+
+            _rescale()
+            dlg.show()
+            QTimer.singleShot(100, _rescale)
+        except Exception as exc:
+            try:
+                if getattr(self, "latent_preview_status_label", None) is not None:
+                    self.latent_preview_status_label.setText(f"Open latent preview failed: {type(exc).__name__}: {exc}")
+            except Exception:
+                pass
+
+    def _current_latent_preview_folder_candidates(self) -> List[Path]:
+        candidates: List[Path] = []
+        for raw in (
+            getattr(self, "_latent_preview_dir_path", ""),
+            getattr(self, "_latent_preview_last_dir", ""),
+        ):
+            raw_text = str(raw or "").strip()
+            if raw_text:
+                try:
+                    candidates.append(Path(raw_text))
+                except Exception:
+                    pass
+        sidecar_text = str(getattr(self, "_latent_preview_sidecar_path", "") or "").strip()
+        if sidecar_text:
+            try:
+                candidates.append(Path(sidecar_text).with_suffix(""))
+            except Exception:
+                pass
+        unique: List[Path] = []
+        seen = set()
+        for path in candidates:
+            key = str(path).lower()
+            if key not in seen:
+                seen.add(key)
+                unique.append(path)
+        return unique
+
+    def _cleanup_old_latent_preview_folder_before_new_run(self) -> None:
+        keep_latents = bool(getattr(self, "keep_latents_check", None) and self.keep_latents_check.isChecked())
+        if keep_latents:
+            return
+        deleted_any = False
+        for folder in self._current_latent_preview_folder_candidates():
+            try:
+                if folder.exists() and folder.is_dir():
+                    shutil.rmtree(folder, ignore_errors=False)
+                    deleted_any = True
+            except Exception as exc:
+                try:
+                    self._append_log(f"Could not remove old latent preview folder: {folder} ({type(exc).__name__}: {exc})")
+                except Exception:
+                    pass
+        self._latent_preview_last_dir = ""
+        if deleted_any:
+            try:
+                self._append_log("Removed previous latent preview folder because Keep latents is off.")
+            except Exception:
+                pass
+
+    def _start_latent_preview_sidecar_polling(self, clear_existing: bool = False) -> None:
+        try:
+            path = str(getattr(self, "_latent_preview_sidecar_path", "") or "").strip()
+            if not path:
+                return
+            self._latent_preview_sidecar_offset = 0
+            if clear_existing:
+                try:
+                    Path(path).unlink(missing_ok=True)
+                except Exception:
+                    pass
+            timer = getattr(self, "_latent_preview_poll_timer", None)
+            if timer is not None and not timer.isActive():
+                timer.start()
+        except Exception:
+            pass
+
+    def _stop_latent_preview_sidecar_polling(self) -> None:
+        try:
+            timer = getattr(self, "_latent_preview_poll_timer", None)
+            if timer is not None and timer.isActive():
+                timer.stop()
+        except Exception:
+            pass
+
+    def _handle_latent_preview_event(self, event: Dict[str, Any]) -> None:
+        try:
+            kind = str(event.get("kind", "") or "").strip().lower()
+            if kind == "step":
+                # Step telemetry is handled by logs/progress bars. Latent Preview should only show real image previews.
+                return
+            elif kind == "image":
+                step = str(event.get("step", ""))
+                total = str(event.get("total", ""))
+                stage = str(event.get("stage", "") or "").strip()
+                frame = str(event.get("frame", event.get("index", "")))
+                title = f"{stage} preview".strip() if stage else "Latent preview"
+                if frame:
+                    title += f" {frame}"
+                subtitle = f"Step {step}/{total}" if step and total else (f"Step {step}" if step else str(event.get("message", "")))
+                self._add_latent_preview_card(title, subtitle, str(event.get("path", "") or ""))
+            elif kind == "status":
+                msg = str(event.get("message", "") or "").strip()
+                if msg and getattr(self, "latent_preview_status_label", None) is not None:
+                    self.latent_preview_status_label.setText("Latent preview: " + msg)
+            elif kind == "done":
+                msg = str(event.get("message", "Done") or "Done")
+                if getattr(self, "latent_preview_status_label", None) is not None:
+                    self.latent_preview_status_label.setText("Latent preview: " + msg)
+                self._stop_latent_preview_sidecar_polling()
+        except Exception:
+            pass
+
+    def _poll_latent_preview_sidecar(self) -> None:
+        if not bool(getattr(self, "latent_preview_enabled_check", None) and self.latent_preview_enabled_check.isChecked()):
+            self._stop_latent_preview_sidecar_polling()
+            return
+        try:
+            path_text = str(getattr(self, "_latent_preview_sidecar_path", "") or "").strip()
+            if not path_text:
+                return
+            path = Path(path_text)
+            if not path.exists():
+                return
+            size = path.stat().st_size
+            offset = int(getattr(self, "_latent_preview_sidecar_offset", 0) or 0)
+            if size < offset:
+                offset = 0
+            if size == offset:
+                return
+            with path.open("r", encoding="utf-8", errors="replace") as f:
+                f.seek(offset)
+                chunk = f.read()
+                self._latent_preview_sidecar_offset = f.tell()
+            for line in chunk.splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    event = json.loads(line)
+                except Exception:
+                    continue
+                self._handle_latent_preview_event(event)
+        except Exception:
+            pass
+
+    def _update_latent_preview_from_output(self, text: str) -> None:
+        if not bool(getattr(self, "latent_preview_enabled_check", None) and self.latent_preview_enabled_check.isChecked()):
+            return
+        try:
+            for line in str(text or "").splitlines():
+                if "[framevision-latent-preview]" in line:
+                    payload = line.split("]", 1)[-1].strip()
+                    path_match = re.search(r"(?:path|file)=([^|]+?)(?:\s+\w+=|$)", payload)
+                    step_match = re.search(r"step\s*=\s*(\d+)", payload)
+                    idx_match = re.search(r"(?:index|frame)\s*=\s*(\d+)", payload)
+                    image_path = path_match.group(1).strip().strip('"') if path_match else ""
+                    title = "Latent frame"
+                    if idx_match:
+                        title += f" {idx_match.group(1)}"
+                    subtitle = f"Step {step_match.group(1)}" if step_match else payload
+                    self._add_latent_preview_card(title, subtitle, image_path)
+            status_matches = re.findall(r"^\[ltx-status\]\s*(.+?)\s*$", text, flags=re.MULTILINE)
+            if status_matches and getattr(self, "latent_preview_status_label", None) is not None:
+                self.latent_preview_status_label.setText("Latent preview: " + status_matches[-1].strip())
+        except Exception:
+            pass
 
     def _update_status_from_output(self, text: str) -> None:
         status_matches = re.findall(r"^\[ltx-status\]\s*(.+?)\s*$", text, flags=re.MULTILINE)
@@ -3766,9 +4917,11 @@ class LTX23RunnerWidget(QWidget):
             self.audio_rescale_spin, self.a2v_guidance_spin, self.v2a_guidance_spin,
             self.video_skip_step_spin, self.audio_skip_step_spin, self.max_batch_size_combo,
             self.enhance_prompt_check, self.attention_backend_combo, self.flash_attention_check, self.quantization_combo, self.main_transformer_stream_probe_check,
-            self.planned_hotset_check, self.stage1_stable_hotset_fraction_spin, self.stage2_stable_hotset_fraction_spin, self.stable_hotset_budget_gb_spin, self.emergency_free_vram_floor_spin,
+            self.planned_hotset_check, self.fast_iclora_route_check, self.stage1_stable_hotset_fraction_spin, self.stage2_stable_hotset_fraction_spin, self.stable_hotset_budget_gb_spin, self.emergency_free_vram_floor_spin,
             self.disable_distilled_lora_check,
             self.use_framevision_queue_check,
+            self.latent_preview_enabled_check, self.latent_preview_mode_combo, self.latent_preview_rate_spin,
+            self.latent_preview_upscale_check, self.latent_preview_tae_decode_check, self.keep_latents_check,
             self.model_variant_combo,
         ]
         for w in widgets:
@@ -3795,12 +4948,21 @@ class LTX23RunnerWidget(QWidget):
         self.spatial_upsampler_row.changed.connect(lambda *_: self._update_two_stage_asset_status())
         self.python_row.changed.connect(lambda *_: self._update_flash_attention_status())
         self.checkpoint_row.changed.connect(lambda *_: self._sync_model_variant_from_checkpoint())
+        self.external_sdnq_text_encoder_row.changed.connect(lambda *_: self._schedule_save())
         self.model_variant_combo.currentTextChanged.connect(lambda *_: self._model_variant_changed())
         self.distilled_lora_strength_spin.valueChanged.connect(lambda *_: self._update_test_lora_strength_ui())
         self.lora_cache_mode_combo.currentTextChanged.connect(lambda *_: self._update_test_lora_strength_ui())
         if hasattr(self, "disable_distilled_lora_check"):
             self.disable_distilled_lora_check.toggled.connect(lambda *_: self._update_test_lora_strength_ui())
             self.disable_distilled_lora_check.toggled.connect(lambda *_: self._update_two_stage_asset_status())
+        try:
+            self.fast_iclora_route_check.toggled.connect(self._remember_fast_iclora_route_preference)
+        except Exception:
+            pass
+        try:
+            self.latent_preview_enabled_check.toggled.connect(lambda *_: self._update_latent_preview_controls())
+        except Exception:
+            pass
 
 
     def _probe_attention_backends_available(self) -> Tuple[bool, str]:
@@ -3970,12 +5132,98 @@ class LTX23RunnerWidget(QWidget):
 
     def _checkpoint_for_variant(self, root: Path, variant: str) -> Path:
         token = str(variant or "FP16").strip().upper()
+        if token == "INT4":
+            return root / INT4_MODEL_RELATIVE
+        if token == "INT8":
+            return root / INT8_MODEL_RELATIVE
         rel = FP8_CHECKPOINT_RELATIVE if token == "FP8" else FP16_CHECKPOINT_RELATIVE
         return root / rel
 
     def _infer_model_variant_from_checkpoint(self, value: Any) -> str:
-        text = str(value or "").lower()
+        text = str(value or "").strip().replace("\\", "/").rstrip("/").lower()
+        folder_name = text.rsplit("/", 1)[-1] if text else ""
+        # The installed split-folder model is models/ltx23_int4. Keep the old
+        # ltx_int4 spelling recognized too so stale settings cannot accidentally
+        # send a quant folder into the native FP16/FP8 CLI.
+        if folder_name in {"ltx23_int4", "ltx_int4"} or folder_name.endswith("_int4"):
+            return "INT4"
+        if folder_name in {"ltx23_int8", "ltx_int8"} or folder_name.endswith("_int8"):
+            return "INT8"
         return "FP8" if "fp8" in text else "FP16"
+
+    def _selected_model_variant(self) -> str:
+        # Safety first: a recognized INT4 split-model folder must always use the
+        # isolated ltx_int4_cli.py, even when an older settings file restored the
+        # combo as FP16. This prevents the native VRAM Lab CLI from ever receiving
+        # the INT4 directory as --checkpoint-path.
+        inferred = self._infer_model_variant_from_checkpoint(
+            self.checkpoint_row.text() if hasattr(self, "checkpoint_row") else ""
+        )
+        if inferred in {"INT8", "INT4"}:
+            return inferred
+        if hasattr(self, "model_variant_combo"):
+            token = self.model_variant_combo.currentText().strip().upper()
+            if token in {"FP16", "FP8", "INT8", "INT4"}:
+                return token
+        return inferred
+
+    def _set_vram_lab_tab_visible(self, visible: bool) -> None:
+        """Show native VRAM Lab tuning only for FP16/FP8 models."""
+        if not hasattr(self, "tabs"):
+            return
+        target = getattr(self, "vram_lab_tab", None)
+        index = self.tabs.indexOf(target) if target is not None else -1
+        if index < 0:
+            for candidate in range(self.tabs.count()):
+                if self.tabs.tabText(candidate).strip().lower() == "vram lab":
+                    index = candidate
+                    break
+        if index < 0:
+            return
+        try:
+            self.tabs.setTabVisible(index, bool(visible))
+        except AttributeError:
+            # PySide6 builds used by FrameVision expose setTabVisible. Keep a
+            # harmless fallback for older Qt bindings.
+            self.tabs.setTabEnabled(index, bool(visible))
+        if not visible and self.tabs.currentIndex() == index:
+            self.tabs.setCurrentIndex(0)
+
+    def _apply_model_variant_route(self, variant: str = "", *, update_checkpoint: bool = False) -> None:
+        token = str(variant or self._selected_model_variant()).strip().upper() or "FP16"
+        is_sdnq = token in {"INT8", "INT4"}
+        if hasattr(self, "cli_row"):
+            self.cli_row.setText(str(INT4_CLI_PATH if is_sdnq else DEFAULT_CLI_PATH))
+        if hasattr(self, "checkpoint_row"):
+            self.checkpoint_row.mode = "dir" if is_sdnq else "file"
+            self.checkpoint_row.label.setText(f"{token} model folder" if is_sdnq else "Checkpoint")
+            self.checkpoint_row.file_filter = "All files (*.*)" if is_sdnq else "Safetensors (*.safetensors);;All files (*.*)"
+            self._set_tooltip(
+                self.checkpoint_row,
+                (
+                    f"Local split-folder {token} model, normally models\\ltx23_{token.lower()}."
+                    if is_sdnq
+                    else "Main LTX 2.3 checkpoint / safetensors file. This is the large model file."
+                ),
+            )
+            if update_checkpoint:
+                root = self._portable_ltx_root_for_autofill()
+                self.checkpoint_row.setText(str(self._checkpoint_for_variant(root, token)))
+        if hasattr(self, "vram_lab_combo"):
+            # Keep the simple ON/OFF control available for every model. For
+            # INT4, ON enables automatic card detection plus workload-aware
+            # Stage 1/Stage 2 residency in ltx_int4_cli.py. Native VRAM Lab
+            # tuning remains exclusive to FP16/FP8.
+            self.vram_lab_combo.setEnabled(True)
+            self._set_tooltip(
+                self.vram_lab_combo,
+                (
+                    f"{token} automatic VRAM planner. ON detects the installed GPU as a 12/16/24 GB profile and automatically scales Stage 1, Stage 2 and final decode from resolution and frame count. OFF uses a fixed per-card SDNQ policy."
+                    if is_sdnq else
+                    "Simple VRAM Lab toggle. ON uses the safe VRAM Lab mode. OFF disables VRAM Lab and runs without that protection layer."
+                ),
+            )
+        self._set_vram_lab_tab_visible(not is_sdnq)
 
     def _sync_model_variant_from_checkpoint(self) -> None:
         if self._loading or not hasattr(self, "model_variant_combo"):
@@ -3988,21 +5236,17 @@ class LTX23RunnerWidget(QWidget):
                 self._set_combo(self.model_variant_combo, variant)
             finally:
                 self._loading = old_loading
+        self._apply_model_variant_route(variant, update_checkpoint=False)
         self._apply_quantization_availability(variant)
 
     def _model_variant_changed(self) -> None:
         if self._loading or not hasattr(self, "model_variant_combo"):
             return
         variant = self.model_variant_combo.currentText().strip().upper() or "FP16"
-        # Selecting FP16/FP8 must actually switch the checkpoint path. Before this,
-        # the combo could say FP16 while the saved checkpoint still pointed at the
-        # FP8 file, making tests look like "FP8 off" while still loading FP8.
+        # Model routing is strict: native FP16/FP8 always use the untouched native
+        # CLI; INT4 always uses the separate quant CLI and split model folder.
         try:
-            root = self._portable_ltx_root_for_autofill()
-            wanted = self._checkpoint_for_variant(root, variant)
-            current = Path(str(self.checkpoint_row.text()).strip()) if hasattr(self, "checkpoint_row") else Path()
-            if str(current).lower() != str(wanted).lower():
-                self.checkpoint_row.setText(str(wanted))
+            self._apply_model_variant_route(variant, update_checkpoint=True)
         except Exception:
             pass
         if hasattr(self, "quantization_combo"):
@@ -4018,10 +5262,18 @@ class LTX23RunnerWidget(QWidget):
             return
         token = (variant or (self.model_variant_combo.currentText() if hasattr(self, "model_variant_combo") else "FP16")).strip().upper()
         is_fp8 = token == "FP8"
+        is_sdnq = token in {"INT8", "INT4"}
 
         self.quantization_combo.blockSignals(True)
         try:
-            if not is_fp8:
+            if is_sdnq:
+                self._set_combo(self.quantization_combo, QUANTIZATION_MODE_NONE)
+                self.quantization_combo.setEnabled(False)
+                self._set_tooltip(
+                    self.quantization_combo,
+                    f"{token} is already pre-quantized and runs only through the isolated SDNQ ltx_int4_cli.py.",
+                )
+            elif not is_fp8:
                 self._set_combo(self.quantization_combo, QUANTIZATION_MODE_NONE)
                 self.quantization_combo.setEnabled(False)
                 self._set_tooltip(
@@ -4049,8 +5301,9 @@ class LTX23RunnerWidget(QWidget):
 
         self.ltx_root_row.setText(str(root))
         self.python_row.setText(str(python_path))
-        self.cli_row.setText(str(DEFAULT_CLI_PATH))
+        self.cli_row.setText(str(INT4_CLI_PATH if variant in {"INT8", "INT4"} else DEFAULT_CLI_PATH))
         self.checkpoint_row.setText(str(self._checkpoint_for_variant(root, variant)))
+        self._apply_model_variant_route(variant, update_checkpoint=False)
         if hasattr(self, "quantization_combo"):
             # Safe default for both variants. FP8 quantization modes are explicit
             # manual tests only; do not turn them on from Auto Fill.
@@ -4069,7 +5322,9 @@ class LTX23RunnerWidget(QWidget):
         if self._loading:
             return
         self._update_extended_frames_warning()
-        self._apply_auto_vram_settings(update_hint=True)
+        if self._selected_model_variant() not in {"INT8", "INT4"}:
+            self._apply_auto_vram_settings(update_hint=True)
+        self._update_fast_iclora_route_controls()
         self._refresh_command_preview()
         self._queue_settings_save()
 
@@ -4096,6 +5351,7 @@ class LTX23RunnerWidget(QWidget):
             "cli_path": self.cli_row,
             "checkpoint": self.checkpoint_row,
             "gemma_root": self.gemma_row,
+            "external_sdnq_text_encoder": self.external_sdnq_text_encoder_row,
             "output_dir": self.output_dir_row,
             "report_path": self.report_row,
             "deep_log_path": self.deep_log_row,
@@ -4143,7 +5399,7 @@ class LTX23RunnerWidget(QWidget):
         return out
 
     def _two_stage_asset_is_valid_path(self, key: str, path: Optional[Path]) -> Tuple[bool, str]:
-        """Strictly validate a two-stage asset path.
+        """Strictly validate a two-phase asset path.
 
         Older builds only checked "file exists and size > 0", which could make a
         stale saved path to the main checkpoint look like a valid LoRA/upsampler.
@@ -4262,11 +5518,11 @@ class LTX23RunnerWidget(QWidget):
         if message:
             lines.insert(0, message)
         elif not missing:
-            lines.insert(0, "Two-stage assets ready.")
+            lines.insert(0, "two-phase assets ready.")
         else:
-            lines.insert(0, "Two-stage assets not ready.")
+            lines.insert(0, "two-phase assets not ready.")
         if self.pipeline_combo.currentText() not in TWO_STAGE_PIPELINES:
-            lines.insert(0, "Two-stage is not selected; these files will only be used for two-stage / HQ / audio-conditioned runs.")
+            lines.insert(0, "two-phase is not selected; these files will only be used for two-phase / HQ / audio-conditioned runs.")
         self.two_stage_status_label.setText("\n".join(lines))
 
     def _ensure_two_stage_assets(self, *, start_after_download: bool, manual: bool) -> bool:
@@ -4275,12 +5531,12 @@ class LTX23RunnerWidget(QWidget):
         self._update_two_stage_asset_status()
         missing = self._missing_two_stage_asset_keys()
         if not missing:
-            self._update_two_stage_asset_status("Two-stage assets ready.")
+            self._update_two_stage_asset_status("two-phase assets ready.")
             self._save_settings(silent=True)
             return True
         if not self.auto_download_two_stage_check.isChecked():
             labels = "\n".join(f"- {TWO_STAGE_ASSETS[k]['label']}" for k in missing)
-            QMessageBox.warning(self, "LTX 2.3", f"Two-stage needs these missing files:\n{labels}\n\nEnable auto-download or select them in the Quality tab.")
+            QMessageBox.warning(self, "LTX 2.3", f"two-phase needs these missing files:\n{labels}\n\nEnable auto-download or select them in the Quality tab.")
             return False
         assets = []
         for key in missing:
@@ -4302,9 +5558,9 @@ class LTX23RunnerWidget(QWidget):
         self.two_stage_progress.setRange(0, 100)
         self.two_stage_progress.setValue(0)
         names = ", ".join(str(a["label"]) for a in assets)
-        self.status_label.setText("Downloading two-stage files...")
+        self.status_label.setText("Downloading two-phase files...")
         self.two_stage_status_label.setText(f"Downloading: {names}")
-        self._append_log(f"Downloading missing two-stage assets: {names}")
+        self._append_log(f"Downloading missing two-phase assets: {names}")
         self._download_worker = TwoStageAssetDownloadWorker(assets, self)
         self._download_worker.progressChanged.connect(self._two_stage_download_progress)
         self._download_worker.logMessage.connect(self._append_log)
@@ -4318,7 +5574,7 @@ class LTX23RunnerWidget(QWidget):
             self.two_stage_progress.setRange(0, 100)
             self.two_stage_progress.setValue(max(0, min(100, int(percent))))
         self.two_stage_status_label.setText(f"{label}: {text}")
-        self.status_label.setText("Downloading two-stage files...")
+        self.status_label.setText("Downloading two-phase files...")
 
     def _two_stage_download_finished(self, ok: bool, message: str, resolved: Dict[str, str]) -> None:
         self._append_log(message)
@@ -4331,12 +5587,12 @@ class LTX23RunnerWidget(QWidget):
             self.distilled_lora_row.setText(resolved["distilled_lora"])
         if resolved.get("spatial_upsampler"):
             self.spatial_upsampler_row.setText(resolved["spatial_upsampler"])
-        self._update_two_stage_asset_status(message if not ok else "Two-stage assets ready.")
+        self._update_two_stage_asset_status(message if not ok else "two-phase assets ready.")
         self._save_settings(silent=True)
         start_after = self._pending_start_after_download
         self._pending_start_after_download = False
         if not ok:
-            QMessageBox.warning(self, "LTX 2.3", f"Could not download two-stage files:\n{message}")
+            QMessageBox.warning(self, "LTX 2.3", f"Could not download two-phase files:\n{message}")
             self.status_label.setText("Download failed")
             return
         self.status_label.setText("Ready")

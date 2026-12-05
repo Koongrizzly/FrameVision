@@ -13,7 +13,7 @@ def _infer_image_format_from_input(job_args):
         pass
     return None
 # FrameVision worker - NCNN wiring
-import json, time, subprocess, os, re, shutil, sys
+import json, time, subprocess, os, re, shutil, sys, uuid
 from pathlib import Path
 try:
     from PIL import Image
@@ -256,13 +256,13 @@ LEGACY_BASES = [ROOT / "FrameVision", ROOT / "framevision", ROOT / "Framevis*"]
 def _migrate_legacy_tree():
     base = BASE
     for p in ["output/video","output/video/trims","output/trims","output/screenshots","output/descriptions","output/_temp",
-              "jobs/pending","jobs/running","jobs/done","jobs/failed","logs"]:
+              "jobs/pending","jobs/running","jobs/done","jobs/failed","jobs/stale","logs"]:
         (base / p).mkdir(parents=True, exist_ok=True)
     for legacy in LEGACY_BASES:
         if not legacy.exists() or legacy == base:
             continue
         for rel in ["output/video","output/video/trims","output/trims","output/screenshots","output/descriptions","output/_temp",
-                    "jobs/pending","jobs/running","jobs/done","jobs/failed","logs"]:
+                    "jobs/pending","jobs/running","jobs/done","jobs/failed","jobs/stale","logs"]:
             src = legacy / rel
             dst = base / rel
             if not src.exists():
@@ -286,7 +286,7 @@ def _migrate_legacy_tree():
 
 _migrate_legacy_tree()
 
-JOBS = { "pending": BASE/"jobs"/"pending", "running": BASE/"jobs"/"running", "done": BASE/"jobs"/"done", "failed": BASE/"jobs"/"failed" }
+JOBS = { "pending": BASE/"jobs"/"pending", "running": BASE/"jobs"/"running", "done": BASE/"jobs"/"done", "failed": BASE/"jobs"/"failed", "stale": BASE/"jobs"/"stale" }
 LOGS_DIR = BASE / "logs"
 LOGS_DIR.mkdir(parents=True, exist_ok=True)
 HEARTBEAT = LOGS_DIR / "worker_heartbeat.txt"
@@ -387,6 +387,316 @@ def load_config():
 def manifest():
     try: return json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
     except Exception: return {}
+
+
+# --- LLM/queue GPU safety gate ----------------------------------------------
+LLM_LOCK_PATH = BASE / "temp" / "runtime" / "gpu_locks" / "llm.lock"
+
+def _pid_is_running(pid: int) -> bool:
+    """Cheap Windows-first PID check. Used only at the worker start gate."""
+    try:
+        pid = int(pid or 0)
+    except Exception:
+        return False
+    if pid <= 0:
+        return False
+    try:
+        if os.name == "nt":
+            import ctypes
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            handle = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+            if not handle:
+                return False
+            try:
+                code = ctypes.c_ulong()
+                if ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                    return int(code.value) == 259  # STILL_ACTIVE
+                return True
+            finally:
+                ctypes.windll.kernel32.CloseHandle(handle)
+        os.kill(pid, 0)
+        return True
+    except Exception:
+        return False
+
+def _read_llm_lock() -> dict:
+    try:
+        if not LLM_LOCK_PATH.exists():
+            return {}
+        # Tiny JSON file; cap the read so a corrupt file can never become expensive.
+        raw = LLM_LOCK_PATH.read_text(encoding="utf-8", errors="replace")[:4096]
+        data = json.loads(raw) if raw.strip() else {}
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {"kind": "llm", "pid": 0, "error": "unreadable lock"}
+
+def _active_llm_lock_info() -> dict:
+    """Return active LLM lock info, or {}. Deletes stale lock files."""
+    if not LLM_LOCK_PATH.exists():
+        return {}
+    info = _read_llm_lock()
+    pid = 0
+    try:
+        pid = int(info.get("pid") or 0)
+    except Exception:
+        pid = 0
+    if pid > 0 and _pid_is_running(pid):
+        return info
+    # Stale lock: remove once, then allow jobs to start.
+    try:
+        LLM_LOCK_PATH.unlink()
+        print("[worker] removed stale LLM GPU lock")
+    except Exception:
+        pass
+    return {}
+
+
+# --- Stale running-job cleanup ------------------------------------------------
+def _is_queue_sidecar(path: Path) -> bool:
+    try:
+        n = path.name.lower()
+        return (
+            n.endswith(".progress.json") or
+            n.endswith(".json.progress") or
+            n.endswith(".meta.json") or
+            n.endswith(".cancel") or
+            n.startswith("_")
+        )
+    except Exception:
+        return False
+
+
+def _unique_job_path(dst_dir: Path, name: str) -> Path:
+    try:
+        dst_dir.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        pass
+    dst = dst_dir / name
+    if not dst.exists():
+        return dst
+    stem = dst.stem
+    suffix = dst.suffix or ".json"
+    for i in range(1, 1000):
+        cand = dst_dir / f"{stem}_stale_{int(time.time())}_{i}{suffix}"
+        if not cand.exists():
+            return cand
+    return dst_dir / f"{stem}_stale_{uuid.uuid4().hex[:8]}{suffix}"
+
+
+def _read_job_json_limited(path: Path) -> dict:
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace")[:1024 * 1024]
+        data = json.loads(raw) if raw.strip() else {}
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _job_has_live_owner(data: dict) -> bool:
+    """Return True if a running job still appears to belong to a live process."""
+    for key in ("worker_pid", "running_worker_pid", "framevision_worker_pid"):
+        try:
+            pid = int((data or {}).get(key) or 0)
+        except Exception:
+            pid = 0
+        if pid > 0 and _pid_is_running(pid):
+            return True
+    for key in ("active_pid", "pid", "process_pid", "child_pid"):
+        try:
+            pid = int((data or {}).get(key) or 0)
+        except Exception:
+            pid = 0
+        if pid > 0 and _pid_is_running(pid):
+            return True
+    return False
+
+
+def _running_job_looks_finished_or_dead(path: Path, data: dict) -> tuple[bool, str]:
+    """Decide whether a jobs/running JSON is stale and safe to move away."""
+    try:
+        if _is_queue_sidecar(path):
+            return False, "sidecar"
+        if RUNNING_JSON_FILE and os.path.normcase(os.path.abspath(str(path))) == os.path.normcase(os.path.abspath(str(RUNNING_JSON_FILE))):
+            return False, "current-worker-job"
+    except Exception:
+        pass
+
+    try:
+        size = int(path.stat().st_size)
+    except Exception:
+        size = 0
+    if size <= 0:
+        return True, "empty-running-file"
+
+    if not isinstance(data, dict) or not data:
+        # Broken JSON in running can never be a trustworthy active job.
+        return True, "invalid-running-json"
+
+    if _job_has_live_owner(data):
+        return False, "live-owner"
+
+    status = str(data.get("status") or data.get("stage") or data.get("state") or "").strip().lower()
+    if status in {"done", "finished", "complete", "completed", "failed", "error", "cancelled", "canceled", "cancel requested", "cancelled by user", "cancelled by user."}:
+        return True, f"terminal-status:{status}"
+
+    if data.get("finished_at") or data.get("ended_at") or data.get("completed_at"):
+        return True, "has-finished-timestamp"
+
+    try:
+        pct = data.get("pct", data.get("progress", data.get("percent")))
+        if pct is not None and float(pct) >= 100.0:
+            return True, "progress-100"
+    except Exception:
+        pass
+
+    if bool(data.get("cancel_requested")) or bool(data.get("cancelled")) or bool(data.get("canceled")):
+        return True, "cancel-flag-without-live-owner"
+
+    # Jobs from older builds may not have pid fields. Give very fresh files a grace
+    # period so a just-started old worker is not moved while it is still writing.
+    try:
+        age = max(0.0, time.time() - float(path.stat().st_mtime))
+    except Exception:
+        age = 999999.0
+    has_any_pid_key = any(k in data for k in ("worker_pid", "running_worker_pid", "framevision_worker_pid", "active_pid", "pid", "process_pid", "child_pid"))
+    if not has_any_pid_key:
+        if age < 600.0:
+            return False, "fresh-no-pid-grace"
+        return True, "old-no-live-owner"
+
+    return True, "dead-owner"
+
+
+def cleanup_stale_running_jobs(quiet: bool = False) -> int:
+    """Move stale files from jobs/running to jobs/stale.
+
+    This keeps jobs/running meaningful for safeguards: files in that folder should
+    represent jobs that are actually owned by a live worker/process.
+    """
+    moved = 0
+    running_dir = JOBS.get("running")
+    stale_dir = JOBS.get("stale") or (BASE / "jobs" / "stale")
+    try:
+        running_dir.mkdir(parents=True, exist_ok=True)
+        stale_dir.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        pass
+    try:
+        items = [p for p in Path(running_dir).glob("*.json") if p.is_file()]
+    except Exception:
+        items = []
+    for path in items:
+        try:
+            if _is_queue_sidecar(path):
+                continue
+            data = _read_job_json_limited(path)
+            stale, reason = _running_job_looks_finished_or_dead(path, data)
+            if not stale:
+                continue
+            try:
+                if isinstance(data, dict):
+                    data["stale_recovered_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                    data["stale_reason"] = reason
+                    data["status"] = "stale"
+                    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            except Exception:
+                pass
+            dst = _unique_job_path(Path(stale_dir), path.name)
+            try:
+                shutil.move(str(path), str(dst))
+            except Exception:
+                try:
+                    dst.write_text(path.read_text(encoding="utf-8", errors="replace"), encoding="utf-8")
+                    path.unlink()
+                except Exception:
+                    continue
+            # Clean known sidecars/cancel markers for the old running file.
+            for side in (path.with_suffix(path.suffix + ".cancel"), path.with_suffix(".progress.json"), path.with_suffix(path.suffix + ".progress.json")):
+                try:
+                    if side.exists():
+                        side.unlink()
+                except Exception:
+                    pass
+            moved += 1
+            if not quiet:
+                print(f"[worker] moved stale running job to jobs/stale: {path.name} ({reason})")
+        except Exception as exc:
+            if not quiet:
+                try:
+                    print(f"[worker] stale cleanup skipped {path.name}: {exc}")
+                except Exception:
+                    pass
+    return moved
+
+def _llm_safety_override_enabled(cfg: dict) -> bool:
+    try:
+        return bool((cfg or {}).get("queue_override_llm_safety_check", False))
+    except Exception:
+        return False
+
+def _job_waiting_for_llm_patch(job_path: Path, info: dict) -> None:
+    try:
+        data = json.loads(job_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return
+        msg = "Waiting for LLM to unload"
+        model = str((info or {}).get("model") or "").strip()
+        if model:
+            msg += f" ({model})"
+        now = time.strftime("%Y-%m-%d %H:%M:%S")
+        # Avoid noisy writes: update only when message changes or every ~30 seconds.
+        last_msg = str(data.get("waiting_reason") or "")
+        last_t = str(data.get("waiting_since") or "")
+        should_write = (last_msg != msg) or not last_t
+        if not should_write:
+            try:
+                last_epoch = time.mktime(time.strptime(last_t, "%Y-%m-%d %H:%M:%S"))
+                should_write = (time.time() - last_epoch) > 30.0
+            except Exception:
+                should_write = False
+        if not should_write:
+            return
+        data["waiting_reason"] = msg
+        data["waiting_for"] = "llm_unload"
+        data["waiting_since"] = last_t or now
+        data["stage"] = msg
+        job_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+def _clear_job_waiting_for_llm_patch(job_path: Path) -> None:
+    try:
+        data = json.loads(job_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return
+        if data.get("waiting_for") != "llm_unload" and not data.get("waiting_reason"):
+            return
+        for k in ("waiting_reason", "waiting_for", "waiting_since"):
+            data.pop(k, None)
+        if str(data.get("stage") or "").lower().startswith("waiting for llm"):
+            data.pop("stage", None)
+        job_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+def _can_start_job_under_llm_safety(job_path: Path, cfg: dict) -> bool:
+    if _llm_safety_override_enabled(cfg):
+        try:
+            _clear_job_waiting_for_llm_patch(job_path)
+        except Exception:
+            pass
+        return True
+    info = _active_llm_lock_info()
+    if not info:
+        try:
+            _clear_job_waiting_for_llm_patch(job_path)
+        except Exception:
+            pass
+        return True
+    _job_waiting_for_llm_patch(job_path, info)
+    model = str(info.get("model") or "local LLM").strip() or "local LLM"
+    print(f"[worker] waiting: LLM is loaded ({model}); pending job stays queued")
+    return False
 
 
 # --- Cancel / stop support (running jobs) -----------------------------------
@@ -593,7 +903,7 @@ def run(cmd):
             return int(subprocess.call(cmd, env=env))
         except Exception:
             return 1
-def _progress_set(pct: int):
+def _progress_set(pct: int, message: str = ""):
     try:
         global PROGRESS_FILE, RUNNING_JSON_FILE
         # Write sidecar progress file (optional consumer)
@@ -601,7 +911,12 @@ def _progress_set(pct: int):
             p = Path(PROGRESS_FILE)
             p.parent.mkdir(parents=True, exist_ok=True)
             tmp = p.with_suffix(p.suffix + ".tmp")
-            data = json.dumps({"pct": int(max(0, min(100, pct)))}, ensure_ascii=False)
+            _msg = str(message or "").strip()
+            _side = {"pct": int(max(0, min(100, pct)))}
+            if _msg:
+                _side["message"] = _msg[-500:]
+                _side["progress_text"] = _msg[-500:]
+            data = json.dumps(_side, ensure_ascii=False)
             tmp.write_text(data, encoding="utf-8")
             try:
                 tmp.replace(p)
@@ -617,6 +932,13 @@ def _progress_set(pct: int):
                 ipct = int(max(0, min(100, pct)))
                 changed = (j.get("pct") != ipct)
                 j["pct"] = ipct
+                _msg = str(message or "").strip()
+                if _msg:
+                    _msg = _msg[-800:]
+                    for _mk in ("progress_text", "status_text", "last_message"):
+                        if j.get(_mk) != _msg:
+                            changed = True
+                        j[_mk] = _msg
 
                 # Compute timing fields from started_at
                 start = j.get("started_at")
@@ -1881,6 +2203,19 @@ def tools_ffmpeg(job, cfg, mani):
             jid = job.get("id") or "job"
             log_file = str(log_dir / f"tools_{jid}_{stamp}.log")
 
+        # Expose the live stdout log path in the running job JSON so module UIs
+        # such as Music Clip Creator can mirror Queue progress without guessing.
+        try:
+            if log_file:
+                job["log_file"] = str(log_file)
+                job["stdout_path"] = str(log_file)
+                try:
+                    _patch_running_json({"log_file": str(log_file), "stdout_path": str(log_file)})
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
         # Progress parsing
         tqdm_re = _re.compile(r"(?P<pct>\d{1,3})%\|.*?(?P<cur>\d+)\s*/\s*(?P<tot>\d+)")
         step_re = _re.compile(r"(?i)(?:step[^0-9]*)?(?P<cur>\d+)\s*/\s*(?P<tot>\d+)")
@@ -1890,7 +2225,7 @@ def tools_ffmpeg(job, cfg, mani):
         last_pct = -1
         last_touch = start_ts
 
-        def _set_pct(p):
+        def _set_pct(p, message: str = ""):
             nonlocal last_pct, last_touch
             try:
                 ip = int(max(0, min(99, int(p))))
@@ -1898,7 +2233,7 @@ def tools_ffmpeg(job, cfg, mani):
                 return
             if ip != last_pct:
                 try:
-                    _progress_set(ip)
+                    _progress_set(ip, message)
                 except Exception:
                     pass
                 last_pct = ip
@@ -1920,6 +2255,87 @@ def tools_ffmpeg(job, cfg, mani):
         env = _os.environ.copy()
         env.setdefault("PYTHONUTF8", "1")
         env.setdefault("PYTHONIOENCODING", "utf-8")
+
+        # MiniMax jobs are queued by FrameVision but must *not* inherit the
+        # worker's active Python/Conda environment.  The interpreter in cmd[0]
+        # belongs to environments/.minimax_h3_int4; build a clean child
+        # environment around that interpreter while retaining ordinary Windows
+        # system/application PATH entries.
+        _minimax_env_diag = ""
+        try:
+            _engine = str(args.get("engine") or job.get("engine") or "").strip().lower()
+            _clean_mm = bool(args.get("clean_python_env")) or _engine == "minimax_h3"
+            if _clean_mm and isinstance(cmd, (list, tuple)) and cmd:
+                _py = pathlib.Path(str(cmd[0])).resolve()
+                _prefix = _py.parent
+
+                # Remove variables which can make one Python installation load
+                # packages/DLLs from another one.  Keep normal Windows/user
+                # variables (TEMP, SystemRoot, CUDA driver variables, etc.).
+                for _k in (
+                    "PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV", "VIRTUAL_ENV_PROMPT",
+                    "CONDA_PREFIX", "CONDA_PREFIX_1", "CONDA_PREFIX_2",
+                    "CONDA_DEFAULT_ENV", "CONDA_PROMPT_MODIFIER", "CONDA_EXE",
+                    "_CE_CONDA", "_CE_M", "CONDA_PYTHON_EXE",
+                ):
+                    env.pop(_k, None)
+
+                _old_path = str(env.get("PATH", ""))
+                _kept = []
+                _target_norm = str(_prefix).replace("/", "\\").rstrip("\\").lower()
+                for _entry in _old_path.split(_os.pathsep):
+                    _entry = str(_entry or "").strip().strip('"')
+                    if not _entry:
+                        continue
+                    _norm = _entry.replace("/", "\\").rstrip("\\").lower()
+                    # Drop Python/Conda environment folders inherited from the
+                    # FrameVision worker.  Do not drop the MiniMax env itself.
+                    if _norm.startswith(_target_norm):
+                        continue
+                    if "\\environments\\" in _norm or "\\conda" in _norm or "\\miniconda" in _norm or "\\anaconda" in _norm:
+                        continue
+                    _kept.append(_entry)
+
+                _mm_path = [
+                    str(_prefix),
+                    str(_prefix / "Scripts"),
+                    str(_prefix / "Library" / "bin"),
+                    str(_prefix / "Library" / "usr" / "bin"),
+                    str(_prefix / "Library" / "mingw-w64" / "bin"),
+                ]
+                env["PATH"] = _os.pathsep.join(_mm_path + _kept)
+                env["CONDA_PREFIX"] = str(_prefix)
+                env["CONDA_DEFAULT_ENV"] = _prefix.name
+                env["CONDA_SHLVL"] = "1"
+                env["PYTHONNOUSERSITE"] = "1"
+                env["PYTHONUTF8"] = "1"
+                env["PYTHONIOENCODING"] = "utf-8"
+
+                # Probe using the exact environment that generation will get.
+                try:
+                    _probe = _sp.run(
+                        [str(_py), "-c", "import sys; print(sys.executable); print(sys.prefix); print(sys.base_prefix)"],
+                        cwd=cwd, env=env, stdout=_sp.PIPE, stderr=_sp.STDOUT,
+                        text=True, encoding="utf-8", errors="replace", timeout=15, check=False,
+                    )
+                    _plines = [x.strip() for x in str(_probe.stdout or "").splitlines() if x.strip()]
+                    _exe_actual = _plines[0] if len(_plines) > 0 else str(_py)
+                    _prefix_actual = _plines[1] if len(_plines) > 1 else str(_prefix)
+                    _base_actual = _plines[2] if len(_plines) > 2 else ""
+                    _minimax_env_diag = (
+                        "[worker] MiniMax isolated runtime\n"
+                        f"MiniMax Python: {_exe_actual}\n"
+                        f"MiniMax sys.prefix: {_prefix_actual}\n"
+                        f"MiniMax sys.base_prefix: {_base_actual}\n"
+                        f"MiniMax CONDA_PREFIX: {env.get('CONDA_PREFIX','')}"
+                    )
+                    print(_minimax_env_diag, flush=True)
+                except Exception as _probe_err:
+                    _minimax_env_diag = f"[worker] MiniMax runtime probe failed: {_probe_err}; requested Python: {_py}; prefix: {_prefix}"
+                    print(_minimax_env_diag, flush=True)
+        except Exception as _mm_env_err:
+            _minimax_env_diag = f"[worker] MiniMax clean-environment setup failed: {_mm_env_err}"
+            print(_minimax_env_diag, flush=True)
 
         # Optional env overrides from job args (useful for tools that need custom PATH/vars)
         try:
@@ -1984,6 +2400,8 @@ def tools_ffmpeg(job, cfg, mani):
                         _qa = args.get("hunyuan15_python_rewrite_checked") or args.get("hunyuan15_python_rewrite_error") or ""
                         if _qa:
                             lf.write("[queue_adapter] Hunyuan Python checked: " + str(_qa) + "\n")
+                        if _minimax_env_diag:
+                            lf.write(str(_minimax_env_diag).rstrip() + "\n")
                     except Exception:
                         pass
                     lf.write("\n")
@@ -2051,6 +2469,16 @@ def tools_ffmpeg(job, cfg, mani):
                     except Exception:
                         pass
 
+                    # Publish the latest meaningful queue line for consumers that
+                    # show progress outside the Queue tab. Keep it compact to avoid
+                    # bloating the job JSON.
+                    try:
+                        _clean_part = str(part).strip()
+                        if _clean_part:
+                            _patch_running_json({"progress_text": _clean_part[-800:], "status_text": _clean_part[-800:], "last_message": _clean_part[-800:]})
+                    except Exception:
+                        pass
+
                     # Progress patterns
                     m = None
                     try:
@@ -2060,7 +2488,7 @@ def tools_ffmpeg(job, cfg, mani):
                     if m:
                         try:
                             pct = int(m.group("pct"))
-                            _set_pct(pct)
+                            _set_pct(pct, part)
                             continue
                         except Exception:
                             pass
@@ -2075,7 +2503,7 @@ def tools_ffmpeg(job, cfg, mani):
                             tot = int(m.group("tot"))
                             if tot > 0:
                                 pct = int(100.0 * float(max(0, min(cur, tot))) / float(tot))
-                                _set_pct(pct)
+                                _set_pct(pct, part)
                                 continue
                         except Exception:
                             pass
@@ -2088,7 +2516,7 @@ def tools_ffmpeg(job, cfg, mani):
                         try:
                             pct = int(m.group("pct"))
                             if 0 <= pct <= 100:
-                                _set_pct(pct)
+                                _set_pct(pct, part)
                                 continue
                         except Exception:
                             pass
@@ -2110,7 +2538,7 @@ def tools_ffmpeg(job, cfg, mani):
 
         # Finalize progress
         try:
-            _progress_set(100 if int(code) == 0 else max(0, last_pct))
+            _progress_set(100 if int(code) == 0 else max(0, last_pct), "Finished." if int(code) == 0 else "Failed or cancelled.")
         except Exception:
             pass
 
@@ -2157,6 +2585,18 @@ def tools_ffmpeg(job, cfg, mani):
             code_i = 0
 
         if int(code_i) == 0:
+            # Optional cleanup for temp inputs generated only to feed a queued tool job.
+            try:
+                if bool(args.get('cleanup_input_after_success')):
+                    _tmp_inp = pathlib.Path(str(job.get('input') or ''))
+                    if _tmp_inp.exists() and _tmp_inp.is_file():
+                        _name = _tmp_inp.name.lower()
+                        _parent = _tmp_inp.parent.name.lower()
+                        if _name.startswith('resize_current_') and _parent == 'temp':
+                            _tmp_inp.unlink()
+            except Exception:
+                pass
+
             # LTX 2.3 optional video glue: Continue video + generated result + End with video.
             try:
                 if bool(args.get("ltx_glue_input_videos")) and outfile and pathlib.Path(str(outfile)).exists():
@@ -2232,6 +2672,26 @@ def tools_ffmpeg(job, cfg, mani):
         except Exception:
             pass
         return 1
+
+
+def seedvr2_run(job, cfg, mani):
+    """Run a queued SeedVR2 command without generic Upscale post-processing.
+
+    The command is authored by helpers/seedvr2_gui.py and already contains the
+    selected backend, resolution/model/memory settings and (for the official
+    backend) optional output FPS.  Reusing tools_ffmpeg here gives Queue
+    progress/cancel/log handling only; it does NOT call upscale_video(), probe or
+    replace FPS, select an upscale model, or add another codec/FFmpeg encode.
+    """
+    try:
+        args = job.get("args", {}) or {}
+        cmd = args.get("cmd") or args.get("ffmpeg_cmd") or job.get("cmd")
+        print("[worker][seedvr2] direct SeedVR2 queue route; preserving GUI command/settings", flush=True)
+        if cmd:
+            print("[worker][seedvr2] no generic Upscale FPS/codec override will be applied", flush=True)
+    except Exception:
+        pass
+    return tools_ffmpeg(job, cfg, mani)
 
 
 def upscale_photo(job, cfg, mani):
@@ -3530,6 +3990,91 @@ def ace_generate(job, cfg, mani):
     return 0
 
 
+def yue2_generate(job, cfg, mani):
+    """Run the exact YuE2 command captured at enqueue time; postprocess in the worker."""
+    from pathlib import Path as _Path
+    import subprocess as _sp
+    import os as _os
+    import wave as _wave
+    import shutil as _shutil
+
+    a = job.get("args") or {}
+    exe = _Path(str(a.get("executable") or ""))
+    outfile = _Path(str(a.get("outfile") or ""))
+    if not exe.is_file() or not outfile.name:
+        _mark_error(job, "YuE2 executable or output filename missing")
+        return 2
+    cmd = [str(exe)] + list(a.get("cli_args") or [])
+    if len(cmd) < 2:
+        _mark_error(job, "YuE2 queue job has no command arguments")
+        return 2
+    # Reuse worker's cancellation, subprocess log and progress handling.
+    work = dict(job)
+    tool_args = dict(a)
+    tool_args.update({"cmd": cmd, "outfile": str(outfile), "cwd": str(a.get("cwd") or exe.parent)})
+    work["args"] = tool_args
+    code = tools_ffmpeg(work, cfg, mani)
+    if code != 0:
+        if work.get("error"):
+            _mark_error(job, str(work["error"]))
+        return code
+    if not outfile.is_file():
+        _mark_error(job, f"YuE2 generated file missing: {outfile}")
+        return 2
+    duration = int(a.get("duration_seconds") or 0)
+    if duration > 0:
+        # Use standard-library trimming for PCM WAV, with FFmpeg fallback.
+        trim_error = None
+        try:
+            with _wave.open(str(outfile), "rb") as source:
+                params = source.getparams()
+                count = min(source.getnframes(), duration * source.getframerate())
+                raw = source.readframes(count)
+            tmp = outfile.with_suffix(".duration_tmp.wav")
+            with _wave.open(str(tmp), "wb") as target:
+                target.setparams(params)
+                target.writeframes(raw)
+            _os.replace(tmp, outfile)
+        except Exception as exc:
+            trim_error = str(exc)
+            ffmpeg = _Path(str(BASE)) / "presets" / "bin" / "ffmpeg.exe"
+            if not ffmpeg.exists():
+                ffmpeg_found = _shutil.which("ffmpeg")
+                ffmpeg = _Path(ffmpeg_found) if ffmpeg_found else ffmpeg
+            if ffmpeg.is_file():
+                temp = outfile.with_suffix(".duration_tmp.wav")
+                result = _sp.run([str(ffmpeg), "-y", "-hide_banner", "-loglevel", "error", "-i", str(outfile), "-t", str(duration), "-c:a", "pcm_s16le", str(temp)], capture_output=True, text=True)
+                if result.returncode == 0 and temp.is_file():
+                    _os.replace(temp, outfile)
+                    trim_error = None
+        if trim_error:
+            _mark_error(job, "YuE2 output generated but duration trim failed: " + trim_error)
+            job["produced"] = str(outfile)
+            return 2
+    final = outfile
+    if a.get("output_format") == "mp3_320":
+        ffmpeg = _Path(str(BASE)) / "presets" / "bin" / "ffmpeg.exe"
+        if not ffmpeg.is_file():
+            ffmpeg_found = _shutil.which("ffmpeg")
+            ffmpeg = _Path(ffmpeg_found) if ffmpeg_found else ffmpeg
+        if not ffmpeg.is_file():
+            _mark_error(job, "YuE2 WAV generated but FFmpeg was not found for MP3 conversion")
+            job["produced"] = str(outfile)
+            return 2
+        mp3 = outfile.with_suffix(".mp3")
+        temp = mp3.with_suffix(".tmp.mp3")
+        proc = _sp.run([str(ffmpeg), "-y", "-hide_banner", "-loglevel", "error", "-i", str(outfile), "-map_metadata", "0", "-vn", "-c:a", "libmp3lame", "-b:a", "320k", str(temp)], capture_output=True, text=True)
+        if proc.returncode != 0 or not temp.is_file():
+            _mark_error(job, "YuE2 WAV generated but MP3 conversion failed: " + (proc.stderr or "unknown error"))
+            job["produced"] = str(outfile)
+            return 2
+        _os.replace(temp, mp3)
+        outfile.unlink()
+        final = mp3
+    job["produced"] = str(final)
+    return 0
+
+
 def ace15_generate(job, cfg, mani):
     """Queue worker entry for Ace-Step 1.5 (runs cli.py with a generated TOML).
 
@@ -4010,6 +4555,7 @@ def wan22_generate(job, cfg, mani):
     turbo_gen = turbo_repo_dir / "wan2.2_fewstep.py"
     turbo_config = turbo_repo_dir / "configs" / "inference" / "wan22.yaml"
     turbo_helper_wrapper = root / "helpers" / "wan22_turbo_vramlab_cli.py"
+    firstlast_helper = root / "helpers" / "wan_firstlast.py"
 
     if turbo_job:
         if not turbo_gen.exists():
@@ -4025,6 +4571,10 @@ def wan22_generate(job, cfg, mani):
         if not gen.exists():
             _mark_error(job, f"Wan2.2 generate.py not found at {gen}")
             return 2
+
+    if firstlast_enabled and not turbo_job:
+        _mark_error(job, "First/last frame is currently supported for WAN 2.2 Turbo only.")
+        return 2
 
     # Mode inference
     mode = (str(args.get("mode") or "") or "").strip().lower()
@@ -4078,6 +4628,43 @@ def wan22_generate(job, cfg, mani):
     # when --image is omitted.
     if turbo_job and mode == "text2video":
         image = ""
+
+    try:
+        firstlast_enabled = bool(args.get("firstlast_enabled", False))
+    except Exception:
+        firstlast_enabled = False
+    try:
+        firstlast_end_image = str(args.get("firstlast_end_image") or "").strip()
+    except Exception:
+        firstlast_end_image = ""
+    try:
+        firstlast_end_timing = str(args.get("firstlast_end_timing") or "late").strip().lower()
+    except Exception:
+        firstlast_end_timing = "late"
+    try:
+        firstlast_end_strength = str(args.get("firstlast_end_strength") or "high").strip().lower()
+    except Exception:
+        firstlast_end_strength = "high"
+    try:
+        firstlast_force_exact = bool(args.get("firstlast_force_exact", False))
+    except Exception:
+        firstlast_force_exact = False
+
+    def _firstlast_start_fraction(mode_name):
+        m = str(mode_name or "late").strip().lower()
+        if m == "balanced":
+            return 0.55
+        if m in ("very_late", "very late", "verylate"):
+            return 0.82
+        return 0.70
+
+    def _firstlast_strength_value(mode_name):
+        m = str(mode_name or "high").strip().lower()
+        if m == "low":
+            return 0.55
+        if m == "medium":
+            return 0.75
+        return 1.00
 
     # Output folder / file
     try:
@@ -4144,18 +4731,45 @@ def wan22_generate(job, cfg, mani):
         except Exception:
             width, height = 1280, 704
         _ensure_turbo_links()
-        wan_args = [
-            "--config_path", str(turbo_config.relative_to(turbo_repo_dir)) if str(turbo_config).startswith(str(turbo_repo_dir)) else str(turbo_config),
-            "--checkpoint_folder", str(_Path("wan_models") / "Wan2.2-TI2V-5B-Turbo"),
-            "--output_path", str(save_path),
-            "--prompt", prompt or "A cinematic video, realistic motion",
-            "--h", str(height),
-            "--w", str(width),
-            "--num_frames", str(frames),
-            "--seed", str(base_seed),
-        ]
-        if mode == "image2video":
-            wan_args += ["--image", str(image)]
+        if firstlast_enabled:
+            if not firstlast_helper.exists():
+                _mark_error(job, f"WAN first/last helper is missing: {firstlast_helper}")
+                return 2
+            if not firstlast_end_image:
+                _mark_error(job, "Use last frame is enabled, but no Last frame image is selected.")
+                return 2
+            wan_args = [
+                "--repo_root", str(turbo_repo_dir),
+                "--config_path", str(turbo_config),
+                "--checkpoint_folder", str(turbo_model_dir),
+                "--output_path", str(save_path),
+                "--prompt", prompt or "A cinematic video, realistic motion",
+                "--h", str(height),
+                "--w", str(width),
+                "--num_frames", str(frames),
+                "--fps", str(fps),
+                "--seed", str(base_seed),
+                "--end_image", str(firstlast_end_image),
+                "--end-influence-start", str(_firstlast_start_fraction(firstlast_end_timing)),
+                "--end-influence-strength", str(_firstlast_strength_value(firstlast_end_strength)),
+            ]
+            if firstlast_force_exact:
+                wan_args.append("--force-exact-last-frame")
+            if mode == "image2video" and image:
+                wan_args += ["--start_image", str(image)]
+        else:
+            wan_args = [
+                "--config_path", str(turbo_config.relative_to(turbo_repo_dir)) if str(turbo_config).startswith(str(turbo_repo_dir)) else str(turbo_config),
+                "--checkpoint_folder", str(_Path("wan_models") / "Wan2.2-TI2V-5B-Turbo"),
+                "--output_path", str(save_path),
+                "--prompt", prompt or "A cinematic video, realistic motion",
+                "--h", str(height),
+                "--w", str(width),
+                "--num_frames", str(frames),
+                "--seed", str(base_seed),
+            ]
+            if mode == "image2video":
+                wan_args += ["--image", str(image)]
     else:
         wan_args = [
             "--task", "ti2v-5B",
@@ -4225,12 +4839,13 @@ def wan22_generate(job, cfg, mani):
             if not turbo_helper_wrapper.exists():
                 _mark_error(job, f"Wan 2.2 Turbo VRAM Lab helper is missing: {turbo_helper_wrapper}")
                 return 2
+            turbo_target = firstlast_helper if firstlast_enabled else turbo_gen
             cmd = [
                 py,
                 str(turbo_helper_wrapper),
                 "--vram-lab", "safe",
                 "--vram-profile", vram_profile,
-                "--wan-generate", str(turbo_gen),
+                "--wan-generate", str(turbo_target),
                 "--wan-root", str(turbo_repo_dir),
                 "--base-model-dir", str(model_root),
                 "--turbo-model-dir", str(turbo_model_dir),
@@ -4263,12 +4878,17 @@ def wan22_generate(job, cfg, mani):
             job["wan_flash_attention"] = bool(flash_attention)
             job["wan_crawl_guard"] = bool(crawl_guard)
             job["wan_engine"] = "wan22_turbo" if turbo_job else "wan22"
+            job["wan_firstlast"] = bool(firstlast_enabled)
         except Exception:
             pass
     else:
         if turbo_job:
-            cmd = [py, str(turbo_gen)] + list(wan_args)
-            cwd_run = str(turbo_repo_dir)
+            if firstlast_enabled:
+                cmd = [py, str(firstlast_helper)] + list(wan_args)
+                cwd_run = str(root)
+            else:
+                cmd = [py, str(turbo_gen)] + list(wan_args)
+                cwd_run = str(turbo_repo_dir)
         else:
             cmd = [py, str(gen)] + list(wan_args)
             cwd_run = str(model_root)
@@ -4277,6 +4897,7 @@ def wan22_generate(job, cfg, mani):
             job["wan_flash_attention"] = bool(flash_attention)
             job["wan_crawl_guard"] = bool(crawl_guard)
             job["wan_engine"] = "wan22_turbo" if turbo_job else "wan22"
+            job["wan_firstlast"] = bool(firstlast_enabled)
         except Exception:
             pass
 
@@ -4486,6 +5107,247 @@ def wan22_generate(job, cfg, mani):
             return 2
     return code
 
+
+
+def qwen2511_int4_image_edit(job, cfg, mani):
+    """Run a queued Qwen 2511 Nunchaku INT4 edit in its dedicated environment."""
+    import tempfile as _tempfile
+    from pathlib import Path as _P
+
+    try:
+        args = dict(job.get("args") or {})
+    except Exception:
+        args = {}
+    request = args.get("request") or {}
+    if not isinstance(request, dict):
+        _mark_error(job, "Qwen 2511 INT4 queue request is invalid.")
+        return 2
+
+    env_python = str(args.get("env_python") or "").strip()
+    helper_script = str(args.get("helper_script") or "").strip()
+    root_path = str(args.get("root") or ROOT).strip()
+    if not env_python or not _P(env_python).is_file():
+        _mark_error(job, f"Qwen 2511 INT4 env Python not found: {env_python}")
+        return 2
+    if not helper_script or not _P(helper_script).is_file():
+        _mark_error(job, f"Qwen 2511 INT4 helper not found: {helper_script}")
+        return 2
+
+    references = [str(x).strip() for x in (request.get("references") or []) if str(x).strip()]
+    if not references:
+        _mark_error(job, "Qwen 2511 INT4 requires at least one reference image.")
+        return 2
+    for ref in references:
+        if not _P(ref).expanduser().is_file():
+            _mark_error(job, f"Qwen 2511 INT4 reference image not found: {ref}")
+            return 2
+
+    prompt = str(request.get("prompt") or "").strip()
+    if not prompt:
+        _mark_error(job, "Qwen 2511 INT4 edit instruction is empty.")
+        return 2
+
+    output = dict(request.get("output") or {})
+    try:
+        out_dir = _P(str(output.get("folder") or job.get("out_dir") or (ROOT / "output" / "edits"))).expanduser().resolve()
+    except Exception:
+        out_dir = _P(ROOT / "output" / "edits").resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    output["folder"] = str(out_dir)
+    request["output"] = output
+    request["command"] = "generate"
+
+    title = str(args.get("label") or ("Qwen 2511 INT4: " + " ".join(prompt.split())[:80])).strip()
+    try:
+        job["title"] = title
+        job["label"] = title
+        job["backend"] = "qwen2511_int4"
+        job["model"] = str(request.get("model") or args.get("model") or "")
+        args["label"] = title
+        job["args"] = args
+    except Exception:
+        pass
+
+    request_dir = _P(root_path) / "temp" / "qwen2511_int_queue"
+    request_dir.mkdir(parents=True, exist_ok=True)
+    job_id = str(job.get("id") or f"{os.getpid()}_{int(time.time())}")
+    request_path = request_dir / f"{job_id}.json"
+    try:
+        request_path.write_text(json.dumps(request, indent=2, ensure_ascii=False), encoding="utf-8")
+    except Exception as exc:
+        _mark_error(job, f"Could not write Qwen 2511 INT4 queue request: {exc}")
+        return 2
+
+    cmd = [env_python, "-u", helper_script, "--queue-job", str(request_path), "--root", root_path]
+    env = os.environ.copy()
+    env.pop("PYTHONPATH", None)
+    env.pop("PYTHONHOME", None)
+    env.setdefault("PYTHONUNBUFFERED", "1")
+    env.setdefault("PYTHONUTF8", "1")
+    env.setdefault("PYTHONIOENCODING", "utf-8")
+    env.setdefault("HF_HUB_OFFLINE", "1")
+    env.setdefault("TRANSFORMERS_OFFLINE", "1")
+    env.setdefault("FRAMEVISION_ROOT", root_path)
+
+    try:
+        print("[worker][qwen2511-int4] starting:", title, flush=True)
+        print("[worker][qwen2511-int4] model:", str(request.get("model") or ""), flush=True)
+        print("[worker][qwen2511-int4] refs:", len(references), "output:", str(out_dir), flush=True)
+        _progress_set(1, "Starting Qwen 2511 INT4")
+        _patch_running_json({"stage": "Starting Qwen 2511 INT4", "backend": "qwen2511_int4"})
+    except Exception:
+        pass
+
+    outputs = []
+    reported_error = ""
+    reported_traceback = ""
+    result_event = None
+    code = 1
+    was_cancel = False
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=root_path,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            bufsize=1,
+        )
+        try:
+            _patch_running_json({"active_pid": int(getattr(proc, "pid", 0) or 0), "active_cmd": " ".join(cmd)})
+        except Exception:
+            pass
+
+        q, _reader = _start_proc_reader(proc)
+        while True:
+            if _cancel_requested():
+                was_cancel = True
+                _note_cancel("Cancelled by user")
+                try:
+                    _kill_process_tree(getattr(proc, "pid", 0) or 0)
+                except Exception:
+                    pass
+                break
+            try:
+                item = q.get(timeout=0.35)
+            except _queue.Empty:
+                if proc.poll() is not None:
+                    break
+                continue
+            if item is _EOF:
+                break
+            line = str(item or "").strip()
+            if not line:
+                continue
+            print("[QWEN2511-INT4]", line, flush=True)
+            try:
+                _patch_running_json({"progress_text": line[-800:], "status_text": line[-800:], "last_message": line[-800:]})
+            except Exception:
+                pass
+
+            if not line.startswith("FVQWEN_EVENT "):
+                continue
+            try:
+                event = json.loads(line[len("FVQWEN_EVENT "):])
+            except Exception:
+                continue
+            event_name = str(event.get("event") or "")
+            if event_name == "status":
+                message = str(event.get("message") or "Generating")
+                try:
+                    _patch_running_json({"stage": message})
+                except Exception:
+                    pass
+            elif event_name == "progress":
+                try:
+                    current = int(event.get("current") or 0)
+                    total = max(1, int(event.get("total") or 1))
+                    image = max(1, int(event.get("image") or 1))
+                    image_total = max(1, int(event.get("image_total") or 1))
+                    overall = (image - 1) * total + max(0, min(current, total))
+                    all_steps = total * image_total
+                    pct = max(1, min(99, int(round((overall / all_steps) * 100.0))))
+                    message = f"Image {image}/{image_total} · step {current}/{total}"
+                    _progress_set(pct, message)
+                    _patch_running_json({"stage": message})
+                except Exception:
+                    pass
+            elif event_name == "model_loaded":
+                try:
+                    job["model"] = str(event.get("model") or request.get("model") or "")
+                    _patch_running_json({"model": job["model"], "stage": "Qwen 2511 INT4 model loaded"})
+                except Exception:
+                    pass
+            elif event_name == "image_saved":
+                path = str(event.get("path") or "").strip()
+                if path and path not in outputs:
+                    outputs.append(path)
+            elif event_name == "result":
+                result_event = event
+                result_outputs = [str(x).strip() for x in (event.get("outputs") or []) if str(x).strip()]
+                if result_outputs:
+                    outputs = result_outputs
+            elif event_name == "error":
+                reported_error = str(event.get("message") or "Qwen 2511 INT4 failed.")
+                reported_traceback = str(event.get("traceback") or "")
+
+        code = int(proc.wait() or 0)
+        if was_cancel:
+            code = 130
+    except Exception as exc:
+        reported_error = f"Qwen 2511 INT4 launch failed: {exc}"
+        code = 2
+    finally:
+        try:
+            request_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    valid_outputs = []
+    for value in outputs:
+        try:
+            op = _P(value).expanduser().resolve()
+            if op.is_file() and op.stat().st_size > 0:
+                valid_outputs.append(str(op))
+        except Exception:
+            pass
+
+    if code == 130:
+        _mark_error(job, "Qwen 2511 INT4 job was cancelled.")
+        return 130
+    if reported_error:
+        if reported_traceback:
+            print(reported_traceback, flush=True)
+        _mark_error(job, reported_error)
+        return code or 1
+    if code != 0:
+        _mark_error(job, f"Qwen 2511 INT4 backend exited with code {code}.")
+        return code
+    if not valid_outputs:
+        _mark_error(job, "Qwen 2511 INT4 finished but produced no image files.")
+        return 1
+
+    try:
+        job["files"] = valid_outputs
+        job["produced"] = valid_outputs[-1]
+        job["output"] = valid_outputs[-1]
+        if isinstance(result_event, dict):
+            job["seeds"] = result_event.get("seeds") or []
+            job["seconds"] = result_event.get("seconds")
+        _progress_set(100, "Qwen 2511 INT4 finished")
+        _patch_running_json({
+            "stage": "Qwen 2511 INT4 finished",
+            "produced": valid_outputs[-1],
+            "files": valid_outputs,
+            "backend": "qwen2511_int4",
+            "model": job.get("model") or str(request.get("model") or ""),
+        })
+    except Exception:
+        pass
+    return 0
 
 
 def qwen2511_image_edit(job, cfg, mani):
@@ -5076,6 +5938,297 @@ def planner_lock(job: dict, cfg: dict, mani: dict):
 
 
 
+
+
+def planner_generate(job: dict, cfg: dict, mani: dict):
+    """Run a full Planner pipeline as a real FrameVision queue job.
+
+    The old Planner queue path only enqueued a waiting/lock row while the Planner
+    UI did the real work locally.  This worker entry imports helpers/planner.py,
+    rebuilds the PlannerJob payload, and runs PipelineWorker inside the worker
+    process so the queue owns the actual job.
+    """
+    import copy as _copy
+    import importlib.util as _importlib_util
+    import threading as _threading_local
+    import traceback as _traceback
+    from pathlib import Path as _P
+
+    args = job.get('args') or {}
+    planner_payload = args.get('planner_job') or args.get('job_config') or args.get('job') or {}
+    if not isinstance(planner_payload, dict):
+        _mark_error(job, 'Planner queue job missing planner_job payload.')
+        return 2
+
+    out_dir = str(args.get('out_dir') or job.get('out_dir') or '').strip()
+    if not out_dir:
+        _mark_error(job, 'Planner queue job missing output directory.')
+        return 2
+    try:
+        _P(out_dir).mkdir(parents=True, exist_ok=True)
+    except Exception:
+        pass
+
+    label = str(args.get('label') or args.get('title') or 'Planner').strip() or 'Planner'
+    try:
+        job['title'] = label
+        job['label'] = label
+        job['backend'] = 'planner'
+        job['model'] = str(((planner_payload.get('encoding') or {}) if isinstance(planner_payload.get('encoding'), dict) else {}).get('video_model') or 'planner')
+        _patch_running_json({'title': label, 'label': label, 'stage': 'Starting Planner', 'backend': 'planner'})
+    except Exception:
+        pass
+
+    root = _P(__file__).resolve().parents[1] if _P(__file__).resolve().parent.name.lower() == 'helpers' else _P('.').resolve()
+    planner_path = (_P(__file__).resolve().parent / 'planner.py').resolve()
+    if not planner_path.exists():
+        planner_path = (root / 'helpers' / 'planner.py').resolve()
+    if not planner_path.exists():
+        _mark_error(job, f'Planner helper not found: {planner_path}')
+        return 2
+
+    try:
+        if str(root) not in sys.path:
+            sys.path.insert(0, str(root))
+    except Exception:
+        pass
+
+    log_dir = root / 'logs'
+    try:
+        log_dir.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        pass
+    log_file = log_dir / f"planner_queue_{str(job.get('id') or planner_payload.get('job_id') or int(time.time()))}.log"
+
+    def _append_log(msg):
+        try:
+            s = str(msg)
+        except Exception:
+            s = repr(msg)
+        try:
+            print('[planner queue] ' + s, flush=True)
+        except Exception:
+            pass
+        try:
+            with open(log_file, 'a', encoding='utf-8', errors='replace') as f:
+                f.write(s + '\n')
+        except Exception:
+            pass
+        try:
+            _patch_running_json({'last_log': s[-1000:]})
+        except Exception:
+            pass
+
+    try:
+        spec = _importlib_util.spec_from_file_location('helpers.planner', str(planner_path))
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f'Could not load planner module spec: {planner_path}')
+        mod = _importlib_util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        spec.loader.exec_module(mod)  # type: ignore[attr-defined]
+    except Exception as e:
+        _mark_error(job, f'Could not import Planner helper: {e}')
+        try:
+            _append_log(_traceback.format_exc())
+        except Exception:
+            pass
+        return 2
+
+    try:
+        fields = getattr(getattr(mod, 'PlannerJob'), '__dataclass_fields__', {}) or {}
+        clean = {k: _copy.deepcopy(planner_payload.get(k)) for k in fields.keys() if k in planner_payload}
+        missing = [k for k in fields.keys() if k not in clean]
+        if missing:
+            raise RuntimeError('Planner job payload missing fields: ' + ', '.join(missing[:8]))
+        planner_job = mod.PlannerJob(**clean)
+    except Exception as e:
+        _mark_error(job, f'Could not rebuild PlannerJob: {e}')
+        return 2
+
+    # Real queued jobs cannot wait for UI review dialogs. Disable interactive gates
+    # even if the UI setting was on when the job was created.
+    try:
+        enc = getattr(planner_job, 'encoding', None)
+        if not isinstance(enc, dict):
+            enc = {}
+        enc = dict(enc)
+        enc['framevision_queue_worker_run'] = True
+        enc['allow_edit_while_running'] = False
+        enc.pop('planner_resume_review_existing', None)
+        enc.pop('planner_resume_pre_review_images_done', None)
+        if args.get('title'):
+            enc.setdefault('title', str(args.get('title')))
+        if args.get('slug'):
+            enc.setdefault('slug', str(args.get('slug')))
+        planner_job.encoding = enc
+    except Exception:
+        pass
+
+    try:
+        payload_copy = dict(planner_payload)
+        payload_copy['encoding'] = getattr(planner_job, 'encoding', payload_copy.get('encoding'))
+        (_P(out_dir) / 'planner_queued_job.json').write_text(json.dumps(payload_copy, indent=2, ensure_ascii=False), encoding='utf-8')
+    except Exception:
+        pass
+
+    result_box = {'result': None, 'error': None, 'assets': []}
+    done = {'value': False}
+
+    def _stage(s):
+        try:
+            ss = str(s)
+        except Exception:
+            ss = 'Planner'
+        _append_log('[STAGE] ' + ss)
+        try:
+            _patch_running_json({'stage': ss, 'status': ss})
+        except Exception:
+            pass
+
+    def _progress(p):
+        try:
+            _progress_set(int(p))
+        except Exception:
+            pass
+
+    def _finished(res):
+        result_box['result'] = res if isinstance(res, dict) else {'result': res}
+
+    def _failed(err):
+        result_box['error'] = str(err)
+
+    def _asset(path):
+        try:
+            p = str(path or '').strip()
+            if p:
+                result_box.setdefault('assets', []).append(p)
+                _patch_running_json({'files': result_box.get('assets', [])})
+        except Exception:
+            pass
+
+    class _Sig:
+        def __init__(self, fn=None):
+            self._fn = fn
+        def emit(self, *a, **k):
+            if self._fn:
+                return self._fn(*a, **k)
+            return None
+
+    class _Signals:
+        pass
+
+    try:
+        runner = mod.PipelineWorker(planner_job, out_dir)
+        sigs = _Signals()
+        sigs.log = _Sig(lambda s: _append_log(s))
+        sigs.stage = _Sig(_stage)
+        sigs.progress = _Sig(_progress)
+        sigs.finished = _Sig(_finished)
+        sigs.failed = _Sig(_failed)
+        sigs.asset_created = _Sig(_asset)
+        # Safety: if an old/resume flag still reaches a review gate, auto-continue
+        # instead of hanging the worker forever.
+        sigs.request_image_review = _Sig(lambda payload: runner.post_review_command({'type': 'continue'}))
+        sigs.request_video_review = _Sig(lambda payload: runner.post_review_command({'type': 'continue'}))
+        sigs.image_regen_started = _Sig()
+        sigs.image_regen_done = _Sig()
+        sigs.image_regen_failed = _Sig()
+        sigs.clip_regen_started = _Sig()
+        sigs.clip_regen_done = _Sig()
+        sigs.clip_regen_failed = _Sig()
+        runner.signals = sigs
+    except Exception as e:
+        _mark_error(job, f'Could not start Planner pipeline runner: {e}')
+        return 2
+
+    def _cancel_watch():
+        while not done.get('value'):
+            try:
+                if _cancel_requested():
+                    _append_log('Cancel requested from FrameVision queue.')
+                    try:
+                        runner.request_stop()
+                    except Exception:
+                        pass
+                    return
+            except Exception:
+                pass
+            time.sleep(0.5)
+
+    try:
+        th = _threading_local.Thread(target=_cancel_watch, daemon=True)
+        th.start()
+    except Exception:
+        pass
+
+    try:
+        _progress_set(0)
+        _append_log('Starting real Planner queue job.')
+        runner.run()
+    except BaseException as e:
+        result_box['error'] = str(e)
+        try:
+            _append_log(_traceback.format_exc())
+        except Exception:
+            pass
+    finally:
+        done['value'] = True
+
+    if result_box.get('error'):
+        msg = str(result_box.get('error') or 'Planner failed')
+        _mark_error(job, msg)
+        if 'cancel' in msg.lower() or _cancel_requested():
+            return 130
+        return 2
+
+    final_video = ''
+    try:
+        res = result_box.get('result') or {}
+        final_video = str(res.get('final_video') or '') if isinstance(res, dict) else ''
+    except Exception:
+        final_video = ''
+    if not final_video:
+        try:
+            mp = _P(out_dir) / 'manifest.json'
+            if mp.exists():
+                man = json.loads(mp.read_text(encoding='utf-8', errors='replace'))
+                final_video = str((man.get('paths') or {}).get('final_video') or man.get('final_video') or '')
+        except Exception:
+            final_video = ''
+    if not final_video:
+        try:
+            vids = list((_P(out_dir) / 'final').glob('*.mp4')) + list(_P(out_dir).rglob('*final*.mp4'))
+            vids = [p for p in vids if p.exists() and p.is_file()]
+            if vids:
+                vids.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+                final_video = str(vids[0])
+        except Exception:
+            final_video = ''
+
+    files = []
+    try:
+        files.extend([str(x) for x in (result_box.get('assets') or []) if x])
+    except Exception:
+        pass
+    if final_video:
+        try:
+            if final_video not in files:
+                files.append(final_video)
+            job['produced'] = final_video
+        except Exception:
+            pass
+    if files:
+        try:
+            job['files'] = files
+        except Exception:
+            pass
+    try:
+        _progress_set(100)
+        _patch_running_json({'stage': 'Done', 'status': 'Done', 'produced': final_video, 'files': files})
+    except Exception:
+        pass
+    _append_log('Planner queue job finished.' + (f' Final: {final_video}' if final_video else ''))
+    return 0
 
 def hiar_generate(job, cfg, mani):
     """Run a queued HiAR (Wan 2.1 based) video generation job."""
@@ -5964,6 +7117,186 @@ def qwentts_generate(job, cfg, mani):
         pass
     return 0
 
+def _minimax_lanczos_scale_2x(output_path):
+    """Atomically replace a MiniMax output with a 2× Lanczos-scaled MP4."""
+    src = Path(str(output_path or ""))
+    if not src.is_file():
+        return False, f"Lanczos scaling source is missing: {src}"
+    tmp = src.with_name(f".{src.stem}.lanczos2x.{uuid.uuid4().hex[:8]}.mp4")
+    cmd = [
+        FFMPEG, "-y", "-i", str(src),
+        "-map", "0:v:0", "-map", "0:a?",
+        "-vf", "scale=iw*2:ih*2:flags=lanczos",
+        "-c:v", "libx264", "-crf", "18", "-preset", "medium",
+        "-c:a", "copy", "-movflags", "+faststart", str(tmp),
+    ]
+    try:
+        print("[worker] MiniMax: applying 2x Lanczos scaling to final output", flush=True)
+        code = run(cmd)
+        if code != 0 or not tmp.is_file() or tmp.stat().st_size <= 0:
+            try: tmp.unlink(missing_ok=True)
+            except Exception: pass
+            return False, f"Lanczos scaling failed with FFmpeg exit code {code}."
+        os.replace(str(tmp), str(src))
+        print("[worker] MiniMax: Lanczos scaling complete", flush=True)
+        return True, ""
+    except Exception as exc:
+        try: tmp.unlink(missing_ok=True)
+        except Exception: pass
+        return False, f"Lanczos scaling failed: {exc}"
+
+def minimax_h3_generate(job, cfg, mani):
+    """Run an exact MiniMax GUI-built command, resolving queued continuation safely."""
+    args = job.get('args') or {}
+    cmd = [str(x) for x in (args.get('cmd') or [])]
+    if not cmd:
+        _mark_error(job, 'MiniMax queue job has no command.')
+        return 2
+
+    continue_source = str(args.get('manual_continue_video') or '').strip()
+    dep_id = str(args.get('continue_from_job_id') or '').strip() if args.get('continue_last_result') else ''
+    if dep_id:
+        found = None
+        found_state = ''
+        # FIFO normally means the dependency is already in done/failed. Search all
+        # queue states so a missing/deleted dependency is diagnosed explicitly.
+        for state in ('done','failed','running','pending'):
+            folder = JOBS.get(state)
+            if not folder:
+                continue
+            try:
+                files = list(Path(folder).glob('*.json'))
+            except Exception:
+                files = []
+            for jp in files:
+                if jp.name.endswith('.progress.json') or jp.name.startswith('_'):
+                    continue
+                try:
+                    data = json.loads(jp.read_text(encoding='utf-8'))
+                except Exception:
+                    continue
+                a = data.get('args') or {}
+                ids = {str(data.get('id') or ''), str(a.get('minimax_source_job_id') or '')}
+                if dep_id in ids:
+                    found = data; found_state = state; break
+            if found is not None:
+                break
+        if found is None:
+            _mark_error(job, f'MiniMax continuation dependency {dep_id} no longer exists in the FrameVision queue history.')
+            return 2
+        if found_state == 'failed':
+            _mark_error(job, f'MiniMax continuation dependency {dep_id} failed; continuation stopped.')
+            return 2
+        if found_state != 'done':
+            _mark_error(job, f'MiniMax continuation dependency {dep_id} is not finished yet ({found_state}).')
+            return 2
+        fa = found.get('args') or {}
+        continue_source = str(found.get('produced') or found.get('output') or fa.get('outfile') or fa.get('out_file') or '').strip()
+        if not continue_source or not Path(continue_source).is_file():
+            _mark_error(job, f'MiniMax continuation dependency {dep_id} finished but its output file is missing.')
+            return 2
+
+    if continue_source:
+        cmd += ['--continue-video', continue_source, '--continue-context-frames', str(int(args.get('continue_context_frames') or 39))]
+        if dep_id and bool(args.get('continue_audio_memory')):
+            cmd += ['--continue-audio-memory']
+        if bool(args.get('glue_results')):
+            cmd += ['--glue-source', continue_source]
+        try:
+            _patch_running_json({'resolved_continue_source': continue_source})
+        except Exception:
+            pass
+
+    args['cmd'] = cmd
+    job['args'] = args
+    out = str(args.get('outfile') or args.get('out_file') or '')
+
+    code = tools_ffmpeg(job, cfg, mani)
+
+    # Music Clip shots get one immediate retry inside the same queue item. Do not
+    # enqueue a second job behind the assembly item: keeping the retry here means
+    # FIFO ordering remains correct and assembly cannot overtake the missing shot.
+    _mode_name = str(args.get('mode_name') or job.get('mode_name') or '').lower()
+    _cmd_text = ' '.join(str(x) for x in cmd).lower().replace('\\', '/')
+    # Be backward-compatible with hosts that predate the explicit retry metadata:
+    # Music Clip Creator shot jobs are also recognisable by mode + generate_ref.py.
+    is_music_shot = (
+        (bool(args.get('music_clip_job')) and not bool(args.get('music_assembly')))
+        or ('music clip creator' in _mode_name and 'generate_ref.py' in _cmd_text)
+    )
+    retry_enabled = bool(args.get('music_retry_once')) or ('music clip creator' in _mode_name and 'generate_ref.py' in _cmd_text)
+    if code != 0 and is_music_shot and retry_enabled:
+        try:
+            import random as _music_retry_random
+            retry_seed = _music_retry_random.SystemRandom().randint(0, 2_147_483_647)
+            retry_cmd = list(cmd)
+            try:
+                seed_i = retry_cmd.index('--seed')
+                if seed_i + 1 < len(retry_cmd):
+                    retry_cmd[seed_i + 1] = str(retry_seed)
+                else:
+                    retry_cmd += ['--seed', str(retry_seed)]
+            except ValueError:
+                retry_cmd += ['--seed', str(retry_seed)]
+
+            # A failed native/CUDA process can leave a partial container behind.
+            # Remove only the intended output before retrying the same shot.
+            try:
+                if out:
+                    Path(out).unlink(missing_ok=True)
+            except Exception:
+                pass
+
+            print(f"[worker] Music Clip shot {args.get('music_shot_index') or job.get('music_shot_index') or '?'} failed (code={code}); automatic retry 1/1 with seed {retry_seed}", flush=True)
+            try:
+                _patch_running_json({
+                    'stage': f"Music Clip retry 1/1 (seed {retry_seed})",
+                    'music_retry_attempt': 1,
+                    'music_retry_seed': int(retry_seed),
+                    'seed': int(retry_seed),
+                })
+            except Exception:
+                pass
+
+            # Clear first-attempt error state so a successful retry finishes as Done.
+            job['error'] = ''
+            args['cmd'] = retry_cmd
+            args['seed'] = int(retry_seed)
+            args['music_retry_attempt'] = 1
+            args['music_retry_seed'] = int(retry_seed)
+            job['args'] = args
+            job['seed'] = int(retry_seed)
+            code = tools_ffmpeg(job, cfg, mani)
+            if code == 0 and out and Path(out).is_file():
+                print(f"[worker] Music Clip shot {args.get('music_shot_index') or job.get('music_shot_index') or '?'} retry succeeded with seed {retry_seed}", flush=True)
+                try:
+                    _patch_running_json({'stage': 'Music Clip retry succeeded', 'music_retry_succeeded': True})
+                except Exception:
+                    pass
+            else:
+                print(f"[worker] Music Clip shot {args.get('music_shot_index') or job.get('music_shot_index') or '?'} retry also failed (code={code})", flush=True)
+                if not str(job.get('error') or '').strip():
+                    _mark_error(job, f"Music Clip shot {args.get('music_shot_index')} failed twice; retry seed {retry_seed}, exit code {code}.")
+        except Exception as retry_exc:
+            print(f"[worker] Music Clip automatic retry could not start: {type(retry_exc).__name__}: {retry_exc}", flush=True)
+
+    if code == 0 and bool(args.get('lanczos_scale_2x')) and Path(out).is_file():
+        try:
+            _patch_running_json({'stage': 'Lanczos scaling 2x'})
+        except Exception:
+            pass
+        ok, scale_error = _minimax_lanczos_scale_2x(out)
+        if not ok:
+            _mark_error(job, scale_error)
+            return 2
+    try:
+        if Path(out).is_file():
+            job['produced'] = out
+            job['files'] = [out]
+    except Exception:
+        pass
+    return code
+
 def handle_job(jpath: Path):
     job = json.loads(jpath.read_text(encoding="utf-8"))
     cfg = load_config(); mani = manifest()
@@ -5981,6 +7314,8 @@ def handle_job(jpath: Path):
     # Mark started
     try:
         job["started_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        job["worker_pid"] = os.getpid()
+        job["status"] = "running"
         running.write_text(json.dumps(job, indent=2), encoding="utf-8")
     except Exception:
         pass
@@ -6010,15 +7345,23 @@ def handle_job(jpath: Path):
         if t=="upscale_video": code = upscale_video(job, cfg, mani)
         elif t=="upscale_photo": code = upscale_photo(job, cfg, mani)
         elif t=='tools_ffmpeg': code = tools_ffmpeg(job, cfg, mani)
+        elif t in ('ostris_lora_train', 'ostris_train', 'lora_train'):
+            # AI Toolkit training uses the generic persistent command runner so
+            # stdout/progress/cancel handling behaves like the rest of FrameVision queue.
+            code = tools_ffmpeg(job, cfg, mani)
+        elif t in ('minimax_h3_generate','minimax_h3'):
+            code = minimax_h3_generate(job, cfg, mani)
         elif t in ('ltx23_generate','ltx23','ltx23_tools'):
-            # LTX 2.4 is queued as a normal external command. No special worker
-            # launch mode, no detached process, no LTX-specific subprocess tricks.
             code = tools_ffmpeg(job, cfg, mani)
-        # SeedVR2: external CLI runner (python inference_cli.py ...)
-        # Queue writes type="seedvr2" with args.cmd + args.outfile.
-        # Reuse the robust external runner (progress parsing + log capture).
+        elif t in ('ltx25_generate','ltx25','ltx25_tools'):
+            # LTX 2.5 uses the same robust external-command queue runner:
+            # streamed stdout/logs, cancel markers, active PID, and normal
+            # pending -> running -> done/failed transitions.
+            code = tools_ffmpeg(job, cfg, mani)
+        # SeedVR2 is deliberately isolated from upscale_video/upscale_photo.
+        # Its GUI-built command owns resolution/FPS/codec behavior end-to-end.
         elif t in ('seedvr2','seedvr2_upscale','seedvr2_video'):
-            code = tools_ffmpeg(job, cfg, mani)
+            code = seedvr2_run(job, cfg, mani)
         elif t=='rife_interpolate':
             code = rife_interpolate(job, cfg, mani)
         elif t in ('txt2img','txt2img_qwen'):
@@ -6031,6 +7374,20 @@ def handle_job(jpath: Path):
             code = tools_ffmpeg(job, cfg, mani)
         elif t in ('ideogram4_generate','ideogram4','ideogram4_gguf'):
             code = ideogram4_generate(job, cfg, mani)
+        elif t in ('krea2_generate','krea2','krea2_gguf'):
+            # Krea 2 GGUF is launched through sd-cli and streamed like the other external tool jobs.
+            code = tools_ffmpeg(job, cfg, mani)
+        elif t in ('boogu_generate','boogu','boogu_image'):
+            # Boogu Image is launched through sd-cli and streamed like the other external tool jobs.
+            code = tools_ffmpeg(job, cfg, mani)
+        elif t in ('mage_generate','mage','mage_image'):
+            # Mage Image queue jobs launch the Mage helper headlessly and stream logs like other external tools.
+            code = tools_ffmpeg(job, cfg, mani)
+        elif t in ('mage_edit_generate','mage_edit','mage_flow_edit'):
+            # Mage Edit queue jobs launch the dedicated Mage helper headlessly.
+            code = tools_ffmpeg(job, cfg, mani)
+        elif t in ("qwen2511_int4_image_edit", "qwen2511_int4_edit", "qwen2511_nunchaku_int4"):
+            code = qwen2511_int4_image_edit(job, cfg, mani)
         elif t in ("qwen2511_image_edit","qwen2511_edit","qwen2511"):
             code = qwen2511_image_edit(job, cfg, mani)
         elif t in ("flux_klein_image_edit","flux_klein_edit","flux_klein","klein_image_edit"):
@@ -6041,6 +7398,8 @@ def handle_job(jpath: Path):
             code = wan22_generate(job, cfg, mani)
         elif t in ("hiar_generate","hiar","wan21_hiar"):
             code = hiar_generate(job, cfg, mani)
+        elif t in ("yue2_generate", "yue2"):
+            code = yue2_generate(job, cfg, mani)
         elif t in ("ace_step_15","ace_step15","ace15"):
             code = ace15_generate(job, cfg, mani)
         elif t in ("ace_text2music","ace_audio2audio","ace","ace_step","ace_music"):
@@ -6051,6 +7410,8 @@ def handle_job(jpath: Path):
             code = qwentts_generate(job, cfg, mani)
         elif t in ("hidream_generate","hidream","hidream_bf16"):
             code = hidream_generate(job, cfg, mani)
+        elif t in ('planner_generate','planner','planner_pipeline'):
+            code = planner_generate(job, cfg, mani)
         elif t in ('planner_lock',):
             code = planner_lock(job, cfg, mani)
         else:
@@ -6160,13 +7521,36 @@ def handle_job(jpath: Path):
             _mark_error(job, str(e))
         except Exception:
             pass
+        # Do not leave a crashed/errored job stuck in jobs/running when the
+        # worker caught the exception and can still recover.
+        try:
+            job["finished_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+            job["duration_sec"] = int(time.time()-t0)
+            job["status"] = "failed"
+            job["error"] = str(e)
+            JOBS["failed"].mkdir(parents=True, exist_ok=True)
+            (JOBS["failed"] / running.name).write_text(json.dumps(job, indent=2), encoding="utf-8")
+            if running.exists():
+                running.unlink()
+        except Exception:
+            pass
         return 1
 
 def main():
-    print("FrameVision Worker V2.4 Waiting for jobs in", JOBS["pending"])
+    print("FrameVision Worker V2.5.6 Waiting for jobs in", JOBS["pending"])
+    try:
+        n = cleanup_stale_running_jobs(quiet=False)
+        if n:
+            print(f"[worker] recovered {n} stale running job(s) on startup")
+    except Exception:
+        pass
     while True:
         try:
             HEARTBEAT.write_text(time.strftime("%Y-%m-%d %H:%M:%S"), encoding="utf-8")
+        except Exception:
+            pass
+        try:
+            cleanup_stale_running_jobs(quiet=True)
         except Exception:
             pass
         items = []
@@ -6184,16 +7568,15 @@ def main():
         if not items:
             time.sleep(1.0)
             continue
+        try:
+            cfg = load_config()
+        except Exception:
+            cfg = {}
+        if not _can_start_job_under_llm_safety(items[0], cfg):
+            time.sleep(2.0)
+            continue
         handle_job(items[0])
 
-if __name__ == "__main__":
-    try:
-        main()
-    except BaseException as e:
-        try:
-            print("[worker main] fatal error caught:", e)
-        except Exception:
-            pass
 
 def _find_rife_exe(cfg: dict, mani: dict):
     names = ["rife-ncnn-vulkan.exe","rife-ncnn-vulkan"]
@@ -6477,3 +7860,12 @@ def _mark_error(job, msg):
         job['error'] = str(msg)
     except Exception:
         pass
+
+if __name__ == "__main__":
+    try:
+        main()
+    except BaseException as e:
+        try:
+            print("[worker main] fatal error caught:", e)
+        except Exception:
+            pass

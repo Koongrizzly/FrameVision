@@ -7,6 +7,9 @@ from PySide6.QtGui import QColor, QPainter, QFont, QPen, QBrush, QLinearGradient
 from PySide6.QtWidgets import QWidget
 
 __all__ = [
+    "NeuralGridOverlay",
+    "HolographicScannerOverlay",
+    "HexagonShieldOverlay",
     "MatrixRainOverlay",
     "BokehOverlay",
     "GlitchShardsOverlay",
@@ -198,6 +201,12 @@ def start_overlay(name: str, target_widget: QWidget, *, force_topmost: bool = Tr
         o = MatrixRainOverlay(target_widget, style="blue", force_topmost=force_topmost)
     elif n in ("bokeh",):
         o = BokehOverlay(target_widget, force_topmost=force_topmost)
+    elif n == "neural_grid":
+        o = NeuralGridOverlay(target_widget, force_topmost=force_topmost)
+    elif n == "holographic_scanner":
+        o = HolographicScannerOverlay(target_widget, force_topmost=force_topmost)
+    elif n == "hexagon_shield":
+        o = HexagonShieldOverlay(target_widget, force_topmost=force_topmost)
     elif n == "rain":
         o = RainOverlay(target_widget, force_topmost=force_topmost)
     elif n == "fireflies":
@@ -273,6 +282,10 @@ def _norm_mode_name(txt: str) -> str:
     if t.startswith("matrix_green") or t == "matrix": return "matrix_green"
     if t.startswith("scanline"): return "bokeh"
     if t.startswith("film_grain") or t.startswith("grain"): return "matrix_green"
+    if t in ("neural_grid", "neuralgrid", "circuit_trace"): return "neural_grid"
+    if t in ("digital_terrain", "digitalterrain", "terrain"): return "random"
+    if t in ("holographic_scanner", "holographicscanner", "scanner", "hud_scanner"): return "holographic_scanner"
+    if t in ("hexagon_shield", "hexagonshield", "hex_shield", "hexgrid", "shield"): return "hexagon_shield"
     if t.startswith("rain"): return "rain"
     if t in ("fireflies","fireflies_parallax","firefliesparallax","firefly"): return "fireflies"
     if t.startswith("starfield") or t.startswith("hyperjump"): return "starfield"
@@ -309,7 +322,7 @@ def apply_intro_overlay_from_settings(target_widget: QWidget, theme_name: str | 
                 except Exception:
                     name = "matrix_green"
             else:
-                name = random.choice(["matrix_green","matrix_blue","bokeh","rain","fireflies","starfield","comets","aurora","glitch","lightning","warp","fireworks"])
+                name = random.choice(["matrix_green","matrix_blue","bokeh","rain","fireflies","starfield","comets","aurora","glitch","lightning","warp","fireworks","neural_grid","holographic_scanner","hexagon_shield"])
         return start_overlay(name, target_widget, force_topmost=force_topmost)
     except Exception:
         return None
@@ -1191,4 +1204,246 @@ class CometTrailsOverlay(_BaseOverlay):
             p.setPen(Qt.NoPen)
             p.setBrush(QBrush(QColor(255, 255, 255, 230)))
             p.drawEllipse(QPoint(x, y), 3, 3)
+        p.end()
+
+
+# -------- Neural Grid ---------------------------------------------------------
+class NeuralGridOverlay(_BaseOverlay):
+    """Lightweight animated circuit network, leaving the central artwork clear."""
+    def __init__(self, target: QWidget, fps: int = 30, force_topmost: bool = False):
+        super().__init__(target, fps=fps, force_topmost=force_topmost)
+        self._sync_geometry()
+        self._age = 0.0
+        self._dt = self._timer.interval() / 1000.0
+        self._traces = []
+        # Mirrored edge banks; normalized coordinates scale with either preview
+        # or splash dimensions. The central logo area is deliberately avoided.
+        for side in (-1, 1):
+            for i in range(13):
+                y = (i + 0.6) / 14.0
+                x0 = random.uniform(0.005, 0.06)
+                x1 = random.uniform(0.10, 0.17)
+                x2 = random.uniform(0.20, 0.32)
+                y2 = max(0.025, min(0.975, y + random.choice((-1, 1)) * random.uniform(0.035, 0.09)))
+                pts = [(x0, y), (x1, y), (x1 + abs(y2-y)*0.55, y2), (x2, y2)]
+                if side == 1:
+                    pts = [(1-x, yy) for x, yy in pts]
+                self._traces.append((pts, random.random(), random.uniform(0.18, 0.42), random.choice((0, 1))))
+
+    def _tick(self):
+        self._age += self._dt
+        self.update()
+
+    def paintEvent(self, ev):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        w, h = self.width(), self.height()
+        scale = max(0.65, min(1.7, min(w / 900.0, h / 500.0)))
+        fade = min(1.0, 0.35 + self._age * 1.8)
+        for points, phase, speed, palette in self._traces:
+            rgb = (65, 225, 175) if palette == 0 else (65, 155, 255)
+            xy = [(x*w, y*h) for x, y in points]
+            lengths = [math.hypot(b[0]-a[0], b[1]-a[1]) for a,b in zip(xy, xy[1:])]
+            total = sum(lengths)
+            if total <= 0:
+                continue
+            pen = QPen(QColor(*rgb, int(62*fade)))
+            pen.setWidthF(scale)
+            p.setPen(pen)
+            p.setBrush(Qt.NoBrush)
+            for a,b in zip(xy, xy[1:]):
+                p.drawLine(QPoint(round(a[0]), round(a[1])), QPoint(round(b[0]), round(b[1])))
+            # Moving packets follow the trace at constant pixel speed, with a
+            # short fading tail and a soft, bounded glow (no fullscreen fill).
+            head = ((phase + self._age*speed) % 1.0) * (total + 24*scale)
+            def position(distance):
+                for a,b,length in zip(xy, xy[1:], lengths):
+                    if distance <= length and length > 0:
+                        f = distance/length
+                        return a[0]+(b[0]-a[0])*f, a[1]+(b[1]-a[1])*f
+                    distance -= length
+                return xy[-1]
+            p.setPen(Qt.NoPen)
+            for j in range(7, -1, -1):
+                d = head-j*3*scale
+                if not 0 <= d <= total:
+                    continue
+                x,y = position(d)
+                alpha = int((170-17*j)*fade)
+                r = (2.1 if j == 0 else 1.35)*scale
+                p.setBrush(QColor(*rgb, alpha))
+                p.drawEllipse(QRectF(x-r,y-r,2*r,2*r))
+                if j == 0:
+                    p.setBrush(QColor(*rgb, int(35*fade)))
+                    g = 5*scale
+                    p.drawEllipse(QRectF(x-g,y-g,2*g,2*g))
+                    p.setBrush(QColor(220,255,255,int(210*fade)))
+                    r = 1.15*scale
+                    p.drawEllipse(QRectF(x-r,y-r,2*r,2*r))
+            x,y = xy[-1]
+            pulse = 0.5+0.5*math.sin(self._age*3.1+phase*math.tau)
+            r = (2.0+1.0*pulse)*scale
+            p.setBrush(QColor(*rgb,int((75+85*pulse)*fade)))
+            p.drawEllipse(QRectF(x-r,y-r,2*r,2*r))
+        p.end()
+
+
+class HolographicScannerOverlay(_BaseOverlay):
+    """HUD-like rings, brackets and a rotating scanner sweep."""
+    def __init__(self, target: QWidget, fps: int = 30, force_topmost: bool = False):
+        super().__init__(target, fps=fps, force_topmost=force_topmost)
+        self._age = 0.0
+        self._dt = self._timer.interval() / 1000.0
+
+    def _tick(self):
+        self._age += self._dt
+        self.update()
+
+    def paintEvent(self, ev):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        w, h = self.width(), self.height()
+        scale = max(0.7, min(1.8, min(w / 900.0, h / 520.0)))
+        cx, cy = w * 0.5, h * 0.5
+        base_r = min(w, h) * 0.18
+
+        # rotating scanner wedge
+        ang = self._age * 42.0
+        for i in range(10, -1, -1):
+            rr = base_r + i * 12 * scale
+            alpha = 9 + i * 5
+            p.setPen(QPen(QColor(70, 220, 255, alpha), 10 * scale, Qt.SolidLine, Qt.FlatCap))
+            p.drawArc(QRectF(cx - rr, cy - rr, rr * 2, rr * 2), int((-ang - 16) * 16), int(26 * 16))
+
+        # concentric rings
+        for mul, a in [(1.0, 110), (1.36, 85), (1.75, 58)]:
+            rr = base_r * mul
+            pen = QPen(QColor(75, 205, 255, a))
+            pen.setWidthF(1.6 * scale)
+            p.setPen(pen)
+            p.setBrush(Qt.NoBrush)
+            p.drawEllipse(QRectF(cx - rr, cy - rr, rr * 2, rr * 2))
+
+        # segmented arcs
+        for mul, phase in [(1.2, 0.0), (1.55, 0.8), (1.9, 1.5)]:
+            rr = base_r * mul
+            p.setPen(QPen(QColor(55, 255, 180, 78), 2 * scale, Qt.SolidLine, Qt.RoundCap))
+            for k in range(4):
+                start = (self._age * 18 + phase * 90 + k * 96) % 360
+                p.drawArc(QRectF(cx - rr, cy - rr, rr * 2, rr * 2), int(-start * 16), int(-42 * 16))
+
+        # corner brackets around central focal area
+        bw, bh = base_r * 1.65, base_r * 1.05
+        bx0, by0 = cx - bw, cy - bh
+        bx1, by1 = cx + bw, cy + bh
+        bl = 26 * scale
+        p.setPen(QPen(QColor(110, 240, 255, 120), 2.2 * scale))
+        # TL
+        p.drawLine(QPoint(round(bx0), round(by0 + bl)), QPoint(round(bx0), round(by0)))
+        p.drawLine(QPoint(round(bx0), round(by0)), QPoint(round(bx0 + bl), round(by0)))
+        # TR
+        p.drawLine(QPoint(round(bx1 - bl), round(by0)), QPoint(round(bx1), round(by0)))
+        p.drawLine(QPoint(round(bx1), round(by0)), QPoint(round(bx1), round(by0 + bl)))
+        # BL
+        p.drawLine(QPoint(round(bx0), round(by1 - bl)), QPoint(round(bx0), round(by1)))
+        p.drawLine(QPoint(round(bx0), round(by1)), QPoint(round(bx0 + bl), round(by1)))
+        # BR
+        p.drawLine(QPoint(round(bx1 - bl), round(by1)), QPoint(round(bx1), round(by1)))
+        p.drawLine(QPoint(round(bx1), round(by1 - bl)), QPoint(round(bx1), round(by1)))
+
+        # center pulse
+        pulse = 0.5 + 0.5 * math.sin(self._age * 3.5)
+        rr = (4.0 + 2.2 * pulse) * scale
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(100, 255, 235, int(80 + 70 * pulse)))
+        p.drawEllipse(QRectF(cx - rr * 2.4, cy - rr * 2.4, rr * 4.8, rr * 4.8))
+        p.setBrush(QColor(235, 255, 255, int(180 + 50 * pulse)))
+        p.drawEllipse(QRectF(cx - rr, cy - rr, rr * 2, rr * 2))
+        p.end()
+
+
+class HexagonShieldOverlay(_BaseOverlay):
+    """Transparent hex grid with random shield pulses and chain reactions."""
+    def __init__(self, target: QWidget, fps: int = 30, force_topmost: bool = False):
+        super().__init__(target, fps=fps, force_topmost=force_topmost)
+        self._age = 0.0
+        self._dt = self._timer.interval() / 1000.0
+        self._hexes = None
+        self._pulse_centers = []
+        self._next_spawn = 0.35
+
+    def _tick(self):
+        self._age += self._dt
+        if self._age >= self._next_spawn:
+            if self._hexes:
+                self._pulse_centers.append((random.randrange(len(self._hexes)), self._age, random.uniform(0.75, 1.3)))
+            self._next_spawn = self._age + random.uniform(0.40, 0.80)
+        self._pulse_centers = [p for p in self._pulse_centers if self._age - p[1] < 2.2]
+        self.update()
+
+    def _ensure_grid(self):
+        w, h = self.width(), self.height()
+        key = (w, h)
+        if getattr(self, '_grid_key', None) == key and self._hexes is not None:
+            return
+        self._grid_key = key
+        scale = max(0.7, min(1.6, min(w / 960.0, h / 540.0)))
+        r = 18 * scale
+        dx = math.sqrt(3) * r
+        dy = 1.5 * r
+        hexes = []
+        y = r + 6
+        row = 0
+        while y < h - r:
+            x = r + 6 + (dx / 2 if row % 2 else 0)
+            while x < w - r:
+                pts = []
+                for i in range(6):
+                    ang = math.radians(60 * i - 30)
+                    pts.append((x + math.cos(ang) * r, y + math.sin(ang) * r))
+                hexes.append((x, y, r, pts))
+                x += dx
+            y += dy
+            row += 1
+        self._hexes = hexes
+        # Prewarm on first paint and after resize. Indices from the previous
+        # grid are no longer valid, so rebuild the active waves as well.
+        self._pulse_centers = []
+        if hexes:
+            count = min(3, len(hexes))
+            for i, index in enumerate(random.sample(range(len(hexes)), count)):
+                self._pulse_centers.append((index, self._age - (0.28 + i * 0.38), random.uniform(0.85, 1.2)))
+            self._next_spawn = self._age + 0.35
+
+    def paintEvent(self, ev):
+        self._ensure_grid()
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        if not self._hexes:
+            p.end()
+            return
+        # base grid
+        for idx, (cx, cy, r, pts) in enumerate(self._hexes):
+            active = 0.0
+            for center_idx, t0, speed in self._pulse_centers:
+                pcx, pcy, _, _ = self._hexes[center_idx]
+                dist = math.hypot(cx - pcx, cy - pcy)
+                wave = (self._age - t0) * 180 * speed
+                delta = abs(dist - wave)
+                if delta < 42:
+                    active = max(active, 1.0 - delta / 42.0)
+            base_a = 18 + int(22 * (0.5 + 0.5 * math.sin((cx + cy) * 0.01 + self._age * 1.4)))
+            glow = int(120 * active)
+            p.setPen(QPen(QColor(75, 215, 255, base_a + glow), 1.2 + 1.1 * active))
+            for i in range(6):
+                a = pts[i]
+                b = pts[(i + 1) % 6]
+                p.drawLine(QPoint(round(a[0]), round(a[1])), QPoint(round(b[0]), round(b[1])))
+            if active > 0.18:
+                rr = r * (0.26 + 0.18 * active)
+                p.setPen(Qt.NoPen)
+                p.setBrush(QColor(90, 255, 210, int(36 + 88 * active)))
+                p.drawEllipse(QRectF(cx - rr, cy - rr, rr * 2, rr * 2))
+                p.setBrush(QColor(230, 255, 255, int(42 + 130 * active)))
+                p.drawEllipse(QRectF(cx - rr * 0.33, cy - rr * 0.33, rr * 0.66, rr * 0.66))
         p.end()

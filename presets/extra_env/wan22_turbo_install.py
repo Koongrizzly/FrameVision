@@ -9,7 +9,8 @@ installs/repairs normal WAN 2.2 first, then adds Turbo on top.
 
 What this installer does by default:
   1) Creates/reuses APP_ROOT\environments\.wan22_i2v, preferably as a local conda env.
-  2) Installs the Python deps used by the working WAN/Turbo tests.
+  2) Installs the Python deps used by the working WAN/Turbo tests, including
+     Triton-Windows, FlashAttention and SageAttention in that order.
   3) Downloads the complete Wan-AI/Wan2.2-TI2V-5B model snapshot into models\wan22,
      including the large diffusion_pytorch_model*.safetensors shards.
   4) Downloads the official Wan2.2 GitHub repo and merges its scripts into models\wan22.
@@ -53,10 +54,15 @@ from pathlib import Path
 PYTHON_VERSION = "3.11"
 TORCH_PACKAGES = ["torch==2.6.0", "torchvision==0.21.0", "torchaudio==2.6.0"]
 TORCH_INDEX_URL = "https://download.pytorch.org/whl/cu126"
-TRITON_PACKAGE = "triton-windows>=3.2,<3.3"
+TRITON_PACKAGE = "triton-windows==3.2.0.post21"
+TRITON_WINDOWS_RELEASES_URL = "https://github.com/woct0rdho/triton-windows/releases"
 FLASH_ATTN_WHEEL = (
     "https://huggingface.co/lldacing/flash-attention-windows-wheel/resolve/main/"
     "flash_attn-2.7.4+cu126torch2.6.0cxx11abiFALSE-cp311-cp311-win_amd64.whl?download=true"
+)
+SAGE_ATTN_WHEEL = (
+    "https://github.com/woct0rdho/SageAttention/releases/download/v2.2.0-windows.post3/"
+    "sageattention-2.2.0+cu126torch2.6.0.post3-cp39-abi3-win_amd64.whl"
 )
 
 BASE_REPO_ID = "Wan-AI/Wan2.2-TI2V-5B"
@@ -113,7 +119,6 @@ PIP_PACKAGES = [
     "numpy==1.26.4",
     "regex==2026.1.15",
     "psutil==7.2.2",
-    "sageattention==1.0.6",
     "sentencepiece",
     "protobuf",
 ]
@@ -138,6 +143,14 @@ def run(cmd: list[str], cwd: Path | None = None, env: dict[str, str] | None = No
     p = subprocess.run(cmd, cwd=str(cwd) if cwd else None, env=env)
     if p.returncode != 0:
         fail(f"Command failed with exit code {p.returncode}: {' '.join(cmd)}")
+
+
+def run_with_note(cmd: list[str], note: str, cwd: Path | None = None, env: dict[str, str] | None = None) -> None:
+    """Run a command and add a focused note when it fails."""
+    log("[RUN] " + " ".join(f'"{x}"' if " " in str(x) else str(x) for x in cmd))
+    p = subprocess.run(cmd, cwd=str(cwd) if cwd else None, env=env)
+    if p.returncode != 0:
+        fail(f"Command failed with exit code {p.returncode}: {' '.join(cmd)}\n{note}")
 
 
 def capture(cmd: list[str]) -> str:
@@ -265,10 +278,18 @@ def install_env_packages(py: Path, skip_flash: bool = False) -> None:
         verify_runtime_imports(py)
         return
 
-    log("\n[INFO] Installing Triton-Windows and FlashAttention...")
-    run([str(py), "-m", "pip", "install", "--upgrade", TRITON_PACKAGE])
-    run([str(py), "-m", "pip", "install", "--upgrade", FLASH_ATTN_WHEEL])
+    log("\n[INFO] Installing Triton-Windows, FlashAttention and SageAttention...")
+    log("       Order matters: Triton-Windows first, then FlashAttention, then SageAttention.")
+    run_with_note(
+        [str(py), "-m", "pip", "install", "--upgrade", "--no-warn-script-location", TRITON_PACKAGE],
+        "Triton-Windows install failed. For this Torch 2.6 / CUDA 12.6 env, use a compatible triton-windows 3.2.x release from: "
+        + TRITON_WINDOWS_RELEASES_URL,
+    )
+    run([str(py), "-m", "pip", "install", "--upgrade", "--no-warn-script-location", FLASH_ATTN_WHEEL])
+    run([str(py), "-m", "pip", "install", "--upgrade", "--force-reinstall", "--no-warn-script-location", SAGE_ATTN_WHEEL])
+    run([str(py), "-c", "import triton; print('triton', getattr(triton, '__version__', 'unknown'))"])
     run([str(py), "-c", "import flash_attn; print('flash_attn', getattr(flash_attn, '__version__', 'unknown'))"])
+    run([str(py), "-c", "import sageattention; print('sageattention import: ok')"])
     verify_runtime_imports(py)
 
 
@@ -299,6 +320,7 @@ required_imports = [
     ("cv2", "opencv-python"),
     ("peft", "peft"),
     ("psutil", "psutil"),
+    ("sageattention", "sageattention"),
 ]
 
 expected_versions = {
@@ -750,7 +772,7 @@ def verify_install(py: Path, repo_dir: Path, model_dir: Path, turbo_model_dir: P
     verify_dir_link(repo_dir / "wan_models" / "Wan2.2-TI2V-5B-Turbo", turbo_model_dir)
 
     log("[INFO] Verifying key imports in WAN env...")
-    run([str(py), "-c", "import torch, transformers, diffusers, omegaconf, huggingface_hub; print('torch', torch.__version__, 'cuda', torch.version.cuda, 'cuda_available', torch.cuda.is_available()); import flash_attn; print('flash_attn', getattr(flash_attn, '__version__', 'unknown'))"])
+    run([str(py), "-c", "import torch, transformers, diffusers, omegaconf, huggingface_hub; print('torch', torch.__version__, 'cuda', torch.version.cuda, 'cuda_available', torch.cuda.is_available()); import triton; print('triton', getattr(triton, '__version__', 'unknown')); import flash_attn; print('flash_attn', getattr(flash_attn, '__version__', 'unknown')); import sageattention; print('sageattention import: ok')"])
 
 
 def parse_args() -> argparse.Namespace:

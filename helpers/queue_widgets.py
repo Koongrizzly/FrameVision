@@ -9,7 +9,8 @@ from typing import Optional, Any, Union
 import subprocess
 from functools import lru_cache
 
-from PySide6.QtCore import QUrl, Qt, QTimer, Signal, QEvent
+from PySide6.QtCore import QUrl, Qt, QTimer, Signal, QEvent, QFileSystemWatcher
+from helpers.queue_system import measure, record, install_probe
 from PySide6.QtGui import QAction, QColor, QDesktopServices, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QWidget, QLabel, QToolButton, QProgressBar,
@@ -125,6 +126,209 @@ def _ensure_video_preview(video_path: Path, thumbs_dir: Path, scale_width: int =
 from PySide6.QtCore import QObject, QTimer
 from PySide6.QtWidgets import QCheckBox
 
+def resolve_job_output(data: dict, job_path: Path) -> Optional[Path]:
+    """Resolve output without creating or touching Qt widgets."""
+    d = data or {}
+    args = d.get("args") if isinstance(d.get("args"), dict) else {}
+    # Fast path: direct 'produced' field if it points to a real file (helps ace_text2music WAV, etc.)
+    try:
+        produced_val = d.get("produced")
+        if isinstance(produced_val, str):
+            p = Path(produced_val).expanduser()
+            if p.is_file():
+                return p
+    except Exception:
+        pass
+
+    # Identify source (never return this)
+    src_path = None
+    try:
+        src = d.get("input") or args.get("infile") or args.get("input")
+        src_path = Path(src).expanduser() if src else None
+    except Exception:
+        src_path = None
+
+    # Helper to normalize a value into a Path (respect out_dir when relative)
+    def _as_path(val) -> Optional[Path]:
+        if not val:
+            return None
+        try:
+            p = Path(str(val)).expanduser()
+            if not p.is_absolute():
+                out_dir = d.get("out_dir") or args.get("out_dir")
+                if out_dir:
+                    p = Path(out_dir).expanduser() / p
+            return p
+        except Exception:
+            return None
+
+    # Media extensions we care about
+    media_exts = {
+        '.mp4','.mov','.mkv','.avi','.webm',
+        '.mp3','.wav','.flac','.m4a','.aac','.ogg',
+        '.gif','.png','.jpg','.jpeg','.bmp','.tif','.tiff'
+    }
+
+    def _valid_file(p: Optional[Path]) -> Optional[Path]:
+        try:
+            if not p:
+                return None
+            p = p.expanduser()
+            if not p.exists() or not p.is_file():
+                return None
+            if p.suffix.lower() not in media_exts:
+                return None
+            if src_path and p.resolve() == src_path.resolve():
+                return None
+            return p
+        except Exception:
+            return None
+
+    # 0) Prefer explicit single-file fields in common schemas
+    single_keys = ("produced","outfile","output","result","file","path")
+    for k in single_keys:
+        p = _valid_file(_as_path((d.get(k) if k in d else args.get(k))))
+        if p:
+            return p
+
+    # 0b) Prefer list fields if present
+    list_keys = ("outputs","produced_files","results","files","artifacts","saved")
+    for k in list_keys:
+        seq = d.get(k) or args.get(k)
+        if isinstance(seq, (list, tuple)):
+            for item in seq:
+                p = _valid_file(_as_path(item))
+                if p:
+                    return p
+
+    # 1) If explicit outfile exists but is a directory, look inside that
+    out = args.get("outfile") or d.get("outfile")
+    out_path = _as_path(out)
+    if out_path and out_path.is_dir():
+        out_dir = out_path
+    else:
+        out_dir = _as_path(d.get("out_dir") or args.get("out_dir"))
+
+    # 2) Scoring-based selection inside out_dir instead of always picking the newest
+    if out_dir and out_dir.is_dir():
+        # Reference stems to match against
+        ref_stems = set()
+        try:
+            if src_path:
+                ref_stems.add(src_path.stem)
+        except Exception:
+            pass
+        try:
+            if out_path and out_path.is_file():
+                ref_stems.add(out_path.stem)
+        except Exception:
+            pass
+        for ref_key in ("label","title","outname","name","basename"):
+            v = (args.get(ref_key) if isinstance(args, dict) else None) or d.get(ref_key)
+            if v:
+                try:
+                    ref_stems.add(Path(str(v)).stem)
+                except Exception:
+                    pass
+        for id_key in ("job_id","id","jobid"):
+            v = (args.get(id_key) if isinstance(args, dict) else None) or d.get(id_key)
+            if v:
+                try:
+                    ref_stems.add(str(v))
+                except Exception:
+                    pass
+
+        # Reference times
+        def _as_epoch(val):
+            if val is None:
+                return None
+            try:
+                return float(val)
+            except Exception:
+                pass
+            import datetime as _dt
+            for fmt in ("%Y-%m-%d %H:%M:%S",):
+                try:
+                    return _dt.datetime.strptime(str(val), fmt).timestamp()
+                except Exception:
+                    continue
+            try:
+                return _dt.datetime.fromisoformat(str(val)).timestamp()
+            except Exception:
+                return None
+
+        started = _as_epoch(d.get("started_at"))
+        finished = _as_epoch(d.get("finished_at"))
+        # Fall back to JSON mtime if finished is unknown
+        if finished is None:
+            try:
+                finished = Path(job_path).stat().st_mtime
+            except Exception:
+                finished = None
+
+        candidates = []
+        for p in out_dir.iterdir():
+            try:
+                if not p.is_file():
+                    continue
+                if p.suffix.lower() not in media_exts:
+                    continue
+                if src_path and p.resolve() == src_path.resolve():
+                    continue
+                st = p.stat()
+                mtime = st.st_mtime
+
+                # Scoring
+                score = 0.0
+
+                # Strong match: exactly matches declared outfile
+                if out_path and out_path.is_file():
+                    if p.resolve() == out_path.resolve():
+                        score += 100.0
+
+                # Name similarity
+                try:
+                    for rs in ref_stems:
+                        if not rs:
+                            continue
+                        if p.stem == rs:
+                            score += 50.0
+                        elif rs in p.stem:
+                            score += 30.0
+                except Exception:
+                    pass
+
+                # Time proximity (prefer files finished near the job's finish time)
+                ref_time = finished or started
+                if ref_time is not None:
+                    try:
+                        minutes = abs(mtime - ref_time) / 60.0
+                        # up to +10 when within 0–1 min, tapering to 0 by 10 min
+                        time_score = max(0.0, 10.0 - min(10.0, minutes))
+                        score += time_score
+                    except Exception:
+                        pass
+
+                # As a very weak tie-breaker, prefer larger (likely final) files
+                try:
+                    size_mb = st.st_size / (1024 * 1024.0)
+                    score += min(2.0, size_mb / 512.0)  # +2 at 1GB, tiny otherwise
+                except Exception:
+                    pass
+
+                candidates.append((score, mtime, p))
+            except Exception:
+                continue
+
+        if candidates:
+            # sort by score desc, then by mtime desc
+            candidates.sort(key=lambda t: (t[0], t[1]), reverse=True)
+            best = candidates[0][2]
+            return best
+
+    return None
+
+
 class _AutoPlayLastController(QObject):
     def __init__(self, host_widget, checkbox: QCheckBox, done_dir: Path):
         super().__init__(host_widget)
@@ -137,89 +341,115 @@ class _AutoPlayLastController(QObject):
                 self.seen = {str(p) for p in self.done_dir.glob("*.json")}
         except Exception:
             self.seen = set()
+        self._dirty = True
+        self._last_scan = 0.0
+        self._pending = None
+        self._invalid = {}
+        self.watch = QFileSystemWatcher(self)
+        self.watch.directoryChanged.connect(self._directory_changed)
         self.poll = QTimer(self)
-        # Low-frequency scan: this watches only Finished jobs for autoplay.
-        # 900ms made the done-folder stat scan run constantly while the media player was active.
         self.poll.setInterval(3000)
         self.poll.timeout.connect(self._tick)
-        self.poll.start()
+        self.open_timer = QTimer(self)
+        self.open_timer.setSingleShot(True)
+        self.open_timer.setInterval(2000)
+        self.open_timer.timeout.connect(self._open_pending)
+        self.chk.toggled.connect(self._set_enabled)
+        self._set_enabled(self.chk.isChecked())
+        install_probe(self)
 
+    def _directory_changed(self, *_):
+        self._dirty = True
+
+    def _set_enabled(self, enabled):
+        if enabled:
+            self._dirty = True
+            self._ensure_watch()
+            self.poll.start()
+        else:
+            self.poll.stop()
+            self.open_timer.stop()
+            self._pending = None
+            paths = self.watch.directories()
+            if paths:
+                self.watch.removePaths(paths)
+
+    def _ensure_watch(self):
+        if self.done_dir and str(self.done_dir) not in self.watch.directories():
+            if self.done_dir.is_dir():
+                self.watch.addPath(str(self.done_dir))
+
+    @measure("autoplay_tick")
     def _tick(self):
-        # Only act when toggle is on
+        if not self.chk.isChecked() or not self.done_dir:
+            return
+        # Watcher notifications are hints, not a guarantee (Windows rename/replace).
+        # Reconcile periodically even if no notification arrives.
+        now = time.monotonic()
+        if not self._dirty and now - self._last_scan < (30 if self.watch.directories() else 3):
+            return
+        self._dirty = False
+        self._last_scan = now
+        self._ensure_watch()
         try:
-            if not (self.chk and self.chk.isChecked() and self.done_dir and self.done_dir.exists()):
+            latest = None
+            latest_ts = -1
+            current = set()
+            record("autoplay_directory_scans")
+            with os.scandir(self.done_dir) as entries:
+                for entry in entries:
+                    name = entry.name
+                    if not name.endswith(".json") or name.startswith("_") or name.endswith((".progress.json", ".meta.json")):
+                        continue
+                    try:
+                        if not entry.is_file():
+                            continue
+                        current.add(str(Path(entry.path)))
+                        ts = entry.stat().st_mtime_ns
+                        if ts > latest_ts:
+                            latest = Path(entry.path)
+                            latest_ts = ts
+                    except OSError:
+                        continue
+            self.seen.intersection_update(current)
+            self._invalid = {k: v for k, v in self._invalid.items() if k in current}
+            if latest is None or str(latest) in self.seen:
                 return
-            latest = None; latest_ts = -1.0
-            for p in self.done_dir.glob("*.json"):
-                try:
-                    ts = p.stat().st_mtime
-                    if ts > latest_ts:
-                        latest = p; latest_ts = ts
-                except Exception:
-                    continue
-            if not latest:
+            failed_stamp, failures = self._invalid.get(str(latest), (None, 0))
+            if failed_stamp == latest_ts and failures >= 3:
                 return
-            key = str(latest)
-            if key in self.seen:
-                return
-            # mark seen and schedule open with 2s delay
-            self.seen.add(key)
-            QTimer.singleShot(2000, lambda: self._open_job(latest))
-        except Exception:
-            pass
+            self._pending = (latest, latest_ts)
+            self.open_timer.start()
+        except OSError:
+            self._dirty = True
 
-    
+    def _open_pending(self):
+        pending = self._pending
+        self._pending = None
+        if pending is not None and self.chk.isChecked():
+            job, stamp = pending
+            if self._open_job(job):
+                self.seen.add(str(job))
+                self._invalid.pop(str(job), None)
+            else:
+                # Retry temporary locks or partial writes, but bound retries for unchanged bad JSON.
+                previous, count = self._invalid.get(str(job), (None, 0))
+                self._invalid[str(job)] = (stamp, count + 1 if previous == stamp else 1)
+                self._dirty = True
+
+    @measure("autoplay_open")
     def _open_job(self, job_json: Path):
         try:
-            # Resolve media using JobRowWidget logic
-            w = JobRowWidget(job_json, "done")
-
-            # Prefer multi-output playback for audio jobs (Ace Step can generate multiple tracks).
-            # Backwards compatible: if only one file is detected, we fall back to single-file open.
-            audio_exts = {".mp3", ".wav", ".flac", ".m4a", ".aac", ".ogg"}
-
-            def _norm_paths(seq):
-                out = []
-                if not isinstance(seq, (list, tuple)):
-                    return out
-                d = getattr(w, "data", None) or {}
-                args = d.get("args") if isinstance(d.get("args"), dict) else {}
-                out_dir = d.get("out_dir") or args.get("out_dir")
-                for item in seq:
-                    try:
-                        p = Path(str(item)).expanduser()
-                        if out_dir and not p.is_absolute():
-                            p = Path(str(out_dir)).expanduser() / p
-                        if p.exists() and p.is_file():
-                            out.append(p)
-                    except Exception:
-                        continue
-                return out
-
-            files = []
             try:
-                d = getattr(w, "data", None) or {}
-                args = d.get("args") if isinstance(d.get("args"), dict) else {}
-                seq = d.get("files") or args.get("files")
-                files = _norm_paths(seq)
-            except Exception:
-                files = []
-
-            # If we have multiple audio outputs, open them one-by-one so the music player
-            # can auto-build a playlist.
-            multi_audio = [p for p in files if p.suffix.lower() in audio_exts]
-            if len(multi_audio) >= 2:
-                # Stable ordering: filename first (track_01, track_02, ...)
-                try:
-                    multi_audio = sorted(multi_audio, key=lambda p: (p.name.lower(), str(p).lower()))
-                except Exception:
-                    pass
-            else:
-                multi_audio = []
-
-            media = w._resolve_output_file()
+                record("autoplay_manifest_reads")
+                d = json.loads(job_json.read_text(encoding="utf-8"))
+                if not isinstance(d, dict):
+                    return False
+            except (OSError, ValueError):
+                return False
+            media, multi_audio = prepare_queue_output(d, job_json)
             if not (media and Path(media).exists()):
-                return
+                return True
             path_obj = Path(media)
 
             # Prefer internal player on the real app host
@@ -236,7 +466,7 @@ class _AutoPlayLastController(QObject):
                             if multi_audio:
                                 for i, p in enumerate(multi_audio):
                                     try:
-                                        QTimer.singleShot(40 * i, lambda pp=p: v.open(pp))
+                                        QTimer.singleShot(40 * i, lambda pp=p, player=v: player.open(pp) if self.chk.isChecked() else None)
                                     except Exception:
                                         try:
                                             v.open(p)
@@ -244,26 +474,168 @@ class _AutoPlayLastController(QObject):
                                             pass
                             else:
                                 v.open(path_obj)
-                            # Optional HUD/info if present; best-effort
-                            try:
-                                if hasattr(h, "hud"):
-                                    h.hud.set_info(path_obj)
-                                if hasattr(h, "video") and hasattr(h.video, "set_info_text"):
-                                    # compose_video_info_text is defined in the app; best-effort import
-                                    try:
-                                        from helpers.framevision_app import compose_video_info_text  # type: ignore
-                                        h.video.set_info_text(compose_video_info_text(path_obj))
-                                    except Exception:
-                                        pass
-                            except Exception:
-                                pass
-                            return
+                            # VideoPane.open already updates HUD and probes media metadata.
+                            return True
                     except Exception:
                         pass
             # If we couldn't find an internal player, do nothing to avoid launching external apps.
         except Exception:
             pass
+        return True
 
+
+
+def prepare_queue_output(d, job_json):
+    args = d.get("args") if isinstance(d.get("args"), dict) else {}
+    if bool(d.get("assistant_chat_only") or args.get("assistant_chat_only")):
+        return None, ()
+
+    # Prefer multi-output playback for audio jobs (Ace Step can generate multiple tracks).
+    # Backwards compatible: if only one file is detected, we fall back to single-file open.
+    audio_exts = {".mp3", ".wav", ".flac", ".m4a", ".aac", ".ogg"}
+
+    def _norm_paths(seq):
+        out = []
+        if not isinstance(seq, (list, tuple)):
+            return out
+        args = d.get("args") if isinstance(d.get("args"), dict) else {}
+        out_dir = d.get("out_dir") or args.get("out_dir")
+        for item in seq:
+            try:
+                p = Path(str(item)).expanduser()
+                if out_dir and not p.is_absolute():
+                    p = Path(str(out_dir)).expanduser() / p
+                if p.exists() and p.is_file():
+                    out.append(p)
+            except Exception:
+                continue
+        return out
+
+    files = []
+    try:
+        args = d.get("args") if isinstance(d.get("args"), dict) else {}
+        seq = d.get("files") or args.get("files")
+        files = _norm_paths(seq)
+    except Exception:
+        files = []
+
+    # If we have multiple audio outputs, open them one-by-one so the music player
+    # can auto-build a playlist.
+    multi_audio = [p for p in files if p.suffix.lower() in audio_exts]
+    if len(multi_audio) >= 2:
+        # Stable ordering: filename first (track_01, track_02, ...)
+        try:
+            multi_audio = sorted(multi_audio, key=lambda p: (p.name.lower(), str(p).lower()))
+        except Exception:
+            pass
+    else:
+        multi_audio = []
+
+    media = resolve_job_output(d, job_json)
+    return media, multi_audio
+
+
+class _SharedAutoPlayController(QObject):
+    def __init__(self, host_widget, checkbox, monitor):
+        super().__init__(host_widget)
+        self.host = host_widget
+        self.chk = checkbox
+        self.monitor = monitor
+        self.seen = None
+        self._last_done_rows = None
+        self.pending = None
+        self.open_timer = QTimer(self)
+        self.open_timer.setSingleShot(True)
+        self.open_timer.setInterval(2000)
+        self.open_timer.timeout.connect(self._open_pending)
+        monitor.changed.connect(self._changed)
+        checkbox.toggled.connect(self._enabled)
+        self._enabled(checkbox.isChecked())
+        install_probe(self)
+
+    def _enabled(self, enabled):
+        self.open_timer.stop()
+        self.pending = None
+        self._last_done_rows = None
+        self.monitor.set_interest(autoplay=enabled)
+
+    @measure("autoplay_snapshot_gui")
+    def _changed(self, result):
+        if 'done' not in result: return
+        rows = result['done']
+        if rows is self._last_done_rows:
+            return
+        self._last_done_rows = rows
+        if self.seen is None:
+            self.seen = set(rows)
+            return
+        self.seen.intersection_update(rows)
+        if self.pending and self.pending[0] not in rows:
+            self.open_timer.stop()
+            self.pending = None
+        if not self.chk.isChecked() or not rows: return
+        latest = max(rows, key=lambda p: rows[p][0][0])
+        if latest in self.seen:
+            self.open_timer.stop()
+            self.pending = None
+            return
+        stamp, data, media, audio, retry = rows[latest]
+        if data is None or retry:
+            # Never open an older queued result while the newest is incomplete.
+            self.open_timer.stop()
+            self.pending = None
+            return
+        if not media:
+            self.open_timer.stop()
+            self.pending = None
+            self.seen.update(p for p,r in rows.items() if r[0][0] <= stamp[0])
+            return
+        if self.pending and self.pending[0] == latest and self.pending[1] == stamp: return
+        self.pending = (latest, stamp, media, audio)
+        self.open_timer.start()
+
+    @measure('autoplay_open')
+    def _open_pending(self):
+        pending, self.pending = self.pending, None
+        if not pending or not self.chk.isChecked(): return
+        job, stamp, path_obj, multi_audio = pending
+        row = self.monitor.snapshot.get('done', {}).get(job)
+        if not row or row[0] != stamp or row[4]:
+            return
+        # A newer completion may have arrived during the two-second delay.
+        path_obj, multi_audio = row[2], row[3]
+        self.seen.update(p for p,r in self.monitor.snapshot.get("done", {}).items() if r[0][0] <= stamp[0])
+        if not path_obj: return
+        try:
+            # Prefer internal player on the real app host
+            hosts = [self.host, getattr(self.host, "main", None), self.host.window() if hasattr(self.host, "window") else None]
+            for h in hosts:
+                if not h:
+                    continue
+                # Direct attributes used throughout the app
+                for attr in ("video", "player"):
+                    try:
+                        v = getattr(h, attr, None)
+                        if v and hasattr(v, "open"):
+                            # Multi-track (audio) autoplay: open each file sequentially.
+                            if multi_audio:
+                                for i, p in enumerate(multi_audio):
+                                    try:
+                                        QTimer.singleShot(40 * i, lambda pp=p, player=v: player.open(pp) if self.chk.isChecked() else None)
+                                    except Exception:
+                                        try:
+                                            v.open(p)
+                                        except Exception:
+                                            pass
+                            else:
+                                v.open(path_obj)
+                            # VideoPane.open already updates HUD and probes media metadata.
+                            return True
+                    except Exception:
+                        pass
+            # If we couldn't find an internal player, do nothing to avoid launching external apps.
+        except Exception:
+            pass
 
 
 def install_queue_toggle_play_last(pane_widget, grid_layout, config: dict, save_config_callable, done_dir: Path):
@@ -300,13 +672,13 @@ def install_queue_toggle_play_last(pane_widget, grid_layout, config: dict, save_
 
         cb_pause.stateChanged.connect(_on_pause_toggle)
 
-        cb_cleanup = QCheckBox("Auto clean-up queue")
-        cb_cleanup.setToolTip("When enabled, the app will archive old Done/Failed jobs before hitting the limit by moving their job JSONs to: jobs\\done\\old_jobs")
-        cb_cleanup.setChecked(bool(config.get("queue_auto_cleanup", False)))
+        cb_override_llm = QCheckBox("Override safety check")
+        cb_override_llm.setToolTip("Warning: disabling the safety check allows an LLM to stay loaded while queue jobs run. Only use this if you have enough VRAM, otherwise jobs may be very slow or crash.")
+        cb_override_llm.setChecked(bool(config.get("queue_override_llm_safety_check", False)))
 
-        def _on_cleanup_toggle(v):
+        def _on_override_llm_toggle(v):
             try:
-                config["queue_auto_cleanup"] = bool(v)
+                config["queue_override_llm_safety_check"] = bool(v)
                 if callable(save_config_callable):
                     save_config_callable()
             except Exception:
@@ -316,7 +688,7 @@ def install_queue_toggle_play_last(pane_widget, grid_layout, config: dict, save_
             except Exception:
                 pass
 
-        cb_cleanup.stateChanged.connect(_on_cleanup_toggle)
+        cb_override_llm.stateChanged.connect(_on_override_llm_toggle)
 
         def _on_toggle(v):
             try:
@@ -345,7 +717,7 @@ def install_queue_toggle_play_last(pane_widget, grid_layout, config: dict, save_
             h.setSpacing(12)
             h.addWidget(cb)
             h.addWidget(cb_pause)
-            h.addWidget(cb_cleanup)
+            h.addWidget(cb_override_llm)
             h.addStretch(1)
         except Exception:
             row_widget = None
@@ -356,7 +728,7 @@ def install_queue_toggle_play_last(pane_widget, grid_layout, config: dict, save_
             else:
                 grid_layout.addWidget(cb, row, 0, 1, 1, Qt.AlignLeft)
                 grid_layout.addWidget(cb_pause, row, 1, 1, 1, Qt.AlignLeft)
-                grid_layout.addWidget(cb_cleanup, row, 2, 1, 1, Qt.AlignLeft)
+                grid_layout.addWidget(cb_override_llm, row, 3, 1, 1, Qt.AlignLeft)
         except Exception:
             try:
                 if row_widget is not None:
@@ -364,12 +736,13 @@ def install_queue_toggle_play_last(pane_widget, grid_layout, config: dict, save_
                 else:
                     grid_layout.addWidget(cb, row, 0, 1, 1)
                     grid_layout.addWidget(cb_pause, row, 1, 1, 1)
-                    grid_layout.addWidget(cb_cleanup, row, 2, 1, 1)
+                    grid_layout.addWidget(cb_override_llm, row, 3, 1, 1)
             except Exception:
                 pass
 
         # Start controller that polls done_dir and plays via internal player
-        ctl = _AutoPlayLastController(pane_widget, cb, done_dir)
+        monitor = getattr(pane_widget, "_queue_monitor", None)
+        ctl = _SharedAutoPlayController(pane_widget, cb, monitor) if monitor else _AutoPlayLastController(pane_widget, cb, done_dir)
         # Keep a reference on the pane to avoid GC
         try:
             setattr(pane_widget, "_autoplay_last_ctl", ctl)
@@ -462,7 +835,8 @@ class JobRowWidget(QWidget):
                     self._recent_notified = True
         except Exception:
             pass
-    def __init__(self, job_path: Path, status: str, parent: Optional[QWidget] = None):
+    @measure("job_row_construction")
+    def __init__(self, job_path: Path, status: str, parent: Optional[QWidget] = None, snapshot_row=None, monitor=None):
         super().__init__(parent)
         self.setObjectName("JobRowWidget")
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
@@ -470,6 +844,8 @@ class JobRowWidget(QWidget):
         self.job_path = Path(job_path)
         self.status = status
         self.data: dict[str, Any] = {}
+        self._monitor = monitor
+        self._snapshot_row = snapshot_row
         self._load_json_safely()
         self._resolved_output_cache = None
         self._resolved_output_stamp = None
@@ -603,13 +979,8 @@ class JobRowWidget(QWidget):
         self._update_button_visibility()
         self._apply_status_style()
 
-        # If running, poll for refresh
-        if self._status_from_fs() == "running" or self.status == "running":
-            self.timer = QTimer(self)
-            self.timer.timeout.connect(self.refresh)
-            self.timer.start(1000)
-
-                # Enable custom context menu
+        # Running rows are refreshed exclusively by QueuePane's shared monitor.
+        # Enable custom context menu
         self.setContextMenuPolicy(Qt.DefaultContextMenu)
 
     def changeEvent(self, event) -> None:
@@ -625,21 +996,28 @@ class JobRowWidget(QWidget):
 
     # ---------- Public ----------
 
+    def refresh_elapsed(self) -> None:
+        """Cheap clock update; called only by the visible QueuePane."""
+        value = self._time_text()
+        if self.timeinfo.text() != value:
+            self.timeinfo.setText(value)
+            self.timeinfo.setVisible(bool(value.strip()))
+
     def refresh(self) -> None:
         """Re-read JSON and update UI state. Called externally by QueuePane.
 
         Note: Queue refresh happens on the GUI thread. Thumbnail work (and especially ffmpeg preview generation)
         can hitch video playback, so we only refresh the thumbnail when the job JSON or status actually changes.
         """
-        # Track job JSON mtime to avoid redundant thumbnail work.
-        try:
-            from pathlib import Path as _Path
-            _p = _Path(str(self.job_path))
-            _job_mtime = _p.stat().st_mtime if _p.exists() else None
-        except Exception:
-            _job_mtime = None
-
+        # Monitor-backed rows use the cached file stamp, not GUI-side stat/read calls.
         self._load_json_safely()
+        if self._monitor is not None:
+            _job_mtime = self._snapshot_row[0] if self._snapshot_row else None
+        else:
+            try:
+                _job_mtime = self.job_path.stat().st_mtime
+            except OSError:
+                _job_mtime = None
 
         # Update text + progress every time (cheap).
         self.title.setText(self._title_text())
@@ -651,8 +1029,10 @@ class JobRowWidget(QWidget):
             pass
 
         self._update_progressbar()
-        self._update_button_visibility()
-        self._apply_status_style()
+        if getattr(self, "_last_refresh_status", None) != self.status:
+            self._update_button_visibility()
+            self._apply_status_style()
+            self._last_refresh_status = self.status
 
         # Decide if thumbnail needs refresh.
         try:
@@ -666,7 +1046,7 @@ class JobRowWidget(QWidget):
             if pm is not None and (not pm.isNull()):
                 # If the job JSON mtime and status are unchanged, keep existing thumbnail.
                 prev = getattr(self, "_thumb_stamp", None)
-                if prev == (_job_mtime, cur_status):
+                if prev == (_job_mtime, cur_status) or (prev and prev[1] == cur_status and cur_status in ("running", "pending", "queued")):
                     need_thumb = False
         except Exception:
             need_thumb = True
@@ -722,14 +1102,17 @@ class JobRowWidget(QWidget):
         if status == "running":
             act_cancel = QAction(self.style().standardIcon(QStyle.SP_BrowserStop), "Cancel job", self)
             act_to_pending = QAction(self.style().standardIcon(QStyle.SP_ArrowLeft), "Move back to pending", self)
+            act_to_stale = QAction(self.style().standardIcon(QStyle.SP_TrashIcon), "Move stuck job to stale", self)
             act_info = QAction(self.style().standardIcon(QStyle.SP_FileIcon), "Show info", self)
 
             act_cancel.triggered.connect(self._cancel_job)
             act_to_pending.triggered.connect(lambda: self._move_job_to("pending"))
+            act_to_stale.triggered.connect(lambda: self._move_job_to("stale"))
             act_info.triggered.connect(self._view_json)
 
             menu.addAction(act_cancel)
             menu.addAction(act_to_pending)
+            menu.addAction(act_to_stale)
             menu.addSeparator()
             menu.addAction(act_info)
 
@@ -863,7 +1246,7 @@ class JobRowWidget(QWidget):
             return jobs_dirs()
         except Exception:
             base = self._fallback_base_root()
-            d = {k: base / 'jobs' / k for k in ('pending','running','done','failed')}
+            d = {k: base / 'jobs' / k for k in ('pending','running','done','failed','stale')}
             for p in d.values():
                 try:
                     p.mkdir(parents=True, exist_ok=True)
@@ -894,7 +1277,24 @@ class JobRowWidget(QWidget):
             except Exception:
                 pass
 
+            if target_status == "stale":
+                try:
+                    txt = src.read_text(encoding="utf-8", errors="replace")
+                    data = json.loads(txt) if txt.strip() else {}
+                    if isinstance(data, dict):
+                        data["status"] = "stale"
+                        data["stale_recovered_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                        data["stale_reason"] = "moved-from-queue-ui"
+                        src.write_text(json.dumps(data, indent=2), encoding="utf-8")
+                except Exception:
+                    pass
             shutil.move(str(src), str(dst))
+            try:
+                for side in (src.with_suffix(src.suffix + ".cancel"), src.with_suffix(".progress.json"), src.with_suffix(src.suffix + ".progress.json")):
+                    if side.exists():
+                        side.unlink()
+            except Exception:
+                pass
             self.job_path = Path(dst)
             self.status = target_status
             self.refresh()
@@ -1032,6 +1432,17 @@ class JobRowWidget(QWidget):
             pass
 
     def _load_json_safely(self) -> None:
+        if self._monitor is not None:
+            row = self._monitor.snapshot.get(self.status, {}).get(self.job_path)
+            if row is not None and row[1] is not None:
+                if not self._snapshot_row or row[1] is not self._snapshot_row[1] or not self.data:
+                    import copy
+                    self.data = copy.deepcopy(row[1])
+                self._snapshot_row = row
+            elif self._snapshot_row is not None and not self.data:
+                import copy
+                self.data = copy.deepcopy(self._snapshot_row[1] or {})
+            return
         try:
             txt = Path(self.job_path).read_text(encoding="utf-8")
             self.data = json.loads(txt)
@@ -1558,6 +1969,12 @@ class JobRowWidget(QWidget):
         args = d.get("args") if isinstance(d.get("args"), dict) else {}
 
         status = (self._status_from_fs() or self.status).lower()
+        try:
+            wait_msg = str(d.get("waiting_reason") or "").strip()
+            if wait_msg:
+                return wait_msg
+        except Exception:
+            pass
         if status in ("done",):
             jobname = self.job_path.stem
             started = d.get("started_at")
@@ -1744,11 +2161,110 @@ class JobRowWidget(QWidget):
         color = self._status_color(status)
         self.status_strip.setStyleSheet(f"background: {color};")
 
+    def _hypir_video_frame_progress(self):
+        if self._monitor is not None:
+            row = self._snapshot_row
+            return row[5][0] if row and len(row) > 5 else None
+        # No filesystem polling from standalone cards either.
+        return None
+
+    def _seedvr2_video_frame_progress(self):
+        if self._monitor is not None:
+            row = self._snapshot_row
+            return row[5][1] if row and len(row) > 5 else None
+        return None
+
+    def _real_progress_eta(self, done: int, total: int) -> str:
+        """Estimate remaining time from recent *real frame* progress only.
+
+        Samples begin when completed frames are observable, so extraction,
+        model loading and warm-up do not get counted as per-frame processing.
+        A rolling window also lets the estimate adapt if throughput changes.
+        """
+        try:
+            if done <= 0 or total <= done:
+                if total > 0 and done >= total:
+                    return ""
+                return ""
+            now = time.time()
+            samples = getattr(self, "_real_progress_samples", None)
+            if not isinstance(samples, list):
+                samples = []
+            # Reset if this is a new/restarted job or progress moved backwards.
+            if samples and done < samples[-1][1]:
+                samples = []
+            if not samples or done != samples[-1][1]:
+                samples.append((now, int(done)))
+            # Keep up to ~2 minutes, but preserve enough frame delta for a stable ETA.
+            cutoff = now - 120.0
+            while len(samples) > 2 and samples[1][0] < cutoff:
+                samples.pop(0)
+            self._real_progress_samples = samples
+            if len(samples) < 2:
+                return ""
+            first_t, first_d = samples[0]
+            last_t, last_d = samples[-1]
+            dt = float(last_t - first_t)
+            dd = int(last_d - first_d)
+            # Avoid displaying wild estimates from only a moment of data.
+            if dt < 8.0 or dd <= 0:
+                return ""
+            rate = float(dd) / dt
+            if rate <= 0:
+                return ""
+            remain = max(0.0, float(total - done) / rate)
+            if remain <= 0:
+                return ""
+            return f" • ETA ~{self._fmt_dur(remain)}"
+        except Exception:
+            return ""
+
     def _update_progressbar(self) -> None:
         status = self._status_from_fs() or self.status
         d = self.data or {}
-        # Accept various keys for progress
-        pct = d.get("pct") or d.get("progress") or d.get("percent") or (d.get("metrics") or {}).get("progress")
+
+        # HYPIR video has nested per-tile progress bars. Never use those as the
+        # Queue card's overall percentage; use completed video frames instead.
+        hypir_frames = self._hypir_video_frame_progress() if status == "running" else None
+        if hypir_frames is not None:
+            done, total = hypir_frames
+            if total > 0:
+                pct = max(0.0, min(99.0, (float(done) * 100.0) / float(total)))
+                eta = self._real_progress_eta(done, total)
+                self.bar.setRange(0, 100)
+                self.bar.setValue(int(pct))
+                self.bar.setTextVisible(True)
+                self.bar.setFormat(f"{done}/{total}  ({pct:.1f}%){eta}")
+            else:
+                # FFmpeg is still extracting the source frame sequence.  An
+                # indeterminate bar is more truthful than the nested tqdm 99%.
+                self.bar.setRange(0, 0)
+                self.bar.setTextVisible(True)
+                self.bar.setFormat("Preparing frames...")
+            return
+
+        # SeedVR2 also has nested phase progress bars that repeatedly reach
+        # 100%.  The runner sidecar reports whole-video completed frames.
+        seed_frames = self._seedvr2_video_frame_progress() if status == "running" else None
+        if seed_frames is not None:
+            done, total = seed_frames
+            if total > 0:
+                pct = max(0.0, min(99.0, (float(done) * 100.0) / float(total)))
+                eta = self._real_progress_eta(done, total)
+                self.bar.setRange(0, 100)
+                self.bar.setValue(int(pct))
+                self.bar.setTextVisible(True)
+                self.bar.setFormat(f"{done}/{total}  ({pct:.1f}%){eta}")
+            else:
+                self.bar.setRange(0, 0)
+                self.bar.setTextVisible(True)
+                self.bar.setFormat("Preparing SeedVR2...")
+            return
+
+        # Generic progress for all non-HYPIR/SeedVR2 jobs.
+        metrics = d.get("metrics") if isinstance(d.get("metrics"), dict) else {}
+        pct = next((v for v in (d.get("pct"), d.get("progress"), d.get("percent"),
+                                metrics.get("progress")) if v is not None), None)
         try:
             if pct is not None:
                 pct = float(pct)
@@ -1879,234 +2395,34 @@ class JobRowWidget(QWidget):
                 pass
         return None
 
-    def _resolve_output_file(self) -> Optional[Path]:
-        d = self.data or {}
-        args = d.get("args") if isinstance(d.get("args"), dict) else {}
-
-        # Cache finished/failed output resolution. Some job schemas force a scan of out_dir;
-        # doing that repeatedly from every queue refresh is expensive and can stutter playback.
+    @measure("row_output_resolution")
+    def _resolve_output_file(self, *, allow_discovery=False) -> Optional[Path]:
+        if self._monitor is not None and self.status in ('done', 'failed'):
+            self._load_json_safely()
+            cached = self._snapshot_row[2] if self._snapshot_row else None
+            if not allow_discovery or (cached and cached.is_file()):
+                return cached
+            # Explicit user actions can recover media moved since the snapshot.
+            return resolve_job_output(self.data, self.job_path)
+        st = None
         try:
-            st = Path(self.job_path).stat().st_mtime if Path(self.job_path).exists() else None
-            status = (self._status_from_fs() or self.status or "").lower()
-            if status in ("done", "failed") and getattr(self, "_resolved_output_stamp", None) == st:
-                cached = getattr(self, "_resolved_output_cache", None)
-                if cached:
-                    cp = Path(cached)
-                    if cp.exists() and cp.is_file():
-                        return cp
-        except Exception:
-            st = None
-
-        # Fast path: direct 'produced' field if it points to a real file (helps ace_text2music WAV, etc.)
-        try:
-            produced_val = d.get("produced")
-            if isinstance(produced_val, str):
-                p = Path(produced_val).expanduser()
-                if p.is_file():
-                    return _cache_and_return(p) if '_cache_and_return' in locals() else p
-        except Exception:
+            st = self.job_path.stat().st_mtime_ns
+        except OSError:
             pass
-    
-        # Identify source (never return this)
-        src_path = None
-        try:
-            src = d.get("input") or args.get("infile") or args.get("input")
-            src_path = Path(src).expanduser() if src else None
-        except Exception:
-            src_path = None
-    
-        # Helper to normalize a value into a Path (respect out_dir when relative)
-        def _as_path(val) -> Optional[Path]:
-            if not val:
-                return None
-            try:
-                p = Path(str(val)).expanduser()
-                if not p.is_absolute():
-                    out_dir = d.get("out_dir") or args.get("out_dir")
-                    if out_dir:
-                        p = Path(out_dir).expanduser() / p
-                return p
-            except Exception:
-                return None
-    
-        # Media extensions we care about
-        media_exts = {
-            '.mp4','.mov','.mkv','.avi','.webm',
-            '.mp3','.wav','.flac','.m4a','.aac','.ogg',
-            '.gif','.png','.jpg','.jpeg','.bmp','.tif','.tiff'
-        }
-    
-        def _valid_file(p: Optional[Path]) -> Optional[Path]:
-            try:
-                if not p:
-                    return None
-                p = p.expanduser()
-                if not p.exists() or not p.is_file():
-                    return None
-                if p.suffix.lower() not in media_exts:
-                    return None
-                if src_path and p.resolve() == src_path.resolve():
-                    return None
-                return p
-            except Exception:
-                return None
-    
-        def _cache_and_return(p: Optional[Path]) -> Optional[Path]:
-            try:
-                status2 = (self._status_from_fs() or self.status or "").lower()
-                if p and status2 in ("done", "failed"):
-                    self._resolved_output_cache = str(p)
-                    self._resolved_output_stamp = st
-            except Exception:
-                pass
-            return p
+        terminal = (self._status_from_fs() or self.status or "").lower() in ("done", "failed")
+        if terminal and st is not None and self._resolved_output_stamp == st:
+            cached = self._resolved_output_cache
+            if cached and Path(cached).is_file():
+                return Path(cached)
+        result = resolve_job_output(self.data, self.job_path)
+        if terminal:
+            self._resolved_output_cache = str(result) if result else None
+            self._resolved_output_stamp = st
+        return result
 
-        # 0) Prefer explicit single-file fields in common schemas
-        single_keys = ("produced","outfile","output","result","file","path")
-        for k in single_keys:
-            p = _valid_file(_as_path((d.get(k) if k in d else args.get(k))))
-            if p:
-                return _cache_and_return(p)
-    
-        # 0b) Prefer list fields if present
-        list_keys = ("outputs","produced_files","results","files","artifacts","saved")
-        for k in list_keys:
-            seq = d.get(k) or args.get(k)
-            if isinstance(seq, (list, tuple)):
-                for item in seq:
-                    p = _valid_file(_as_path(item))
-                    if p:
-                        return _cache_and_return(p)
-    
-        # 1) If explicit outfile exists but is a directory, look inside that
-        out = args.get("outfile") or d.get("outfile")
-        out_path = _as_path(out)
-        if out_path and out_path.is_dir():
-            out_dir = out_path
-        else:
-            out_dir = _as_path(d.get("out_dir") or args.get("out_dir"))
-    
-        # 2) Scoring-based selection inside out_dir instead of always picking the newest
-        if out_dir and out_dir.is_dir():
-            # Reference stems to match against
-            ref_stems = set()
-            try:
-                if src_path:
-                    ref_stems.add(src_path.stem)
-            except Exception:
-                pass
-            try:
-                if out_path and out_path.is_file():
-                    ref_stems.add(out_path.stem)
-            except Exception:
-                pass
-            for ref_key in ("label","title","outname","name","basename"):
-                v = (args.get(ref_key) if isinstance(args, dict) else None) or d.get(ref_key)
-                if v:
-                    try:
-                        ref_stems.add(Path(str(v)).stem)
-                    except Exception:
-                        pass
-            for id_key in ("job_id","id","jobid"):
-                v = (args.get(id_key) if isinstance(args, dict) else None) or d.get(id_key)
-                if v:
-                    try:
-                        ref_stems.add(str(v))
-                    except Exception:
-                        pass
-    
-            # Reference times
-            def _as_epoch(val):
-                if val is None:
-                    return None
-                try:
-                    return float(val)
-                except Exception:
-                    pass
-                import datetime as _dt
-                for fmt in ("%Y-%m-%d %H:%M:%S",):
-                    try:
-                        return _dt.datetime.strptime(str(val), fmt).timestamp()
-                    except Exception:
-                        continue
-                try:
-                    return _dt.datetime.fromisoformat(str(val)).timestamp()
-                except Exception:
-                    return None
-    
-            started = _as_epoch(d.get("started_at"))
-            finished = _as_epoch(d.get("finished_at"))
-            # Fall back to JSON mtime if finished is unknown
-            if finished is None:
-                try:
-                    finished = Path(self.job_path).stat().st_mtime
-                except Exception:
-                    finished = None
-    
-            candidates = []
-            for p in out_dir.iterdir():
-                try:
-                    if not p.is_file():
-                        continue
-                    if p.suffix.lower() not in media_exts:
-                        continue
-                    if src_path and p.resolve() == src_path.resolve():
-                        continue
-                    st = p.stat()
-                    mtime = st.st_mtime
-    
-                    # Scoring
-                    score = 0.0
-    
-                    # Strong match: exactly matches declared outfile
-                    if out_path and out_path.is_file():
-                        if p.resolve() == out_path.resolve():
-                            score += 100.0
-    
-                    # Name similarity
-                    try:
-                        for rs in ref_stems:
-                            if not rs:
-                                continue
-                            if p.stem == rs:
-                                score += 50.0
-                            elif rs in p.stem:
-                                score += 30.0
-                    except Exception:
-                        pass
-    
-                    # Time proximity (prefer files finished near the job's finish time)
-                    ref_time = finished or started
-                    if ref_time is not None:
-                        try:
-                            minutes = abs(mtime - ref_time) / 60.0
-                            # up to +10 when within 0–1 min, tapering to 0 by 10 min
-                            time_score = max(0.0, 10.0 - min(10.0, minutes))
-                            score += time_score
-                        except Exception:
-                            pass
-    
-                    # As a very weak tie-breaker, prefer larger (likely final) files
-                    try:
-                        size_mb = st.st_size / (1024 * 1024.0)
-                        score += min(2.0, size_mb / 512.0)  # +2 at 1GB, tiny otherwise
-                    except Exception:
-                        pass
-    
-                    candidates.append((score, mtime, p))
-                except Exception:
-                    continue
-    
-            if candidates:
-                # sort by score desc, then by mtime desc
-                candidates.sort(key=lambda t: (t[0], t[1]), reverse=True)
-                best = candidates[0][2]
-                return _cache_and_return(best)
-    
-        return _cache_and_return(None)
     def _play_output(self) -> None:
             try:
-                p = self._resolve_output_file()
+                p = self._resolve_output_file(allow_discovery=True)
                 if p and p.exists():
                     path_str = str(p)
                     # 1) Try internal player like RIFE tab (main.video.open / *.player.open)
@@ -2141,7 +2457,7 @@ class JobRowWidget(QWidget):
 
         # Try to delete resolved output file
         try:
-            out_file = self._resolve_output_file()
+            out_file = self._resolve_output_file(allow_discovery=True)
             if out_file and out_file.exists():
                 if not src_path or out_file.resolve() != src_path.resolve():
                     try:
@@ -2151,10 +2467,17 @@ class JobRowWidget(QWidget):
         except Exception:
             pass
 
-        # Remove the job JSON from the queue
+        # Remove the job JSON from the queue, including cancel/progress sidecars.
         try:
-            if self.job_path.exists():
-                self.job_path.unlink()
+            jp = Path(self.job_path)
+            for side in (jp.with_suffix(jp.suffix + ".cancel"), jp.with_suffix(".progress.json"), jp.with_suffix(jp.suffix + ".progress.json")):
+                try:
+                    if side.exists():
+                        side.unlink()
+                except Exception:
+                    pass
+            if jp.exists():
+                jp.unlink()
         except Exception:
             pass
 

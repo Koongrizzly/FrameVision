@@ -1,4 +1,15 @@
-from PySide6.QtWidgets import QMessageBox
+
+try:
+    from runtime.tool_preferences import tool_preferences
+except ModuleNotFoundError:
+    # Also support launching this helper directly from its own directory.
+    import sys as _tool_pref_sys
+    from pathlib import Path as _ToolPrefPath
+    _tool_pref_sys.path.insert(0, str(_ToolPrefPath(__file__).resolve().parents[1]))
+    from runtime.tool_preferences import tool_preferences
+
+from helpers.fancy_banner import install_fancy_banner
+from PySide6.QtWidgets import QMessageBox, QStyle
 import subprocess
 # helpers/tools_tab.py — extracted Tools pane (modular)
 import os, re, subprocess, sys
@@ -63,67 +74,16 @@ except Exception:
     OUT_SHOTS  = BASE/'output'/'screenshots'
     OUT_TEMP   = BASE/'output'/'_temp'
 
-# --- Optional installs hide state (managed by helpers/remove_hide.py) ---
-# We read the same JSON state file used by remove_hide.py so the state stays user-visible.
-
-_opt_hide_cache = None
-
+# Optional model visibility is fixed for the lifetime of this process.
 def _optional_hide_state():
-    global _opt_hide_cache
     try:
-        if _opt_hide_cache is not None:
-            return _opt_hide_cache
+        from helpers.remove_hide import runtime_hidden_ids
+        return {"hidden_ids": runtime_hidden_ids()}
     except Exception:
-        pass
-    try:
-        from helpers.remove_hide import get_state_path as _get_state_path, load_state as _load_state
-        _opt_hide_cache = _load_state(_get_state_path())
-        return _opt_hide_cache
-    except Exception:
-        _opt_hide_cache = {"hidden_ids": []}
-        return _opt_hide_cache
-
+        return {"hidden_ids": []}
 
 def _optional_hide_is_hidden(entry_id: str) -> bool:
-    try:
-        st = _optional_hide_state() or {}
-        hid = st.get("hidden_ids", [])
-        return bool(entry_id in (hid or []))
-    except Exception:
-        return False
-
-
-
-# --- Optional installs hide state (managed by helpers/remove_hide.py) ---
-# We read the same JSON state file used by remove_hide.py so the state stays user-visible/editable.
-
-_opt_hide_cache = None
-
-def _optional_hide_state():
-    global _opt_hide_cache
-    try:
-        if _opt_hide_cache is not None:
-            return _opt_hide_cache
-    except Exception:
-        pass
-    try:
-        from helpers.remove_hide import get_state_path as _get_state_path, load_state as _load_state
-        st = _load_state(_get_state_path())
-        if not isinstance(st, dict):
-            st = {}
-        _opt_hide_cache = st
-        return st
-    except Exception:
-        _opt_hide_cache = {"hidden_ids": []}
-        return _opt_hide_cache
-
-def _optional_hide_is_hidden(entry_id: str) -> bool:
-    try:
-        st = _optional_hide_state() or {}
-        hidden = st.get("hidden_ids") or []
-        return entry_id in hidden
-    except Exception:
-        return False
+    return entry_id in _optional_hide_state()["hidden_ids"]
 
 # --- Normalize trims output folder (new default) ---
 try:
@@ -712,43 +672,47 @@ class InstantToolsPane(QWidget):
     def __init__(self, main, parent=None):
         super().__init__(parent)
         self.main = main
+        self.app_window = main
+        self.setObjectName("tab_tools")
+        self._fullscreen_restore = None
+        self._explorer_page = None
+        self._tool_selection_path = Path(__file__).resolve().parents[1] / "presets" / "setsave" / "tools_tab.json"
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0,0,0,0)
         outer.setSpacing(12)
 
-        # Fancy banner at the top for Multi Tool tab
-        self.banner = QLabel("Multi Tool")
-        self.banner.setObjectName("toolsBanner")
-        self.banner.setAlignment(Qt.AlignCenter)
-        self.banner.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self.banner.setFixedHeight(48)
-        self.banner.setStyleSheet(
-            "#toolsBanner {"
-            " font-size: 15px;"
-            " font-weight: 600;"
-            " padding: 8px 17px;"
-            " border-radius: 12px;"
-            " margin: 0 0 6px 0;"
-            " color: #e8f5e9;"
-            " background: qlineargradient("
-            "   x1:0, y1:0, x2:1, y2:0,"
-            "   stop:0 #424242,"
-            "   stop:0.5 #1e88e5,"
-            "   stop:1 #1b5e20"
-            " );"
-            " letter-spacing: 0.5px;"
-            "}"
-        )
-        outer.addWidget(self.banner)
-        outer.addSpacing(4)
+        # Compact workspace selector, matching the other main tabs.
+        outer.setSpacing(2)
+        self._workspace_layout = outer
+        bar = QHBoxLayout()
+        bar.setContentsMargins(0, 0, 0, 0)
+        self.tool_combo = QComboBox(self)
+        self.tool_combo.setObjectName("tools_workspace_selector")
+        self.tool_combo.setProperty("_fv_own_settings", True)
+        self.tool_combo.setProperty("_fv_skip_snapshot", True)
+        self.tool_combo.setProperty("_fv_skip_restore", True)
+        self.tool_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.tool_combo.setMinimumContentsLength(12)
+        self.tool_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.selector_label = QLabel("Select tool:", self)
+        self.selector_label.setBuddy(self.tool_combo)
+        bar.addWidget(self.selector_label)
+        bar.addWidget(self.tool_combo, 1)
+        self.fullscreen_button = QToolButton(self)
+        self.fullscreen_button.setAutoRaise(True)
+        self.fullscreen_button.setCheckable(True)
+        self._set_fullscreen_button(False)
+        self.fullscreen_button.clicked.connect(self.set_fullscreen)
+        bar.addWidget(self.fullscreen_button)
+        outer.addLayout(bar)
 
         # --- Global remember toggle for Tools tab ---
         try:
-            self._qs = QSettings("FrameVision","FrameVision")
+            self._qs = tool_preferences('tools')
         except Exception:
             from PySide6.QtCore import QSettings as _QS
-            self._qs = _QS("FrameVision","FrameVision")
+            self._qs = tool_preferences('tools')
         try:
             remember_enabled = bool(self._qs.value("ToolsPane/remember_enabled", True, type=bool))
         except Exception:
@@ -765,31 +729,14 @@ class InstantToolsPane(QWidget):
         except Exception:
             pass
 
-        # --- Reorder tools toggle (drag via grip/handle) ---
-        try:
-            reorder_mode = bool(self._qs.value("ToolsPane/reorder_tools_enabled", False, type=bool))
-        except Exception:
-            reorder_mode = False
-        self._reorder_tools_enabled = bool(reorder_mode)
-
-        try:
-            rb = QHBoxLayout()
-            rb.setContentsMargins(6, 0, 6, 0)
-            rb.setSpacing(8)
-            self.cb_reorder_tools = QCheckBox("Reorder tools")
-            self.cb_reorder_tools.setChecked(self._reorder_tools_enabled)
-            rb.addWidget(self.cb_reorder_tools)
-            rb.addStretch(1)
-            outer.addLayout(rb)
-            self.cb_reorder_tools.toggled.connect(self._set_reorder_tools_enabled)
-        except Exception:
-            pass
+        # The dropdown is alphabetical; old drag ordering is no longer used.
+        self._reorder_tools_enabled = False
 
         # --- Scroll container (shows vertical scrollbar only when needed) ---
         from PySide6.QtWidgets import QScrollArea
         self.tools_scroll = QScrollArea(self)
         self.tools_scroll.setWidgetResizable(True)
-        self.tools_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.tools_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOn)
         self.tools_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
 
         _scroll_host = ToolsReorderHost(self.tools_scroll)
@@ -824,11 +771,90 @@ class InstantToolsPane(QWidget):
         sec_gif = CollapsibleSection("Create animated gifs from images or video", expanded=False)
         sec_extract = CollapsibleSection("Extract frames", expanded=False)
         sec_trim = CollapsibleSection("Video Trim Lab", expanded=False)
+        # Advanced Compare is a direct workspace, like Media Explorer.
+        self._advanced_compare_widget = None
+        self._compare_page = QWidget(self)
+        self._compare_page.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self._compare_layout = QVBoxLayout(self._compare_page)
+        self._compare_layout.setContentsMargins(0, 0, 0, 0)
+        self._compare_placeholder = QLabel("Loading Advanced Compare…", self._compare_page)
+        self._compare_placeholder.setWordWrap(True)
+        self._compare_layout.addWidget(self._compare_placeholder)
+        self._compare_retry = QPushButton("Retry Advanced Compare", self._compare_page)
+        self._compare_layout.addWidget(self._compare_retry)
+        self._compare_retry.clicked.connect(self._load_advanced_compare)
+        outer.addWidget(self._compare_page, 1)
+        self._compare_page.hide()
         sec_crop = CollapsibleSection("Cropping", expanded=False)
         sec_videotext = CollapsibleSection("Video Text Overlay", expanded=False)
         sec_transition_video = CollapsibleSection("Transition Video", expanded=False)
         sec_beatsyncvisuals = CollapsibleSection("Beat-synced visuals", expanded=False)
+        sec_beatsyncfx = CollapsibleSection("BeatSyncFX", expanded=False)
+        _bs_layout = QVBoxLayout()
+        _bs_placeholder = QLabel("Loading BeatSyncFX…")
+        _bs_placeholder.setWordWrap(True)
+        _bs_layout.addWidget(_bs_placeholder)
+        sec_beatsyncfx.setContentLayout(_bs_layout)
+        self._beatsyncfx_widget = None
+        def _load_beatsyncfx(on):
+            if not on:
+                if self._beatsyncfx_widget is not None:
+                    self._beatsyncfx_widget.host_pause()
+                return
+            if self._beatsyncfx_widget is not None:
+                return
+            try:
+                from helpers.beatsyncfx_bridge import create_widget
+                editor = create_widget(self.main, sec_beatsyncfx.content, ROOT)
+                self._beatsyncfx_widget = editor
+                _bs_layout.removeWidget(_bs_placeholder)
+                _bs_placeholder.hide()
+                _bs_layout.addWidget(editor)
+                sec_beatsyncfx.content.setProperty("expand_min_h", 850)
+                sec_beatsyncfx.content.updateGeometry()
+                sec_beatsyncfx.updateGeometry()
+            except Exception as exc:
+                _bs_placeholder.setText("BeatSyncFX could not load: " + str(exc) + "\nSelect Retry to try again.")
+        self._load_production_beatsyncfx = _load_beatsyncfx
+        sec_beatsyncfx.toggle.toggled.connect(_load_beatsyncfx)
         sec_describe = CollapsibleSection("Describe anything with Qwen3 VL", expanded=False)
+        sec_lora_trainer = CollapsibleSection("LoRA Trainer", expanded=False)
+        # Lazy-load the trainer only when this dropdown is opened. The embedded
+        # trainer submits work to FrameVision's queue rather than spawning its own job.
+        _lora_wrap = QWidget()
+        _lora_layout = QVBoxLayout(_lora_wrap)
+        _lora_layout.setContentsMargins(0, 0, 0, 0)
+        _lora_placeholder = QLabel("Open this section to load the Ostris LoRA Trainer.")
+        _lora_placeholder.setWordWrap(True)
+        _lora_layout.addWidget(_lora_placeholder)
+        sec_lora_trainer.setContentLayout(_lora_layout)
+        self._lora_trainer_loaded = False
+
+        def _load_lora_trainer(on=True):
+            if not on or self._lora_trainer_loaded:
+                return
+            try:
+                from helpers.ostris_lora_train import create_framevision_tools_widget
+                trainer = create_framevision_tools_widget(sec_lora_trainer.content)
+                try:
+                    _lora_layout.removeWidget(_lora_placeholder)
+                    _lora_placeholder.deleteLater()
+                except Exception:
+                    pass
+                _lora_layout.addWidget(trainer, 1)
+                self._lora_trainer_widget = trainer
+                self._lora_trainer_loaded = True
+                try:
+                    sec_lora_trainer.content.setProperty("expand_min_h", 780)
+                    sec_lora_trainer.content.setMaximumHeight(16777215)
+                    sec_lora_trainer.content.updateGeometry()
+                    sec_lora_trainer.updateGeometry()
+                except Exception:
+                    pass
+            except Exception as exc:
+                _lora_placeholder.setText(f"LoRA Trainer failed to load: {exc}")
+
+        sec_lora_trainer.toggle.toggled.connect(_load_lora_trainer)
         self._describer_lazy_ready = False
         _desc_wrap = QWidget()
         _descl = QVBoxLayout(_desc_wrap)
@@ -977,41 +1003,8 @@ class InstantToolsPane(QWidget):
         except Exception:
             pass
 
-        # ---- Qwen 3 Text to Speech ----
-        sec_qwen3tts = None
-        if not _optional_hide_is_hidden("qwen3_tts"):
-            sec_qwen3tts = CollapsibleSection("Qwen 3 Text to Speech", expanded=False)
-            _tts_wrap = QWidget(); _tts_l = QVBoxLayout(_tts_wrap); _tts_l.setContentsMargins(0,0,0,0)
-            _tts_l.setSpacing(6)
-            _tts = None
-            try:
-                from helpers.qwentts_ui import MainWindow as _Qwen3TTSWindow
-                _tts = _Qwen3TTSWindow()
-                try:
-                    _tts.setParent(self)
-                except Exception:
-                    pass
-            except Exception:
-                _tts = None
-            if _tts is not None:
-                try:
-                    _tts.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-                except Exception:
-                    pass
-                try:
-                    _tts.setMinimumHeight(680)
-                except Exception:
-                    pass
-                _tts_l.addWidget(_tts, 1)
-            else:
-                _fallback = QLabel("Qwen 3 TTS tool is unavailable (missing helpers/qwentts_ui.py).")
-                _fallback.setWordWrap(True)
-                _tts_l.addWidget(_fallback)
-            sec_qwen3tts.setContentLayout(_tts_l)
-            try:
-                sec_qwen3tts.content.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-            except Exception:
-                pass
+        # Speech generators now belong to Sound and load only when selected.
+        sec_qwen3tts = sec_dotstts = None
 
         sec_upscale = CollapsibleSection("Upscale Video and images", expanded=False)
         _upsc_wrap = QWidget(); _upscl = QVBoxLayout(_upsc_wrap); _upscl.setContentsMargins(0,0,0,0)
@@ -1112,6 +1105,11 @@ class InstantToolsPane(QWidget):
             pass
 
         if _upsc is not None:
+            # Upscale and its embedded SeedVR2 own their settings JSON.
+            # Never let either legacy FrameVision persistence layer touch them.
+            _upsc.setProperty("_fv_skip_snapshot", True)
+            _upsc.setProperty("_fv_skip_restore", True)
+            _upsc.setProperty("_fv_own_settings", True)
             try:
                 _upsc.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
             except Exception:
@@ -1202,6 +1200,42 @@ class InstantToolsPane(QWidget):
                 sec_bg.setContentLayout(_bg_l)
             except Exception:
                 pass
+
+        # ---- Image FX Lab ----
+        sec_image_fx_lab = CollapsibleSection("Image FX Lab", expanded=False)
+        _ifx_wrap = QWidget()
+        _ifx_layout = QVBoxLayout(_ifx_wrap)
+        _ifx_layout.setContentsMargins(0, 0, 0, 0)
+        _ifx_layout.setSpacing(6)
+        try:
+            try:
+                from helpers.image_fx_lab import create_image_fx_lab_widget as _create_image_fx_lab_widget
+                _ifx_widget = _create_image_fx_lab_widget(parent=self)
+            except Exception:
+                from helpers.image_fx_lab import ImageFxLab as _ImageFxLab
+                _ifx_widget = _ImageFxLab(parent=self, embedded=True)
+            try:
+                _ifx_widget.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+            except Exception:
+                pass
+            try:
+                _ifx_widget.setMinimumHeight(760)
+                _ifx_widget.setProperty("expand_min_h", 760)
+            except Exception:
+                pass
+        except Exception:
+            _ifx_widget = QLabel("Image FX Lab failed to load.")
+            try:
+                _ifx_widget.setWordWrap(True)
+            except Exception:
+                pass
+        _ifx_layout.addWidget(_ifx_widget, 1)
+        sec_image_fx_lab.setContentLayout(_ifx_layout)
+        try:
+            sec_image_fx_lab.content.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+            sec_image_fx_lab.content.setProperty("expand_min_h", 760)
+        except Exception:
+            pass
 
         # ---- HunyuanVideo 1.5 (Diffusers) ----
         sec_hunyuan15 = None
@@ -1543,31 +1577,85 @@ class InstantToolsPane(QWidget):
             _bsv_layout.addWidget(_bsv_lbl)
         sec_beatsyncvisuals.setContentLayout(_bsv_layout)
 
-        default_sections = [s for s in [sec_prompt, sec_bg, sec_describe, sec_qwen3tts, sec_meme, sec_music, sec_audio, sec_speed, sec_reverse, sec_upscale, sec_rife,
-                            sec_resize, sec_trim, sec_crop, sec_videotext, sec_transition_video, sec_beatsyncvisuals, sec_splitglue, sec_gif, sec_extract, sec_whisper, sec_rename, sec_metadata] if s is not None]
+        default_sections = [s for s in [sec_prompt, sec_lora_trainer, sec_bg, sec_image_fx_lab, sec_describe, sec_qwen3tts, sec_dotstts, sec_meme, sec_music, sec_audio, sec_speed, sec_reverse, sec_upscale, sec_rife,
+                            sec_resize, sec_trim, sec_crop, sec_videotext, sec_transition_video, sec_beatsyncvisuals, sec_beatsyncfx, sec_splitglue, sec_gif, sec_extract, sec_whisper, sec_rename, sec_metadata] if s is not None]
 
 # sec_musicclip,  # to re add put this back in default_sections
 
-        _sections = self._apply_tools_order(default_sections)
+        # Keep the original instances (and their callbacks/settings) for Sound.
+        self._sound_sections = {
+            "sound_mixer": sec_audio,
+            "sound_edit": sec_music,
+            "whisper": sec_whisper,
+        }
+        for sec in self._sound_sections.values():
+            sec.setParent(self)
+            sec.hide()
+        default_sections = [sec for sec in default_sections
+                            if sec not in self._sound_sections.values()]
 
-        # --- Reorder helpers (keyed by the visible header titles) ---
-        # The remember-menu map uses "friendly" names that do not always match the section header text.
-        # Drag/drop uses the header title, so we keep a separate map for reorder.
-        try:
-            self._reorder_sections = [s for s in (_sections or []) if isinstance(s, CollapsibleSection)]
-        except Exception:
-            self._reorder_sections = []
+        # Keep the original callback owners and settings for Images utilities.
+        self._image_sections = {
+            "animated_gif": sec_gif,
+            "background_remove_inpaint": sec_bg,
+            "image_fx_lab": sec_image_fx_lab,
+            "thumbnail_meme": sec_meme,
+        }
+        for sec in self._image_sections.values():
+            sec.setParent(self)
+            sec.hide()
+        default_sections = [sec for sec in default_sections
+                            if sec not in self._image_sections.values()]
+
+        # Reuse the existing video utilities and their original callback owner.
+        self._video_sections = {
+            "extract_frames": sec_extract,
+            "reverse_video": sec_reverse,
+            "rife_interpolation": sec_rife,
+            "slow_motion_speedup": sec_speed,
+            "video_split_glue": sec_splitglue,
+            "video_trim_lab": sec_trim,
+        }
+        for sec in self._video_sections.values():
+            sec.setParent(self)
+            sec.hide()
+        default_sections = [sec for sec in default_sections
+                            if sec not in self._video_sections.values()]
+
+        # Production retains original tool owners and callback connections.
+        self._production_sections = {
+            "beatsyncfx": sec_beatsyncfx,
+            "beat_synced_visuals": sec_beatsyncvisuals,
+            "transition_video": sec_transition_video,
+            "video_text_overlay": sec_videotext,
+        }
+        for sec in self._production_sections.values():
+            sec.setParent(self)
+            sec.hide()
+        default_sections = [sec for sec in default_sections
+                            if sec not in self._production_sections.values()]
+
+        self._workspace_sections = {
+            "advanced_compare": ("Advanced Compare — Images & Video", None),
+            "cropping": ("Cropping — Images & Video", sec_crop),
+            "describe": ("Describe anything — Qwen3 VL", sec_describe),
+            "lora_trainer": ("LoRA Trainer", sec_lora_trainer),
+            "media_explorer": ("Media Explorer", None),
+            "metadata": ("Metadata Editor", sec_metadata),
+            "rename": ("Multi Rename / Replace", sec_rename),
+            "prompt": ("Prompt Enhancement", sec_prompt),
+            "resize": ("Resize / Convert — Images & Video", sec_resize),
+            "upscale": ("Upscale — Images & Video", sec_upscale),
+        }
+        self._reorder_sections = []
         self._reorder_by_title = {}
-        for s in (self._reorder_sections or []):
-            try:
-                t = getattr(s, "title", None) or (s.toggle.text() if hasattr(s, "toggle") else "")
-            except Exception:
-                t = ""
-            if t and t not in self._reorder_by_title:
-                self._reorder_by_title[t] = s
-        for sec in _sections:
-            root.addWidget(sec)
-        root.addStretch(1)
+        for key, (label, sec) in sorted(self._workspace_sections.items(), key=lambda item: item[1][0].casefold()):
+            self.tool_combo.addItem(label, key)
+            if sec is not None:
+                root.addWidget(sec, 1)
+                sec.header.hide()
+                sec.hide()
+        # Do not let a trailing stretch consume space needed by the selected GUI.
         # --- Remember settings (per-tool + global) ---
         def _sec_name_map():
             d = {
@@ -1587,10 +1675,13 @@ class InstantToolsPane(QWidget):
                 "Video Text Overlay": sec_videotext,
                 "Transition Video": sec_transition_video,
                 "Beat-synced visuals": sec_beatsyncvisuals,
+                "BeatSyncFX": sec_beatsyncfx,
 
                 "Thumbnail / Meme Creator": sec_meme,
                 "Prompt Enhancement": sec_prompt,
+                "LoRA Trainer": sec_lora_trainer,
                 "Background Remover": sec_bg,
+                "Image FX Lab": sec_image_fx_lab,
 
                 "Multi Rename": sec_rename,
                 "Whisper Lab": sec_whisper,
@@ -1617,13 +1708,16 @@ class InstantToolsPane(QWidget):
         except Exception:
             pass
         # Build default whitelist (all except Trim and Audio)
-        default_whitelist = [k for k in self._sections_map.keys() if k not in ("Trim Lab","Sound Lab","Background Remover")]
+        default_whitelist = [k for k in self._sections_map.keys() if k not in ("Trim Lab","Sound Lab","Background Remover","LoRA Trainer","Upscale","BeatSyncFX")]
         try:
             import json as _json
             wl_txt = self._qs.value("ToolsPane/remember_whitelist_json", "", type=str) or ""
             self._remember_whitelist = set(_json.loads(wl_txt)) if wl_txt else set(default_whitelist)
         except Exception:
             self._remember_whitelist = set(default_whitelist)
+        # Existing Registry whitelists may still include Upscale. Ignore that entry.
+        self._remember_whitelist.discard("Upscale")
+        self._remember_whitelist.discard("BeatSyncFX")
         # Helper: live read of the global "remember" toggle (checkbox if available, else QSettings)
         def _remember_enabled_now() -> bool:
             try:
@@ -1648,6 +1742,8 @@ class InstantToolsPane(QWidget):
                     except Exception:
                         pass
                     try:
+                        if cur.property("_fv_tool_snapshot_boundary"):
+                            break
                         cur = cur.parent()
                     except Exception:
                         break
@@ -1660,7 +1756,7 @@ class InstantToolsPane(QWidget):
             if self.remember_menu:
                 self.remember_menu.clear()
                 for name in self._sections_map.keys():
-                    if name in ("Trim Lab","Sound Lab"): 
+                    if name in ("Trim Lab","Sound Lab","Upscale","BeatSyncFX"): 
                         continue
                     act = self.remember_menu.addAction(name)
                     act.setCheckable(True); act.setChecked(name in self._remember_whitelist)
@@ -1790,7 +1886,7 @@ class InstantToolsPane(QWidget):
                         expanded = True
                     content = getattr(sec, "content", sec)
                     entry = {"expanded": bool(expanded)}
-                    if name in self._remember_whitelist:
+                    if name not in ("Upscale", "BeatSyncFX") and name in self._remember_whitelist:
                         entry["snap"] = _widget_snapshot(content)
                     data["sections"][name] = entry
                 self._qs.setValue("ToolsPane/saved_json", _json.dumps(data))
@@ -1811,10 +1907,10 @@ class InstantToolsPane(QWidget):
                     if not entry:
                         continue
                     snap = entry.get("snap")
-                    if snap and (name in self._remember_whitelist):
+                    if name not in ("Upscale", "BeatSyncFX") and snap and (name in self._remember_whitelist):
                         content = getattr(sec, "content", sec)
                         _widget_restore(content, snap)
-                    if "expanded" in entry:
+                    if "expanded" in entry and sec not in self._production_sections.values() and sec not in [v[1] for v in self._workspace_sections.values()]:
                         try:
                             sec.setChecked(bool(entry["expanded"]))
                         except Exception:
@@ -1873,11 +1969,15 @@ class InstantToolsPane(QWidget):
                     pass
             try:
                 for _name, _sec in self._sections_map.items():
+                    if _name in ("Upscale", "BeatSyncFX"):
+                        continue
                     _root = getattr(_sec, 'content', _sec)
                     _wire(_root)
             except Exception:
                 pass
         def _toggle_remember_tool(name, on):
+            if name in ("Upscale", "BeatSyncFX"):
+                return
             try:
                 if on: self._remember_whitelist.add(name)
                 else: self._remember_whitelist.discard(name)
@@ -1936,6 +2036,180 @@ class InstantToolsPane(QWidget):
             pass    # Helpers and actions stay the same as your previous version
     
 
+        self._workspace_ready = True
+        try:
+            import json
+            key = json.loads(self._tool_selection_path.read_text(encoding="utf-8")).get("tool", "cropping")
+        except Exception:
+            key = "cropping"
+        index = self.tool_combo.findData(key)
+        self.tool_combo.setCurrentIndex(max(0, index))
+        self.tool_combo.currentIndexChanged.connect(self._workspace_selection_changed)
+
+    def attach_media_explorer(self, widget):
+        """Keep the original single Explorer instance outside the outer tools scroller."""
+        if self._explorer_page is widget:
+            return
+        self._explorer_page = widget
+        from helpers.fancy_banner import set_banner_group
+        set_banner_group(widget, 'tools')
+        self._workspace_layout.addWidget(widget, 1)
+        widget.hide()
+        if self.isVisible():
+            self._show_workspace_tool()
+
+    def select_tool(self, key):
+        index = self.tool_combo.findData(key)
+        if index < 0:
+            return False
+        self.tool_combo.setCurrentIndex(index)
+        if self.isVisible():
+            self._show_workspace_tool()
+        return True
+
+    def _workspace_selection_changed(self, *_):
+        try:
+            import json
+            self._tool_selection_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._tool_selection_path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps({"tool": self.tool_combo.currentData()}, indent=2), encoding="utf-8")
+            tmp.replace(self._tool_selection_path)
+        except OSError as exc:
+            print("[tools] Could not save selection:", exc)
+        if self.isVisible():
+            self._show_workspace_tool()
+
+    def _load_advanced_compare(self, *_):
+        if self._advanced_compare_widget is not None:
+            self._advanced_compare_widget.show()
+            return
+        self._compare_placeholder.show()
+        self._compare_placeholder.setText("Loading Advanced Compare…")
+        self._compare_retry.hide()
+        try:
+            from helpers.advanced_compare import AdvancedCompareDialog
+            widget = AdvancedCompareDialog(parent=self._compare_page, embedded=True,
+                fullscreen_callback=lambda: self.set_fullscreen(self._fullscreen_restore is None))
+            widget.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+            self._compare_layout.addWidget(widget, 1)
+            self._advanced_compare_widget = widget
+            widget.show()
+            self._compare_placeholder.hide()
+            self._compare_page.updateGeometry()
+        except Exception as exc:
+            import traceback
+            detail = traceback.format_exc()
+            self._compare_placeholder.setText("Advanced Compare failed to load:\n" + detail)
+            self._compare_placeholder.show()
+            self._compare_retry.show()
+            try:
+                log = Path(__file__).resolve().parents[1] / "logs" / "advanced_compare.log"
+                log.parent.mkdir(parents=True, exist_ok=True)
+                with log.open("a", encoding="utf-8") as handle:
+                    handle.write(detail + "\n")
+            except OSError:
+                print(detail)
+
+    def _show_workspace_tool(self):
+        if not getattr(self, "_workspace_ready", False):
+            return
+        key = self.tool_combo.currentData()
+        explorer = key == "media_explorer" and self._explorer_page is not None
+        compare_selected = key == "advanced_compare"
+        self.tools_scroll.setVisible(not explorer and not compare_selected)
+        self._compare_page.setVisible(compare_selected)
+        if compare_selected:
+            self._load_advanced_compare()
+        if self._explorer_page is not None:
+            self._explorer_page.setVisible(explorer)
+        for item_key, (_, sec) in self._workspace_sections.items():
+            if sec is None:
+                continue
+            if item_key != key:
+                sec.hide()
+                continue
+            # Emit the original toggle signal on first opening: LoRA and Describe
+            # rely on it to load lazily. Do not disconnect their callbacks.
+            sec.toggle.setChecked(True)
+            sec.anim.stop()
+            sec._expanded = True
+            sec.header.hide()
+            sec.content.setMaximumHeight(16777215)
+            sec.content.setMinimumHeight(int(sec.content.property("expand_min_h") or 0))
+            install_fancy_banner(sec.content, self._workspace_sections[key][0], 'tools', reuse_nested=True)
+            sec.content.show()
+            sec.show()
+        if getattr(self, "_displayed_workspace_key", None) != key:
+            self.tools_scroll.verticalScrollBar().setValue(0)
+            self._displayed_workspace_key = key
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        QTimer.singleShot(0, self._show_workspace_tool)
+
+    def on_main_tab_changed(self, *_):
+        if self.main.tabs.currentWidget() is not self:
+            self.set_fullscreen(False)
+        else:
+            QTimer.singleShot(0, self._show_workspace_tool)
+
+    def _set_fullscreen_button(self, active):
+        previous = self.fullscreen_button.blockSignals(True)
+        self.fullscreen_button.setChecked(bool(active))
+        icon = QStyle.StandardPixmap.SP_TitleBarNormalButton if active else QStyle.StandardPixmap.SP_TitleBarMaxButton
+        self.fullscreen_button.setIcon(self.style().standardIcon(icon))
+        self.fullscreen_button.setToolTip("Restore media pane" if active else "Fullscreen Tools (hide media pane)")
+        self.fullscreen_button.blockSignals(previous)
+
+    def set_fullscreen(self, active):
+        """Use the same workspace-style fullscreen as the other FrameVision tools."""
+        active = bool(active)
+        if active and self._fullscreen_restore is not None:
+            return
+        if not active and self._fullscreen_restore is None:
+            self._set_fullscreen_button(False)
+            return
+        splitter = self.app_window._main_splitter()
+        if splitter is None or splitter.count() < 2:
+            self._set_fullscreen_button(False)
+            return
+        left = splitter.widget(0)
+        if active:
+            # Do not compete with the existing LLM splitter fullscreen owner.
+            llm_state = getattr(self.app_window, "_llm_splitter_restore", {})
+            if isinstance(llm_state, dict) and llm_state.get("active"):
+                self.app_window.set_llm_chat_splitter_fullscreen(False)
+            self._fullscreen_restore = (list(splitter.sizes()), left.minimumSize(), left.maximumSize(), splitter.childrenCollapsible(), splitter.isCollapsible(0))
+            left.setMinimumWidth(0)
+            left.setMaximumWidth(16777215)
+            splitter.setChildrenCollapsible(True)
+            splitter.setCollapsible(0, True)
+            splitter.setSizes([0, max(1, sum(splitter.sizes()) or splitter.width())])
+            self._set_fullscreen_button(True)
+        else:
+            self._restore_splitter(splitter, restore_sizes=True)
+
+    def _restore_splitter(self, splitter, restore_sizes):
+        if self._fullscreen_restore is None:
+            return
+        sizes, min_size, max_size, collapsible, left_collapsible = self._fullscreen_restore
+        self._fullscreen_restore = None
+        left = splitter.widget(0)
+        left.setMinimumSize(min_size)
+        left.setMaximumSize(max_size)
+        splitter.setChildrenCollapsible(collapsible)
+        splitter.setCollapsible(0, left_collapsible)
+        if restore_sizes and sum(sizes) > 0:
+            splitter.setSizes(sizes)
+        self._set_fullscreen_button(False)
+
+    def on_main_splitter_moved(self, *_):
+        if self._fullscreen_restore is None:
+            return
+        splitter = self.app_window._main_splitter()
+        if splitter is not None and splitter.count() >= 2 and splitter.sizes()[0] > 24:
+            self._restore_splitter(splitter, restore_sizes=False)
+
     # ------------------------------
     # Tools tab auto-arrange width guard
     # ------------------------------
@@ -1971,6 +2245,82 @@ class InstantToolsPane(QWidget):
     # ------------------------------
     # Tools tab: reorder tools (drag via grip/handle)
     # ------------------------------
+    def mount_sound_section(self, key, parent):
+        """Move the existing section into Sound, keeping its original owner logic."""
+        sec = self._sound_sections[key]
+        install_fancy_banner(sec.content, sec.title, 'sound', reuse_nested=True)
+        sec.anim.stop()
+        sec.toggle.blockSignals(True)
+        sec.toggle.setChecked(True)
+        sec._expanded = True
+        sec.toggle.blockSignals(False)
+        sec.header.hide()
+        sec.content.setProperty("_fv_tool_snapshot_boundary", True)
+        sec.content.setMaximumHeight(16777215)
+        sec.content.setMinimumHeight(0)
+        sec.content.show()
+        sec.setParent(parent)
+        sec.show()
+        return sec
+
+    def mount_image_section(self, key, parent):
+        """Host the existing tool without duplicating media/queue callbacks."""
+        sec = self._image_sections[key]
+        install_fancy_banner(sec.content, sec.title, 'images', reuse_nested=True)
+        sec.anim.stop()
+        sec.toggle.blockSignals(True)
+        sec.toggle.setChecked(True)
+        sec._expanded = True
+        sec.toggle.blockSignals(False)
+        sec.header.hide()
+        sec.content.setProperty("_fv_tool_snapshot_boundary", True)
+        sec.content.setMaximumHeight(16777215)
+        sec.content.setMinimumHeight(int(sec.content.property("expand_min_h") or 0))
+        sec.content.show()
+        sec.setParent(parent)
+        sec.show()
+        return sec
+
+    def mount_video_section(self, key, parent):
+        """Host the existing tool without duplicating media/queue callbacks."""
+        sec = self._video_sections[key]
+        install_fancy_banner(sec.content, sec.title, 'video', reuse_nested=True)
+        sec.anim.stop()
+        sec.toggle.blockSignals(True)
+        sec.toggle.setChecked(True)
+        sec._expanded = True
+        sec.toggle.blockSignals(False)
+        sec.header.hide()
+        sec.content.setProperty("_fv_tool_snapshot_boundary", True)
+        sec.content.setMaximumHeight(16777215)
+        sec.content.setMinimumHeight(int(sec.content.property("expand_min_h") or 0))
+        sec.content.show()
+        sec.setParent(parent)
+        sec.show()
+        return sec
+
+    def mount_production_section(self, key, parent):
+        """Keep the original tool instance and initialize BeatSyncFX on demand."""
+        sec = self._production_sections[key]
+        if key == "beatsyncfx":
+            self._load_production_beatsyncfx(True)
+            if self._beatsyncfx_widget is None:
+                raise RuntimeError(sec.content.layout().itemAt(0).widget().text())
+        install_fancy_banner(sec.content, sec.title, 'production', reuse_nested=True)
+        sec.anim.stop()
+        blocked = sec.toggle.blockSignals(True)
+        sec.toggle.setChecked(True)
+        sec._expanded = True
+        sec.toggle.blockSignals(blocked)
+        sec.header.hide()
+        sec.content.setProperty("_fv_tool_snapshot_boundary", True)
+        sec.content.setMaximumHeight(16777215)
+        sec.content.setMinimumHeight(int(sec.content.property("expand_min_h") or 0))
+        sec.content.show()
+        sec.setParent(parent)
+        sec.show()
+        return sec
+
     def _apply_tools_order(self, default_sections):
         """Return sections ordered by saved user order, with new tools appended."""
         secs = [s for s in (default_sections or []) if s is not None]
@@ -2152,16 +2502,9 @@ class InstantToolsPane(QWidget):
                 QMessageBox.information(self, "Queued", f"Job queued to jobs/pending.\n\n{jid}")
             except Exception:
                 pass
-            # Switch to Queue tab
-            try:
-                win = self.window()
-                tabs = win.findChild(QTabWidget)
-                if tabs:
-                    for i in range(tabs.count()):
-                        if tabs.tabText(i).strip().lower() == "queue":
-                            tabs.setCurrentIndex(i); break
-            except Exception:
-                pass
+            # Do NOT switch to the Queue tab after enqueue.
+            # Queueing should be silent/non-stealing: keep the user on the current tool/model tab.
+            # The queue pane will refresh from its normal timer when opened.
         except Exception as e:
             try:
                 QMessageBox.warning(self, "Queue error", str(e))

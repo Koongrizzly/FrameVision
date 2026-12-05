@@ -2,7 +2,7 @@
 from __future__ import annotations
 from typing import Optional, List, Dict, Union, Sequence
 from PySide6 import QtCore, QtGui, QtWidgets
-from PySide6.QtCore import Qt, QSettings, QUrl
+from PySide6.QtCore import Qt, QSettings
 
 import os, sys, time, json, random
 
@@ -13,12 +13,38 @@ import os, sys, time, json, random
 # ---------------------------- Usage tracking (persisted) ----------------------------------
 _USAGE_SETTINGS_SCOPE = ("FrameVision", "FrameVision")
 _USAGE_TOTAL_KEY = "usage_total_seconds"
+_USAGE_STARTUPS_KEY = "usage_total_startups"
+_USAGE_STARTUP_APP_PROP = "_fv_usage_startup_counted"
 _USAGE_TRACKER_APP_PROP = "_fv_usage_tracker_singleton"
-_SECRET_LISTENER_PROP = "_fv_secret_editorpy_listener"
 
 
 def _usage_settings() -> QSettings:
     return QSettings(*_USAGE_SETTINGS_SCOPE)
+
+
+def get_total_startups() -> int:
+    """Lifetime GUI sessions recorded since startup counting was introduced."""
+    try:
+        return max(0, _usage_settings().value(_USAGE_STARTUPS_KEY, 0, type=int))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _record_startup_once(app) -> None:
+    if getattr(app, _USAGE_STARTUP_APP_PROP, False):
+        return
+    settings = _usage_settings()
+    settings.setValue(_USAGE_STARTUPS_KEY, get_total_startups() + 1)
+    settings.sync()
+    if settings.status() != QSettings.Status.NoError:
+        raise OSError("Could not save FrameVision startup counter")
+    setattr(app, _USAGE_STARTUP_APP_PROP, True)
+
+
+def get_easter_egg_counts() -> tuple[int, int]:
+    """Use the current catalogue and existing persistent unlock flags."""
+    ids = {egg["id"] for egg in EASTER_EGGS}
+    return sum(_egg_unlocked(egg_id) for egg_id in ids), len(ids)
 
 
 def _get_usage_total_seconds() -> int:
@@ -104,6 +130,7 @@ def ensure_usage_tracker() -> None:
         app = QtWidgets.QApplication.instance()
         if not app:
             return
+        _record_startup_once(app)
         if getattr(app, _USAGE_TRACKER_APP_PROP, None):
             return
         tracker = _UsageTracker(app)
@@ -256,6 +283,122 @@ def _make_breakout_icon(size: int = 18) -> QtGui.QIcon:
     return QtGui.QIcon(pm)
 
 
+def _make_bomb_icon(size: int = 18) -> QtGui.QIcon:
+    """Small neon bomb icon for Bomber-vision."""
+    pm = QtGui.QPixmap(size, size); pm.fill(Qt.transparent)
+    p = QtGui.QPainter(pm)
+    try:
+        p.setRenderHint(QtGui.QPainter.Antialiasing, True)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QtGui.QBrush(QtGui.QColor('#263238')))
+        p.drawEllipse(QtCore.QRect(2, 5, size - 7, size - 7))
+        p.setBrush(QtGui.QBrush(QtGui.QColor('#00E5FF')))
+        p.drawEllipse(QtCore.QRect(4, 7, size - 11, size - 11))
+        pen = QtGui.QPen(QtGui.QColor('#FFD54F')); pen.setWidth(2); p.setPen(pen)
+        p.drawArc(QtCore.QRect(size - 8, 1, 6, 8), 20 * 16, 120 * 16)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QtGui.QBrush(QtGui.QColor('#FF5252')))
+        p.drawEllipse(QtCore.QRect(size - 4, 1, 3, 3))
+    finally:
+        p.end()
+    return QtGui.QIcon(pm)
+
+
+def _make_tower_icon(size: int = 18) -> QtGui.QIcon:
+    """Small neon tower-defense icon for Tower-Vision."""
+    pm = QtGui.QPixmap(size, size); pm.fill(Qt.transparent)
+    p = QtGui.QPainter(pm)
+    try:
+        p.setRenderHint(QtGui.QPainter.Antialiasing, True)
+        # Base
+        p.setPen(QtGui.QPen(QtGui.QColor(20, 225, 255), max(1, size // 10)))
+        p.setBrush(QtGui.QColor(28, 48, 72))
+        p.drawRoundedRect(int(size * 0.27), int(size * 0.45), int(size * 0.46), int(size * 0.42), 2, 2)
+        # Turret head
+        p.setBrush(QtGui.QColor(132, 54, 230))
+        p.drawEllipse(int(size * 0.25), int(size * 0.22), int(size * 0.50), int(size * 0.36))
+        # Barrel
+        p.setPen(QtGui.QPen(QtGui.QColor(255, 195, 50), max(2, size // 7), QtCore.Qt.SolidLine, QtCore.Qt.RoundCap))
+        p.drawLine(int(size * 0.62), int(size * 0.30), int(size * 0.88), int(size * 0.12))
+    finally:
+        p.end()
+    return QtGui.QIcon(pm)
+
+
+def _make_frog_icon(size: int = 18) -> QtGui.QIcon:
+    """Small retro frog icon for Frog-Vision."""
+    pm = QtGui.QPixmap(size, size); pm.fill(Qt.transparent)
+    p = QtGui.QPainter(pm)
+    try:
+        p.setRenderHint(QtGui.QPainter.Antialiasing, True)
+        p.setPen(Qt.NoPen)
+        green = QtGui.QColor('#76FF03')
+        dark = QtGui.QColor('#1B5E20')
+        eye = QtGui.QColor('#F5F5F5')
+        pupil = QtGui.QColor('#102027')
+        # Body and head
+        p.setBrush(green)
+        p.drawEllipse(QtCore.QRect(int(size * 0.25), int(size * 0.33), int(size * 0.50), int(size * 0.47)))
+        p.drawEllipse(QtCore.QRect(int(size * 0.20), int(size * 0.18), int(size * 0.60), int(size * 0.42)))
+        # Eyes
+        p.setBrush(eye)
+        p.drawEllipse(QtCore.QRect(int(size * 0.22), int(size * 0.10), int(size * 0.25), int(size * 0.28)))
+        p.drawEllipse(QtCore.QRect(int(size * 0.53), int(size * 0.10), int(size * 0.25), int(size * 0.28)))
+        p.setBrush(pupil)
+        p.drawEllipse(QtCore.QRect(int(size * 0.31), int(size * 0.18), max(2, int(size * 0.08)), max(2, int(size * 0.10))))
+        p.drawEllipse(QtCore.QRect(int(size * 0.61), int(size * 0.18), max(2, int(size * 0.08)), max(2, int(size * 0.10))))
+        # Feet
+        p.setBrush(dark)
+        p.drawRoundedRect(int(size * 0.05), int(size * 0.68), int(size * 0.32), int(size * 0.18), 2, 2)
+        p.drawRoundedRect(int(size * 0.63), int(size * 0.68), int(size * 0.32), int(size * 0.18), 2, 2)
+    finally:
+        p.end()
+    return QtGui.QIcon(pm)
+
+
+def _make_bubble_icon(size: int = 18) -> QtGui.QIcon:
+    """Three colorful bubbles for FrameBubble."""
+    pm = QtGui.QPixmap(size, size); pm.fill(Qt.transparent)
+    p = QtGui.QPainter(pm)
+    try:
+        p.setRenderHint(QtGui.QPainter.Antialiasing, True)
+        p.setPen(Qt.NoPen)
+        r = max(2, size // 4)
+        for x, y, color in ((size // 2, size // 3, '#42A5F5'),
+                            (size // 3, size * 2 // 3, '#EF5350'),
+                            (size * 2 // 3, size * 2 // 3, '#66BB6A')):
+            p.setBrush(QtGui.QBrush(QtGui.QColor(color)))
+            p.drawEllipse(QtCore.QPoint(x, y), r, r)
+            p.setBrush(QtGui.QBrush(QtGui.QColor('#FFFFFF')))
+            p.drawEllipse(QtCore.QPoint(x - 1, y - 2), 1, 1)
+    finally:
+        p.end()
+    return QtGui.QIcon(pm)
+
+
+def _make_lemmings_icon(size: int = 18) -> QtGui.QIcon:
+    """Green-haired pixel-art character for FrameLemmings."""
+    pm = QtGui.QPixmap(size, size); pm.fill(Qt.transparent)
+    p = QtGui.QPainter(pm)
+    try:
+        p.scale(size / 18.0, size / 18.0)
+        p.setPen(Qt.NoPen)
+        for color, rects in (
+            ('#20783C', [(4,2,9,5),(3,4,3,5),(6,1,3,3)]),
+            ('#78D64B', [(5,2,7,3),(4,4,3,3)]),
+            ('#F4C99B', [(7,6,6,4),(12,7,2,2),(4,10,3,3),(12,11,3,2)]),
+            ('#253E88', [(6,10,6,5),(5,14,3,3),(10,14,3,3)]),
+            ('#5487ED', [(7,10,4,4)]),
+            ('#263238', [(11,6,1,1),(4,16,4,1),(10,16,4,1)]),
+        ):
+            p.setBrush(QtGui.QColor(color))
+            for x, y, w, h in rects:
+                p.drawRect(x, y, w, h)
+    finally:
+        p.end()
+    return QtGui.QIcon(pm)
+
+
 def _make_racecar_icon(size: int = 18) -> QtGui.QIcon:
     """Small racecar icon for 'FrameRacing'."""
     pm = QtGui.QPixmap(size, size); pm.fill(Qt.transparent)
@@ -368,6 +511,58 @@ def _make_jet_icon(size: int = 18) -> QtGui.QIcon:
     return QtGui.QIcon(pm)
 
 
+
+
+def _make_newspaper_icon(size: int = 18) -> QtGui.QIcon:
+    pm = QtGui.QPixmap(size, size); pm.fill(Qt.transparent)
+    painter = QtGui.QPainter(pm)
+    try:
+        painter.setRenderHint(QtGui.QPainter.Antialiasing)
+        painter.setPen(QtGui.QPen(QtGui.QColor('#EAF8FF'), 1))
+        painter.setBrush(QtGui.QColor('#173B5C'))
+        painter.drawRoundedRect(2, 2, size-4, size-4, 2, 2)
+        painter.fillRect(4, 4, size-8, 3, QtGui.QColor('#4CC9F0'))
+        painter.fillRect(4, 9, size//3, size-13, QtGui.QColor('#FFD166'))
+        painter.fillRect(size//2, 9, size//2-4, 2, QtGui.QColor('#EAF8FF'))
+        painter.fillRect(size//2, 13, size//2-4, 2, QtGui.QColor('#EAF8FF'))
+    finally:
+        painter.end()
+    return QtGui.QIcon(pm)
+
+
+def _make_ascii_icon(size: int = 18) -> QtGui.QIcon:
+    pm = QtGui.QPixmap(size, size); pm.fill(Qt.transparent)
+    painter = QtGui.QPainter(pm)
+    try:
+        painter.setRenderHint(QtGui.QPainter.TextAntialiasing)
+        painter.setPen(QtGui.QColor('#8AFF80'))
+        font = QtGui.QFont('Consolas')
+        font.setBold(True); font.setPixelSize(max(8, size-5))
+        painter.setFont(font)
+        painter.drawText(pm.rect(), Qt.AlignCenter, '>_')
+    finally:
+        painter.end()
+    return QtGui.QIcon(pm)
+
+
+def _make_visualizer_icon(size: int = 18) -> QtGui.QIcon:
+    pm = QtGui.QPixmap(size, size); pm.fill(Qt.transparent)
+    painter = QtGui.QPainter(pm)
+    try:
+        painter.setPen(Qt.NoPen)
+        heights = [5, 11, 16, 9, 14]
+        colors = ['#4CC9F0', '#4361EE', '#B5179E', '#F72585', '#FFD166']
+        width = max(2, size // 8)
+        gap = 1
+        total = len(heights) * width + (len(heights)-1) * gap
+        x = max(0, (size-total)//2)
+        for h, color in zip(heights, colors):
+            h = min(size-2, h)
+            painter.fillRect(x, size-h, width, h-1, QtGui.QColor(color))
+            x += width + gap
+    finally:
+        painter.end()
+    return QtGui.QIcon(pm)
 
 
 # ---------------------------- Dad jokes logic ---------------------------------------------
@@ -490,107 +685,73 @@ def _dad_joke_popup(parent: Optional[QtWidgets.QWidget] = None) -> None:
 
 
 # ---------------------------- Helpers ------------------------------------------------------
-def _project_root_for_open() -> str:
-    return _project_root()
-
-def _open_file_default_app(abs_path: str) -> None:
-    try:
-        if not os.path.isfile(abs_path):
-            QtWidgets.QMessageBox.warning(None, "Open file", f"File not found:\\n{abs_path}")
-            return
-        QtGui.QDesktopServices.openUrl(QUrl.fromLocalFile(abs_path))
-    except Exception:
-        pass
-
 def _spawn_helper_script(rel_path: Union[str, Sequence[str]]) -> None:
     """
-    Launch a helper .py file in a detached process.
+    Launch a Python helper or open a local HTML easter egg.
     Accepts a single relative path or a list/tuple of candidate relative paths; uses the first that exists.
     """
     try:
         root = _project_root()
-        candidates: List[str] = []
-        if isinstance(rel_path, (list, tuple)):
-            candidates = list(rel_path)
-        else:
-            candidates = [str(rel_path)]
+        candidates: List[str] = list(rel_path) if isinstance(rel_path, (list, tuple)) else [str(rel_path)]
         for pth in candidates:
-            norm = pth.replace("\\\\", os.sep).replace("/", os.sep)
+            norm = pth.replace("\\", os.sep).replace("/", os.sep)
             abs_path = os.path.join(root, norm)
-            if os.path.isfile(abs_path):
+            if not os.path.isfile(abs_path):
+                continue
+
+            if abs_path.lower().endswith((".html", ".htm")):
+                if not QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(abs_path)):
+                    raise RuntimeError(f"The default browser could not open: {abs_path}")
+            else:
                 py = sys.executable or "python"
-                QtCore.QProcess.startDetached(py, [abs_path])
-                return
-        # none found
+                if not QtCore.QProcess.startDetached(py, [abs_path]):
+                    raise RuntimeError(f"Could not start: {abs_path}")
+            return
+
         short_list = ", ".join(candidates)
-        QtWidgets.QMessageBox.information(None, "Easter egg not found",
-                                          f"Could not locate: {short_list}\\nLooked in /helpers/.")
-    except Exception:
-        pass
-
-
-# ----------------------------- Secret Easter Egg (not in menu) -----------------------------
-class _SecretKeyListener(QtCore.QObject):
-    """
-    Global key listener: when user types 'editor.py' then presses Enter,
-    open <root>/helpers/editor.py in the default system editor.
-    """
-    def __init__(self, parent: Optional[QtCore.QObject] = None) -> None:
-        super().__init__(parent)
-        self._buf = ""
-        self._last_t = time.time()
-        self._timeout = 2.5  # seconds to reset typing buffer
-
-    def eventFilter(self, obj, event):
-        try:
-            if event.type() == QtCore.QEvent.KeyPress:
-                now = time.time()
-                if now - self._last_t > self._timeout:
-                    self._buf = ""
-                self._last_t = now
-
-                key = event.key()
-                txt = event.text() or ""
-                # capture printable characters for the buffer
-                if txt and (31 < ord(txt) < 127):  # basic ASCII
-                    self._buf += txt
-                    if len(self._buf) > 64:
-                        self._buf = self._buf[-64:]
-                # on Enter/Return, check the trigger
-                if key in (Qt.Key_Return, Qt.Key_Enter):
-                    if self._buf.strip().lower().endswith("editor.py"):
-                        self._trigger_open()
-                    # always reset on enter to avoid accidental repeats
-                    self._buf = ""
-            return False
-        except Exception:
-            return False
-
-    def _trigger_open(self) -> None:
-        try:
-            root = _project_root_for_open()
-            path = os.path.join(root, "helpers", "editor.py")
-            _open_file_default_app(path)
-        except Exception:
-            pass
-
-def install_secret_editor_egg() -> None:
-    """Install the event filter once, app-wide."""
-    try:
-        app = QtWidgets.QApplication.instance()
-        if not app:
-            return
-        if getattr(app, _SECRET_LISTENER_PROP, None):
-            return
-        listener = _SecretKeyListener(app)
-        app.installEventFilter(listener)
-        setattr(app, _SECRET_LISTENER_PROP, listener)
-    except Exception:
-        pass
+        QtWidgets.QMessageBox.information(
+            None,
+            "Easter egg not found",
+            f"Could not locate: {short_list}\nLooked from the FrameVision root folder.",
+        )
+    except Exception as exc:
+        QtWidgets.QMessageBox.warning(None, "Easter egg launch failed", str(exc))
 
 
 # ----------------------------- Easter Eggs registry ---------------------------------------
 EASTER_EGGS: List[Dict] = [
+    {
+        "id": "huggingface_newspaper",
+        "label": "Hugging Face Newspaper",
+        "icon_fn": lambda: _make_newspaper_icon(18),
+        "script": r"assets\huggingface_newspaper.html",
+        "unlock_seconds": 60 * 60 * 2,  # 2 hours
+        "message": "Hugging Face Newspaper unlocked, check the Easter Eggs menu in Settings!",
+    },
+    {
+        "id": "github_newspaper",
+        "label": "GitHub Newspaper",
+        "icon_fn": lambda: _make_newspaper_icon(18),
+        "script": r"assets\github_newspaper.html",
+        "unlock_seconds": 60 * 60 * 2,  # 2 hours
+        "message": "GitHub Newspaper unlocked, check the Easter Eggs menu in Settings!",
+    },
+    {
+        "id": "framevision_audio_visualizer",
+        "label": "FrameVision Audio Visualizer",
+        "icon_fn": lambda: _make_visualizer_icon(18),
+        "script": r"assets\FrameVision_Audio_Visualizer.html",
+        "unlock_seconds": 60 * 60 * 7,  # 7 hours
+        "message": "FrameVision Audio Visualizer unlocked, check the Easter Eggs menu in Settings!",
+    },
+    {
+        "id": "ascii_forge",
+        "label": "ASCII Forge",
+        "icon_fn": lambda: _make_ascii_icon(18),
+        "script": r"assets\ascii_forge.html",
+        "unlock_seconds": 60 * 60 * 15,  # 15 hours
+        "message": "ASCII Forge unlocked, check the Easter Eggs menu in Settings!",
+    },
     {
         "id": "tetris",
         "label": "Play Tetris",
@@ -615,6 +776,14 @@ EASTER_EGGS: List[Dict] = [
         "unlock_seconds": 60 * 60 * 6,  # 6 hours
         "message": "new easter egg unlocked, check settings tab",
     },
+    {
+        "id": "bomber_vision",
+        "label": "Bomber-vision",
+        "icon_fn": lambda: _make_bomb_icon(18),
+        "script": r"helpers\\Bomber-vision.py",
+        "unlock_seconds": 60 * 60 * 8,  # 8 hours
+        "message": "Bomber-vision unlocked, check the Easter Eggs menu in Settings!",
+    },
     # Visible eggs
     {
         "id": "dad_joke",
@@ -631,6 +800,22 @@ EASTER_EGGS: List[Dict] = [
         "script": r"helpers\\framebreaker.py",
         "unlock_seconds": 60 * 60 * 4,  # 4 hours
         "message": "Great, another easter egg unlocked, check Settings tab !",
+    },
+    {
+        "id": "framebubble",
+        "label": "FrameBubble",
+        "icon_fn": lambda: _make_bubble_icon(18),
+        "script": r"helpers\framebubble.py",
+        "unlock_seconds": 60 * 60 * 20,  # 20 hours
+        "message": "FrameBubble unlocked, check the Easter Eggs menu in Settings!",
+    },
+    {
+        "id": "framelemmings",
+        "label": "FrameLemmings",
+        "icon_fn": lambda: _make_lemmings_icon(18),
+        "script": r"helpers\framelemmings.py",
+        "unlock_seconds": 60 * 60 * 48,  # 48 hours
+        "message": "FrameLemmings unlocked, check the Easter Eggs menu in Settings!",
     },
     # UPDATED: FrameRacing supports multiple filenames
     {
@@ -670,6 +855,30 @@ EASTER_EGGS: List[Dict] = [
         "script": r"helpers\\pacvision.py",
         "unlock_seconds": 60 * 90,  # 90 minutes
         "message": "Thanks for using the app, here is another easter egg -> check Settings Tab",
+    },
+    {
+        "id": "tower_vision",
+        "label": "Tower-Vision",
+        "icon_fn": lambda: _make_tower_icon(18),
+        "scripts": [
+            r"helpers\\tower-vision.py",
+            r"helpers\\Tower-Vision.py",
+            r"helpers\\tower_vision.py",
+        ],
+        "unlock_seconds": 60 * 60 * 16,  # 16 hours
+        "message": "Tower-Vision unlocked, check the Easter Eggs menu in Settings!",
+    },
+    {
+        "id": "frog_vision",
+        "label": "Frog-Vision",
+        "icon_fn": lambda: _make_frog_icon(18),
+        "scripts": [
+            r"helpers\\frog-vision.py",
+            r"helpers\\Frog-Vision.py",
+            r"helpers\\frog_vision.py",
+        ],
+        "unlock_seconds": 60 * 60 * 16,  # 16 hours
+        "message": "Frog-Vision unlocked, check the Easter Eggs menu in Settings!",
     },
     {
         "id": "frameshooters",
@@ -783,11 +992,5 @@ def install_social_bottom_runtime() -> None:
 
 try:
     QtCore.QTimer.singleShot(800, install_social_bottom_runtime)
-except Exception:
-    pass
-
-# Secret egg install
-try:
-    QtCore.QTimer.singleShot(600, lambda: install_secret_editor_egg())
 except Exception:
     pass

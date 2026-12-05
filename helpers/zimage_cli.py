@@ -125,7 +125,14 @@ def _run_gguf(args) -> dict:
     # Newer FrameVision bundles may place it under:
     #   presets/bin/sd-cli.exe
     # We accept either location.
-    candidates = [
+    candidates = []
+    try:
+        env_cli = os.environ.get("SD_CLI_PATH") or os.environ.get("SD_CLI") or ""
+        if env_cli:
+            candidates.append(Path(env_cli))
+    except Exception:
+        pass
+    candidates += [
         gguf_dir / "sd-cli.exe",
         gguf_dir / "bin" / "sd-cli.exe",
         root / "presets" / "bin" / "sd-cli.exe",
@@ -145,17 +152,57 @@ def _run_gguf(args) -> dict:
     llm = gguf_dir / "Qwen3-4B-Instruct-2507-Q4_K_M.gguf"
     diffusion = default_diffusion
     vae = default_vae
-    # Transport for GGUF model/VAE comes via existing args.lora/args.lora2 (UI repurposes these in GGUF mode).
+
+    def _resolve_gguf_path(value: str, fallback: Path | None = None) -> Path | None:
+        try:
+            v = str(value or "").strip()
+            if not v:
+                return fallback
+            p = Path(v)
+            if not p.is_absolute():
+                p = (gguf_dir / p).resolve()
+            return p
+        except Exception:
+            return fallback
+
+    # Preferred explicit GGUF selections. The txt2img GGUF section passes these
+    # through for selective edit so it uses the exact model/LLM/VAE already selected there.
     try:
-        if getattr(args, "lora", "") and str(getattr(args, "lora")).lower().endswith(".gguf"):
-            p = Path(str(getattr(args, "lora")))
-            diffusion = (gguf_dir / p).resolve() if not p.is_absolute() else p
+        diffusion = _resolve_gguf_path(getattr(args, "gguf_model", ""), diffusion) or diffusion
     except Exception:
         pass
     try:
-        if getattr(args, "lora2", "") and str(getattr(args, "lora2")).lower().endswith((".safetensors",".pt")):
-            p = Path(str(getattr(args, "lora2")))
-            vae = (gguf_dir / p).resolve() if not p.is_absolute() else p
+        llm = _resolve_gguf_path(getattr(args, "gguf_instruct", ""), llm) or llm
+    except Exception:
+        pass
+    try:
+        vae = _resolve_gguf_path(getattr(args, "gguf_vae", ""), vae) or vae
+    except Exception:
+        pass
+
+    # Backwards compatible transport for older txt2img jobs: lora = diffusion, lora2 = VAE.
+    try:
+        if getattr(args, "lora", "") and str(getattr(args, "lora")).lower().endswith(".gguf"):
+            p = _resolve_gguf_path(str(getattr(args, "lora")), diffusion)
+            if p is not None:
+                diffusion = p
+    except Exception:
+        pass
+    try:
+        if getattr(args, "lora2", "") and str(getattr(args, "lora2")).lower().endswith((".safetensors", ".pt", ".sft")):
+            p = _resolve_gguf_path(str(getattr(args, "lora2")), vae)
+            if p is not None:
+                vae = p
+    except Exception:
+        pass
+
+    # Backwards compatible env transport for instruct/LLM path.
+    try:
+        env_llm = os.environ.get("ZIMAGE_GGUF_INSTRUCT_PATH") or os.environ.get("ZIMAGE_LLM_PATH") or os.environ.get("LLM_PATH") or ""
+        if env_llm and not str(getattr(args, "gguf_instruct", "") or "").strip():
+            p = _resolve_gguf_path(env_llm, llm)
+            if p is not None:
+                llm = p
     except Exception:
         pass
     missing = [p for p in (diffusion, llm, vae) if not p.exists()]
@@ -240,11 +287,16 @@ def _run_gguf(args) -> dict:
         ]
 
 
-        # Optional img2img: if an init image is provided, switch sd-cli to img2img mode
+        # Optional img2img / selective edit. Current sd-cli keeps init-image/mask under
+        # the normal img_gen mode, so do NOT pass a fake --mode img2img value.
         try:
             init_img = str(getattr(args, "init_image", "") or "").strip()
         except Exception:
             init_img = ""
+        try:
+            mask_img = str(getattr(args, "mask_image", "") or "").strip()
+        except Exception:
+            mask_img = ""
         if init_img:
             try:
                 strength = float(getattr(args, "strength", 0.35))
@@ -254,7 +306,9 @@ def _run_gguf(args) -> dict:
                 strength = max(0.0, min(1.0, strength))
             except Exception:
                 strength = 0.35
-            cmd += ["--mode", "img2img", "--init-img", init_img, "--strength", str(strength)]
+            cmd += ["--init-img", init_img, "--strength", str(strength)]
+            if mask_img:
+                cmd += ["--mask", mask_img]
         if getattr(args, "attn_slicing", False):
             # Use as "low-vram mode" for gguf backend
             cmd += ["--vae-tiling", "--offload-to-cpu", "--clip-on-cpu", "--vae-on-cpu"]
@@ -349,8 +403,9 @@ def main(argv=None) -> int:
     parser.add_argument("--fmt", default="png")
     parser.add_argument("--filename_template", default="zimage_{seed}_{idx:03d}.png")
 
-    # Optional img2img: pass an init image and strength to generate variations
+    # Optional img2img / selective edit: pass an init image, optional mask, and strength
     parser.add_argument("--init-image", dest="init_image", default="")
+    parser.add_argument("--mask-image", dest="mask_image", default="")
     parser.add_argument("--strength", type=float, default=0.35)
     # Optional: explicit attention-slicing flag from UI / caller.
     parser.add_argument("--attn-slicing", action="store_true", default=False)
@@ -365,6 +420,10 @@ def main(argv=None) -> int:
     parser.add_argument("--lora_scale", type=float, default=1.0)
     parser.add_argument("--lora2", default="")
     parser.add_argument("--lora2_scale", type=float, default=1.0)
+    # Explicit GGUF selections used by the Z-Image selective-edit tab.
+    parser.add_argument("--gguf-model", dest="gguf_model", default="")
+    parser.add_argument("--gguf-instruct", dest="gguf_instruct", default="")
+    parser.add_argument("--gguf-vae", dest="gguf_vae", default="")
     args = parser.parse_args(argv)
 
     if getattr(args, 'backend', 'diffusers') == 'gguf':

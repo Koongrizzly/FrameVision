@@ -23,10 +23,9 @@ from helpers.mediainfo import refresh_info_now
 
 # Optional installs hide state (managed by helpers/remove_hide.py)
 try:
-    from helpers.remove_hide import get_state_path as _rh_get_state_path, load_state as _rh_load_state  # type: ignore
+    from helpers.remove_hide import runtime_hidden_ids as _rh_runtime_hidden_ids  # type: ignore
 except Exception:
-    _rh_get_state_path = None
-    _rh_load_state = None
+    _rh_runtime_hidden_ids = None
 
 
 def _optional_hidden_ids() -> set[str]:
@@ -35,13 +34,7 @@ def _optional_hidden_ids() -> set[str]:
     This uses the JSON state created by helpers/remove_hide.py.
     """
     try:
-        if _rh_get_state_path is None or _rh_load_state is None:
-            return set()
-        st = _rh_load_state(_rh_get_state_path())
-        ids = st.get("hidden_ids") or []
-        if isinstance(ids, list):
-            return {str(x) for x in ids}
-        return set()
+        return set(_rh_runtime_hidden_ids()) if _rh_runtime_hidden_ids is not None else set()
     except Exception:
         return set()
 
@@ -153,9 +146,13 @@ class Wan22Pane(QWidget):
     """
     fileReady = Signal(object)  # emits Path of the produced file (if found)
 
-    def __init__(self, main=None, parent: Optional[QWidget] = None):
+    def __init__(self, main=None, parent: Optional[QWidget] = None, *, managed_engine=None):
         super().__init__(parent)
         self.main = main
+        if managed_engine not in (None, "wan22", "wan22_turbo"):
+            raise ValueError(f"Unknown managed WAN engine: {managed_engine}")
+        self._managed_engine = managed_engine
+        self._managed_restoring = managed_engine is not None
 
         # Extend-chain state (text2video → chained image2video segments)
         self._extend_active = False
@@ -225,7 +222,11 @@ class Wan22Pane(QWidget):
             "}"
         )
         layout.addWidget(self.banner)
-        layout.addSpacing(4)
+        if self._managed_engine is None:
+            layout.addSpacing(4)
+        else:
+            layout.setContentsMargins(0, 0, 0, 0)
+            layout.setSpacing(0)
 
         # --- Engine selector -----------------------------------------------------
         engine_row = QHBoxLayout()
@@ -233,18 +234,24 @@ class Wan22Pane(QWidget):
         # Hide optional engines by user choice (remove_hide.py)
         # WAN 2.2 normal and WAN 2.2 Turbo share this UI page, but they are separate
         # selectable engines. Hide only the selected menu entry unless both are hidden.
-        _hidden = _optional_hidden_ids()
+        _hidden = _optional_hidden_ids() if self._managed_engine is None else {"hunyuan15", "hiar", "bernini_r_1p3b", "ltx23", "ltx25", "minimax_h3"}
         self._hide_wan22 = ("wan22" in _hidden)
         self._hide_wan22_turbo = ("wan22_turbo" in _hidden) or ("wan22turbo" in _hidden)
         self._hide_hunyuan15 = ("hunyuan15" in _hidden)
         self._hide_hiar = ("hiar" in _hidden)
+        self._hide_bernini = ("bernini_r_1p3b" in _hidden) or ("bernini" in _hidden)
         self._hide_ltx23 = ("ltx23" in _hidden) or ("ltx" in _hidden)
+        self._hide_ltx25 = ("ltx25" in _hidden) or ("ltx_25" in _hidden)
+        self._hide_minimax_h3 = ("minimax_h3" in _hidden) or ("minimax" in _hidden)
         self._all_engines_hidden = bool(
             self._hide_wan22
             and self._hide_wan22_turbo
             and self._hide_hunyuan15
             and self._hide_hiar
+            and self._hide_bernini
             and self._hide_ltx23
+            and self._hide_ltx25
+            and self._hide_minimax_h3
         )
 
         if not self._hide_wan22:
@@ -255,8 +262,14 @@ class Wan22Pane(QWidget):
             self.cmb_engine.addItem("HunyuanVideo 1.5", "hunyuan15")
         if not self._hide_hiar:
             self.cmb_engine.addItem("HiAR", "hiar")
+        if not self._hide_bernini:
+            self.cmb_engine.addItem("Bernini R 1.3B", "bernini_r_1p3b")
         if not self._hide_ltx23:
             self.cmb_engine.addItem("LTX 2.3", "ltx23")
+        if not self._hide_ltx25:
+            self.cmb_engine.addItem("LTX 2.5", "ltx25")
+        if not self._hide_minimax_h3:
+            self.cmb_engine.addItem("MiniMax H3", "minimax_h3")
         if self.cmb_engine.count() == 0:
             # Keep UI stable even if both engines are hidden.
             self.cmb_engine.addItem("All engines hidden by user", "none")
@@ -264,10 +277,15 @@ class Wan22Pane(QWidget):
                 self.cmb_engine.setEnabled(False)
             except Exception:
                 pass
-        engine_row.addWidget(QLabel("Engine:"))
-        engine_row.addWidget(self.cmb_engine)
-        engine_row.addStretch(1)
-        layout.addLayout(engine_row)
+        if self._managed_engine is None:
+            engine_row.addWidget(QLabel("Engine:"))
+            engine_row.addWidget(self.cmb_engine)
+            engine_row.addStretch(1)
+            layout.addLayout(engine_row)
+        else:
+            self.cmb_engine.setParent(self)
+            self.cmb_engine.hide()
+            self.cmb_engine.setCurrentIndex(self.cmb_engine.findData(self._managed_engine))
 
         # --- Engine pages --------------------------------------------------------
         self._engine_stack = QStackedWidget()
@@ -395,7 +413,71 @@ class Wan22Pane(QWidget):
         img_widget.setLayout(img_row)
         form.addRow("Start image:", img_widget)
 
-        # End image experimental helper-level workaround removed.
+        # First/last-frame helper (Turbo native latent mask path)
+        self.chk_firstlast = QCheckBox("Use last frame")
+        self.chk_firstlast.setToolTip("Use a selected image as the final frame of the generated clip. Best supported with WAN 2.2 Turbo.")
+
+        end_row = QHBoxLayout()
+        self.ed_end_image = QLineEdit()
+        self.ed_end_image.setToolTip("Path to the image that should be used as the final frame")
+        self.btn_end_browse = QPushButton("Browse")
+        self.btn_end_clear = QPushButton("Clear")
+
+        def _pick_end_image():
+            fn, _ = QFileDialog.getOpenFileName(
+                self,
+                "Choose last-frame image",
+                "",
+                "Images (*.png *.jpg *.jpeg *.webp);;All files (*.*)",
+            )
+            if fn:
+                self.ed_end_image.setText(fn)
+
+        def _clear_end_image():
+            try:
+                self.ed_end_image.clear()
+            except Exception:
+                self.ed_end_image.setText("")
+
+        self.btn_end_browse.clicked.connect(_pick_end_image)
+        self.btn_end_clear.clicked.connect(_clear_end_image)
+        end_row.addWidget(self.ed_end_image)
+        end_row.addWidget(self.btn_end_browse)
+        end_row.addWidget(self.btn_end_clear)
+        self.firstlast_end_widget = QWidget()
+        self.firstlast_end_widget.setLayout(end_row)
+        form.addRow("", self.chk_firstlast)
+        self.lbl_firstlast_end = QLabel("Last frame:")
+        form.addRow(self.lbl_firstlast_end, self.firstlast_end_widget)
+
+        self.cmb_firstlast_timing = QComboBox()
+        self.cmb_firstlast_timing.setToolTip("When the selected last frame should start influencing the denoising. Later starts reduce early blending.")
+        self.cmb_firstlast_timing.addItem("Balanced", "balanced")
+        self.cmb_firstlast_timing.addItem("Late", "late")
+        self.cmb_firstlast_timing.addItem("Very late", "very_late")
+        self.lbl_firstlast_timing = QLabel("End influence:")
+        form.addRow(self.lbl_firstlast_timing, self.cmb_firstlast_timing)
+
+        self.cmb_firstlast_strength = QComboBox()
+        self.cmb_firstlast_strength.setToolTip("How strongly the selected last frame should be enforced once it starts influencing the denoising.")
+        self.cmb_firstlast_strength.addItem("Low", "low")
+        self.cmb_firstlast_strength.addItem("Medium", "medium")
+        self.cmb_firstlast_strength.addItem("High", "high")
+        self.lbl_firstlast_strength = QLabel("End strength:")
+        form.addRow(self.lbl_firstlast_strength, self.cmb_firstlast_strength)
+
+        self.chk_firstlast_force_exact = QCheckBox("Force exact last frame")
+        self.chk_firstlast_force_exact.setToolTip("Replace the final visible frame with the selected last-frame image after generation. This guarantees the clip ends exactly on the chosen image.")
+        self.lbl_firstlast_force_exact = QLabel("")
+        form.addRow(self.lbl_firstlast_force_exact, self.chk_firstlast_force_exact)
+
+        try:
+            self.chk_firstlast.toggled.connect(self._on_firstlast_toggled)
+            self.ed_end_image.textChanged.connect(lambda _t: self.btn_end_clear.setEnabled(bool(self.ed_end_image.text().strip())))
+            self.btn_end_clear.setEnabled(bool(self.ed_end_image.text().strip()))
+        except Exception:
+            pass
+        self._on_firstlast_toggled(False)
 
         # Video to video (use last frame of an existing video as the start image)
         video2_row = QHBoxLayout()
@@ -591,7 +673,7 @@ class Wan22Pane(QWidget):
         self.btn_multi_prompt = QPushButton("Multi prompt")
         self.btn_multi_prompt.setToolTip(
             "Assign a new prompt per Extend segment.\n"
-            "Only applies to direct Extend chains (not queue)."
+            "Works with direct Extend and queued Extend jobs."
         )
         self.btn_multi_prompt.setVisible(False)
         self.btn_multi_prompt.clicked.connect(self._on_multi_prompt_clicked)
@@ -620,6 +702,12 @@ class Wan22Pane(QWidget):
         self.chk_flash_attention.setToolTip(
             "Use FlashAttention for Wan attention when available. Turn this off to force PyTorch SDPA fallback."
         )
+        self.chk_sage_attention = QCheckBox("SageAttention")
+        self.chk_sage_attention.setChecked(False)
+        self.chk_sage_attention.setToolTip(
+            "Experimental for Wan 2.2 Turbo first: use SageAttention instead of FlashAttention. "
+            "FlashAttention and SageAttention are mutually exclusive. If output becomes noisy/black, turn this off."
+        )
         self.chk_turbo_model = QCheckBox("Turbo")
         self.chk_turbo_model.setChecked(False)
         self.chk_turbo_model.setToolTip(
@@ -628,6 +716,7 @@ class Wan22Pane(QWidget):
         t5_offload_row.addWidget(self.chk_t5_cpu)
         t5_offload_row.addWidget(self.chk_offload_model)
         t5_offload_row.addWidget(self.chk_flash_attention)
+        t5_offload_row.addWidget(self.chk_sage_attention)
         # Turbo is now a real engine selection ("WAN 2.2 Turbo") instead of a small toggle.
         # Keep the old checkbox object hidden for backward-compatible settings loading only.
         try:
@@ -859,7 +948,7 @@ class Wan22Pane(QWidget):
         # --- Buttons ------------------------------------------------------------
         # Controls that should scroll with settings (NOT in the sticky bottom bar)
         self.chk_use_queue = QCheckBox("Use queue")
-        self.chk_use_queue.setToolTip("Tip : DISABLE queue if you want to EXTEND a video,Do not start other vram heavy jobs while queue is off")
+        self.chk_use_queue.setToolTip("Run Wan 2.2 in the background Queue. Extend jobs are queued as one chained job.")
 
         self.btn_play_last = QPushButton("Play last")
         self.btn_play_last.setToolTip("Open the last generated Wan2.2 video")
@@ -941,98 +1030,185 @@ class Wan22Pane(QWidget):
         except Exception:
             pass
 
-        # HunyuanVideo 1.5 page (optional)
-        self._huny_page = QWidget()
-        huny_layout = QVBoxLayout(self._huny_page)
-        huny_layout.setContentsMargins(0, 0, 0, 0)
-        huny_layout.setSpacing(0)
-        self._hunyuan_widget = None
-        if getattr(self, "_hide_hunyuan15", False):
-            lbl = QLabel("HunyuanVideo 1.5 is hidden by user.")
-            lbl.setWordWrap(True)
-            huny_layout.addWidget(lbl)
-        else:
-            try:
-                try:
-                    from helpers.hunyuan15 import Hunyuan15ToolWidget  # type: ignore
-                except Exception:
-                    from hunyuan15 import Hunyuan15ToolWidget  # type: ignore
-                self._hunyuan_widget = Hunyuan15ToolWidget(parent=self._huny_page, standalone=False)
-                huny_layout.addWidget(self._hunyuan_widget)
-            except Exception:
-                lbl = QLabel("HunyuanVideo 1.5 UI not available (missing hunyuan15.py).")
+        if self._managed_engine is None:
+            # HunyuanVideo 1.5 page (optional)
+            self._huny_page = QWidget()
+            huny_layout = QVBoxLayout(self._huny_page)
+            huny_layout.setContentsMargins(0, 0, 0, 0)
+            huny_layout.setSpacing(0)
+            self._hunyuan_widget = None
+            if getattr(self, "_hide_hunyuan15", False):
+                lbl = QLabel("HunyuanVideo 1.5 is hidden by user.")
                 lbl.setWordWrap(True)
                 huny_layout.addWidget(lbl)
+            else:
+                try:
+                    try:
+                        from helpers.hunyuan15 import Hunyuan15ToolWidget  # type: ignore
+                    except Exception:
+                        from hunyuan15 import Hunyuan15ToolWidget  # type: ignore
+                    self._hunyuan_widget = Hunyuan15ToolWidget(parent=self._huny_page, standalone=False)
+                    huny_layout.addWidget(self._hunyuan_widget)
+                except Exception:
+                    lbl = QLabel("HunyuanVideo 1.5 UI not available (missing hunyuan15.py).")
+                    lbl.setWordWrap(True)
+                    huny_layout.addWidget(lbl)
 
-        try:
-            self._engine_stack.addWidget(self._huny_page)
-        except Exception:
-            pass
-
-        # HiAR page (optional)
-        self._hiar_page = QWidget()
-        hiar_layout = QVBoxLayout(self._hiar_page)
-        hiar_layout.setContentsMargins(0, 0, 0, 0)
-        hiar_layout.setSpacing(0)
-        self._hiar_widget = None
-        if getattr(self, "_hide_hiar", False):
-            lbl = QLabel("HiAR is hidden by user.")
-            lbl.setWordWrap(True)
-            hiar_layout.addWidget(lbl)
-        else:
             try:
-                try:
-                    from helpers.hiar import HiARPane  # type: ignore
-                except Exception:
-                    from hiar import HiARPane  # type: ignore
-                hiar_scroll = QScrollArea(self._hiar_page)
-                hiar_scroll.setWidgetResizable(True)
-                hiar_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-                hiar_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-                self._hiar_widget = HiARPane(parent=hiar_scroll)
-                hiar_scroll.setWidget(self._hiar_widget)
-                hiar_layout.addWidget(hiar_scroll, 1)
-                try:
-                    hiar_layout.addWidget(self._hiar_widget.build_footer_bar(), 0)
-                except Exception:
-                    pass
+                self._engine_stack.addWidget(self._huny_page)
             except Exception:
-                lbl = QLabel("HiAR UI not available (missing hiar.py).")
+                pass
+
+            # HiAR page (optional)
+            self._hiar_page = QWidget()
+            hiar_layout = QVBoxLayout(self._hiar_page)
+            hiar_layout.setContentsMargins(0, 0, 0, 0)
+            hiar_layout.setSpacing(0)
+            self._hiar_widget = None
+            if getattr(self, "_hide_hiar", False):
+                lbl = QLabel("HiAR is hidden by user.")
                 lbl.setWordWrap(True)
                 hiar_layout.addWidget(lbl)
-
-        try:
-            self._engine_stack.addWidget(self._hiar_page)
-        except Exception:
-            pass
-
-        # LTX 2.3 page (optional)
-        self._ltx_page = QWidget()
-        ltx_layout = QVBoxLayout(self._ltx_page)
-        ltx_layout.setContentsMargins(0, 0, 0, 0)
-        ltx_layout.setSpacing(0)
-        self._ltx_widget = None
-        if getattr(self, "_hide_ltx23", False):
-            lbl = QLabel("LTX 2.3 is hidden by user.")
-            lbl.setWordWrap(True)
-            ltx_layout.addWidget(lbl)
-        else:
-            try:
+            else:
                 try:
-                    from helpers.ltx23_ui import LTX23RunnerWidget  # type: ignore
+                    try:
+                        from helpers.hiar import HiARPane  # type: ignore
+                    except Exception:
+                        from hiar import HiARPane  # type: ignore
+                    hiar_scroll = QScrollArea(self._hiar_page)
+                    hiar_scroll.setWidgetResizable(True)
+                    hiar_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+                    hiar_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+                    self._hiar_widget = HiARPane(parent=hiar_scroll)
+                    hiar_scroll.setWidget(self._hiar_widget)
+                    hiar_layout.addWidget(hiar_scroll, 1)
+                    try:
+                        hiar_layout.addWidget(self._hiar_widget.build_footer_bar(), 0)
+                    except Exception:
+                        pass
                 except Exception:
-                    from ltx23_ui import LTX23RunnerWidget  # type: ignore
-                self._ltx_widget = LTX23RunnerWidget(parent=self._ltx_page)
-                ltx_layout.addWidget(self._ltx_widget, 1)
-            except Exception as exc:
-                lbl = QLabel(f"LTX 2.3 UI not available (missing ltx23_ui.py): {type(exc).__name__}: {exc}")
+                    lbl = QLabel("HiAR UI not available (missing hiar.py).")
+                    lbl.setWordWrap(True)
+                    hiar_layout.addWidget(lbl)
+
+            try:
+                self._engine_stack.addWidget(self._hiar_page)
+            except Exception:
+                pass
+
+            # Bernini-R 1.3B page (optional)
+            self._bernini_page = QWidget()
+            bernini_layout = QVBoxLayout(self._bernini_page)
+            bernini_layout.setContentsMargins(0, 0, 0, 0)
+            bernini_layout.setSpacing(0)
+            self._bernini_widget = None
+            if getattr(self, "_hide_bernini", False):
+                lbl = QLabel("Bernini-R 1.3B is hidden by user.")
+                lbl.setWordWrap(True)
+                bernini_layout.addWidget(lbl)
+            else:
+                try:
+                    try:
+                        from helpers.bernini_small import BerniniSmallWidget  # type: ignore
+                    except Exception:
+                        from bernini_small import BerniniSmallWidget  # type: ignore
+                    bernini_scroll = QScrollArea(self._bernini_page)
+                    bernini_scroll.setWidgetResizable(True)
+                    bernini_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+                    bernini_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+                    self._bernini_widget = BerniniSmallWidget(parent=bernini_scroll)
+                    bernini_scroll.setWidget(self._bernini_widget)
+                    bernini_layout.addWidget(bernini_scroll, 1)
+                except Exception as exc:
+                    lbl = QLabel(f"Bernini-R 1.3B UI not available (missing bernini_small.py): {type(exc).__name__}: {exc}")
+                    lbl.setWordWrap(True)
+                    bernini_layout.addWidget(lbl)
+
+            try:
+                self._engine_stack.addWidget(self._bernini_page)
+            except Exception:
+                pass
+
+            # LTX 2.3 page (optional)
+            self._ltx_page = QWidget()
+            ltx_layout = QVBoxLayout(self._ltx_page)
+            ltx_layout.setContentsMargins(0, 0, 0, 0)
+            ltx_layout.setSpacing(0)
+            self._ltx_widget = None
+            if getattr(self, "_hide_ltx23", False):
+                lbl = QLabel("LTX 2.3 is hidden by user.")
                 lbl.setWordWrap(True)
                 ltx_layout.addWidget(lbl)
+            else:
+                try:
+                    try:
+                        from helpers.ltx23_ui import LTX23RunnerWidget  # type: ignore
+                    except Exception:
+                        from ltx23_ui import LTX23RunnerWidget  # type: ignore
+                    self._ltx_widget = LTX23RunnerWidget(parent=self._ltx_page)
+                    ltx_layout.addWidget(self._ltx_widget, 1)
+                except Exception as exc:
+                    lbl = QLabel(f"LTX 2.3 UI not available (missing ltx23_ui.py): {type(exc).__name__}: {exc}")
+                    lbl.setWordWrap(True)
+                    ltx_layout.addWidget(lbl)
 
-        try:
-            self._engine_stack.addWidget(self._ltx_page)
-        except Exception:
-            pass
+            try:
+                self._engine_stack.addWidget(self._ltx_page)
+            except Exception:
+                pass
+
+            # LTX 2.5 page (optional)
+            self._ltx25_page = QWidget()
+            ltx25_layout = QVBoxLayout(self._ltx25_page)
+            ltx25_layout.setContentsMargins(0, 0, 0, 0)
+            ltx25_layout.setSpacing(0)
+            self._ltx25_widget = None
+            if getattr(self, "_hide_ltx25", False):
+                lbl = QLabel("LTX 2.5 is hidden by user.")
+                lbl.setWordWrap(True)
+                ltx25_layout.addWidget(lbl)
+            else:
+                try:
+                    try:
+                        from helpers.ltx25_helper import run_gui as _build_ltx25_gui  # type: ignore
+                    except Exception:
+                        from ltx25_helper import run_gui as _build_ltx25_gui  # type: ignore
+                    self._ltx25_widget = _build_ltx25_gui(parent=self._ltx25_page, embedded=True)
+                    if self._ltx25_widget is None:
+                        raise RuntimeError("ltx25_helper.run_gui() returned no widget")
+                    ltx25_layout.addWidget(self._ltx25_widget, 1)
+                except Exception as exc:
+                    lbl = QLabel(f"LTX 2.5 UI not available (missing ltx25_helper.py): {type(exc).__name__}: {exc}")
+                    lbl.setWordWrap(True)
+                    ltx25_layout.addWidget(lbl)
+
+            try:
+                self._engine_stack.addWidget(self._ltx25_page)
+            except Exception:
+                pass
+
+            # MiniMax H3 page (optional).  IMPORTANT: do not import or construct the
+            # MiniMax GUI while FrameVision itself is starting.  Its standalone GUI
+            # performs substantial Qt/application setup in MainWindow.__init__, so an
+            # eager construction here can block FrameVision startup.  The real GUI is
+            # created only after the user explicitly selects MiniMax H3.
+            self._minimax_page = QWidget()
+            minimax_layout = QVBoxLayout(self._minimax_page)
+            minimax_layout.setContentsMargins(0, 0, 0, 0)
+            minimax_layout.setSpacing(0)
+            self._minimax_widget = None
+            lbl = QLabel(
+                "MiniMax H3 is hidden by user."
+                if getattr(self, "_hide_minimax_h3", False)
+                else "MiniMax H3 will load when selected."
+            )
+            lbl.setWordWrap(True)
+            minimax_layout.addWidget(lbl)
+
+            try:
+                self._engine_stack.addWidget(self._minimax_page)
+            except Exception:
+                pass
 
         # Mode toggling
         self.cmb_mode.currentTextChanged.connect(self._update_mode)
@@ -1078,6 +1254,13 @@ class Wan22Pane(QWidget):
         except Exception:
             pass
         try:
+            if getattr(self, "chk_flash_attention", None):
+                self.chk_flash_attention.toggled.connect(self._on_flash_attention_toggled)
+            if getattr(self, "chk_sage_attention", None):
+                self.chk_sage_attention.toggled.connect(self._on_sage_attention_toggled)
+        except Exception:
+            pass
+        try:
             if getattr(self, "spn_batch", None):
                 self.spn_batch.valueChanged.connect(lambda _v: self._sync_t5_cpu_availability())
         except Exception:
@@ -1087,16 +1270,18 @@ class Wan22Pane(QWidget):
         except Exception:
             pass
 
-        try:
-            self._install_hidden_tools_refresh_timer()
-        except Exception:
-            pass
+        if self._managed_engine is None:
+            try:
+                self._install_hidden_tools_refresh_timer()
+            except Exception:
+                pass
 
         # Connect value change signals to save settings
         self._connect_signals_for_saving()
         
         # Apply loaded settings after UI is fully initialized
         self._apply_loaded_settings()
+        self._managed_restoring = False
 
         # Ensure the correct engine page is visible on startup
         try:
@@ -1121,8 +1306,29 @@ class Wan22Pane(QWidget):
         # Now that the UI is set up, persist engine changes immediately
         try:
             self.cmb_engine.currentIndexChanged.connect(self._on_engine_changed)
+            # User activation still lazy-loads MiniMax when switching engines later.
+            self.cmb_engine.activated.connect(self._on_engine_activated)
         except Exception:
             pass
+
+        # Settings restoration happens before the engine signals above are connected.
+        # If MiniMax H3 was the saved startup engine, _sync_engine_view() correctly
+        # selects its page but the old user-only lazy-load rule left the placeholder
+        # visible until the user switched away and back.  Keep startup non-blocking,
+        # but load MiniMax on the next Qt event-loop turn once FrameVision's UI exists.
+        try:
+            if self._wan_engine_key() == "minimax_h3":
+                QTimer.singleShot(0, self._ensure_minimax_loaded)
+        except Exception:
+            pass
+
+        # Fancy banner: shared working QLabel style and per-tab default palette.
+        try:
+            from helpers.fancy_banner import install_fancy_banner
+        except ModuleNotFoundError:
+            from fancy_banner import install_fancy_banner
+        install_fancy_banner(self, 'Create Video with WAN 2.2', 'video')
+        
 
     def _on_enhance_prompt_clicked(self):
         """Enhance the prompt using the shared Qwen helper without freezing the UI."""
@@ -1511,6 +1717,16 @@ class Wan22Pane(QWidget):
         if getattr(self, "ed_negative", None):
             self.ed_negative.textChanged.connect(self._save_settings)
         self.ed_image.textChanged.connect(self._save_settings)
+        if getattr(self, "chk_firstlast", None):
+            self.chk_firstlast.toggled.connect(self._save_settings)
+        if getattr(self, "ed_end_image", None):
+            self.ed_end_image.textChanged.connect(self._save_settings)
+        if getattr(self, "cmb_firstlast_timing", None):
+            self.cmb_firstlast_timing.currentIndexChanged.connect(self._save_settings)
+        if getattr(self, "cmb_firstlast_strength", None):
+            self.cmb_firstlast_strength.currentIndexChanged.connect(self._save_settings)
+        if getattr(self, "chk_firstlast_force_exact", None):
+            self.chk_firstlast_force_exact.toggled.connect(self._save_settings)
         self.cmb_size.currentTextChanged.connect(self._save_settings)
         self.spn_seed.valueChanged.connect(self._save_settings)
         self.chk_random_seed.toggled.connect(self._save_settings)
@@ -1567,6 +1783,8 @@ class Wan22Pane(QWidget):
 
     def _save_settings(self):
         """Save current settings to JSON file"""
+        if getattr(self, "_managed_restoring", False):
+            return
         try:
             _ensure_settings_dir()
             previous_settings = {}
@@ -1607,12 +1825,18 @@ class Wan22Pane(QWidget):
                 "fps": self.spn_fps.value(),
                 "extend_auto_merge": bool(getattr(self, "chk_extend_merge", None) and self.chk_extend_merge.isChecked()),
                 "extend_include_source_in_merge": bool(getattr(self, "chk_extend_include_source", None) and self.chk_extend_include_source.isChecked()),
+                "firstlast_enabled": bool(getattr(self, "chk_firstlast", None) and self.chk_firstlast.isChecked()),
+                "firstlast_end_image": self.ed_end_image.text() if getattr(self, "ed_end_image", None) else "",
+                "firstlast_end_timing": (self.cmb_firstlast_timing.currentData() if getattr(self, "cmb_firstlast_timing", None) else "late"),
+                "firstlast_end_strength": (self.cmb_firstlast_strength.currentData() if getattr(self, "cmb_firstlast_strength", None) else "high"),
+                "firstlast_force_exact": bool(getattr(self, "chk_firstlast_force_exact", None) and self.chk_firstlast_force_exact.isChecked()),
                 "batch_count": int(self.spn_batch.value()) if getattr(self, "spn_batch", None) else 1,
                 "output_path": self.ed_out.text(),
                 "use_queue": bool(getattr(self, "chk_use_queue", None) and self.chk_use_queue.isChecked()),
                 "t5_cpu": bool(getattr(self, "chk_t5_cpu", None) and self.chk_t5_cpu.isChecked()),
                 "offload_model": bool(getattr(self, "chk_offload_model", None) and self.chk_offload_model.isChecked()),
                 "flash_attention": self._wan_flash_attention_enabled(),
+                "sage_attention": self._wan_sage_attention_enabled(),
                 "turbo_model": self._wan_turbo_enabled(),
                 "vram_lab": (self.cmb_vram_lab.currentData() if getattr(self, "cmb_vram_lab", None) and self.cmb_vram_lab.currentData() else "off"),
                 # Legacy key kept for backward compatibility. The two variant keys
@@ -1685,6 +1909,8 @@ class Wan22Pane(QWidget):
                 engine = "wan22_turbo"
         except Exception:
             pass
+        if self._managed_engine is not None:
+            engine = self._managed_engine
         if engine is not None and getattr(self, "cmb_engine", None):
             try:
                 idx = self.cmb_engine.findData(engine)
@@ -1750,6 +1976,44 @@ class Wan22Pane(QWidget):
             except Exception:
                 pass
 
+        if "firstlast_enabled" in settings and getattr(self, "chk_firstlast", None):
+            try:
+                self.chk_firstlast.setChecked(bool(settings["firstlast_enabled"]))
+            except Exception:
+                pass
+        if "firstlast_end_image" in settings and getattr(self, "ed_end_image", None):
+            try:
+                self.ed_end_image.setText(str(settings.get("firstlast_end_image") or ""))
+            except Exception:
+                pass
+        if "firstlast_end_timing" in settings and getattr(self, "cmb_firstlast_timing", None):
+            try:
+                idx = self.cmb_firstlast_timing.findData(settings.get("firstlast_end_timing") or "late")
+                if idx < 0:
+                    idx = self.cmb_firstlast_timing.findData("late")
+                if idx >= 0:
+                    self.cmb_firstlast_timing.setCurrentIndex(idx)
+            except Exception:
+                pass
+        if "firstlast_end_strength" in settings and getattr(self, "cmb_firstlast_strength", None):
+            try:
+                idx = self.cmb_firstlast_strength.findData(settings.get("firstlast_end_strength") or "high")
+                if idx < 0:
+                    idx = self.cmb_firstlast_strength.findData("high")
+                if idx >= 0:
+                    self.cmb_firstlast_strength.setCurrentIndex(idx)
+            except Exception:
+                pass
+        if "firstlast_force_exact" in settings and getattr(self, "chk_firstlast_force_exact", None):
+            try:
+                self.chk_firstlast_force_exact.setChecked(bool(settings.get("firstlast_force_exact")))
+            except Exception:
+                pass
+        try:
+            self._on_firstlast_toggled(bool(getattr(self, "chk_firstlast", None) and self.chk_firstlast.isChecked()))
+        except Exception:
+            pass
+
         if "batch_count" in settings and getattr(self, "spn_batch", None):
             try:
                 v = int(settings["batch_count"])
@@ -1776,6 +2040,13 @@ class Wan22Pane(QWidget):
             self.chk_offload_model.setChecked(bool(settings["offload_model"]))
         if "flash_attention" in settings and getattr(self, "chk_flash_attention", None):
             self.chk_flash_attention.setChecked(bool(settings["flash_attention"]))
+        if "sage_attention" in settings and getattr(self, "chk_sage_attention", None):
+            self.chk_sage_attention.setChecked(bool(settings["sage_attention"]))
+            try:
+                if self.chk_sage_attention.isChecked() and getattr(self, "chk_flash_attention", None):
+                    self.chk_flash_attention.setChecked(False)
+            except Exception:
+                pass
         # Legacy setting only. Turbo selection now comes from cmb_engine data="wan22_turbo".
         if "turbo_model" in settings and getattr(self, "chk_turbo_model", None):
             try:
@@ -1934,8 +2205,8 @@ class Wan22Pane(QWidget):
                 pass
 
 
-    def _hidden_engine_flags(self) -> tuple[bool, bool, bool, bool, bool]:
-        """Return hidden flags for Wan normal/Wan Turbo/Hunyuan/HiAR/LTX from remove_hide state."""
+    def _hidden_engine_flags(self) -> tuple[bool, bool, bool, bool, bool, bool, bool, bool]:
+        """Return hidden flags for Wan normal/Wan Turbo/Hunyuan/HiAR/Bernini/LTX2.3/LTX2.5/MiniMax."""
         try:
             hidden = _optional_hidden_ids()
         except Exception:
@@ -1945,7 +2216,10 @@ class Wan22Pane(QWidget):
             ("wan22_turbo" in hidden) or ("wan22turbo" in hidden),
             "hunyuan15" in hidden,
             "hiar" in hidden,
+            ("bernini_r_1p3b" in hidden) or ("bernini" in hidden),
             ("ltx23" in hidden) or ("ltx" in hidden),
+            ("ltx25" in hidden) or ("ltx_25" in hidden),
+            ("minimax_h3" in hidden) or ("minimax" in hidden),
         )
 
     def _populate_engine_combo_from_hidden_state(self, preserve_key: str | None = None) -> None:
@@ -1957,13 +2231,16 @@ class Wan22Pane(QWidget):
                     preserve_key = self._wan_engine_key()
                 except Exception:
                     preserve_key = None
-            hide_wan22, hide_wan22_turbo, hide_hunyuan15, hide_hiar, hide_ltx23 = self._hidden_engine_flags()
+            hide_wan22, hide_wan22_turbo, hide_hunyuan15, hide_hiar, hide_bernini, hide_ltx23, hide_ltx25, hide_minimax_h3 = self._hidden_engine_flags()
             self._hide_wan22 = hide_wan22
             self._hide_wan22_turbo = hide_wan22_turbo
             self._hide_hunyuan15 = hide_hunyuan15
             self._hide_hiar = hide_hiar
+            self._hide_bernini = hide_bernini
             self._hide_ltx23 = hide_ltx23
-            self._all_engines_hidden = bool(hide_wan22 and hide_wan22_turbo and hide_hunyuan15 and hide_hiar and hide_ltx23)
+            self._hide_ltx25 = hide_ltx25
+            self._hide_minimax_h3 = hide_minimax_h3
+            self._all_engines_hidden = bool(hide_wan22 and hide_wan22_turbo and hide_hunyuan15 and hide_hiar and hide_bernini and hide_ltx23 and hide_ltx25 and hide_minimax_h3)
 
             try:
                 self.cmb_engine.blockSignals(True)
@@ -1979,8 +2256,14 @@ class Wan22Pane(QWidget):
                     self.cmb_engine.addItem("HunyuanVideo 1.5", "hunyuan15")
                 if not hide_hiar:
                     self.cmb_engine.addItem("HiAR", "hiar")
+                if not hide_bernini:
+                    self.cmb_engine.addItem("Bernini R 1.3B", "bernini_r_1p3b")
                 if not hide_ltx23:
                     self.cmb_engine.addItem("LTX 2.3", "ltx23")
+                if not hide_ltx25:
+                    self.cmb_engine.addItem("LTX 2.5", "ltx25")
+                if not hide_minimax_h3:
+                    self.cmb_engine.addItem("MiniMax H3", "minimax_h3")
                 if self.cmb_engine.count() == 0:
                     self.cmb_engine.addItem("All engines hidden by user", "none")
                     try:
@@ -2037,6 +2320,34 @@ class Wan22Pane(QWidget):
         except Exception:
             pass
 
+    def _build_minimax_widget(self, parent: QWidget):
+        """Create MiniMax H3 in FrameVision-safe embedded import mode."""
+        # MiniMax standalone imports Qt WebEngine/Multimedia before QApplication.
+        # FrameVision is already running its QApplication when this engine is
+        # selected, so tell the module to skip those native subsystems and use
+        # its browser/system-player fallbacks instead.
+        _env_key = "FRAMEVISION_MINIMAX_EMBEDDED_IMPORT"
+        _old_env = os.environ.get(_env_key)
+        os.environ[_env_key] = "1"
+        try:
+            try:
+                from helpers.minimax_h3_gui import MainWindow as MiniMaxH3MainWindow  # type: ignore
+            except Exception:
+                from minimax_h3_gui import MainWindow as MiniMaxH3MainWindow  # type: ignore
+        finally:
+            if _old_env is None:
+                os.environ.pop(_env_key, None)
+            else:
+                os.environ[_env_key] = _old_env
+
+        widget = MiniMaxH3MainWindow(parent=parent, embedded=True)
+        try:
+            widget.setMinimumSize(0, 0)
+            widget.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        except Exception:
+            pass
+        return widget
+
     def _refresh_embedded_optional_pages(self) -> None:
         """Rebuild optional embedded pages when they are unhidden live."""
         # Hunyuan
@@ -2090,6 +2401,32 @@ class Wan22Pane(QWidget):
         except Exception:
             pass
 
+        # Bernini-R 1.3B
+        try:
+            if getattr(self, "_bernini_page", None) is not None:
+                if getattr(self, "_hide_bernini", False):
+                    self._bernini_widget = None
+                    self._set_page_message(self._bernini_page, "Bernini-R 1.3B is hidden by user.")
+                elif getattr(self, "_bernini_widget", None) is None:
+                    layout = self._bernini_page.layout() or QVBoxLayout(self._bernini_page)
+                    self._clear_layout_widgets(layout)
+                    try:
+                        try:
+                            from helpers.bernini_small import BerniniSmallWidget  # type: ignore
+                        except Exception:
+                            from bernini_small import BerniniSmallWidget  # type: ignore
+                        bernini_scroll = QScrollArea(self._bernini_page)
+                        bernini_scroll.setWidgetResizable(True)
+                        bernini_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+                        bernini_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+                        self._bernini_widget = BerniniSmallWidget(parent=bernini_scroll)
+                        bernini_scroll.setWidget(self._bernini_widget)
+                        layout.addWidget(bernini_scroll, 1)
+                    except Exception as exc:
+                        self._set_page_message(self._bernini_page, f"Bernini-R 1.3B UI not available (missing bernini_small.py): {type(exc).__name__}: {exc}")
+        except Exception:
+            pass
+
         # LTX
         try:
             if getattr(self, "_ltx_page", None) is not None:
@@ -2111,8 +2448,59 @@ class Wan22Pane(QWidget):
         except Exception:
             pass
 
+        # LTX 2.5
+        try:
+            if getattr(self, "_ltx25_page", None) is not None:
+                if getattr(self, "_hide_ltx25", False):
+                    self._ltx25_widget = None
+                    self._set_page_message(self._ltx25_page, "LTX 2.5 is hidden by user.")
+                elif getattr(self, "_ltx25_widget", None) is None:
+                    layout = self._ltx25_page.layout() or QVBoxLayout(self._ltx25_page)
+                    self._clear_layout_widgets(layout)
+                    try:
+                        try:
+                            from helpers.ltx25_helper import run_gui as _build_ltx25_gui  # type: ignore
+                        except Exception:
+                            from ltx25_helper import run_gui as _build_ltx25_gui  # type: ignore
+                        self._ltx25_widget = _build_ltx25_gui(parent=self._ltx25_page, embedded=True)
+                        if self._ltx25_widget is None:
+                            raise RuntimeError("ltx25_helper.run_gui() returned no widget")
+                        layout.addWidget(self._ltx25_widget, 1)
+                    except Exception as exc:
+                        self._set_page_message(
+                            self._ltx25_page,
+                            f"LTX 2.5 UI not available (missing ltx25_helper.py): {type(exc).__name__}: {exc}",
+                        )
+        except Exception:
+            pass
+
+        # MiniMax H3 stays lazy here as well.  A hide/unhide refresh must never
+        # instantiate the heavyweight MiniMax window behind the user's back.
+        try:
+            if getattr(self, "_minimax_page", None) is not None:
+                if getattr(self, "_hide_minimax_h3", False):
+                    self._minimax_widget = None
+                    self._set_page_message(self._minimax_page, "MiniMax H3 is hidden by user.")
+                elif getattr(self, "_minimax_widget", None) is None:
+                    self._set_page_message(self._minimax_page, "MiniMax H3 will load when selected.")
+        except Exception:
+            pass
+
+    def set_managed_engine(self, key):
+        """Select the WAN variant using the original settings/VRAM handlers."""
+        if self._managed_engine is None or key not in ("wan22", "wan22_turbo"):
+            raise ValueError(f"Invalid managed WAN selection: {key}")
+        self._managed_engine = key
+        index = self.cmb_engine.findData(key)
+        if index < 0:
+            raise RuntimeError(f"WAN engine missing: {key}")
+        if index != self.cmb_engine.currentIndex():
+            self.cmb_engine.setCurrentIndex(index)
+
     def refresh_hidden_tools(self) -> None:
         """Refresh Wan engine visibility live after remove/hide changes."""
+        if self._managed_engine is not None:
+            return
         try:
             old_key = self._wan_engine_key()
         except Exception:
@@ -2127,25 +2515,11 @@ class Wan22Pane(QWidget):
             pass
 
     def _install_hidden_tools_refresh_timer(self) -> None:
-        try:
-            self._last_hidden_engine_state = self._hidden_engine_flags()
-        except Exception:
-            self._last_hidden_engine_state = None
-        try:
-            self._hidden_tools_timer = QTimer(self)
-            self._hidden_tools_timer.setInterval(800)
-            self._hidden_tools_timer.timeout.connect(self._check_hidden_tools_refresh)
-            self._hidden_tools_timer.start()
-        except Exception:
-            pass
+        """Compatibility hook: visibility changes require a restart."""
+        return
 
     def _check_hidden_tools_refresh(self) -> None:
-        try:
-            state = self._hidden_engine_flags()
-            if state != getattr(self, "_last_hidden_engine_state", None):
-                self.refresh_hidden_tools()
-        except Exception:
-            pass
+        return
 
     def _sync_engine_view(self, save: bool = False):
         """Sync the visible engine page + banner text with the engine selector."""
@@ -2158,7 +2532,7 @@ class Wan22Pane(QWidget):
             key = "wan22"
 
         # If all engines are hidden, a placeholder item with data "none" is shown.
-        if key not in ("wan22", "wan22_turbo", "hunyuan15", "hiar", "ltx23"):
+        if key not in ("wan22", "wan22_turbo", "hunyuan15", "hiar", "bernini_r_1p3b", "ltx23", "ltx25", "minimax_h3"):
             try:
                 if getattr(self, "_engine_stack", None) is not None:
                     self._engine_stack.setCurrentIndex(0)
@@ -2183,8 +2557,14 @@ class Wan22Pane(QWidget):
                     idx = 1
                 elif key == "hiar":
                     idx = 2
-                elif key == "ltx23":
+                elif key == "bernini_r_1p3b":
                     idx = 3
+                elif key == "ltx23":
+                    idx = 4
+                elif key == "ltx25":
+                    idx = 5
+                elif key == "minimax_h3":
+                    idx = 6
                 else:
                     idx = 0
                 self._engine_stack.setCurrentIndex(idx)
@@ -2200,8 +2580,14 @@ class Wan22Pane(QWidget):
                 self.banner.setText("Video Creation with HunyuanVideo 1.5")
             elif key == "hiar":
                 self.banner.setText("Long format txt2vid with HiAR & Wan 2.1 ")
+            elif key == "bernini_r_1p3b":
+                self.banner.setText("Bernini-R 1.3B image/video generation and edits")
             elif key == "ltx23":
                 self.banner.setText("Video Creation with LTX 2.3")
+            elif key == "ltx25":
+                self.banner.setText("Video Creation with LTX 2.5")
+            elif key == "minimax_h3":
+                self.banner.setText("Video Creation with MiniMax H3")
             else:
                 self.banner.setText("Video Creation")
         except Exception:
@@ -2217,6 +2603,43 @@ class Wan22Pane(QWidget):
                 self._save_settings()
             except Exception:
                 pass
+
+    def _ensure_minimax_loaded(self) -> None:
+        """Instantiate MiniMax only after an explicit user selection."""
+        if getattr(self, "_hide_minimax_h3", False):
+            return
+        if getattr(self, "_minimax_widget", None) is not None:
+            return
+        page = getattr(self, "_minimax_page", None)
+        if page is None:
+            return
+        layout = page.layout() or QVBoxLayout(page)
+        self._clear_layout_widgets(layout)
+        try:
+            self._minimax_widget = self._build_minimax_widget(page)
+            layout.addWidget(self._minimax_widget, 1)
+            # The page may have been selected before the lazy widget existed. Force
+            # one geometry/update pass so the newly inserted GUI paints immediately.
+            page.updateGeometry()
+            page.update()
+            if getattr(self, "_engine_stack", None) is not None:
+                self._engine_stack.updateGeometry()
+                self._engine_stack.update()
+            QTimer.singleShot(0, lambda: self._minimax_widget.update() if self._minimax_widget is not None else None)
+        except Exception as exc:
+            self._minimax_widget = None
+            self._set_page_message(
+                page,
+                f"MiniMax H3 UI not available (missing/incompatible minimax_h3_gui.py): {type(exc).__name__}: {exc}",
+            )
+
+    def _on_engine_activated(self, *_):
+        """Handle an engine choice made by the user (not settings restoration)."""
+        try:
+            if self._wan_engine_key() == "minimax_h3":
+                self._ensure_minimax_loaded()
+        except Exception:
+            pass
 
     def _on_engine_changed(self, *_):
         # QComboBox already points at the new engine here, so keep our own
@@ -2804,11 +3227,15 @@ class Wan22Pane(QWidget):
                 if not cand.exists():
                     cand = APP_ROOT / "output"
                 folder = cand
+            elif "bernini" in key:
+                cand = APP_ROOT / "output" / "video" / "bernini"
             elif "ltx" in key:
                 cand = APP_ROOT / "output" / "ltx_ui"
                 if not cand.exists():
                     cand = APP_ROOT / "output"
                 folder = cand
+            elif "minimax" in key:
+                folder = APP_ROOT / "output"
             else:
                 folder = self._wan_outputs_dir()
         except Exception:
@@ -3320,11 +3747,147 @@ class Wan22Pane(QWidget):
     def _wan_flash_attention_enabled(self) -> bool:
         """Return whether Wan should try FlashAttention before SDPA fallback."""
         try:
+            if self._wan_sage_attention_enabled():
+                return False
+        except Exception:
+            pass
+        try:
             if getattr(self, "chk_flash_attention", None) is not None:
                 return bool(self.chk_flash_attention.isChecked())
         except Exception:
             pass
         return True
+
+    def _wan_sage_attention_enabled(self) -> bool:
+        """Experimental: use SageAttention for Wan 2.2 Turbo instead of FlashAttention."""
+        try:
+            if getattr(self, "chk_sage_attention", None) is not None:
+                return bool(self.chk_sage_attention.isChecked())
+        except Exception:
+            pass
+        return False
+
+    def _on_flash_attention_toggled(self, checked: bool) -> None:
+        """Flash and Sage must never be active together."""
+        try:
+            if bool(checked) and getattr(self, "chk_sage_attention", None) and self.chk_sage_attention.isChecked():
+                with QSignalBlocker(self.chk_sage_attention):
+                    self.chk_sage_attention.setChecked(False)
+        except Exception:
+            pass
+
+    def _on_sage_attention_toggled(self, checked: bool) -> None:
+        """Experimental SageAttention path. For now this is meant for WAN 2.2 Turbo testing."""
+        try:
+            if bool(checked) and getattr(self, "chk_flash_attention", None) and self.chk_flash_attention.isChecked():
+                with QSignalBlocker(self.chk_flash_attention):
+                    self.chk_flash_attention.setChecked(False)
+        except Exception:
+            pass
+        try:
+            if bool(checked) and not self._wan_turbo_enabled():
+                self._append_log("SageAttention is experimental and currently intended for WAN 2.2 Turbo testing first.")
+        except Exception:
+            pass
+
+    def _patch_turbo_repo_for_sage_attention(self) -> None:
+        """Force-patch Turbo repo attention files for direct non-wrapper Sage tests."""
+        if not self._wan_sage_attention_enabled():
+            return
+        try:
+            repo_dir = self._wan_turbo_repo_dir()
+        except Exception:
+            return
+        import py_compile
+
+        files = [
+            repo_dir / "wan22" / "modules" / "attention.py",
+            repo_dir / "wan" / "modules" / "attention.py",
+        ]
+        sage_import_block = (
+            "import torch\nimport os\n\n"
+            "# FrameVision SageAttention support\n"
+            "SAGE_ATTN_ERROR = ''\n"
+            "SAGE_ATTN_ENABLED = str(os.environ.get('FV_WAN_USE_SAGE_ATTENTION', '')).lower().strip() in ('1', 'true', 'yes', 'on')\n"
+            "try:\n"
+            "    from sageattention import sageattn as _fv_sageattn\n"
+            "    SAGE_ATTN_AVAILABLE = True\n"
+            "except Exception as _fv_sage_exc:\n"
+            "    _fv_sageattn = None\n"
+            "    SAGE_ATTN_AVAILABLE = False\n"
+            "    SAGE_ATTN_ERROR = f'{type(_fv_sage_exc).__name__}: {_fv_sage_exc}'\n\n"
+        )
+        for p in files:
+            try:
+                if not p.exists():
+                    continue
+                text = p.read_text(encoding="utf-8")
+                changed = False
+                if "SAGE_ATTN_ENABLED =" not in text:
+                    text = text.replace("import torch\n", sage_import_block, 1)
+                    changed = True
+                elif "import os" not in text[:300]:
+                    text = text.replace("import torch\n", "import torch\nimport os\n", 1)
+                    changed = True
+
+                if "_DISABLE_FLASH = str(os.environ.get('FV_WAN_DISABLE_FLASH_ATTENTION'" not in text:
+                    marker = "except ModuleNotFoundError:\n    FLASH_ATTN_3_AVAILABLE = False\n"
+                    if marker in text:
+                        text = text.replace(
+                            marker,
+                            marker + "\n_DISABLE_FLASH = str(os.environ.get('FV_WAN_DISABLE_FLASH_ATTENTION', '')).lower().strip() in ('1', 'true', 'yes', 'on')\n"
+                                     "if _DISABLE_FLASH or SAGE_ATTN_ENABLED:\n"
+                                     "    FLASH_ATTN_3_AVAILABLE = False\n",
+                            1,
+                        )
+                        changed = True
+                if "if _DISABLE_FLASH or SAGE_ATTN_ENABLED:\n    FLASH_ATTN_2_AVAILABLE = False" not in text:
+                    marker = "except ModuleNotFoundError:\n    FLASH_ATTN_2_AVAILABLE = False\n"
+                    if marker in text:
+                        text = text.replace(
+                            marker,
+                            marker + "if _DISABLE_FLASH or SAGE_ATTN_ENABLED:\n"
+                                     "    FLASH_ATTN_2_AVAILABLE = False\n",
+                            1,
+                        )
+                        changed = True
+
+                if "# FrameVision SageAttention direct flash_attention() route" not in text:
+                    params_marker = "    # params\n    b, lq, lk, out_dtype = q.size(0), q.size(1), k.size(1), q.dtype\n"
+                    if params_marker not in text:
+                        raise RuntimeError(f"flash_attention params marker missing in {p}")
+                    direct_branch = (
+                        "    # params\n"
+                        "    b, lq, lk, out_dtype = q.size(0), q.size(1), k.size(1), q.dtype\n\n"
+                        "    # FrameVision SageAttention direct flash_attention() route\n"
+                        "    # Wan22 model.py calls flash_attention() directly, so patching only attention() is not enough.\n"
+                        "    if SAGE_ATTN_ENABLED and SAGE_ATTN_AVAILABLE and _fv_sageattn is not None:\n"
+                        "        qq = q.to(dtype)\n"
+                        "        kk = k.to(dtype)\n"
+                        "        vv = v.to(dtype)\n"
+                        "        if q_scale is not None:\n"
+                        "            qq = qq * q_scale\n"
+                        "        out = _fv_sageattn(qq, kk, vv, tensor_layout='NHD', is_causal=causal)\n"
+                        "        return out.type(out_dtype)\n"
+                    )
+                    text = text.replace(params_marker, direct_branch, 1)
+                    changed = True
+
+                if "Padding mask is disabled when using SageAttention fallback path." not in text:
+                    marker = "):\n    if FLASH_ATTN_2_AVAILABLE or FLASH_ATTN_3_AVAILABLE:\n"
+                    repl = """):\n    if SAGE_ATTN_ENABLED and SAGE_ATTN_AVAILABLE and _fv_sageattn is not None:\n        if q_lens is not None or k_lens is not None:\n            warnings.warn('Padding mask is disabled when using SageAttention fallback path.')\n        qq = q.to(dtype)\n        kk = k.to(dtype)\n        vv = v.to(dtype)\n        if q_scale is not None:\n            qq = qq * q_scale\n        out = _fv_sageattn(qq, kk, vv, tensor_layout='NHD', is_causal=causal)\n        return out.type(q.dtype)\n    if FLASH_ATTN_2_AVAILABLE or FLASH_ATTN_3_AVAILABLE:\n"""
+                    if marker in text:
+                        text = text.replace(marker, repl, 1)
+                        changed = True
+                if changed:
+                    p.write_text(text, encoding="utf-8")
+                py_compile.compile(str(p), doraise=True)
+            except Exception as exc:
+                try:
+                    self._append_log(f"SageAttention repo patch failed for {p}: {type(exc).__name__}: {exc}")
+                except Exception:
+                    pass
+
 
     def _apply_wan_process_environment(self):
         """Apply per-run Wan environment flags to the QProcess."""
@@ -3332,10 +3895,15 @@ class Wan22Pane(QWidget):
             env = QProcessEnvironment.systemEnvironment()
             env.insert("PYTHONIOENCODING", "utf-8")
             env.insert("PYTHONUTF8", "1")
-            if self._wan_flash_attention_enabled():
-                env.remove("FV_WAN_DISABLE_FLASH_ATTENTION")
-            else:
+            if self._wan_sage_attention_enabled():
+                env.insert("FV_WAN_USE_SAGE_ATTENTION", "1")
                 env.insert("FV_WAN_DISABLE_FLASH_ATTENTION", "1")
+            else:
+                env.remove("FV_WAN_USE_SAGE_ATTENTION")
+                if self._wan_flash_attention_enabled():
+                    env.remove("FV_WAN_DISABLE_FLASH_ATTENTION")
+                else:
+                    env.insert("FV_WAN_DISABLE_FLASH_ATTENTION", "1")
             if self._wan_crawl_guard_enabled():
                 env.insert("FV_WAN_SHARED_MEM_GUARD", "1")
             else:
@@ -3588,34 +4156,84 @@ class Wan22Pane(QWidget):
         return self._wan_turbo_root() / "Wan2.2-TI2V-5B-Turbo"
 
     def _ensure_wan_turbo_links(self, repo_dir: Path, model_root: Path, turbo_model_dir: Path):
-        """Best-effort creation of the two junctions expected by the Turbo repo."""
+        """Best-effort creation of the relative folders expected by the Turbo repo.
+
+        Keep WAN base files local/old-location compatible, but avoid the old
+        recursive wan_turbo folder loop.  The Turbo repo needs:
+            wan_models/Wan2.2-TI2V-5B/google/umt5-xxl/
+            wan_models/Wan2.2-TI2V-5B-Turbo/model.pt
+        """
+        def _same_target(a: Path, b: Path) -> bool:
+            try:
+                return a.exists() and a.resolve() == b.resolve()
+            except Exception:
+                return False
+
+        def _dir_link(dst: Path, src: Path):
+            try:
+                if not src.exists():
+                    return
+                if dst.exists() or dst.is_symlink():
+                    return
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                if os.name == "nt":
+                    subprocess.run(
+                        ["cmd", "/c", "mklink", "/J", str(dst), str(src)],
+                        cwd=str(repo_dir), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                        text=True, timeout=20,
+                    )
+                if not dst.exists():
+                    try:
+                        os.symlink(str(src), str(dst), target_is_directory=True)
+                    except TypeError:
+                        os.symlink(str(src), str(dst))
+            except Exception:
+                pass
+
+        def _file_link(dst: Path, src: Path):
+            try:
+                if not src.exists() or not src.is_file():
+                    return
+                if dst.exists() or dst.is_symlink():
+                    return
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    os.link(str(src), str(dst))
+                except Exception:
+                    try:
+                        shutil.copy2(str(src), str(dst))
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+
         try:
             wm = repo_dir / "wan_models"
             wm.mkdir(parents=True, exist_ok=True)
-            pairs = (
-                (wm / "Wan2.2-TI2V-5B", model_root),
-                (wm / "Wan2.2-TI2V-5B-Turbo", turbo_model_dir),
-            )
-            for link, target in pairs:
-                try:
-                    if link.exists():
-                        continue
-                    if os.name == "nt":
-                        subprocess.run(
-                            ["cmd", "/c", "mklink", "/J", str(link), str(target)],
-                            cwd=str(repo_dir),
-                            stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE,
-                            text=True,
-                            timeout=20,
-                        )
-                    else:
-                        try:
-                            os.symlink(str(target), str(link), target_is_directory=True)
-                        except TypeError:
-                            os.symlink(str(target), str(link))
-                except Exception:
-                    pass
+
+            # Base WAN folder: make a small real compatibility folder if the full
+            # junction is not already correct.  This fixes the tokenizer path while
+            # keeping user/custom folders untouched.
+            base = wm / "Wan2.2-TI2V-5B"
+            if model_root.exists():
+                if not _same_target(base, model_root):
+                    try:
+                        base.mkdir(parents=True, exist_ok=True)
+                    except Exception:
+                        pass
+                    src_umt5 = model_root / "google" / "umt5-xxl"
+                    _dir_link(base / "google" / "umt5-xxl", src_umt5)
+                    for fn in ("models_t5_umt5-xxl-enc-bf16.pth", "Wan2.2_VAE.pth", "diffusion_pytorch_model.safetensors.index.json"):
+                        src = model_root / fn
+                        if (not src.exists()) and fn == "models_t5_umt5-xxl-enc-bf16.pth":
+                            alt = src_umt5 / fn
+                            if alt.exists():
+                                src = alt
+                        _file_link(base / fn, src)
+
+            # Turbo model folder may safely be linked as a folder.
+            turbo_link = wm / "Wan2.2-TI2V-5B-Turbo"
+            _dir_link(turbo_link, turbo_model_dir)
         except Exception:
             pass
 
@@ -3676,20 +4294,52 @@ class Wan22Pane(QWidget):
                 "Use original WAN 2.2 5B for longer high-resolution clips."
             )
 
+        firstlast_enabled = bool(self._firstlast_enabled())
+        end_image = self._firstlast_end_image_path() if firstlast_enabled else ""
+        if firstlast_enabled and not end_image:
+            raise RuntimeError("Use last frame is enabled, but no Last frame image is selected.")
+        if firstlast_enabled:
+            flf_script = APP_ROOT / "helpers" / "wan_firstlast.py"
+            if not flf_script.exists():
+                raise RuntimeError(f"WAN first/last helper is missing: {flf_script}")
+            script = flf_script
+
         self._ensure_wan_turbo_links(repo_dir, model_root, turbo_model_dir)
-        args = [
-            str(script),
-            "--config_path", str(config.relative_to(repo_dir)) if str(config).startswith(str(repo_dir)) else str(config),
-            "--checkpoint_folder", str(Path("wan_models") / "Wan2.2-TI2V-5B-Turbo"),
-            "--output_path", str(out_path),
-            "--prompt", prompt or "A cinematic video, realistic motion",
-            "--h", str(height),
-            "--w", str(width),
-            "--num_frames", str(frames),
-            "--seed", str(seed_value),
-        ]
-        if turbo_uses_image:
-            args += ["--image", image]
+        if firstlast_enabled:
+            args = [
+                str(script),
+                "--repo_root", str(repo_dir),
+                "--config_path", str(config),
+                "--checkpoint_folder", str(turbo_model_dir),
+                "--output_path", str(out_path),
+                "--prompt", prompt or "A cinematic video, realistic motion",
+                "--h", str(height),
+                "--w", str(width),
+                "--num_frames", str(frames),
+                "--fps", str(self.spn_fps.value() if getattr(self, "spn_fps", None) else 24),
+                "--seed", str(seed_value),
+                "--end_image", end_image,
+                "--end-influence-start", str(self._firstlast_end_influence_start()),
+                "--end-influence-strength", str(self._firstlast_end_influence_strength()),
+            ]
+            if self._firstlast_force_exact_enabled():
+                args.append("--force-exact-last-frame")
+            if turbo_uses_image:
+                args += ["--start_image", image]
+        else:
+            args = [
+                str(script),
+                "--config_path", str(config.relative_to(repo_dir)) if str(config).startswith(str(repo_dir)) else str(config),
+                "--checkpoint_folder", str(Path("wan_models") / "Wan2.2-TI2V-5B-Turbo"),
+                "--output_path", str(out_path),
+                "--prompt", prompt or "A cinematic video, realistic motion",
+                "--h", str(height),
+                "--w", str(width),
+                "--num_frames", str(frames),
+                "--seed", str(seed_value),
+            ]
+            if turbo_uses_image:
+                args += ["--image", image]
 
         # VRAM Lab On uses the Turbo-specific helper CLI wrapper. This is the path
         # validated by the 121/241-frame Turbo tests; it keeps the Turbo repo untouched,
@@ -3708,7 +4358,9 @@ class Wan22Pane(QWidget):
                 "--base-model-dir", str(model_root),
                 "--turbo-model-dir", str(turbo_model_dir),
             ]
-            if not self._wan_flash_attention_enabled():
+            if self._wan_sage_attention_enabled():
+                wrapper_args.append("--use-sage-attention")
+            elif not self._wan_flash_attention_enabled():
                 wrapper_args.append("--disable-flash-attention")
             if self._wan_crawl_guard_enabled():
                 wrapper_args.append("--enable-crawl-guard")
@@ -4014,6 +4666,7 @@ class Wan22Pane(QWidget):
                 "t5_cpu": bool(getattr(self, "chk_t5_cpu", None) and self.chk_t5_cpu.isChecked()),
                 "offload_model": bool(getattr(self, "chk_offload_model", None) and self.chk_offload_model.isChecked()),
                 "flash_attention": self._wan_flash_attention_enabled(),
+                "sage_attention": self._wan_sage_attention_enabled(),
                 "turbo_model": self._wan_turbo_enabled(),
                 "vram_lab": self._vram_lab_mode(),
                 "vram_profile": self._vram_lab_profile(),
@@ -4027,6 +4680,11 @@ class Wan22Pane(QWidget):
                 "video2video": bool(v2v_enabled),
                 "video2video_source": v2v_src,
                 "extend": int(self.spn_extend.value()) if getattr(self, "spn_extend", None) else 0,
+                "firstlast_enabled": bool(self._firstlast_enabled()),
+                "firstlast_end_image": self._firstlast_end_image_path(),
+                "firstlast_end_timing": self._firstlast_end_timing_mode(),
+                "firstlast_end_strength": self._firstlast_end_strength_mode(),
+                "firstlast_force_exact": bool(self._firstlast_force_exact_enabled()),
                 "batch": int(self.spn_batch.value()) if getattr(self, "spn_batch", None) else 1,
                 "out_path": str(out_path),
             }
@@ -4062,7 +4720,9 @@ class Wan22Pane(QWidget):
             # FlashAttention UI toggle must be passed explicitly to that helper.
             # Do not rely only on the parent QProcess environment, because queue
             # launches and worker restarts can bypass that path.
-            if not self._wan_flash_attention_enabled():
+            if self._wan_sage_attention_enabled():
+                wrapper_args.append("--use-sage-attention")
+            elif not self._wan_flash_attention_enabled():
                 wrapper_args.append("--disable-flash-attention")
             args = wrapper_args + ["--"] + args[1:]
 
@@ -4619,9 +5279,91 @@ class Wan22Pane(QWidget):
                 "Image2video batch does not fall back to direct runs."
             )
 
+    def _firstlast_enabled(self) -> bool:
+        try:
+            return bool(getattr(self, "chk_firstlast", None) and self.chk_firstlast.isChecked())
+        except Exception:
+            return False
+
+    def _firstlast_end_image_path(self) -> str:
+        try:
+            return str(self.ed_end_image.text()).strip() if getattr(self, "ed_end_image", None) else ""
+        except Exception:
+            return ""
+
+    def _firstlast_end_timing_mode(self) -> str:
+        try:
+            return str(self.cmb_firstlast_timing.currentData() or "late") if getattr(self, "cmb_firstlast_timing", None) else "late"
+        except Exception:
+            return "late"
+
+    def _firstlast_end_influence_start(self) -> float:
+        mode = str(self._firstlast_end_timing_mode() or "late").strip().lower()
+        if mode == "balanced":
+            return 0.55
+        if mode in ("very_late", "very late", "verylate"):
+            return 0.82
+        return 0.70
+
+    def _firstlast_end_strength_mode(self) -> str:
+        try:
+            return str(self.cmb_firstlast_strength.currentData() or "high") if getattr(self, "cmb_firstlast_strength", None) else "high"
+        except Exception:
+            return "high"
+
+    def _firstlast_end_influence_strength(self) -> float:
+        mode = str(self._firstlast_end_strength_mode() or "high").strip().lower()
+        if mode == "low":
+            return 0.55
+        if mode == "medium":
+            return 0.75
+        return 1.00
+
+    def _firstlast_force_exact_enabled(self) -> bool:
+        try:
+            return bool(getattr(self, "chk_firstlast_force_exact", None) and self.chk_firstlast_force_exact.isChecked())
+        except Exception:
+            return False
+
     def _end_image_feature_enabled(self) -> bool:
-        # Removed experimental end-image workaround. Wan 2.2 has no reliable native end-image path here.
-        return False
+        # Kept for old call sites, now backed by the native first/last helper UI.
+        return bool(self._firstlast_enabled() and self._firstlast_end_image_path())
+
+    def _on_firstlast_toggled(self, checked: bool):
+        try:
+            if getattr(self, "firstlast_end_widget", None):
+                self.firstlast_end_widget.setVisible(bool(checked))
+            if getattr(self, "lbl_firstlast_end", None):
+                self.lbl_firstlast_end.setVisible(bool(checked))
+            if getattr(self, "cmb_firstlast_timing", None):
+                self.cmb_firstlast_timing.setVisible(bool(checked))
+            if getattr(self, "lbl_firstlast_timing", None):
+                self.lbl_firstlast_timing.setVisible(bool(checked))
+            if getattr(self, "cmb_firstlast_strength", None):
+                self.cmb_firstlast_strength.setVisible(bool(checked))
+            if getattr(self, "lbl_firstlast_strength", None):
+                self.lbl_firstlast_strength.setVisible(bool(checked))
+            if getattr(self, "chk_firstlast_force_exact", None):
+                self.chk_firstlast_force_exact.setVisible(bool(checked))
+            if getattr(self, "lbl_firstlast_force_exact", None):
+                self.lbl_firstlast_force_exact.setVisible(bool(checked))
+        except Exception:
+            pass
+        try:
+            if getattr(self, "ed_end_image", None):
+                self.ed_end_image.setEnabled(bool(checked))
+            if getattr(self, "btn_end_browse", None):
+                self.btn_end_browse.setEnabled(bool(checked))
+            if getattr(self, "btn_end_clear", None):
+                self.btn_end_clear.setEnabled(bool(checked) and bool(self.ed_end_image.text().strip()))
+            if getattr(self, "cmb_firstlast_timing", None):
+                self.cmb_firstlast_timing.setEnabled(bool(checked))
+            if getattr(self, "cmb_firstlast_strength", None):
+                self.cmb_firstlast_strength.setEnabled(bool(checked))
+            if getattr(self, "chk_firstlast_force_exact", None):
+                self.chk_firstlast_force_exact.setEnabled(bool(checked))
+        except Exception:
+            pass
 
     def _resolve_requested_output_path(self, seed_value: int) -> Path:
         wan_dir = self._wan_outputs_dir()
@@ -4780,6 +5522,10 @@ class Wan22Pane(QWidget):
         self.proc.setProgram(py)
         self.proc.setArguments(args)
         self.proc.setWorkingDirectory(cwd)
+        try:
+            self._patch_turbo_repo_for_sage_attention()
+        except Exception:
+            pass
         self._apply_wan_process_environment()
         self.proc.start()
 
@@ -4856,9 +5602,17 @@ class Wan22Pane(QWidget):
         elif getattr(self, "chk_use_queue", None) and self.chk_use_queue.isChecked():
             use_queue = True
 
-        use_end_image = False
+        use_end_image = bool(self._end_image_feature_enabled())
+        if use_end_image and not self._wan_turbo_enabled():
+            self._append_log("First/last frame is currently wired for WAN 2.2 Turbo only. Switch Engine to WAN 2.2 Turbo or turn it off.")
+            return
+        try:
+            if use_end_image and int(getattr(self, "spn_extend", None).value()) > 0:
+                use_queue = True
+        except Exception:
+            pass
 
-        # Initialise extend-chain state for this run (direct runs only; queue not supported).
+        # Initialise live direct extend-chain state. Queued Extend chains are handled by the worker.
         self._extend_active = False
         self._extend_remaining = 0
         self._extend_segments = []
@@ -4871,8 +5625,8 @@ class Wan22Pane(QWidget):
                 ext_val = int(self.spn_extend.value())
             except Exception:
                 ext_val = 0
-            # Extend only makes sense when we are not using the queue and effectively
-            # running a single job at a time.
+            # Direct Extend uses this live QProcess chain. Queue Extend is packaged
+            # into one parent worker job by queue_adapter.
             if ext_val > 0 and not use_queue and batch_count == 1 and not use_end_image:
                 self._extend_active = True
                 self._extend_segments = []
@@ -4922,8 +5676,18 @@ class Wan22Pane(QWidget):
 
         if use_queue:
             self.log.clear()
-            if batch_count > 1:
+            try:
+                _queue_ext_val = int(self.spn_extend.value()) if getattr(self, "spn_extend", None) else 0
+            except Exception:
+                _queue_ext_val = 0
+            if batch_count > 1 and _queue_ext_val > 0:
+                self._append_log(f"Queuing {batch_count} Wan2.2 Extend chain job(s) in background worker…")
+            elif batch_count > 1:
                 self._append_log(f"Queuing {batch_count} Wan2.2 jobs in background worker…")
+            elif _queue_ext_val > 0:
+                self._append_log("Queuing Wan2.2 Extend chain in background worker…")
+            elif use_end_image:
+                self._append_log("Queuing Wan2.2 first/last-frame job in background worker…")
             else:
                 self._append_log("Queuing Wan2.2 job in background worker…")
             try:
@@ -5044,8 +5808,18 @@ class Wan22Pane(QWidget):
                     self._save_settings()
                 except Exception:
                     pass
-                if batch_count > 1:
+                try:
+                    _queue_ext_val = int(self.spn_extend.value()) if getattr(self, "spn_extend", None) else 0
+                except Exception:
+                    _queue_ext_val = 0
+                if batch_count > 1 and _queue_ext_val > 0:
+                    self._append_log(f"{batch_count} Wan2.2 Extend chain job(s) enqueued. Monitor progress in the Queue tab.")
+                elif batch_count > 1:
                     self._append_log(f"{batch_count} Wan2.2 jobs enqueued. Monitor progress in the Queue tab.")
+                elif _queue_ext_val > 0:
+                    self._append_log("Wan2.2 Extend chain enqueued. Monitor progress in the Queue tab or follow steps in the worker.")
+                elif use_end_image:
+                    self._append_log("Wan2.2 first/last-frame job enqueued. Monitor progress in the Queue tab or follow steps in the worker.")
                 else:
                     self._append_log("Wan2.2 job enqueued. Monitor progress in the Queue tab or follow steps in the worker.")
                 return
@@ -5080,7 +5854,10 @@ class Wan22Pane(QWidget):
             self._append_log(f"Using manual seed: {self.spn_seed.value()}")
 
         if self._wan_turbo_enabled():
-            self._append_log("Launching Wan 2.2 Turbo/few-step runner…")
+            if self._end_image_feature_enabled():
+                self._append_log("Launching Wan 2.2 Turbo first/last-frame runner…")
+            else:
+                self._append_log("Launching Wan 2.2 Turbo/few-step runner…")
         else:
             self._append_log("Launching Wan2.2 generate.py…")
             self._append_log(

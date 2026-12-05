@@ -637,6 +637,14 @@ class MetadataEditorWidget(QWidget):
         main_layout.addWidget(self.tabs)
         main_layout.addWidget(QLabel("Log:"))
         main_layout.addWidget(self.log_widget, stretch=1)
+
+        # Fancy banner: shared working QLabel style and per-tab default palette.
+        try:
+            from helpers.fancy_banner import install_fancy_banner
+        except ModuleNotFoundError:
+            from fancy_banner import install_fancy_banner
+        install_fancy_banner(self, 'Metadata Editor', 'tools')
+        
     def _try_load_date_changer_tab(self) -> QWidget | None:
         """
         Loads date_changer.py (sitting next to this metadata file) and embeds its UI as a QWidget tab.

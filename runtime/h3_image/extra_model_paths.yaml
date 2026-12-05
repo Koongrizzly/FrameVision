@@ -1,0 +1,18 @@
+h3_diffusion_0:
+  base_path: "C:/FrameVision-main/models/minimax_h3_image/diffusion_models"
+  diffusion_models: "."
+  is_default: true
+
+h3_encoder_0:
+  base_path: "C:/FrameVision-main/models/minimax_h3/text_encoders"
+  text_encoders: "."
+
+h3_encoder_1:
+  base_path: "C:/FrameVision-main/models/minimax_h3_image/text_encoders"
+  text_encoders: "."
+  is_default: true
+
+h3_vae_0:
+  base_path: "C:/FrameVision-main/models/minimax_h3_image/vae"
+  vae: "."
+  is_default: true

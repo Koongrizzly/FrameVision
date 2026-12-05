@@ -28,7 +28,7 @@ from pathlib import Path
 from dataclasses import dataclass, replace, field
 from typing import List, Optional, Tuple, Dict, Any
 
-from PySide6.QtCore import Qt, QThread, Signal, QTimer, QPropertyAnimation, QEasingCurve, QUrl
+from PySide6.QtCore import Qt, QThread, Signal, QTimer, QPropertyAnimation, QEasingCurve, QUrl, QSize
 from PySide6.QtWidgets import (
     QWidget,
     QVBoxLayout,
@@ -56,6 +56,7 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QFrame,
     QTextEdit,
+    QAbstractItemView,
 )
 from PySide6.QtGui import QIcon, QPixmap, QDesktopServices
 from .visual_thumbs import VisualThumbManager
@@ -147,6 +148,68 @@ def _musicclip_write_json_file(path: str, data: Dict[str, Any]) -> None:
         os.replace(tmp, path)
     except Exception:
         pass
+
+
+def _musicclip_int8_text_encoder_candidate_roots(root: Optional[str] = None) -> list[Path]:
+    base = Path(str(root or _musicclip_project_root())).resolve()
+    return [
+        base / "models" / "int8",
+        base / "models" / "ltx23_int8",
+    ]
+
+
+def _musicclip_find_int8_text_encoder_root(root: Optional[str] = None) -> str:
+    for candidate in _musicclip_int8_text_encoder_candidate_roots(root):
+        try:
+            c = candidate.expanduser().resolve()
+        except Exception:
+            c = candidate.expanduser()
+        direct_cfg = c / "config.json"
+        nested_cfg = c / "text_encoder" / "config.json"
+        if direct_cfg.is_file() and c.name.lower() == "text_encoder":
+            return str(c)
+        if nested_cfg.is_file():
+            return str((c / "text_encoder").resolve())
+    return ""
+
+
+def _musicclip_int8_text_encoder_download_root(root: Optional[str] = None) -> str:
+    base = Path(str(root or _musicclip_project_root())).resolve()
+    return str((base / "models" / "int8").resolve())
+
+
+class _MusicClipInt8TextEncoderDownloadThread(QThread):
+    status = Signal(str)
+    done = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, target_root: str, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.target_root = str(target_root or "").strip()
+
+    def run(self) -> None:
+        try:
+            from huggingface_hub import snapshot_download
+        except Exception as exc:
+            self.failed.emit(f"huggingface_hub is not available: {type(exc).__name__}: {exc}")
+            return
+        try:
+            target_root = self.target_root or _musicclip_int8_text_encoder_download_root()
+            os.makedirs(target_root, exist_ok=True)
+            self.status.emit("Connecting to Hugging Face...")
+            snapshot_download(
+                repo_id="OzzyGT/LTX-2.3-Distilled-1.1-sdnq-dynamic-int8",
+                repo_type="model",
+                local_dir=target_root,
+                allow_patterns=["text_encoder/*"],
+                resume_download=True,
+            )
+            resolved = _musicclip_find_int8_text_encoder_root(target_root) or _musicclip_find_int8_text_encoder_root()
+            if not resolved:
+                raise RuntimeError("Download finished but text_encoder/config.json was not found.")
+            self.done.emit(str(resolved))
+        except Exception as exc:
+            self.failed.emit(f"Could not download the INT8 text encoder: {type(exc).__name__}: {exc}")
 
 
 def _musicclip_coerce_bool(value: Any, default: bool = False) -> bool:
@@ -279,16 +342,3981 @@ def _load_musicclip_bridge_file(filename: str, module_name: str):
         return None
 
 
+# ---------------------------- Krea 2 LTX start-image bridge ----------------
+
+def _musicclip_krea2_is_mode(payload: dict) -> bool:
+    model = str((payload or {}).get("image_model") or (payload or {}).get("image_mode") or "").strip().lower()
+    return model in ("krea2", "krea_2", "krea-2")
+
+
+def _musicclip_krea2_path(root_dir: str, value: str) -> Path:
+    root = Path(str(root_dir or _musicclip_project_root())).resolve()
+    p = Path(str(value or "").strip().strip('"'))
+    return p if p.is_absolute() else (root / p).resolve()
+
+
+def _musicclip_krea2_settings(root_dir: str) -> dict:
+    try:
+        p = Path(str(root_dir or _musicclip_project_root())).resolve() / "presets" / "setsave" / "krea2.json"
+        if p.is_file():
+            data = json.loads(p.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        pass
+    return {}
+
+
+def _musicclip_krea2_first_gguf(root_dir: str, llm: bool = False) -> str:
+    try:
+        root = Path(str(root_dir or _musicclip_project_root())).resolve()
+        files = sorted((root / "models" / "krea2").glob("*.gguf"), key=lambda p: ("turbo" not in p.name.lower(), p.name.lower()))
+        for f in files:
+            low = f.name.lower()
+            if llm:
+                if "qwen" in low and ("vl" in low or "vision" in low):
+                    return str(f)
+            elif "krea" in low:
+                return str(f)
+    except Exception:
+        pass
+    return ""
+
+
+def _musicclip_krea2_files(root_dir: str) -> tuple[dict, list[str]]:
+    root = str(root_dir or _musicclip_project_root())
+    s = _musicclip_krea2_settings(root)
+    paths = {
+        "sd_cli": _musicclip_krea2_path(root, str(s.get("sdcli") or "presets/bin/sd-cli.exe")),
+        "model": _musicclip_krea2_path(root, str(s.get("model") or _musicclip_krea2_first_gguf(root, False))),
+        "llm": _musicclip_krea2_path(root, str(s.get("llm") or _musicclip_krea2_first_gguf(root, True))),
+        "vae": _musicclip_krea2_path(root, str(s.get("vae") or "models/krea2/wan_2.1_vae.safetensors")),
+        "output_dir": _musicclip_krea2_path(root, str(s.get("output_dir") or "output/images/krea2")),
+    }
+    labels = {"sd_cli": "sd-cli", "model": "Krea 2 GGUF", "llm": "Krea 2 Qwen3VL text encoder", "vae": "Krea 2 VAE"}
+    missing = [f"{labels[k]}: {v}" for k, v in paths.items() if k in labels and (not v or not Path(v).is_file())]
+    return {"settings": s, "paths": paths}, missing
+
+
+def _musicclip_krea2_resolution(payload: dict) -> tuple[int, int]:
+    raw = str((payload or {}).get("resolution") or (payload or {}).get("ltx_resolution") or "").lower()
+    if "704x1280" in raw or raw in ("portrait", "9:16"):
+        return 704, 1280
+    if "704x704" in raw or raw in ("square", "1:1"):
+        return 704, 704
+    m = re.search(r"(\d+)\s*[x×]\s*(\d+)", raw)
+    if m:
+        return int(m.group(1)), int(m.group(2))
+    return 1280, 704
+
+
+def _musicclip_krea2_find_output(path_text: str) -> str:
+    p = Path(str(path_text or ""))
+    if "%" not in str(p):
+        return str(p) if p.is_file() else ""
+    matches = sorted(p.parent.glob(p.name.split("%")[0] + "*.png"), key=lambda x: x.stat().st_mtime, reverse=True)
+    return str(matches[0]) if matches else ""
+
+
+def _musicclip_krea2_shots(plan_data: dict) -> list[dict]:
+    for key in ("shots", "ltx_shots", "director_shots", "items"):
+        val = plan_data.get(key) if isinstance(plan_data, dict) else None
+        if isinstance(val, list):
+            return [x for x in val if isinstance(x, dict)]
+    return []
+
+
+def _musicclip_krea2_shot_id(shot: dict, index: int) -> str:
+    for key in ("id", "shot_id", "ltx_id", "name"):
+        val = str((shot or {}).get(key) or "").strip()
+        if val:
+            return val
+    return f"LTX{index + 1:02d}"
+
+
+def _musicclip_krea2_prompt(shot: dict) -> str:
+    for key in ("director_image_prompt", "image_prompt", "start_image_prompt", "visual_prompt", "director_visual_prompt", "scene_image_prompt", "prompt"):
+        val = str((shot or {}).get(key) or "").strip()
+        if val:
+            return val
+    bits = [str((shot or {}).get(k) or "").strip() for k in ("scene_role_summary", "microclip_style", "title", "description")]
+    bits = [b for b in bits if b]
+    return ", ".join(bits) if bits else "cinematic music video start image, sharp, detailed"
+
+
+def _musicclip_krea2_review_paths(plan_path: str) -> tuple[str, str]:
+    """Return the shared review image folder and canonical review-state file.
+
+    Older Krea 2 builds wrote a private state file inside ltx_review_current.
+    The review tab reads musicclip_ltx_review_state.json next to the director
+    plan, so Krea 2 must write the same file or previously generated images
+    look missing when an old job is loaded.
+    """
+    pp = Path(str(plan_path or _musicclip_project_root())).resolve()
+    review_dir = pp.parent / "ltx_review_current"
+    return str(review_dir), str(pp.parent / "musicclip_ltx_review_state.json")
+
+
+def _musicclip_krea2_legacy_state_path(plan_path: str) -> str:
+    try:
+        pp = Path(str(plan_path or _musicclip_project_root())).resolve()
+        return str(pp.parent / "ltx_review_current" / "ltx_review_state.json")
+    except Exception:
+        return ""
+
+
+def _musicclip_krea2_read_state(plan_path: str) -> dict:
+    merged = {}
+    for state_path in (_musicclip_krea2_legacy_state_path(plan_path), _musicclip_krea2_review_paths(plan_path)[1]):
+        try:
+            if state_path and os.path.isfile(state_path):
+                data = json.loads(Path(state_path).read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    # Preserve canonical keys when both files exist, but merge
+                    # older Krea-only shot paths so old jobs recover cleanly.
+                    if not merged:
+                        merged = data
+                    else:
+                        merged.setdefault("shots", {})
+                        for sid, item in (data.get("shots") or {}).items():
+                            if isinstance(item, dict):
+                                cur = merged["shots"].setdefault(sid, {})
+                                if isinstance(cur, dict):
+                                    for k, v in item.items():
+                                        cur.setdefault(k, v)
+        except Exception:
+            pass
+    return merged if isinstance(merged, dict) else {}
+
+
+def _musicclip_krea2_write_state(plan_path: str, state: dict) -> None:
+    try:
+        review_dir, state_path = _musicclip_krea2_review_paths(plan_path)
+        os.makedirs(review_dir, exist_ok=True)
+        if not isinstance(state, dict):
+            state = {}
+        state.setdefault("shots", {})
+        state["updated_at"] = datetime.now().isoformat(timespec="seconds")
+        state["director_plan_path"] = str(plan_path or "")
+        state.setdefault("review_dir", review_dir)
+        text = json.dumps(state, indent=2, ensure_ascii=False)
+        Path(state_path).write_text(text, encoding="utf-8")
+        # Keep the old location in sync so rollback builds do not lose review data.
+        legacy = _musicclip_krea2_legacy_state_path(plan_path)
+        if legacy and legacy != state_path:
+            Path(legacy).parent.mkdir(parents=True, exist_ok=True)
+            Path(legacy).write_text(text, encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _musicclip_generate_krea2_start_image(payload: dict) -> dict:
+    payload = dict(payload or {})
+    root = str(payload.get("root_dir") or _musicclip_project_root())
+    info, missing = _musicclip_krea2_files(root)
+    if missing:
+        return {"ok": False, "message": "Missing Krea 2 file(s):\n" + "\n".join(missing)}
+    s, paths = info["settings"], info["paths"]
+    prompt = str(payload.get("image_prompt_override") or payload.get("image_prompt") or "cinematic music video start image, sharp, detailed").strip()
+
+    # Music Clip Creator owns a separate persistent Krea 2 LoRA set. Prefer an
+    # explicit job payload, then fall back to the saved music-clip settings so
+    # review/recreate paths and every LTX backend use exactly the same LoRAs.
+    krea_loras = []
+    use_krea_loras = _musicclip_bool_value(payload.get("krea2_use_loras"), False)
+    raw_loras = payload.get("krea2_loras")
+    if raw_loras is None:
+        try:
+            music_settings = json.loads(Path(_musicclip_settings_path()).read_text(encoding="utf-8"))
+        except Exception:
+            music_settings = {}
+        use_krea_loras = _musicclip_bool_value(music_settings.get("ltx/krea2_use_loras"), False)
+        raw_loras = []
+        for _idx in range(1, 5):
+            _path = str(music_settings.get(f"ltx/krea2_lora_{_idx}") or "").strip()
+            if _path:
+                raw_loras.append({"path": _path, "strength": music_settings.get(f"ltx/krea2_lora_{_idx}_strength", 1.0)})
+    if use_krea_loras and isinstance(raw_loras, list):
+        seen = set()
+        for item in raw_loras[:4]:
+            if isinstance(item, dict):
+                path_text = str(item.get("path") or "").strip()
+                strength = item.get("strength", 1.0)
+            elif isinstance(item, (list, tuple)) and item:
+                path_text = str(item[0] or "").strip()
+                strength = item[1] if len(item) > 1 else 1.0
+            else:
+                continue
+            if not path_text:
+                continue
+            lp = Path(path_text).expanduser()
+            if not lp.is_absolute():
+                lp = Path(root) / lp
+            try:
+                resolved = lp.resolve()
+            except Exception:
+                resolved = lp
+            key = os.path.normcase(str(resolved))
+            if key in seen:
+                continue
+            seen.add(key)
+            try:
+                strength = float(strength)
+            except Exception:
+                strength = 1.0
+            krea_loras.append((resolved, strength))
+    if krea_loras:
+        missing_loras = [str(path) for path, _strength in krea_loras if not path.is_file()]
+        if missing_loras:
+            return {"ok": False, "message": "Missing Krea 2 LoRA file(s):\n" + "\n".join(missing_loras)}
+        parent_dirs = {os.path.normcase(str(path.parent.resolve())) for path, _strength in krea_loras}
+        if len(parent_dirs) > 1:
+            return {
+                "ok": False,
+                "message": "All selected Krea 2 LoRAs must be in the same folder because stable-diffusion.cpp accepts one --lora-model-dir per run.",
+            }
+        lora_tags = "".join(f"<lora:{path.stem}:{strength:g}>" for path, strength in krea_loras)
+        prompt = f"{prompt} {lora_tags}".strip()
+
+    seed = payload.get("seed", -1)
+    try: seed = int(seed) if seed not in (None, "") else -1
+    except Exception: seed = -1
+    w, h = _musicclip_krea2_resolution(payload)
+    out_dir = Path(str(payload.get("output_dir") or paths["output_dir"]))
+    if not out_dir.is_absolute(): out_dir = Path(root) / out_dir
+    out_dir.mkdir(parents=True, exist_ok=True)
+    shot_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(payload.get("shot_id") or "ltx")).strip("._") or "ltx"
+    name = str(payload.get("start_image_name") or f"{shot_id}_krea2_start.png")
+    output_path = out_dir / name
+    if output_path.suffix.lower() != ".png": output_path = output_path.with_suffix(".png")
+    is_turbo = "turbo" in str(paths["model"]).lower()
+    steps = int(s.get("steps", 8 if is_turbo else 30) or (8 if is_turbo else 30))
+    cfg = float(s.get("cfg", 1.0 if is_turbo else 3.0) or (1.0 if is_turbo else 3.0))
+    guidance = float(s.get("guidance", 3.5) or 3.5)
+    cmd = [str(paths["sd_cli"]), "--diffusion-model", str(paths["model"]), "--llm", str(paths["llm"]), "--vae", str(paths["vae"])]
+    if krea_loras:
+        cmd += ["--lora-model-dir", str(krea_loras[0][0].parent)]
+    cmd += ["-p", prompt, "--steps", str(steps), "--cfg-scale", str(cfg), "--guidance", str(guidance), "--width", str(w), "--height", str(h), "--seed", str(seed), "--batch-count", "1", "--output", str(output_path)]
+    exact_passthrough = _musicclip_bool_value(
+        payload.get("exact_prompt_passthrough", payload.get("prompt_passthrough", payload.get("own_prompts_enabled", False))),
+        False,
+    )
+    neg = "" if exact_passthrough else str(s.get("negative") or "").strip()
+    if neg: cmd += ["--negative-prompt", neg]
+    try:
+        flow = float(s.get("flow_shift", 1.15))
+        if flow >= 0: cmd += ["--flow-shift", str(flow)]
+    except Exception: pass
+    if bool(s.get("diffusion_fa", True)): cmd.append("--diffusion-fa")
+    if bool(s.get("offload", False)): cmd.append("--offload-to-cpu")
+    if bool(s.get("vae_tiling", False)): cmd.append("--vae-tiling")
+    if bool(s.get("disable_metadata", False)): cmd.append("--disable-image-metadata")
+    for key, flag in (("backend", "--backend"), ("params_backend", "--params-backend")):
+        val = str(s.get(key) or "").strip()
+        if val: cmd += [flag, val]
+    sampler = str(s.get("sampler", "euler") or "euler")
+    scheduler = str(s.get("scheduler", "auto") or "auto")
+    if sampler and sampler != "auto": cmd += ["--sampling-method", sampler]
+    if scheduler and scheduler != "auto": cmd += ["--scheduler", scheduler]
+    extra = str(s.get("extra_args") or "").strip()
+    if extra: cmd += extra.split()
+    if bool(s.get("verbose", True)): cmd.append("-v")
+    cb = payload.get("progress_callback")
+    def emit(msg):
+        if callable(cb):
+            try: cb(str(msg))
+            except Exception: pass
+    emit("Krea 2: running sd-cli start-image generation...")
+    log_path = out_dir / str(payload.get("start_image_log_name") or f"{shot_id}_krea2_imagegen.log.txt")
+    try:
+        with open(log_path, "w", encoding="utf-8", errors="ignore") as logf:
+            logf.write("Command:\n" + " ".join('"'+c+'"' if " " in c else c for c in cmd) + "\n\n")
+            proc = subprocess.Popen(cmd, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                logf.write(line)
+                if line.strip(): emit("[Krea 2] " + line.strip()[:240])
+            code = proc.wait()
+        if code != 0:
+            return {"ok": False, "message": f"Krea 2 sd-cli failed with exit code {code}. Log: {log_path}"}
+    except Exception as exc:
+        return {"ok": False, "message": f"Krea 2 image generation failed: {exc}"}
+    start_path = _musicclip_krea2_find_output(str(output_path))
+    if not start_path:
+        return {"ok": False, "message": f"Krea 2 sd-cli finished but no output image was found: {output_path}"}
+    try:
+        payload_name = str(payload.get("start_image_payload_name") or f"{shot_id}_krea2_start_image_payload.json")
+        (out_dir / payload_name).write_text(json.dumps({"image_model": "krea2", "prompt": prompt, "seed": seed, "width": w, "height": h, "krea2_loras": [{"path": str(path), "strength": strength} for path, strength in krea_loras], "command": cmd, "start_image_path": start_path}, indent=2, ensure_ascii=False), encoding="utf-8")
+    except Exception: pass
+    return {"ok": True, "start_image_path": start_path, "seed": seed, "image_model": "krea2", "message": "Krea 2 start image ready."}
+
+
+def _musicclip_prepare_krea2_full_run_payload(payload: dict) -> dict:
+    payload = dict(payload or {})
+    plan_path = str(payload.get("ltx_director_plan_path") or "").strip()
+    if not plan_path or not os.path.isfile(plan_path): return {"ok": False, "message": f"LTX director plan was not found: {plan_path or '[empty]'}"}
+    try: plan_data = json.loads(Path(plan_path).read_text(encoding="utf-8"))
+    except Exception as exc: return {"ok": False, "message": f"Could not read LTX director plan for Krea 2 full run: {exc}"}
+    shots = _musicclip_krea2_shots(plan_data)
+    if not shots: return {"ok": False, "message": "LTX director plan has no shots for Krea 2 full run."}
+    progress = payload.get("progress_callback")
+    def emit(msg):
+        if callable(progress):
+            try: progress(str(msg))
+            except Exception: pass
+    review_dir, state_path = _musicclip_krea2_review_paths(plan_path)
+    state = _musicclip_krea2_read_state(plan_path)
+    shots_state = state.setdefault("shots", {}) if isinstance(state, dict) else {}
+    if not isinstance(shots_state, dict): shots_state = {}; state["shots"] = shots_state
+    generated = updated = 0
+    for idx, shot in enumerate(shots):
+        sid = _musicclip_krea2_shot_id(shot, idx)
+        item = shots_state.get(sid) if isinstance(shots_state.get(sid), dict) else {}
+        shots_state[sid] = item
+        start_path = str(item.get("current_start_image_path") or shot.get("current_start_image_path") or shot.get("start_image_path") or "").strip()
+        if not (start_path and os.path.isfile(start_path)):
+            emit(f"Krea 2: generating start image {idx+1}/{len(shots)} ({sid})...")
+            stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", sid).strip("._") or f"LTX{idx+1:02d}"
+            result = _musicclip_generate_krea2_start_image({"root_dir": payload.get("root_dir") or _musicclip_project_root(), "ltx_director_plan_path": plan_path, "shot_id": sid, "image_model": "krea2", "image_prompt_override": _musicclip_krea2_prompt(shot), "seed": item.get("image_seed", payload.get("seed", -1)), "output_dir": review_dir, "start_image_name": f"{stem}_krea2_start.png", "start_image_payload_name": f"{stem}_krea2_start_image_payload.json", "start_image_log_name": f"{stem}_krea2_imagegen.log.txt", "progress_callback": progress, "resolution": payload.get("resolution") or payload.get("ltx_resolution") or "", "own_prompts_enabled": payload.get("own_prompts_enabled", False), "exact_prompt_passthrough": payload.get("exact_prompt_passthrough", payload.get("prompt_passthrough", False)), "disable_negative_prompt": payload.get("disable_negative_prompt", False)})
+            if not isinstance(result, dict) or not result.get("ok"):
+                return {"ok": False, "message": str(result.get("message") if isinstance(result, dict) else f"Krea 2 start image failed for {sid}")}
+            start_path = str(result.get("start_image_path") or "")
+            item["last_image_result"] = result
+            generated += 1
+        item.update({"status": "Image ready - clip needs recreate", "image_prompt": _musicclip_krea2_prompt(shot), "current_start_image_path": start_path, "clip_invalidated_by_new_image": True})
+        shot["start_image_path"] = shot["current_start_image_path"] = shot["existing_start_image_path"] = start_path
+        shot["image_mode"] = "existing"
+        updated += 1
+    _musicclip_krea2_write_state(plan_path, state)
+    temp_plan = copy.deepcopy(plan_data)
+    for idx, shot in enumerate(_musicclip_krea2_shots(temp_plan)):
+        sid = _musicclip_krea2_shot_id(shot, idx)
+        item = shots_state.get(sid) or {}
+        sp = str(item.get("current_start_image_path") or "")
+        if sp:
+            shot["start_image_path"] = shot["current_start_image_path"] = shot["existing_start_image_path"] = sp
+            shot["image_mode"] = "existing"
+    temp_path = Path(plan_path).resolve().parent / "musicclip_ltx_director_plan_krea2_prepared.json"
+    temp_path.write_text(json.dumps(temp_plan, indent=2, ensure_ascii=False), encoding="utf-8")
+    new_payload = dict(payload)
+    new_payload.update({"image_mode": "existing", "image_model": "existing", "ltx_director_plan_path": str(temp_path), "krea2_prepared_from_plan": plan_path, "use_review_current_images": True, "review_state_path": state_path})
+    emit(f"Krea 2: prepared {updated} start image(s), generated {generated} new image(s). Continuing LTX with existing start images...")
+    return {"ok": True, "payload": new_payload}
+
+
+def _musicclip_prepare_krea2_single_payload(payload: dict) -> dict:
+    payload = dict(payload or {})
+    if not _musicclip_krea2_is_mode(payload): return {"ok": True, "payload": payload}
+    plan_path = str(payload.get("ltx_director_plan_path") or "")
+    shot_id = str(payload.get("shot_id") or "LTX")
+    prompt = str(payload.get("image_prompt_override") or payload.get("image_prompt") or "").strip()
+    if not prompt and plan_path and os.path.isfile(plan_path):
+        try:
+            data = json.loads(Path(plan_path).read_text(encoding="utf-8"))
+            for idx, shot in enumerate(_musicclip_krea2_shots(data)):
+                if _musicclip_krea2_shot_id(shot, idx) == shot_id:
+                    prompt = _musicclip_krea2_prompt(shot); break
+        except Exception: pass
+    review_dir, _state = _musicclip_krea2_review_paths(plan_path)
+    stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", shot_id).strip("._") or "LTX"
+    res = _musicclip_generate_krea2_start_image({"root_dir": payload.get("root_dir") or _musicclip_project_root(), "ltx_director_plan_path": plan_path, "shot_id": shot_id, "image_model": "krea2", "image_prompt_override": prompt, "seed": payload.get("seed", -1), "output_dir": review_dir, "start_image_name": f"{stem}_krea2_start.png", "start_image_log_name": f"{stem}_krea2_imagegen.log.txt", "progress_callback": payload.get("progress_callback"), "resolution": payload.get("resolution") or payload.get("ltx_resolution") or "", "own_prompts_enabled": payload.get("own_prompts_enabled", False), "exact_prompt_passthrough": payload.get("exact_prompt_passthrough", payload.get("prompt_passthrough", False)), "disable_negative_prompt": payload.get("disable_negative_prompt", False)})
+    if not isinstance(res, dict) or not res.get("ok"):
+        return {"ok": False, "message": str(res.get("message") if isinstance(res, dict) else "Krea 2 start image failed.")}
+    new_payload = dict(payload)
+    new_payload.update({"image_mode": "existing", "image_model": "existing", "existing_start_image_path": str(res.get("start_image_path") or "")})
+    return {"ok": True, "payload": new_payload, "image_result": res}
+
+
+# ---------------------------- Qwen 2511 INT4 LTX start-image bridge ----------
+_MUSICCLIP_QWEN2511_CREATION_SEED = 582027446
+_MUSICCLIP_QWEN2511_WIDTH = 1920
+_MUSICCLIP_QWEN2511_HEIGHT = 1088
+
+def _musicclip_qwen2511_is_mode(payload: dict) -> bool:
+    model = str((payload or {}).get("image_model") or (payload or {}).get("image_mode") or "").strip().lower()
+    return model in ("qwen2511_int4", "qwen_2511_int4", "qwen2511", "qwen-2511-int4")
+
+def _musicclip_qwen2511_reference_paths(payload: dict) -> list[str]:
+    ref = (payload or {}).get("character_reference")
+    ref = ref if isinstance(ref, dict) else {}
+    candidates = []
+    sheets = ref.get("character_reference_sheets")
+    if isinstance(sheets, dict):
+        candidates.extend(sheets.get(f"char_{idx:02d}") for idx in range(1, 4))
+    candidates.extend((ref.get("reference_sheet_path"), ref.get("global_reference_sheet_path")))
+    out = []
+    for value in candidates:
+        path = str(value or "").strip().strip('"').strip("'")
+        if path and os.path.isfile(path) and path not in out:
+            out.append(path)
+        if len(out) >= 3:
+            break
+    return out
+
+def _musicclip_qwen2511_best_model_key(root_dir: str) -> tuple[str, int, str]:
+    root = Path(str(root_dir or _musicclip_project_root())).resolve()
+    helper = root / "helpers" / "qwen2511_int.py"
+    if not helper.is_file():
+        return "", 0, f"Qwen helper was not found: {helper}"
+    try:
+        spec = importlib.util.spec_from_file_location("_framevision_musicclip_qwen2511", str(helper))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        profiles = mod._load_profiles(root).get("models", {})
+    except BaseException as exc:
+        return "", 0, f"Could not inspect Qwen 2511 INT4 models: {exc}"
+    ranked = []
+    for key, profile in profiles.items() if isinstance(profiles, dict) else []:
+        if not isinstance(profile, dict) or str(profile.get("precision", "int4")).lower() != "int4":
+            continue
+        text = (str(key) + " " + str(profile.get("relative_path", "")) + " " + str(profile.get("label", ""))).lower()
+        steps = int(profile.get("steps") or 4)
+        score = (100 if "quality" in text else 0) + (100 if "r128" in text else 0) + (40 if "b15" in text else 0)
+        if steps == 8 or any(t in text for t in ("8step", "8-step", "lightning8")):
+            score += 150
+        ranked.append((score, steps, str(key), str(profile.get("label") or key)))
+    if not ranked:
+        return "", 0, f"No compatible Qwen 2511 INT4 checkpoint was found under {root / 'models' / 'qwen2511_int'}."
+    ranked.sort(reverse=True)
+    _score, steps, key, label = ranked[0]
+    return key, steps, label
+
+def _musicclip_generate_qwen2511_start_image(payload: dict) -> dict:
+    payload = dict(payload or {})
+    root = Path(str(payload.get("root_dir") or _musicclip_project_root())).resolve()
+    refs = _musicclip_qwen2511_reference_paths(payload)
+    if not refs:
+        return {"ok": False, "message": "Qwen 2511 INT4 needs at least one valid reference image (maximum three)."}
+    key, profile_steps, label = _musicclip_qwen2511_best_model_key(str(root))
+    if not key:
+        return {"ok": False, "message": label}
+    env_python = root / "environments" / ".qwen2511_int" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    helper = root / "helpers" / "qwen2511_int.py"
+    if not env_python.is_file():
+        return {"ok": False, "message": f"Qwen 2511 INT4 environment Python was not found: {env_python}"}
+    prompt = str(payload.get("image_prompt_override") or payload.get("image_prompt") or "cinematic music video start image, sharp, detailed").strip()
+    custom_seed = bool(payload.get("qwen2511_allow_custom_seed", False))
+    seed = payload.get("seed", _MUSICCLIP_QWEN2511_CREATION_SEED) if custom_seed else _MUSICCLIP_QWEN2511_CREATION_SEED
+    try:
+        seed = int(seed) if seed not in (None, "") else (-1 if custom_seed else _MUSICCLIP_QWEN2511_CREATION_SEED)
+    except Exception:
+        seed = -1 if custom_seed else _MUSICCLIP_QWEN2511_CREATION_SEED
+    out_dir = Path(str(payload.get("output_dir") or (root / "output" / "edits")))
+    if not out_dir.is_absolute():
+        out_dir = root / out_dir
+    out_dir.mkdir(parents=True, exist_ok=True)
+    shot_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(payload.get("shot_id") or "ltx")).strip("._") or "ltx"
+    output_name = str(payload.get("start_image_name") or f"{shot_id}_qwen2511_start.png")
+    request = {"command": "generate", "prompt": prompt, "negative_prompt": "", "references": refs[:3], "loras": [],
+        "model": key, "width": _MUSICCLIP_QWEN2511_WIDTH, "height": _MUSICCLIP_QWEN2511_HEIGHT,
+        "seed": seed, "count": 1, "true_cfg_scale": 1.25, "steps": int(profile_steps or 8), "max_sequence_length": 1024,
+        "offload": "auto", "blocks_on_gpu": 1, "pin_memory": False, "cleanup_between": True,
+        "output": {"folder": str(out_dir), "format": "png", "jpeg_quality": 95, "auto_name": False, "manual_name": Path(output_name).stem}}
+    req_path = out_dir / f"{shot_id}_qwen2511_request.json"
+    req_path.write_text(json.dumps(request, indent=2, ensure_ascii=False), encoding="utf-8")
+    cb = payload.get("progress_callback")
+    def emit(msg):
+        if callable(cb):
+            try: cb(str(msg))
+            except Exception: pass
+    emit(f"Qwen 2511 INT4: {label} · {profile_steps} steps · 1920x1088 · {len(refs[:3])} reference(s)")
+    cmd = [str(env_python), "-u", str(helper), "--queue-job", str(req_path), "--root", str(root)]
+    log_path = out_dir / str(payload.get("start_image_log_name") or f"{shot_id}_qwen2511_imagegen.log.txt")
+    result_event = None
+    try:
+        with open(log_path, "w", encoding="utf-8", errors="ignore") as logf:
+            proc = subprocess.Popen(cmd, cwd=str(root), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                logf.write(line)
+                clean = line.strip()
+                if clean.startswith("FVQWEN_EVENT "):
+                    try:
+                        event = json.loads(clean[len("FVQWEN_EVENT "):])
+                        if event.get("event") == "result": result_event = event
+                        elif event.get("event") == "status": emit("Qwen 2511 INT4: " + str(event.get("message") or "working"))
+                        elif event.get("event") == "progress": emit(f"Qwen 2511 INT4: step {event.get('current')}/{event.get('total')}")
+                    except Exception: pass
+            code = proc.wait()
+        if code != 0:
+            return {"ok": False, "message": f"Qwen 2511 INT4 failed with exit code {code}. Log: {log_path}"}
+    except Exception as exc:
+        return {"ok": False, "message": f"Qwen 2511 INT4 image generation failed: {exc}"}
+    outputs = result_event.get("outputs", []) if isinstance(result_event, dict) else []
+    start_path = str(outputs[0]) if outputs else str(out_dir / output_name)
+    if not os.path.isfile(start_path):
+        return {"ok": False, "message": f"Qwen 2511 INT4 finished but no output image was found. Log: {log_path}"}
+    meta = {"image_model": "qwen2511_int4", "model": key, "model_label": label, "prompt": prompt, "seed": seed,
+            "width": _MUSICCLIP_QWEN2511_WIDTH, "height": _MUSICCLIP_QWEN2511_HEIGHT, "steps": profile_steps,
+            "references": refs[:3], "start_image_path": start_path}
+    return {"ok": True, **meta, "message": "Qwen 2511 INT4 start image ready."}
+
+def _musicclip_build_qwen2511_request(payload: dict) -> dict:
+    payload = dict(payload or {})
+    root = Path(str(payload.get("root_dir") or _musicclip_project_root())).resolve()
+    refs = _musicclip_qwen2511_reference_paths(payload)
+    if not refs:
+        raise ValueError("Qwen 2511 INT4 needs at least one valid reference image (maximum three).")
+    key, profile_steps, label = _musicclip_qwen2511_best_model_key(str(root))
+    if not key:
+        raise RuntimeError(label)
+    prompt = str(payload.get("image_prompt_override") or payload.get("image_prompt") or "cinematic music video start image, sharp, detailed").strip()
+    custom_seed = bool(payload.get("qwen2511_allow_custom_seed", False))
+    seed = payload.get("seed", _MUSICCLIP_QWEN2511_CREATION_SEED) if custom_seed else _MUSICCLIP_QWEN2511_CREATION_SEED
+    try:
+        seed = int(seed) if seed not in (None, "") else (-1 if custom_seed else _MUSICCLIP_QWEN2511_CREATION_SEED)
+    except Exception:
+        seed = -1 if custom_seed else _MUSICCLIP_QWEN2511_CREATION_SEED
+    out_dir = Path(str(payload.get("output_dir") or (root / "output" / "edits")))
+    if not out_dir.is_absolute():
+        out_dir = root / out_dir
+    out_dir.mkdir(parents=True, exist_ok=True)
+    shot_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(payload.get("shot_id") or "ltx")).strip("._") or "ltx"
+    output_name = str(payload.get("start_image_name") or f"{shot_id}_qwen2511_start.png")
+    request = {"command": "generate", "prompt": prompt, "negative_prompt": "", "references": refs[:3], "loras": [],
+        "model": key, "width": _MUSICCLIP_QWEN2511_WIDTH, "height": _MUSICCLIP_QWEN2511_HEIGHT,
+        "seed": seed, "count": 1, "true_cfg_scale": 1.25, "steps": int(profile_steps or 8), "max_sequence_length": 1024,
+        "offload": "auto", "blocks_on_gpu": 1, "pin_memory": False, "keep_loaded": True, "cleanup_between": True,
+        "output": {"folder": str(out_dir), "format": "png", "jpeg_quality": 95, "auto_name": False, "manual_name": Path(output_name).stem}}
+    meta = {"image_model": "qwen2511_int4", "model": key, "model_label": label, "prompt": prompt, "seed": seed,
+            "width": _MUSICCLIP_QWEN2511_WIDTH, "height": _MUSICCLIP_QWEN2511_HEIGHT, "steps": int(profile_steps or 8),
+            "references": refs[:3], "output_dir": str(out_dir), "output_name": output_name, "shot_id": shot_id}
+    return {"request": request, "meta": meta}
+
+
+def _musicclip_generate_qwen2511_start_images_keep_warm(payload: dict, jobs: list[dict]) -> dict:
+    payload = dict(payload or {})
+    if not jobs:
+        return {"ok": True, "results": {}, "message": "No Qwen 2511 INT4 start images needed."}
+    root = Path(str(payload.get("root_dir") or _musicclip_project_root())).resolve()
+    env_python = root / "environments" / ".qwen2511_int" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    helper = root / "helpers" / "qwen2511_int.py"
+    if not env_python.is_file():
+        return {"ok": False, "message": f"Qwen 2511 INT4 environment Python was not found: {env_python}"}
+    cb = payload.get("progress_callback")
+    def emit(msg):
+        if callable(cb):
+            try: cb(str(msg))
+            except Exception: pass
+    cmd = [str(env_python), "-u", str(helper), "--server", "--root", str(root)]
+    try:
+        proc = subprocess.Popen(cmd, cwd=str(root), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", bufsize=1)
+    except Exception as exc:
+        return {"ok": False, "message": f"Could not start Qwen 2511 INT4 backend: {exc}"}
+    assert proc.stdout is not None
+    assert proc.stdin is not None
+    log_path = Path(jobs[0]["meta"].get("output_dir") or (root / "output" / "edits")) / "musicclip_qwen2511_batch_imagegen.log.txt"
+    results: dict[str, dict] = {}
+    try:
+        with open(log_path, "w", encoding="utf-8", errors="ignore") as logf:
+            ready = False
+            while True:
+                line = proc.stdout.readline()
+                if not line:
+                    break
+                logf.write(line)
+                clean = line.strip()
+                if clean.startswith("FVQWEN_EVENT "):
+                    try:
+                        event = json.loads(clean[len("FVQWEN_EVENT "):])
+                    except Exception:
+                        event = {}
+                    if event.get("event") == "ready":
+                        ready = True
+                        break
+            if not ready:
+                code = proc.poll()
+                return {"ok": False, "message": f"Qwen 2511 INT4 backend did not become ready. Exit code: {code}. Log: {log_path}"}
+            total_jobs = len(jobs)
+            for job_index, job in enumerate(jobs, 1):
+                meta = dict(job.get("meta") or {})
+                shot_id = str(meta.get("shot_id") or f"shot_{job_index}")
+                model_label = str(meta.get("model_label") or "Qwen 2511 INT4")
+                refs = meta.get("references") or []
+                emit(f"Qwen 2511 INT4: {model_label} · {meta.get('steps', 8)} steps · 1920x1088 · {len(refs)} reference(s) · warm run {job_index}/{total_jobs}")
+                proc.stdin.write(json.dumps(job["request"], ensure_ascii=False) + "\n")
+                proc.stdin.flush()
+                result_event = None
+                while True:
+                    line = proc.stdout.readline()
+                    if not line:
+                        break
+                    logf.write(line)
+                    clean = line.strip()
+                    if clean.startswith("FVQWEN_EVENT "):
+                        try:
+                            event = json.loads(clean[len("FVQWEN_EVENT "):])
+                        except Exception:
+                            event = {}
+                        etype = event.get("event")
+                        if etype == "result":
+                            result_event = event
+                            break
+                        elif etype == "error":
+                            return {"ok": False, "message": f"Qwen 2511 INT4 failed during warm batch generation. Log: {log_path}", "detail": str(event.get('message') or '')}
+                        elif etype == "status":
+                            emit("Qwen 2511 INT4: " + str(event.get("message") or f"working {job_index}/{total_jobs}"))
+                        elif etype == "progress":
+                            emit(f"Qwen 2511 INT4: image {job_index}/{total_jobs} · step {event.get('current')}/{event.get('total')}")
+                if not isinstance(result_event, dict):
+                    code = proc.poll()
+                    return {"ok": False, "message": f"Qwen 2511 INT4 stopped before finishing all warm-run images. Exit code: {code}. Log: {log_path}"}
+                outputs = result_event.get("outputs", []) if isinstance(result_event, dict) else []
+                start_path = str(outputs[0]) if outputs else str(Path(meta.get("output_dir") or "") / meta.get("output_name", f"{shot_id}_qwen2511_start.png"))
+                if not os.path.isfile(start_path):
+                    return {"ok": False, "message": f"Qwen 2511 INT4 finished warm batch image {job_index}/{total_jobs} but no output image was found. Log: {log_path}"}
+                results[shot_id] = {"ok": True, **meta, "start_image_path": start_path, "message": "Qwen 2511 INT4 start image ready."}
+            try:
+                proc.stdin.write(json.dumps({"command": "quit"}) + "\n")
+                proc.stdin.flush()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=30)
+            except Exception:
+                try: proc.kill()
+                except Exception: pass
+        return {"ok": True, "results": results, "message": f"Qwen 2511 INT4 created {len(results)} start image(s) in one warm run."}
+    except Exception as exc:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        return {"ok": False, "message": f"Qwen 2511 INT4 warm batch generation failed: {exc}"}
+
+
+def _musicclip_prepare_qwen2511_full_run_payload(payload: dict) -> dict:
+    payload = dict(payload or {})
+    plan_path = str(payload.get("ltx_director_plan_path") or "").strip()
+    if not plan_path or not os.path.isfile(plan_path):
+        return {"ok": False, "message": f"LTX director plan was not found: {plan_path or '[empty]'}"}
+    try:
+        plan_data = json.loads(Path(plan_path).read_text(encoding="utf-8"))
+    except Exception as exc:
+        return {"ok": False, "message": f"Could not read LTX director plan for Qwen 2511 INT4: {exc}"}
+    shots = _musicclip_krea2_shots(plan_data)
+    review_dir, state_path = _musicclip_krea2_review_paths(plan_path)
+    state = _musicclip_krea2_read_state(plan_path)
+    shots_state = state.setdefault("shots", {})
+    generated = 0
+    warm_jobs: list[dict] = []
+    pending_order: list[tuple[int, dict, dict]] = []
+    for idx, shot in enumerate(shots):
+        sid = _musicclip_krea2_shot_id(shot, idx)
+        item = shots_state.setdefault(sid, {})
+        start_path = str(item.get("current_start_image_path") or "").strip()
+        if not (start_path and os.path.isfile(start_path)):
+            try:
+                built = _musicclip_build_qwen2511_request({**payload, "shot_id": sid, "image_model": "qwen2511_int4", "image_prompt_override": _musicclip_krea2_prompt(shot), "output_dir": review_dir, "start_image_name": f"{sid}_qwen2511_start.png"})
+            except Exception as exc:
+                return {"ok": False, "message": f"Could not prepare Qwen 2511 INT4 request for {sid}: {exc}"}
+            warm_jobs.append(built)
+            pending_order.append((idx, shot, item))
+    if warm_jobs:
+        batch_result = _musicclip_generate_qwen2511_start_images_keep_warm(payload, warm_jobs)
+        if not batch_result.get("ok"):
+            return batch_result
+        generated_map = dict(batch_result.get("results") or {})
+    else:
+        generated_map = {}
+    for idx, shot in enumerate(shots):
+        sid = _musicclip_krea2_shot_id(shot, idx)
+        item = shots_state.setdefault(sid, {})
+        start_path = str(item.get("current_start_image_path") or "").strip()
+        if not (start_path and os.path.isfile(start_path)):
+            result = generated_map.get(sid) or {}
+            start_path = str(result.get("start_image_path") or "")
+            item["last_image_result"] = result
+            if start_path:
+                generated += 1
+        item.update({"status": "Image ready - clip needs recreate", "image_prompt": _musicclip_krea2_prompt(shot), "image_seed": _MUSICCLIP_QWEN2511_CREATION_SEED, "image_model": "qwen2511_int4", "current_start_image_path": start_path, "clip_invalidated_by_new_image": True})
+        shot.update({"start_image_path": start_path, "current_start_image_path": start_path, "existing_start_image_path": start_path, "image_mode": "existing", "source_image_model": "qwen2511_int4"})
+    state["image_model"] = "qwen2511_int4"
+    state["character_reference"] = payload.get("character_reference", {})
+    _musicclip_krea2_write_state(plan_path, state)
+    plan_data["image_model"] = "qwen2511_int4"
+    plan_data["character_reference"] = payload.get("character_reference", {})
+    temp_path = Path(plan_path).resolve().parent / "musicclip_ltx_director_plan_qwen2511_prepared.json"
+    temp_path.write_text(json.dumps(plan_data, indent=2, ensure_ascii=False), encoding="utf-8")
+    new_payload = dict(payload)
+    new_payload.update({"image_mode": "existing", "image_model": "existing", "ltx_director_plan_path": str(temp_path), "qwen2511_prepared_from_plan": plan_path, "source_image_model": "qwen2511_int4", "review_state_path": state_path})
+    return {"ok": True, "payload": new_payload, "message": f"Qwen 2511 INT4 prepared {len(shots)} start image(s), generated {generated} in one warm run."}
+
+def _musicclip_patch_qwen2511_bridge(mod):
+    if mod is None or bool(getattr(mod, "_framevision_qwen2511_ltx_patched", False)): return mod
+    try:
+        original_gen = getattr(mod, "generate_ltx_start_image_for_shot", None)
+        if callable(original_gen):
+            def _gen(payload):
+                if _musicclip_qwen2511_is_mode(payload or {}): return _musicclip_generate_qwen2511_start_image(dict(payload or {}))
+                return original_gen(payload)
+            setattr(mod, "generate_ltx_start_image_for_shot", _gen)
+        original_all = getattr(mod, "run_all_ltx_director_shots", None)
+        if callable(original_all):
+            def _all(payload):
+                payload = dict(payload or {})
+                if _musicclip_qwen2511_is_mode(payload):
+                    prep = _musicclip_prepare_qwen2511_full_run_payload(payload)
+                    if not prep.get("ok"): return prep
+                    payload = dict(prep.get("payload") or {})
+                return original_all(payload)
+            setattr(mod, "run_all_ltx_director_shots", _all)
+        setattr(mod, "_framevision_qwen2511_ltx_patched", True)
+    except Exception:
+        pass
+    return mod
+
+
+
+# ---------------------------- LTX hard duration guard -----------------------
+
+# All Music Clip Creator LTX paths use the same minimum timing contract.
+# At the normal 24 fps this is 3.0 seconds / 73 inclusive frames.
+_MUSICCLIP_LTX_MIN_SHOT_SECONDS = 3.0
+_MUSICCLIP_LTX_MIN_SHOT_FRAMES = 73
+
+def _musicclip_ltx_frames_for_duration(seconds: float, fps: int = 24) -> int:
+    """Return the smallest valid LTX 8n+1 frame count covering the duration."""
+    try:
+        seconds = max(0.0, float(seconds))
+    except Exception:
+        seconds = 0.0
+    try:
+        fps = max(1, min(120, int(fps)))
+    except Exception:
+        fps = 24
+    frames = int(math.ceil((seconds * fps) / 8.0 - 1e-9)) * 8 + 1
+    if seconds >= _MUSICCLIP_LTX_MIN_SHOT_SECONDS - 0.055:
+        frames = max(_MUSICCLIP_LTX_MIN_SHOT_FRAMES, frames)
+    return max(1, int(frames))
+
+def _musicclip_ltx_hard_cap_seconds_from_payload(payload: dict) -> float:
+    """Return the effective hard max shot duration for LTX-VRAMLab plans.
+
+    The bridge files are optional and can change independently from this UI file,
+    so the UI enforces the 241-frame / 10-second limit again after a bridge writes
+    the shot/director JSON. This prevents a stale or LLM-cleaned plan from putting
+    a 14s item back into the LTX shot list while the generator can only create the
+    first 10s of it.
+    """
+    try:
+        payload = dict(payload or {})
+    except Exception:
+        payload = {}
+    settings = payload.get("bridge_generation_settings")
+    if not isinstance(settings, dict):
+        settings = {}
+    backend = str(settings.get("ltx_backend") or payload.get("ltx_backend") or payload.get("generation_backend") or "").strip().lower()
+    has_vramlab_limit = backend in {"int4", "vramlab", "ltx25_fp16", "ltx25_convrot"} or settings.get("ltx_max_generation_frames") or settings.get("hard_max_ltx_shot_seconds") or settings.get("ltx_max_generation_seconds")
+    if not has_vramlab_limit:
+        return 0.0
+    msr_v2 = bool(settings.get("msr_enabled") or payload.get("msr_enabled") or settings.get("use_msr") or payload.get("use_msr"))
+    fallback_cap = 15.0 if msr_v2 else 10.0
+    for key in ("hard_max_ltx_shot_seconds", "ltx_max_generation_seconds", "max_ltx_shot_seconds"):
+        try:
+            v = float(settings.get(key) or payload.get(key) or 0.0)
+            if v > 0.05:
+                return max(0.5, min(fallback_cap, v))
+        except Exception:
+            pass
+    return fallback_cap
+
+
+def _musicclip_ltx_shot_list_ref(plan: dict):
+    if not isinstance(plan, dict):
+        return None, ""
+    for key in ("shots", "ltx_shots", "director_shots", "items"):
+        shots = plan.get(key)
+        if isinstance(shots, list):
+            return shots, key
+    return None, ""
+
+
+def _musicclip_ltx_float(value: Any, default: float = 0.0) -> float:
+    try:
+        if value is None or value == "":
+            return float(default)
+        return float(value)
+    except Exception:
+        return float(default)
+
+
+def _musicclip_ltx_read_timing(shot: dict) -> tuple[float, float, float]:
+    if not isinstance(shot, dict):
+        return 0.0, 0.0, 0.0
+    start = None
+    end = None
+    for key in ("song_start", "start", "start_time", "t_start", "time_start"):
+        if key in shot:
+            start = _musicclip_ltx_float(shot.get(key), 0.0)
+            break
+    for key in ("song_end", "end", "end_time", "t_end", "time_end"):
+        if key in shot:
+            end = _musicclip_ltx_float(shot.get(key), 0.0)
+            break
+    dur = 0.0
+    for key in ("duration", "duration_seconds", "clip_duration", "shot_duration", "length_seconds"):
+        if key in shot:
+            dur = _musicclip_ltx_float(shot.get(key), 0.0)
+            break
+    if start is None:
+        start = 0.0
+    if end is None or end <= start:
+        end = start + dur if dur > 0.0 else start
+    if dur <= 0.0 and end > start:
+        dur = end - start
+    return float(start), float(end), max(0.0, float(dur))
+
+
+def _musicclip_ltx_write_timing(shot: dict, start: float, end: float) -> None:
+    if not isinstance(shot, dict):
+        return
+    start = max(0.0, float(start))
+    end = max(start, float(end))
+    dur = max(0.0, end - start)
+    for key in ("song_start", "start", "start_time", "t_start", "time_start"):
+        if key in shot:
+            shot[key] = float(start)
+    for key in ("song_end", "end", "end_time", "t_end", "time_end"):
+        if key in shot:
+            shot[key] = float(end)
+    if not any(k in shot for k in ("song_start", "start", "start_time", "t_start", "time_start")):
+        shot["song_start"] = float(start)
+    if not any(k in shot for k in ("song_end", "end", "end_time", "t_end", "time_end")):
+        shot["song_end"] = float(end)
+    for key in ("duration", "duration_seconds", "clip_duration", "shot_duration", "length_seconds"):
+        if key in shot:
+            shot[key] = float(dur)
+    if not any(k in shot for k in ("duration", "duration_seconds", "clip_duration", "shot_duration", "length_seconds")):
+        shot["duration"] = float(dur)
+
+    # LTX frame counts are inclusive: 3.0 seconds at 24 fps is 73 frames.
+    # Keep this metadata synchronized whenever a shot is merged or retimed.
+    try:
+        target_fps = int(shot.get("target_fps") or shot.get("fps") or 24)
+    except Exception:
+        target_fps = 24
+    target_fps = max(1, min(120, target_fps))
+    target_frames = _musicclip_ltx_frames_for_duration(dur, target_fps)
+    shot["target_fps"] = int(target_fps)
+    shot["target_frames"] = int(target_frames)
+
+
+
+def _musicclip_split_own_prompt_blocks(value: Any) -> list[str]:
+    """Split one prompt list on one or more completely blank lines.
+
+    Internal line breaks inside a prompt are preserved. Only outer whitespace of
+    each prompt block is removed, so the text sent to the model stays exactly as
+    the user wrote it.
+    """
+    try:
+        raw = str(value or "").replace("\r\n", "\n").replace("\r", "\n")
+    except Exception:
+        raw = ""
+    if not raw.strip():
+        return []
+    parts = re.split(r"\n[ \t]*\n+", raw)
+    return [part.strip() for part in parts if str(part or "").strip()]
+
+
+def _musicclip_bool_value(value: Any, default: bool = False) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return bool(default)
+    try:
+        return str(value).strip().lower() in {"1", "true", "yes", "on", "enabled"}
+    except Exception:
+        return bool(default)
+
+
+def _musicclip_parse_location_overrides(value: Any) -> list[str]:
+    try:
+        raw = str(value or "").replace("\r\n", "\n").replace("\r", "\n")
+    except Exception:
+        raw = ""
+    if not raw.strip():
+        return []
+    parts = re.split(r"[\n,;|]+", raw)
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for part in parts:
+        item = re.sub(r"\s+", " ", str(part or "").strip(" \t-–—"))
+        if not item:
+            continue
+        key = item.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        cleaned.append(item)
+    return cleaned
+
+
+def _musicclip_msr_location_override_list(payload: dict | None = None, plan_data: dict | None = None) -> list[str]:
+    src_payload = dict(payload or {})
+    direct = src_payload.get("msr_user_locations")
+    if isinstance(direct, list):
+        joined = "\n".join(str(x or "") for x in direct)
+        parsed = _musicclip_parse_location_overrides(joined)
+        if parsed:
+            return parsed
+    for key in ("locations_world", "msr_locations_world", "location_override_text"):
+        parsed = _musicclip_parse_location_overrides(src_payload.get(key))
+        if parsed:
+            return parsed
+    brief = src_payload.get("creative_brief")
+    if isinstance(brief, dict):
+        parsed = _musicclip_parse_location_overrides(brief.get("locations_world"))
+        if parsed:
+            return parsed
+    settings = src_payload.get("bridge_generation_settings")
+    if isinstance(settings, dict):
+        parsed = _musicclip_parse_location_overrides(settings.get("locations_world"))
+        if parsed:
+            return parsed
+    plan = plan_data if isinstance(plan_data, dict) else {}
+    for key in ("creative_brief", "brief"):
+        candidate = plan.get(key)
+        if isinstance(candidate, dict):
+            parsed = _musicclip_parse_location_overrides(candidate.get("locations_world"))
+            if parsed:
+                return parsed
+    parsed = _musicclip_parse_location_overrides(plan.get("locations_world"))
+    return parsed
+
+
+def _musicclip_msr_background_prompt_for_location(location: str, payload: dict | None = None, shot: dict | None = None) -> str:
+    loc = re.sub(r"\s+", " ", str(location or "").strip()) or "cinematic location"
+    src_payload = dict(payload or {})
+    brief = src_payload.get("creative_brief") if isinstance(src_payload.get("creative_brief"), dict) else {}
+    style = re.sub(r"\s+", " ", str((brief or {}).get("style_theme") or src_payload.get("style_theme") or "").strip())
+    mood = ""
+    if isinstance(shot, dict):
+        for key in ("microclip_style", "scene_role_summary", "title", "description"):
+            candidate = re.sub(r"\s+", " ", str(shot.get(key) or "").strip())
+            if candidate:
+                mood = candidate
+                break
+    bits = [
+        loc,
+        "empty location background plate for a music video",
+        "no people",
+        "no humans",
+        "no crowd",
+        "no character",
+        "no foreground subject",
+        "no large foreground objects",
+        "no text",
+        "clean composition",
+        "detailed environment",
+        "cinematic wide shot",
+    ]
+    if style:
+        bits.append(style)
+    if mood:
+        bits.append(mood)
+    return ", ".join(bit for bit in bits if bit)
+
+
+def _musicclip_result_image_path(result: dict | None) -> str:
+    data = result if isinstance(result, dict) else {}
+    for key in ("start_image_path", "image_path", "output_path", "path"):
+        candidate = str(data.get(key) or "").strip()
+        if candidate and os.path.isfile(candidate):
+            return candidate
+    outputs = data.get("outputs")
+    if isinstance(outputs, list):
+        for item in outputs:
+            candidate = str(item or "").strip()
+            if candidate and os.path.isfile(candidate):
+                return candidate
+    return ""
+
+
+def _musicclip_apply_msr_location_override_metadata(plan_path: str, assignments: list[dict], locations: list[str]) -> None:
+    path = str(plan_path or "").strip()
+    if not path or not os.path.isfile(path):
+        return
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            plan = json.load(f)
+    except Exception:
+        return
+    if not isinstance(plan, dict):
+        return
+    shots, _key = _musicclip_ltx_shot_list_ref(plan)
+    if not isinstance(shots, list):
+        return
+    by_id = {str(item.get("shot_id") or "").strip(): item for item in assignments if isinstance(item, dict)}
+    for index, shot in enumerate(shots):
+        if not isinstance(shot, dict):
+            continue
+        sid = str(shot.get("id") or shot.get("shot_id") or shot.get("ltx_id") or shot.get("name") or f"LTX{index + 1:02d}").strip()
+        info = by_id.get(sid)
+        if not isinstance(info, dict):
+            continue
+        shot["framevision_msr_background_location"] = str(info.get("location") or "")
+        shot["framevision_msr_background_path"] = str(info.get("path") or "")
+        shot["framevision_msr_background_prompt"] = str(info.get("prompt") or "")
+    plan["framevision_msr_location_overrides"] = list(locations or [])
+    plan["framevision_msr_background_assignments"] = assignments
+    _musicclip_write_json_file(path, plan)
+    _musicclip_update_msr_background_review_state(path, assignments)
+
+
+
+def _musicclip_update_msr_background_review_state(plan_path: str, assignments: list[dict]) -> None:
+    """Keep canonical/legacy review state pointed at already-created MSR backgrounds."""
+    try:
+        pp = Path(str(plan_path or "")).expanduser().resolve()
+    except Exception:
+        return
+    normalized: list[tuple[str, str, str, str]] = []
+    for item in assignments or []:
+        if not isinstance(item, dict):
+            continue
+        sid = str(item.get("shot_id") or "").strip()
+        path = str(item.get("path") or "").strip()
+        if sid and path and os.path.isfile(path):
+            normalized.append((sid, path, str(item.get("location") or ""), str(item.get("prompt") or "")))
+    if not normalized:
+        return
+    candidates = [
+        pp.parent / "musicclip_ltx_review_state.json",
+        pp.parent / "ltx_review_current" / "ltx_review_state.json",
+    ]
+    for state_path in candidates:
+        try:
+            if state_path.is_file():
+                state = json.loads(state_path.read_text(encoding="utf-8"))
+                if not isinstance(state, dict):
+                    state = {}
+            else:
+                state = {}
+            state.setdefault("shots", {})
+            if not isinstance(state.get("shots"), dict):
+                state["shots"] = {}
+            for sid, image_path, location, prompt in normalized:
+                row = state["shots"].setdefault(sid, {})
+                if not isinstance(row, dict):
+                    row = {}
+                    state["shots"][sid] = row
+                clip_ready = False
+                for key in ("current_clip_path", "clip_path", "sync_clip_path", "ltx_clip_path", "current_raw_clip_path"):
+                    candidate = str(row.get(key) or "").strip()
+                    if candidate and os.path.isfile(candidate):
+                        clip_ready = True
+                        break
+                row.update({
+                    "current_start_image_path": image_path,
+                    "start_image_path": image_path,
+                    "existing_start_image_path": image_path,
+                    "image_path": image_path,
+                    "image_ready": True,
+                    "clip_ready": clip_ready,
+                    "image_mode": "msr",
+                    "image_model": "msr",
+                    "source_image_model": "msr_background",
+                    "msr_background_location": location,
+                    "image_prompt": prompt or row.get("image_prompt") or "",
+                    "status": "Ready" if clip_ready else "Needs clip",
+                })
+            state["director_plan_path"] = str(pp)
+            state["updated_at"] = datetime.now().isoformat(timespec="seconds")
+            state_path.parent.mkdir(parents=True, exist_ok=True)
+            _musicclip_write_json_atomic(state_path, state)
+        except Exception:
+            pass
+
+def _musicclip_prepare_msr_location_override_backgrounds(mod: Any, payload: dict | None) -> dict:
+    src = dict(payload or {})
+    if not _musicclip_bool_value(src.get("msr_enabled") or src.get("use_msr")):
+        return {"ok": True, "changed": False, "payload": src, "message": "MSR disabled."}
+    if not _musicclip_bool_value(src.get("msr_automate_backgrounds")):
+        return {"ok": True, "changed": False, "payload": src, "message": "MSR automation disabled."}
+    plan_path = _musicclip_own_prompt_plan_path(src)
+    if not plan_path:
+        return {"ok": True, "changed": False, "payload": src, "message": "No LTX director plan path was available for MSR location overrides."}
+    try:
+        with open(plan_path, "r", encoding="utf-8") as f:
+            plan = json.load(f)
+    except Exception as exc:
+        return {"ok": False, "changed": False, "payload": src, "message": f"Could not read the LTX director plan for MSR location overrides: {exc}"}
+    if not isinstance(plan, dict):
+        return {"ok": False, "changed": False, "payload": src, "message": "The LTX director plan for MSR location overrides is not valid JSON."}
+    locations = _musicclip_msr_location_override_list(src, plan)
+    if not locations:
+        return {"ok": True, "changed": False, "payload": src, "message": "No user locations supplied; keep the default MSR automated backgrounds."}
+    shots, _key = _musicclip_ltx_shot_list_ref(plan)
+    if not isinstance(shots, list) or not shots:
+        return {"ok": False, "changed": False, "payload": src, "message": "No shots were found in the LTX director plan for MSR location overrides."}
+    generate_fn = getattr(mod, "generate_ltx_start_image_for_shot", None)
+    if not callable(generate_fn):
+        return {"ok": False, "changed": False, "payload": src, "message": "The current LTX bridge cannot generate automated MSR backgrounds."}
+
+    prepared = dict(src)
+    prepared["msr_user_locations"] = list(locations)
+    automation_model = str(prepared.get("msr_automation_image_model") or prepared.get("image_model") or prepared.get("image_mode") or "z_image").strip() or "z_image"
+    bg_dir = Path(plan_path).resolve().parent / "ltx_msr_auto_backgrounds"
+    bg_dir.mkdir(parents=True, exist_ok=True)
+    assignments: list[dict] = []
+    generated_paths: list[str] = []
+    use_end_auto = _musicclip_bool_value(prepared.get("msr_use_end_frames")) and bool(list(prepared.get("msr_transparent_character_paths") or []))
+
+    for index, shot in enumerate(shots):
+        if not isinstance(shot, dict):
+            continue
+        sid = str(shot.get("id") or shot.get("shot_id") or shot.get("ltx_id") or shot.get("name") or f"LTX{index + 1:02d}").strip() or f"LTX{index + 1:02d}"
+        safe_sid = re.sub(r"[^A-Za-z0-9_.-]+", "_", sid).strip("._") or f"LTX{index + 1:02d}"
+        location = locations[index % len(locations)]
+        prompt = _musicclip_msr_background_prompt_for_location(location, prepared, shot)
+        existing_path = str(shot.get("framevision_msr_background_path") or "").strip()
+        existing_location = str(shot.get("framevision_msr_background_location") or "").strip()
+        if existing_path and os.path.isfile(existing_path) and existing_location.casefold() == location.casefold():
+            generated_paths.append(existing_path)
+            assignments.append({"shot_id": sid, "location": location, "prompt": prompt, "path": existing_path})
+            continue
+        request = dict(prepared)
+        request.update({
+            "shot_id": sid,
+            "image_mode": automation_model,
+            "image_model": automation_model,
+            "image_prompt_override": prompt,
+            "image_prompt": prompt,
+            "prompt": prompt,
+            "msr_enabled": False,
+            "use_msr": False,
+            "msr_automate_backgrounds": False,
+            "output_dir": str(bg_dir),
+            "start_image_name": f"{safe_sid}_msr_background.png",
+            "start_image_payload_name": f"{safe_sid}_msr_background_payload.json",
+            "start_image_log_name": f"{safe_sid}_msr_background.log.txt",
+            "character_reference": {"enabled": False, "reference_mode": False, "character_reference_sheets": {}},
+        })
+        result = generate_fn(request)
+        if not isinstance(result, dict) or not bool(result.get("ok")):
+            return {
+                "ok": False,
+                "changed": False,
+                "payload": src,
+                "message": str((result or {}).get("message") or f"Could not create the MSR background for {sid} ({location})."),
+            }
+        image_path = _musicclip_result_image_path(result)
+        if not image_path:
+            return {
+                "ok": False,
+                "changed": False,
+                "payload": src,
+                "message": f"The automated MSR background for {sid} was created, but no output image path was returned.",
+            }
+        generated_paths.append(image_path)
+        assignments.append({"shot_id": sid, "location": location, "prompt": prompt, "path": image_path})
+
+    prepared["msr_background_paths"] = list(generated_paths)
+    prepared["msr_background_mode"] = "sequence"
+    prepared["msr_pre_generated_backgrounds"] = True
+    prepared["msr_skip_background_automation"] = True
+    if not use_end_auto:
+        prepared["msr_automate_backgrounds"] = False
+    _musicclip_apply_msr_location_override_metadata(plan_path, assignments, locations)
+    return {
+        "ok": True,
+        "changed": True,
+        "payload": prepared,
+        "generated_paths": generated_paths,
+        "locations": locations,
+        "assignments": assignments,
+        "message": f"Prepared {len(generated_paths)} MSR background(s) from {len(locations)} user location(s).",
+    }
+
+
+def _musicclip_own_prompt_plan_path(payload: dict) -> str:
+    try:
+        src = dict(payload or {})
+    except Exception:
+        src = {}
+    for key in ("ltx_director_plan_path", "director_plan_path", "ltx_shot_plan_path", "shot_plan_path", "prompt_plan_path", "plan_path"):
+        try:
+            candidate = str(src.get(key) or "").strip()
+        except Exception:
+            candidate = ""
+        if candidate and os.path.isfile(candidate):
+            return candidate
+    return ""
+
+
+def _musicclip_own_prompt_config(payload: dict | None = None, plan_data: dict | None = None) -> dict:
+    """Return normalized own-prompt settings from UI payload, settings, or plan."""
+    try:
+        src = dict(payload or {})
+    except Exception:
+        src = {}
+    settings = src.get("bridge_generation_settings")
+    if not isinstance(settings, dict):
+        settings = {}
+    meta = plan_data.get("own_prompts") if isinstance(plan_data, dict) else {}
+    if not isinstance(meta, dict):
+        meta = {}
+
+    enabled = _musicclip_bool_value(
+        src.get("own_prompts_enabled", settings.get("own_prompts_enabled", meta.get("enabled", False))),
+        False,
+    )
+
+    def _list_value(*keys: str) -> list[str]:
+        for container in (src, settings, meta):
+            if not isinstance(container, dict):
+                continue
+            for key in keys:
+                value = container.get(key)
+                if isinstance(value, list):
+                    cleaned = [str(item or "").strip() for item in value if str(item or "").strip()]
+                    if cleaned:
+                        return cleaned
+                if isinstance(value, str) and value.strip():
+                    cleaned = _musicclip_split_own_prompt_blocks(value)
+                    if cleaned:
+                        return cleaned
+        return []
+
+    image_prompts = _list_value("own_image_prompts", "image_prompts", "ltx_own_image_prompts")
+    video_prompts = _list_value("own_video_prompts", "video_prompts", "ltx_own_video_prompts", "own_i2v_prompts")
+
+    if enabled and isinstance(plan_data, dict) and (not image_prompts or not video_prompts):
+        shots, _key = _musicclip_ltx_shot_list_ref(plan_data)
+        if isinstance(shots, list):
+            if not image_prompts:
+                image_prompts = [
+                    str((shot or {}).get("own_image_prompt") or (shot or {}).get("image_prompt_override") or (shot or {}).get("director_image_prompt") or (shot or {}).get("image_prompt") or "").strip()
+                    for shot in shots if isinstance(shot, dict)
+                ]
+                image_prompts = [p for p in image_prompts if p]
+            if not video_prompts:
+                video_prompts = [
+                    str((shot or {}).get("own_video_prompt") or (shot or {}).get("clip_prompt_override") or (shot or {}).get("director_timestamped_video_prompt") or (shot or {}).get("director_video_prompt") or (shot or {}).get("video_prompt") or "").strip()
+                    for shot in shots if isinstance(shot, dict)
+                ]
+                video_prompts = [p for p in video_prompts if p]
+
+    signature_source = json.dumps(
+        {"enabled": bool(enabled), "image": image_prompts, "video": video_prompts},
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+    signature = hashlib.sha256(signature_source.encode("utf-8", errors="replace")).hexdigest()
+    return {
+        "enabled": bool(enabled),
+        "image_prompts": image_prompts,
+        "video_prompts": video_prompts,
+        "count": min(len(image_prompts), len(video_prompts)),
+        "signature": signature,
+    }
+
+
+def _musicclip_apply_exact_prompt_fields(shot: dict, image_prompt: str, video_prompt: str) -> None:
+    """Replace every known positive-prompt field with the exact user strings."""
+    if not isinstance(shot, dict):
+        return
+    image_prompt = str(image_prompt or "").strip()
+    video_prompt = str(video_prompt or "").strip()
+
+    for key in (
+        "director_image_prompt", "image_prompt", "start_image_prompt", "visual_prompt",
+        "director_visual_prompt", "scene_image_prompt", "image_prompt_override", "own_image_prompt",
+    ):
+        shot[key] = image_prompt
+    # Some image backends use the generic prompt as their final fallback.
+    shot["prompt"] = image_prompt
+
+    for key in (
+        "director_timestamped_video_prompt", "timestamped_video_prompt", "director_video_prompt",
+        "video_prompt", "motion_prompt", "clip_prompt", "clip_prompt_override",
+        "video_prompt_override", "own_video_prompt",
+    ):
+        shot[key] = video_prompt
+
+    for key in (
+        "prompt_prefix", "prompt_suffix", "image_prompt_prefix", "image_prompt_suffix",
+        "video_prompt_prefix", "video_prompt_suffix", "prompt_additions", "prompt_append",
+        "director_prompt_additions", "style_prompt_addition", "camera_prompt_addition",
+        "negative_prompt", "negative_prompt_override", "image_negative_prompt",
+        "video_negative_prompt", "default_negative_prompt", "auto_negative_prompt",
+    ):
+        shot[key] = ""
+
+    shot["own_prompts_enabled"] = True
+    shot["exact_prompt_passthrough"] = True
+    shot["prompt_passthrough"] = True
+    shot["disable_prompt_rewrite"] = True
+    shot["disable_prompt_enhancement"] = True
+    shot["disable_negative_prompt"] = True
+    shot["disable_default_negative_prompt"] = True
+    shot["disable_automatic_negative_prompt"] = True
+
+
+def _musicclip_apply_own_prompts_to_plan_file(plan_path: str, payload: dict | None = None, label: str = "LTX director plan") -> dict:
+    """Make the user's prompt pairs authoritative in a saved LTX plan.
+
+    The prompt-pair count becomes the final shot count. Existing beat-aware cut
+    points are reused when possible, but no text is added to either prompt.
+    """
+    path = str(plan_path or "").strip()
+    if not path or not os.path.isfile(path):
+        return {"ok": False, "changed": False, "message": f"{label}: plan not found"}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            plan = json.load(f)
+    except Exception as exc:
+        return {"ok": False, "changed": False, "message": f"{label}: could not read plan ({exc})"}
+    if not isinstance(plan, dict):
+        return {"ok": False, "changed": False, "message": f"{label}: plan is not an object"}
+
+    config = _musicclip_own_prompt_config(payload, plan)
+    if not config.get("enabled"):
+        return {"ok": True, "changed": False, "enabled": False, "message": "own prompts disabled"}
+
+    image_prompts = list(config.get("image_prompts") or [])
+    video_prompts = list(config.get("video_prompts") or [])
+    own_images_active = bool(_musicclip_own_images_config(payload, plan).get("enabled"))
+
+    shots, key = _musicclip_ltx_shot_list_ref(plan)
+    if not isinstance(shots, list) or not shots:
+        return {"ok": False, "changed": False, "message": f"{label}: no shots were found"}
+
+    if own_images_active:
+        # The audio/shot plan is authoritative when supplied images are used.
+        # Prompt count must never create, remove or repartition shots.
+        target_count = len([shot for shot in shots if isinstance(shot, dict)])
+        if not video_prompts:
+            return {"ok": False, "changed": False, "message": "Use own prompts is enabled with own images, but the image-to-video prompt box is empty."}
+        if len(video_prompts) < target_count:
+            return {
+                "ok": False,
+                "changed": False,
+                "message": f"This shot list needs {target_count} image-to-video prompts, but only {len(video_prompts)} were supplied.",
+            }
+        # Ignore surplus prompts rather than turning them into extra shots.
+        video_prompts = video_prompts[:target_count]
+        # The image-model stage is bypassed. Mirror exact I2V text into the
+        # otherwise-unused image prompt fields so generic bridge fallbacks never
+        # replace the user's movement prompt with generated text.
+        image_prompts = list(video_prompts)
+    else:
+        if not image_prompts or not video_prompts:
+            return {"ok": False, "changed": False, "message": "Use own prompts is enabled, but one or both prompt boxes are empty."}
+        if len(image_prompts) != len(video_prompts):
+            return {
+                "ok": False,
+                "changed": False,
+                "message": f"Own prompt count mismatch: {len(image_prompts)} image prompt(s) and {len(video_prompts)} image-to-video prompt(s).",
+            }
+        target_count = len(image_prompts)
+    timed: list[tuple[dict, float, float, float]] = []
+    for shot in shots:
+        if not isinstance(shot, dict):
+            continue
+        start, end, duration = _musicclip_ltx_read_timing(shot)
+        if end > start + 0.03 and duration > 0.03:
+            timed.append((shot, start, end, duration))
+
+    timing_changed = False
+    final_shots: list[dict]
+    if len(shots) != target_count:
+        if not timed:
+            return {
+                "ok": False,
+                "changed": False,
+                "message": f"Own prompts define {target_count} shots, but the plan has {len(shots)} untimed shots and cannot be repartitioned safely.",
+            }
+        block_start = min(item[1] for item in timed)
+        block_end = max(item[2] for item in timed)
+        total = max(0.0, block_end - block_start)
+        _guard_enabled, min_len, max_len, hard_cap, _mode = _musicclip_ltx_duration_bounds_from_payload(dict(payload or {}))
+        min_len = max(_MUSICCLIP_LTX_MIN_SHOT_SECONDS, float(min_len or 0.0))
+        if max_len <= 0.05 and hard_cap > 0.05:
+            max_len = float(hard_cap)
+        if total + 0.06 < target_count * min_len:
+            max_count = max(1, int(math.floor((total + 0.06) / min_len)))
+            return {
+                "ok": False,
+                "changed": False,
+                "message": f"{target_count} own prompt pairs would create clips shorter than {min_len:.1f}s. This track section supports at most {max_count} prompt pairs with the current LTX minimum.",
+            }
+        if max_len > 0.05 and total - 0.06 > target_count * max_len:
+            min_count = max(1, int(math.ceil((total - 0.06) / max_len)))
+            return {
+                "ok": False,
+                "changed": False,
+                "message": f"{target_count} own prompt pairs would create clips longer than {max_len:.1f}s. Use at least {min_count} prompt pairs for this track with the current LTX maximum.",
+            }
+
+        original_boundaries = sorted({item[2] for item in timed[:-1]})
+        boundaries = _musicclip_ltx_partition_boundaries(
+            block_start,
+            block_end,
+            target_count,
+            min_len,
+            max_len,
+            original_boundaries,
+        )
+        final_shots = []
+        for idx in range(target_count):
+            start = float(boundaries[idx])
+            end = float(boundaries[idx + 1])
+            representative, source_ids = _musicclip_ltx_representative_shot(timed, start, end)
+            _musicclip_ltx_write_timing(representative, start, end)
+            sid = f"LTX{idx + 1:02d}"
+            representative["id"] = sid
+            if "shot_id" in representative:
+                representative["shot_id"] = sid
+            if source_ids:
+                representative["own_prompts_source_shot_ids"] = source_ids
+            representative["retimed_for_own_prompts"] = True
+            final_shots.append(representative)
+        plan[key] = final_shots
+        timing_changed = True
+    else:
+        final_shots = [shot for shot in shots if isinstance(shot, dict)]
+        if len(final_shots) != target_count:
+            return {"ok": False, "changed": False, "message": f"{label}: invalid shot entries prevented exact prompt pairing"}
+
+    for idx, shot in enumerate(final_shots):
+        sid = f"LTX{idx + 1:02d}"
+        shot["id"] = sid
+        if "shot_id" in shot:
+            shot["shot_id"] = sid
+        _musicclip_apply_exact_prompt_fields(shot, image_prompts[idx], video_prompts[idx])
+
+    for count_key in ("ltx_shot_count", "shot_count", "director_shot_count"):
+        if count_key in plan:
+            plan[count_key] = int(target_count)
+    plan["own_prompts"] = {
+        "enabled": True,
+        "exact_passthrough": True,
+        "image_prompt_count": len(image_prompts),
+        "video_prompt_count": len(video_prompts),
+        "own_image_prompts": image_prompts,
+        "own_video_prompts": video_prompts,
+        "signature": str(config.get("signature") or ""),
+        "own_images_active": bool(own_images_active),
+        "updated_at": datetime.now().isoformat(timespec="seconds"),
+    }
+    plan["prompt_backend"] = "user_exact_passthrough"
+    plan["director_backend"] = "user_exact_passthrough"
+    plan["own_prompts_enabled"] = True
+    plan["exact_prompt_passthrough"] = True
+    plan["prompt_passthrough"] = True
+    plan["disable_prompt_rewrite"] = True
+    plan["disable_prompt_enhancement"] = True
+    plan["disable_negative_prompt"] = True
+    for key_name in (
+        "prompt_prefix", "prompt_suffix", "image_prompt_prefix", "image_prompt_suffix",
+        "video_prompt_prefix", "video_prompt_suffix", "prompt_additions", "prompt_append",
+        "negative_prompt", "negative_prompt_override", "default_negative_prompt",
+    ):
+        plan[key_name] = ""
+
+    try:
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(plan, f, indent=2, ensure_ascii=False)
+        os.replace(tmp, path)
+    except Exception as exc:
+        return {"ok": False, "changed": False, "message": f"{label}: could not save own prompts ({exc})"}
+
+    audio_report = {"ok": True, "changed": False, "message": "timing unchanged"}
+    if timing_changed:
+        try:
+            audio_report = _musicclip_ltx_regenerate_audio_chunks_for_plan(path, dict(payload or {}), label)
+        except Exception as exc:
+            audio_report = {"ok": False, "changed": False, "message": str(exc)}
+
+    return {
+        "ok": True,
+        "changed": True,
+        "enabled": True,
+        "timing_changed": bool(timing_changed),
+        "shot_count": int(target_count),
+        "signature": str(config.get("signature") or ""),
+        "audio_chunk_report": audio_report,
+        "message": f"Applied {target_count} exact image/video prompt pair(s) with no prompt additions.",
+    }
+
+
+def _musicclip_own_prompt_for_shot(plan_path: str, shot_id: str, kind: str) -> tuple[bool, str]:
+    path = str(plan_path or "").strip()
+    if not path or not os.path.isfile(path):
+        return False, ""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            plan = json.load(f)
+        meta = plan.get("own_prompts") if isinstance(plan, dict) else {}
+        if not isinstance(meta, dict) or not _musicclip_bool_value(meta.get("enabled"), False):
+            return False, ""
+        shots, _key = _musicclip_ltx_shot_list_ref(plan)
+        for shot in shots or []:
+            if not isinstance(shot, dict):
+                continue
+            sid = str(shot.get("id") or shot.get("shot_id") or "").strip()
+            if sid != str(shot_id or "").strip():
+                continue
+            if str(kind or "").lower().startswith("image"):
+                return True, str(shot.get("own_image_prompt") or shot.get("image_prompt_override") or shot.get("director_image_prompt") or shot.get("image_prompt") or "").strip()
+            return True, str(shot.get("own_video_prompt") or shot.get("clip_prompt_override") or shot.get("director_timestamped_video_prompt") or shot.get("director_video_prompt") or shot.get("video_prompt") or "").strip()
+    except Exception:
+        pass
+    return False, ""
+
+def _musicclip_ltx_raw_padding_settings_from_payload(payload: dict) -> tuple[float, int, float]:
+    """Return raw render breathing-room settings for LTX-VRAMLab.
+
+    Planned/audio timings remain capped by _musicclip_ltx_hard_cap_seconds_from_payload().
+    These values are only metadata for the render step so raw clips can be generated
+    a little longer and then trimmed back by the existing pipeline.
+    """
+    try:
+        payload = dict(payload or {})
+    except Exception:
+        payload = {}
+    settings = payload.get("bridge_generation_settings")
+    if not isinstance(settings, dict):
+        settings = {}
+    backend = str(settings.get("ltx_backend") or payload.get("ltx_backend") or payload.get("generation_backend") or "").strip().lower()
+    if backend not in {"int4", "vramlab"} and not (settings.get("ltx_raw_generation_seconds") or payload.get("ltx_raw_generation_seconds")):
+        return 0.0, 0, 0.0
+    msr_v2 = bool(settings.get("msr_enabled") or payload.get("msr_enabled") or settings.get("use_msr") or payload.get("use_msr"))
+    default_raw_seconds = 16.0 if msr_v2 else 11.0
+    default_raw_frames = 385 if msr_v2 else 265
+    try:
+        raw_seconds = float(settings.get("ltx_raw_generation_seconds") or payload.get("ltx_raw_generation_seconds") or default_raw_seconds)
+    except Exception:
+        raw_seconds = default_raw_seconds
+    try:
+        raw_frames = int(settings.get("ltx_raw_generation_frames") or payload.get("ltx_raw_generation_frames") or default_raw_frames)
+    except Exception:
+        raw_frames = default_raw_frames
+    try:
+        pad_seconds = float(settings.get("ltx_generation_tail_padding_seconds") or payload.get("ltx_generation_tail_padding_seconds") or 0.5)
+    except Exception:
+        pad_seconds = 0.5
+    raw_seconds = max(0.0, min(16.0 if msr_v2 else 11.0, raw_seconds))
+    raw_frames = max(0, min(385 if msr_v2 else 265, raw_frames))
+    pad_seconds = max(0.0, min(2.0, pad_seconds))
+    return raw_seconds, raw_frames, pad_seconds
+
+
+def _musicclip_ltx_with_raw_padding_payload(payload: dict) -> dict:
+    """Add raw-render padding keys without changing planned shot durations."""
+    try:
+        out = dict(payload or {})
+    except Exception:
+        out = {}
+    raw_seconds, raw_frames, pad_seconds = _musicclip_ltx_raw_padding_settings_from_payload(out)
+    if raw_seconds <= 0.05:
+        return out
+    out.setdefault("ltx_raw_generation_seconds", float(raw_seconds))
+    out.setdefault("ltx_raw_generation_frames", int(raw_frames))
+    out.setdefault("ltx_generation_tail_padding_seconds", float(pad_seconds))
+    out.setdefault("ltx_trim_to_planned_shot_seconds", True)
+    settings = out.get("bridge_generation_settings")
+    if isinstance(settings, dict):
+        settings = dict(settings)
+        settings.setdefault("ltx_raw_generation_seconds", float(raw_seconds))
+        settings.setdefault("ltx_raw_generation_frames", int(raw_frames))
+        settings.setdefault("ltx_generation_tail_padding_seconds", float(pad_seconds))
+        settings.setdefault("ltx_trim_to_planned_shot_seconds", True)
+        out["bridge_generation_settings"] = settings
+    return out
+
+
+def _musicclip_ltx_apply_raw_padding_to_plan_file(plan_path: str, payload: dict, label: str = "LTX plan") -> dict:
+    """Mark each LTX shot with separate raw render seconds/frames.
+
+    This deliberately does not modify song_start/song_end/duration/target_frames.
+    Those fields are the musical timing contract. The extra fields are for the
+    LTX render bridge/CLI only, so raw clips can have a small trim tail.
+    """
+    raw_seconds, raw_frames, pad_seconds = _musicclip_ltx_raw_padding_settings_from_payload(payload)
+    if raw_seconds <= 0.05:
+        return {"changed": False, "message": "raw padding inactive"}
+    try:
+        path = str(plan_path or "").strip()
+        if not path or not os.path.isfile(path):
+            return {"changed": False, "message": "plan not found"}
+        with open(path, "r", encoding="utf-8") as f:
+            plan = json.load(f)
+        if not isinstance(plan, dict):
+            return {"changed": False, "message": "plan is not an object"}
+        shots, _key = _musicclip_ltx_shot_list_ref(plan)
+        if not isinstance(shots, list) or not shots:
+            return {"changed": False, "message": "no shots"}
+        fps = int(plan.get("fps") or (payload or {}).get("fps") or 24)
+        changed = False
+        for shot in shots:
+            if not isinstance(shot, dict):
+                continue
+            _start, _end, dur = _musicclip_ltx_read_timing(shot)
+            if dur <= 0.03:
+                continue
+            # Add a small raw tail. Normal LTX is capped at 11s/265f; MSR V2
+            # may use up to 16s/385f so a 15s planned shot keeps trim breathing room.
+            render_seconds = min(float(raw_seconds), max(float(dur), float(dur) + float(pad_seconds)))
+            render_frames = min(int(raw_frames), _musicclip_ltx_frames_for_duration(render_seconds, max(1, fps)))
+            old = (
+                shot.get("ltx_planned_duration_seconds"),
+                shot.get("ltx_raw_generation_seconds"),
+                shot.get("ltx_raw_generation_frames"),
+            )
+            shot["ltx_planned_duration_seconds"] = round(float(dur), 6)
+            shot["ltx_raw_generation_seconds"] = round(float(render_seconds), 6)
+            shot["ltx_raw_generation_frames"] = int(render_frames)
+            shot["ltx_generation_tail_padding_seconds"] = round(max(0.0, float(render_seconds) - float(dur)), 6)
+            shot["ltx_trim_to_planned_shot_seconds"] = True
+            if old != (
+                shot.get("ltx_planned_duration_seconds"),
+                shot.get("ltx_raw_generation_seconds"),
+                shot.get("ltx_raw_generation_frames"),
+            ):
+                changed = True
+        if not changed:
+            return {"changed": False, "message": "raw padding already present"}
+        guard = plan.get("ltx_raw_generation_guard")
+        if not isinstance(guard, dict):
+            guard = {}
+        guard.update({
+            "enabled": True,
+            "raw_generation_seconds_cap": float(raw_seconds),
+            "raw_generation_frames_cap": int(raw_frames),
+            "tail_padding_seconds": float(pad_seconds),
+            "keeps_planned_audio_duration": True,
+            "updated_at": datetime.now().isoformat(timespec="seconds"),
+        })
+        plan["ltx_raw_generation_guard"] = guard
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(plan, f, indent=2, ensure_ascii=False)
+        os.replace(tmp, path)
+        return {"changed": True, "message": f"raw render padding set to max {raw_seconds:.1f}s / {raw_frames}f"}
+    except Exception as exc:
+        return {"changed": False, "message": str(exc)}
+
+
+def _musicclip_ltx_bool(value: Any, default: bool = False) -> bool:
+    if value is None:
+        return bool(default)
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    txt = str(value).strip().lower()
+    if txt in {"1", "true", "yes", "on", "enabled"}:
+        return True
+    if txt in {"0", "false", "no", "off", "disabled", ""}:
+        return False
+    return bool(default)
+
+
+def _musicclip_ltx_duration_bounds_from_payload(payload: dict) -> tuple[bool, float, float, float, str]:
+    """Resolve the authoritative LTX shot range.
+
+    Every Music Clip Creator LTX workflow has a hard 3.0 second / 73 frame
+    minimum. When the visible Duration Guard is enabled, a larger selected
+    minimum overrides that floor. The backend hard maximum still wins when it
+    is lower than the selected manual/auto maximum.
+    """
+    try:
+        payload = dict(payload or {})
+    except Exception:
+        payload = {}
+    settings = payload.get("bridge_generation_settings")
+    if not isinstance(settings, dict):
+        settings = {}
+
+    enabled = _musicclip_ltx_bool(
+        settings.get("smart_scene_duration_guard", payload.get("smart_scene_duration_guard", False)),
+        False,
+    )
+    mode = _normalize_smart_scene_max_mode(
+        str(settings.get("smart_max_scene_mode") or payload.get("smart_max_scene_mode") or "Auto (source-aware)")
+    )
+
+    try:
+        selected_min = float(
+            settings.get("smart_resolved_min_scene_len")
+            or settings.get("smart_min_scene_len")
+            or settings.get("manual_min_clip_seconds")
+            or settings.get("min_ltx_shot_seconds")
+            or payload.get("smart_min_scene_len")
+            or payload.get("min_ltx_shot_seconds")
+            or 0.0
+        )
+    except Exception:
+        selected_min = 0.0
+    if enabled and selected_min > 0.0:
+        min_len = max(_MUSICCLIP_LTX_MIN_SHOT_SECONDS, min(30.0, selected_min))
+    else:
+        min_len = _MUSICCLIP_LTX_MIN_SHOT_SECONDS
+
+    user_max = 0.0
+    if enabled and mode == "Manual":
+        for key in (
+            "smart_resolved_max_scene_len",
+            "smart_max_scene_len",
+            "manual_max_clip_seconds",
+            "max_ltx_shot_seconds",
+        ):
+            try:
+                value = float(settings.get(key) or payload.get(key) or 0.0)
+            except Exception:
+                value = 0.0
+            if value > 0.05:
+                user_max = value
+                break
+    elif enabled and mode == "Auto (source-aware)":
+        for key in (
+            "smart_resolved_max_scene_len",
+            "resolved_smart_max_scene_len",
+            "max_ltx_shot_seconds",
+        ):
+            try:
+                value = float(settings.get(key) or payload.get(key) or 0.0)
+            except Exception:
+                value = 0.0
+            if value > 0.05:
+                user_max = value
+                break
+    # "Off" deliberately leaves user_max at zero; only the backend cap applies.
+
+    hard_cap = _musicclip_ltx_hard_cap_seconds_from_payload(payload)
+    effective_max = user_max
+    if hard_cap > 0.05:
+        effective_max = min(effective_max, hard_cap) if effective_max > 0.05 else hard_cap
+    if effective_max > 0.05:
+        effective_max = max(_MUSICCLIP_LTX_MIN_SHOT_SECONDS, min(30.0, effective_max))
+    else:
+        effective_max = 0.0
+
+    if min_len > 0.0 and effective_max > 0.0 and min_len > effective_max:
+        # The backend hard cap may lower an unusually high user-selected minimum,
+        # but a manual maximum is never allowed to reintroduce sub-3-second LTX shots.
+        if hard_cap > 0.05 and effective_max >= hard_cap - 0.001:
+            min_len = effective_max
+        else:
+            effective_max = min_len
+
+    return bool(enabled), float(min_len), float(effective_max), float(hard_cap), mode
+
+
+def _musicclip_ltx_choose_partition_count(total: float, original_count: int, min_len: float, max_len: float) -> int:
+    total = max(0.0, float(total))
+    original_count = max(1, int(original_count or 1))
+    if total <= 0.05:
+        return 1
+
+    lower_count = 1
+    upper_count = max(1, original_count)
+    if max_len > 0.05:
+        lower_count = max(1, int(math.ceil((total - 1e-9) / max_len)))
+    if min_len > 0.05:
+        upper_count = max(1, int(math.floor((total + 1e-9) / min_len)))
+    else:
+        upper_count = max(lower_count, original_count)
+
+    if lower_count <= upper_count:
+        return max(lower_count, min(original_count, upper_count))
+
+    # Very short isolated blocks can make the requested range mathematically
+    # impossible. Pick the count with the smallest total bound violation.
+    candidates = sorted({1, lower_count, upper_count, max(1, lower_count - 1), upper_count + 1})
+    best_n = 1
+    best_score = float("inf")
+    for n in candidates:
+        if n <= 0:
+            continue
+        avg = total / float(n)
+        under = max(0.0, min_len - avg) if min_len > 0.05 else 0.0
+        over = max(0.0, avg - max_len) if max_len > 0.05 else 0.0
+        score = under + over + abs(n - original_count) * 0.0001
+        if score < best_score:
+            best_score = score
+            best_n = n
+    return max(1, int(best_n))
+
+
+def _musicclip_ltx_partition_boundaries(
+    block_start: float,
+    block_end: float,
+    count: int,
+    min_len: float,
+    max_len: float,
+    original_boundaries: list[float],
+) -> list[float]:
+    """Create legal boundaries while preserving existing cut points when possible."""
+    block_start = float(block_start)
+    block_end = max(block_start, float(block_end))
+    count = max(1, int(count or 1))
+    if count <= 1 or block_end - block_start <= 0.05:
+        return [block_start, block_end]
+
+    total = block_end - block_start
+    originals = sorted({round(float(v), 6) for v in (original_boundaries or []) if block_start + 0.03 < float(v) < block_end - 0.03})
+    bounds = [block_start]
+    prev = block_start
+
+    for idx in range(1, count):
+        remaining = count - idx
+        target = block_start + total * (idx / float(count))
+
+        lower = prev + (min_len if min_len > 0.05 else 0.05)
+        upper = block_end - remaining * (min_len if min_len > 0.05 else 0.05)
+        if max_len > 0.05:
+            upper = min(upper, prev + max_len)
+            lower = max(lower, block_end - remaining * max_len)
+        lower = max(prev + 0.03, lower)
+        upper = min(block_end - 0.03, upper)
+
+        if upper < lower:
+            cut = max(prev + 0.03, min(block_end - 0.03, target))
+        else:
+            legal_originals = [v for v in originals if lower - 1e-6 <= v <= upper + 1e-6]
+            cut = min(legal_originals, key=lambda v: abs(v - target)) if legal_originals else max(lower, min(upper, target))
+        bounds.append(float(cut))
+        prev = float(cut)
+
+    bounds.append(block_end)
+    return bounds
+
+
+def _musicclip_ltx_representative_shot(block: list[tuple[dict, float, float, float]], start: float, end: float) -> tuple[dict, list[str]]:
+    overlaps: list[tuple[float, dict, str]] = []
+    source_ids: list[str] = []
+    for shot, s, e, _d in block:
+        overlap = max(0.0, min(end, e) - max(start, s))
+        if overlap <= 0.001:
+            continue
+        sid = str(shot.get("id") or shot.get("shot_id") or "").strip()
+        if sid and sid not in source_ids:
+            source_ids.append(sid)
+        overlaps.append((overlap, shot, sid))
+    if overlaps:
+        overlaps.sort(key=lambda item: item[0], reverse=True)
+        return copy.deepcopy(overlaps[0][1]), source_ids
+    return copy.deepcopy(block[0][0]), source_ids
+
+
+def _musicclip_ltx_sanitize_plan_file(plan_path: str, payload: dict, label: str = "LTX plan") -> dict:
+    """Enforce final minimum/maximum timing on every written LTX plan.
+
+    The global LTX floor is always 3.0 seconds / 73 frames. The visible Smart
+    Scene Duration Guard may raise that minimum and supply a stricter maximum.
+    The existing Grouping control remains the planning preference, but the final
+    LTX safety pass still removes sub-3-second render shots in every workflow.
+    """
+    guard_enabled, min_len, max_len, hard_cap, max_mode = _musicclip_ltx_duration_bounds_from_payload(payload)
+    if max_len <= 0.05 and min_len <= 0.05:
+        return {
+            "changed": False,
+            "split_count": 0,
+            "merge_count": 0,
+            "cap_seconds": 0.0,
+            "message": "no LTX duration limit active",
+        }
+
+    try:
+        path = str(plan_path or "").strip()
+        if not path or not os.path.isfile(path):
+            return {"changed": False, "split_count": 0, "merge_count": 0, "cap_seconds": max_len, "message": "plan not found"}
+        with open(path, "r", encoding="utf-8") as f:
+            plan = json.load(f)
+        if not isinstance(plan, dict):
+            return {"changed": False, "split_count": 0, "merge_count": 0, "cap_seconds": max_len, "message": "plan is not an object"}
+        shots, key = _musicclip_ltx_shot_list_ref(plan)
+        if not isinstance(shots, list) or not shots:
+            return {"changed": False, "split_count": 0, "merge_count": 0, "cap_seconds": max_len, "message": "no shots"}
+
+        timed: list[tuple[dict, float, float, float]] = []
+        for shot in shots:
+            if not isinstance(shot, dict):
+                continue
+            start, end, dur = _musicclip_ltx_read_timing(shot)
+            if dur <= 0.03 or end <= start + 0.03:
+                continue
+            timed.append((shot, float(start), float(end), float(dur)))
+        if not timed:
+            return {"changed": False, "split_count": 0, "merge_count": 0, "cap_seconds": max_len, "message": "no timed shots"}
+
+        eps = 0.055
+        # The 3-second LTX minimum is global, not conditional on the visible guard.
+        range_active = bool(min_len > 0.05)
+        already_legal = True
+        frame_metadata_changed = False
+        for _shot, _start, _end, dur in timed:
+            if range_active and dur < min_len - eps:
+                already_legal = False
+                break
+            if max_len > 0.05 and dur > max_len + eps:
+                already_legal = False
+                break
+            try:
+                target_fps = int(_shot.get("target_fps") or _shot.get("fps") or plan.get("fps") or (payload or {}).get("fps") or 24)
+            except Exception:
+                target_fps = 24
+            target_fps = max(1, min(120, target_fps))
+            wanted_frames = _musicclip_ltx_frames_for_duration(dur, target_fps)
+            try:
+                current_frames = int(_shot.get("target_frames") or 0)
+            except Exception:
+                current_frames = 0
+            try:
+                current_fps = int(_shot.get("target_fps") or 0)
+            except Exception:
+                current_fps = 0
+            if current_frames != wanted_frames or current_fps != target_fps:
+                _shot["target_fps"] = int(target_fps)
+                _shot["target_frames"] = int(wanted_frames)
+                frame_metadata_changed = True
+        if already_legal:
+            if range_active and max_len > 0.05:
+                msg = f"already within {min_len:.1f}-{max_len:.1f}s"
+            elif range_active:
+                msg = f"already above the {min_len:.1f}s LTX minimum"
+            elif max_len > 0.05:
+                msg = f"already within {max_len:.1f}s maximum"
+            else:
+                msg = "already within duration guard"
+            if frame_metadata_changed:
+                plan["ltx_minimum_shot_contract"] = {
+                    "minimum_seconds": float(_MUSICCLIP_LTX_MIN_SHOT_SECONDS),
+                    "minimum_frames": int(_MUSICCLIP_LTX_MIN_SHOT_FRAMES),
+                    "updated_at": datetime.now().isoformat(timespec="seconds"),
+                }
+                tmp = path + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(plan, f, indent=2, ensure_ascii=False)
+                os.replace(tmp, path)
+                msg += "; synchronized LTX frame counts"
+            return {
+                "changed": bool(frame_metadata_changed),
+                "timing_changed": False,
+                "frame_metadata_changed": bool(frame_metadata_changed),
+                "split_count": 0,
+                "merge_count": 0,
+                "cap_seconds": max_len,
+                "min_seconds": min_len,
+                "min_frames": int(_MUSICCLIP_LTX_MIN_SHOT_FRAMES),
+                "max_seconds": max_len,
+                "shot_count": len(timed),
+                "message": msg,
+            }
+
+        # With only the backend hard maximum active, retain the proven legacy
+        # behaviour: split only the individual overlong shot and leave every
+        # other cut/prompt untouched.
+        if not range_active and max_len > 0.05:
+            new_shots: list[Any] = []
+            split_source_count = 0
+            for shot in shots:
+                if not isinstance(shot, dict):
+                    new_shots.append(shot)
+                    continue
+                start, end, dur = _musicclip_ltx_read_timing(shot)
+                if dur <= max_len + eps:
+                    new_shots.append(shot)
+                    continue
+                pieces = max(2, int(math.ceil(dur / max_len)))
+                while pieces > 1 and (dur / float(pieces)) > max_len + 1e-6:
+                    pieces += 1
+                original_id = str(shot.get("id") or shot.get("shot_id") or "LTX").strip() or "LTX"
+                for part_index in range(pieces):
+                    a = start + dur * (part_index / float(pieces))
+                    b = start + dur * ((part_index + 1) / float(pieces))
+                    part = copy.deepcopy(shot)
+                    _musicclip_ltx_write_timing(part, a, b)
+                    part["source_ltx_shot_id"] = original_id
+                    part["split_from_overlong_ltx_shot"] = True
+                    part["split_part"] = int(part_index + 1)
+                    part["split_parts"] = int(pieces)
+                    part["duration_guard_applied"] = True
+                    part["duration_guard_max_seconds"] = round(float(max_len), 6)
+                    new_shots.append(part)
+                split_source_count += 1
+
+            for idx, shot in enumerate(new_shots, start=1):
+                if not isinstance(shot, dict):
+                    continue
+                sid = f"LTX{idx:02d}"
+                shot["id"] = sid
+                if "shot_id" in shot:
+                    shot["shot_id"] = sid
+            plan[key] = new_shots
+            for count_key in ("ltx_shot_count", "shot_count", "director_shot_count"):
+                if count_key in plan:
+                    plan[count_key] = int(len([s for s in new_shots if isinstance(s, dict)]))
+            msg = f"enforced {max_len:.1f}s LTX maximum (split {split_source_count} over-cap shot(s))"
+            notes = plan.get("warnings")
+            if not isinstance(notes, list):
+                notes = []
+            notes.append(f"{label}: {msg}.")
+            plan["warnings"] = notes
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(plan, f, indent=2, ensure_ascii=False)
+            os.replace(tmp, path)
+            return {
+                "changed": True,
+                "split_count": int(split_source_count),
+                "merge_count": 0,
+                "cap_seconds": max_len,
+                "min_seconds": 0.0,
+                "max_seconds": max_len,
+                "shot_count": len([s for s in new_shots if isinstance(s, dict)]),
+                "old_shot_count": len(timed),
+                "message": msg,
+            }
+
+        # Keep distinct timeline islands separate. Normal music plans are one
+        # contiguous block, but this avoids filling deliberate gaps in custom plans.
+        blocks: list[list[tuple[dict, float, float, float]]] = []
+        current: list[tuple[dict, float, float, float]] = []
+        current_end = 0.0
+        for item in timed:
+            _shot, start, end, _dur = item
+            if current and start > current_end + 0.15:
+                blocks.append(current)
+                current = []
+            current.append(item)
+            current_end = max(current_end, end) if current else end
+        if current:
+            blocks.append(current)
+
+        new_shots: list[dict] = []
+        impossible_blocks = 0
+        for block in blocks:
+            block_start = float(block[0][1])
+            block_end = max(float(item[2]) for item in block)
+            total = max(0.0, block_end - block_start)
+            if total <= 0.03:
+                continue
+
+            if range_active:
+                count = _musicclip_ltx_choose_partition_count(total, len(block), min_len, max_len)
+                if total < min_len - eps or (max_len > 0.05 and count * min_len > total + eps):
+                    impossible_blocks += 1
+            else:
+                # Preserve old max-only behaviour: only add enough parts for the cap.
+                count = max(len(block), int(math.ceil(total / max_len))) if max_len > 0.05 else len(block)
+
+            original_boundaries = [float(item[2]) for item in block[:-1]]
+            bounds = _musicclip_ltx_partition_boundaries(
+                block_start,
+                block_end,
+                count,
+                min_len if range_active else 0.0,
+                max_len,
+                original_boundaries,
+            )
+            for idx in range(len(bounds) - 1):
+                start_t = float(bounds[idx])
+                end_t = float(bounds[idx + 1])
+                if end_t <= start_t + 0.03:
+                    continue
+                part, source_ids = _musicclip_ltx_representative_shot(block, start_t, end_t)
+                old_start, old_end, _old_dur = _musicclip_ltx_read_timing(part)
+                _musicclip_ltx_write_timing(part, start_t, end_t)
+                part["duration_guard_applied"] = True
+                part["ltx_minimum_duration_applied"] = True
+                part["duration_guard_min_seconds"] = round(float(min_len), 6) if range_active else 0.0
+                part["ltx_minimum_frames"] = int(_MUSICCLIP_LTX_MIN_SHOT_FRAMES)
+                part["duration_guard_max_seconds"] = round(float(max_len), 6) if max_len > 0.05 else 0.0
+                if source_ids:
+                    part["duration_guard_source_shot_ids"] = source_ids
+                if len(source_ids) > 1:
+                    part["merged_by_smart_scene_duration_guard"] = True
+                if abs(old_start - start_t) > 0.02 or abs(old_end - end_t) > 0.02:
+                    part["retimed_by_smart_scene_duration_guard"] = True
+                new_shots.append(part)
+
+        if not new_shots:
+            return {"changed": False, "split_count": 0, "merge_count": 0, "cap_seconds": max_len, "message": "duration guard could not build legal shots"}
+
+        old_count = len(timed)
+        new_count = len(new_shots)
+        split_count = max(0, new_count - old_count)
+        merge_count = max(0, old_count - new_count)
+
+        # Renumber ids after merging/splitting so output stems and review state are unique.
+        for idx, shot in enumerate(new_shots, start=1):
+            sid = f"LTX{idx:02d}"
+            shot["id"] = sid
+            if "shot_id" in shot:
+                shot["shot_id"] = sid
+        plan[key] = new_shots
+        for count_key in ("ltx_shot_count", "shot_count", "director_shot_count"):
+            if count_key in plan:
+                plan[count_key] = int(new_count)
+
+        guard_meta = plan.get("smart_scene_duration_guard")
+        if not isinstance(guard_meta, dict):
+            guard_meta = {}
+        guard_meta.update({
+            "enabled": bool(guard_enabled),
+            "minimum_seconds": float(min_len) if range_active else 0.0,
+            "minimum_frames": int(_MUSICCLIP_LTX_MIN_SHOT_FRAMES),
+            "global_ltx_minimum_seconds": float(_MUSICCLIP_LTX_MIN_SHOT_SECONDS),
+            "global_ltx_minimum_active": True,
+            "minimum_source": "smart_scene_duration_guard" if guard_enabled and min_len > _MUSICCLIP_LTX_MIN_SHOT_SECONDS + 0.001 else "global_ltx_floor",
+            "maximum_seconds": float(max_len) if max_len > 0.05 else 0.0,
+            "maximum_mode": max_mode,
+            "backend_hard_cap_seconds": float(hard_cap),
+            "authoritative_for_ltx_plan": bool(range_active),
+            "updated_at": datetime.now().isoformat(timespec="seconds"),
+        })
+        plan["smart_scene_duration_guard"] = guard_meta
+        plan["ltx_minimum_shot_contract"] = {
+            "minimum_seconds": float(_MUSICCLIP_LTX_MIN_SHOT_SECONDS),
+            "minimum_frames": int(_MUSICCLIP_LTX_MIN_SHOT_FRAMES),
+            "selected_effective_minimum_seconds": float(min_len),
+            "updated_at": datetime.now().isoformat(timespec="seconds"),
+        }
+
+        if range_active and max_len > 0.05:
+            msg = f"enforced {min_len:.1f}-{max_len:.1f}s LTX shot range"
+        elif max_len > 0.05:
+            msg = f"enforced {max_len:.1f}s LTX maximum"
+        else:
+            msg = f"enforced {min_len:.1f}s LTX minimum"
+        details = []
+        if merge_count:
+            details.append(f"merged {merge_count}")
+        if split_count:
+            details.append(f"added {split_count} split shot(s)")
+        if new_count == old_count:
+            details.append("retimed boundaries")
+        if impossible_blocks:
+            details.append(f"{impossible_blocks} short edge block(s) could not meet the minimum exactly")
+        if details:
+            msg += " (" + ", ".join(details) + ")"
+
+        notes = plan.get("warnings")
+        if not isinstance(notes, list):
+            notes = []
+        notes.append(f"{label}: {msg}.")
+        plan["warnings"] = notes
+
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(plan, f, indent=2, ensure_ascii=False)
+        os.replace(tmp, path)
+        return {
+            "changed": True,
+            "timing_changed": True,
+            "frame_metadata_changed": True,
+            "split_count": split_count,
+            "merge_count": merge_count,
+            "retimed_count": new_count if new_count == old_count else 0,
+            "cap_seconds": max_len,
+            "min_seconds": min_len,
+            "min_frames": int(_MUSICCLIP_LTX_MIN_SHOT_FRAMES),
+            "max_seconds": max_len,
+            "shot_count": new_count,
+            "old_shot_count": old_count,
+            "message": msg,
+        }
+    except Exception as exc:
+        return {
+            "changed": False,
+            "split_count": 0,
+            "merge_count": 0,
+            "cap_seconds": max_len,
+            "min_seconds": min_len,
+            "max_seconds": max_len,
+            "message": str(exc),
+        }
+
+
+
+def _musicclip_ltx_audio_exts() -> set[str]:
+    return {".wav", ".mp3", ".flac", ".m4a", ".ogg", ".aac"}
+
+
+def _musicclip_ltx_find_audio_path(obj: Any) -> str:
+    """Best-effort source-song finder for LTX audio chunk regeneration."""
+    seen: set[int] = set()
+
+    def _check_path(value: Any) -> str:
+        try:
+            text = str(value or "").strip().strip('"').strip("'")
+        except Exception:
+            return ""
+        if not text:
+            return ""
+        try:
+            path = os.path.abspath(os.path.expanduser(text))
+        except Exception:
+            path = text
+        try:
+            if os.path.isfile(path) and Path(path).suffix.lower() in _musicclip_ltx_audio_exts():
+                return path
+        except Exception:
+            return ""
+        return ""
+
+    def _walk(value: Any, depth: int = 0) -> str:
+        if depth > 8:
+            return ""
+        try:
+            oid = id(value)
+            if oid in seen:
+                return ""
+            seen.add(oid)
+        except Exception:
+            pass
+        direct = _check_path(value)
+        if direct:
+            return direct
+        if isinstance(value, dict):
+            # Prefer explicit source/full-song keys over per-shot generated chunk keys.
+            priority = []
+            for k in value.keys():
+                lk = str(k).lower()
+                if any(tok in lk for tok in ("source_audio", "full_song", "music_file", "music_path", "song_path", "audio_path", "media_path")) and "chunk" not in lk:
+                    priority.append(k)
+            for k in priority:
+                found = _walk(value.get(k), depth + 1)
+                if found:
+                    return found
+            for k, v in value.items():
+                lk = str(k).lower()
+                if "chunk" in lk or "output" in lk:
+                    continue
+                found = _walk(v, depth + 1)
+                if found:
+                    return found
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                found = _walk(item, depth + 1)
+                if found:
+                    return found
+        return ""
+
+    return _walk(obj)
+
+
+def _musicclip_ltx_load_json_if_file(path: str) -> Any:
+    try:
+        p = str(path or "").strip()
+        if p and os.path.isfile(p) and Path(p).suffix.lower() == ".json":
+            with open(p, "r", encoding="utf-8") as f:
+                return json.load(f)
+    except Exception:
+        pass
+    return None
+
+
+def _musicclip_ltx_regenerate_audio_chunks_for_plan(plan_path: str, payload: dict, label: str = "LTX plan") -> dict:
+    """Regenerate audio_chunks/LTXxx.wav after the duration guard splits shots.
+
+    The private bridge can export WAV chunks before this UI-side hard guard runs.
+    When an overlong shot is split here, the old WAV files no longer match the new
+    LTX IDs/timings. This pass rewrites the chunks from the original song so LTX01,
+    LTX02, etc. stay aligned with the sanitized plan.
+    """
+    try:
+        if not bool((payload or {}).get("export_audio_chunks", True)):
+            return {"ok": True, "changed": False, "message": "audio chunk export disabled"}
+        path = str(plan_path or "").strip()
+        if not path or not os.path.isfile(path):
+            return {"ok": False, "changed": False, "message": "plan not found"}
+        with open(path, "r", encoding="utf-8") as f:
+            plan = json.load(f)
+        if not isinstance(plan, dict):
+            return {"ok": False, "changed": False, "message": "plan is not an object"}
+        shots, _key = _musicclip_ltx_shot_list_ref(plan)
+        if not isinstance(shots, list) or not shots:
+            return {"ok": True, "changed": False, "message": "no shots"}
+
+        search_blobs: list[Any] = [payload, plan]
+        for key in ("scene_plan_path", "prompt_plan_path", "ltx_shot_plan_path", "ltx_director_plan_path", "director_plan_path", "shot_plan_path", "plan_path"):
+            try:
+                val = (payload or {}).get(key) or plan.get(key)
+            except Exception:
+                val = ""
+            loaded = _musicclip_ltx_load_json_if_file(str(val or ""))
+            if loaded is not None:
+                search_blobs.append(loaded)
+        audio_path = ""
+        for blob in search_blobs:
+            audio_path = _musicclip_ltx_find_audio_path(blob)
+            if audio_path:
+                break
+        if not audio_path:
+            return {"ok": False, "changed": False, "message": "source audio not found"}
+
+        out_dir = ""
+        for key in ("audio_chunks_dir", "ltx_audio_chunks_dir", "audio_chunk_dir"):
+            try:
+                cand = str(plan.get(key) or (payload or {}).get(key) or "").strip()
+            except Exception:
+                cand = ""
+            if cand:
+                out_dir = cand
+                break
+        if not out_dir:
+            out_dir = os.path.join(os.path.dirname(path), "audio_chunks")
+        os.makedirs(out_dir, exist_ok=True)
+
+        ffmpeg = str((payload or {}).get("ffmpeg") or "").strip() or _find_ffmpeg_from_env()
+        # Remove stale LTX chunk names first; after splitting, every later number can shift.
+        try:
+            for old in Path(out_dir).glob("LTX*.wav"):
+                try:
+                    old.unlink()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+        exported = 0
+        changed_plan = False
+        for idx, shot in enumerate(shots, start=1):
+            if not isinstance(shot, dict):
+                continue
+            start, end, dur = _musicclip_ltx_read_timing(shot)
+            if dur <= 0.03:
+                continue
+            sid = str(shot.get("id") or shot.get("shot_id") or f"LTX{idx:02d}").strip() or f"LTX{idx:02d}"
+            safe_sid = re.sub(r"[^A-Za-z0-9_\-]+", "_", sid) or f"LTX{idx:02d}"
+            out_wav = os.path.join(out_dir, f"{safe_sid}.wav")
+            cmd = [
+                ffmpeg,
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-ss",
+                f"{max(0.0, start):.6f}",
+                "-t",
+                f"{max(0.03, dur):.6f}",
+                "-i",
+                audio_path,
+                "-vn",
+                "-ac",
+                "2",
+                "-ar",
+                "44100",
+                "-c:a",
+                "pcm_s16le",
+                out_wav,
+            ]
+            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            if proc.returncode != 0 or not os.path.isfile(out_wav):
+                return {"ok": False, "changed": exported > 0, "message": f"ffmpeg failed while exporting {safe_sid}.wav: {(proc.stderr or proc.stdout or '').strip()}"}
+            shot["audio_chunk_path"] = out_wav
+            shot["ltx_audio_chunk_path"] = out_wav
+            changed_plan = True
+            exported += 1
+
+        if changed_plan:
+            plan["audio_chunks_dir"] = out_dir
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(plan, f, indent=2, ensure_ascii=False)
+            os.replace(tmp, path)
+        return {"ok": True, "changed": exported > 0, "exported": exported, "audio_chunks_dir": out_dir, "message": f"regenerated {exported} audio chunk(s)"}
+    except Exception as exc:
+        return {"ok": False, "changed": False, "message": str(exc)}
+
+def _musicclip_ltx_apply_sanitize_result(result: dict, payload: dict, path_keys: tuple[str, ...], label: str) -> dict:
+    if not isinstance(result, dict) or not bool(result.get("ok")):
+        return result
+    for key in path_keys:
+        path = str(result.get(key) or "").strip()
+        if not path:
+            continue
+        report = _musicclip_ltx_sanitize_plan_file(path, payload, label)
+        if report.get("changed"):
+            try:
+                result["ltx_shot_count"] = int(report.get("shot_count") or result.get("ltx_shot_count") or 0)
+            except Exception:
+                pass
+            warnings = result.get("warnings")
+            if not isinstance(warnings, list):
+                warnings = []
+            warnings.append(str(report.get("message") or "LTX plan duration guard applied."))
+            if bool(report.get("timing_changed", True)):
+                audio_report = _musicclip_ltx_regenerate_audio_chunks_for_plan(path, payload, label)
+                result["ltx_audio_chunk_guard_report"] = audio_report
+                if audio_report.get("changed"):
+                    warnings.append(str(audio_report.get("message") or "LTX audio chunks regenerated after duration split."))
+                elif not audio_report.get("ok", True):
+                    warnings.append("LTX plan timing changed, but audio chunks could not be regenerated: " + str(audio_report.get("message") or "unknown error"))
+            result["warnings"] = warnings
+            result["ltx_duration_guard_report"] = report
+        raw_report = _musicclip_ltx_apply_raw_padding_to_plan_file(path, payload, label)
+        result["ltx_raw_generation_guard_report"] = raw_report
+        if raw_report.get("changed"):
+            warnings = result.get("warnings")
+            if not isinstance(warnings, list):
+                warnings = []
+            warnings.append(str(raw_report.get("message") or "LTX raw render padding applied."))
+            result["warnings"] = warnings
+        break
+    return result
+
+def _musicclip_patch_krea2_bridge(mod):
+    if mod is None or bool(getattr(mod, "_framevision_krea2_ltx_patched", False)): return mod
+    try:
+        original_create_shot = getattr(mod, "create_ltx_shot_plan", None)
+        if callable(original_create_shot):
+            def _create_shot(payload):
+                result = original_create_shot(payload)
+                return _musicclip_ltx_apply_sanitize_result(result, dict(payload or {}), ("ltx_shot_plan_path", "shot_plan_path", "plan_path"), "LTX shot plan")
+            setattr(mod, "create_ltx_shot_plan", _create_shot)
+        original_create_director = getattr(mod, "create_ltx_director_plan", None)
+        if callable(original_create_director):
+            def _create_director(payload):
+                result = original_create_director(payload)
+                return _musicclip_ltx_apply_sanitize_result(result, dict(payload or {}), ("ltx_director_plan_path", "director_plan_path", "plan_path"), "LTX director plan")
+            setattr(mod, "create_ltx_director_plan", _create_director)
+        def _patch_krea_generator(target):
+            if target is None or bool(getattr(target, "_framevision_krea2_generator_patched", False)):
+                return
+            original_gen = getattr(target, "generate_ltx_start_image_for_shot", None)
+            if not callable(original_gen):
+                return
+            def _gen(payload):
+                if _musicclip_krea2_is_mode(payload or {}):
+                    return _musicclip_generate_krea2_start_image(dict(payload or {}))
+                return original_gen(payload)
+            setattr(target, "generate_ltx_start_image_for_shot", _gen)
+            setattr(target, "_framevision_krea2_generator_patched", True)
+
+        _patch_krea_generator(mod)
+        base_mod = getattr(mod, "_BASE", None)
+        if base_mod is not None and base_mod is not mod:
+            _patch_krea_generator(base_mod)
+        original_single = getattr(mod, "run_single_ltx_shot_test", None)
+        if callable(original_single):
+            def _single(payload):
+                payload = _musicclip_ltx_with_raw_padding_payload(dict(payload or {}))
+                try:
+                    for _key in ("ltx_director_plan_path", "director_plan_path", "plan_path"):
+                        _p = str(payload.get(_key) or "").strip()
+                        if _p:
+                            _musicclip_ltx_apply_raw_padding_to_plan_file(_p, payload, "LTX single-shot plan")
+                            break
+                except Exception:
+                    pass
+                if _musicclip_krea2_is_mode(payload or {}):
+                    prep = _musicclip_prepare_krea2_single_payload(dict(payload or {}))
+                    if not prep.get("ok"): return {"ok": False, "message": str(prep.get("message") or "Krea 2 single-shot preparation failed.")}
+                    return original_single(_musicclip_ltx_with_raw_padding_payload(dict(prep.get("payload") or {})))
+                return original_single(payload)
+            setattr(mod, "run_single_ltx_shot_test", _single)
+        original_run_all = getattr(mod, "run_all_ltx_director_shots", None)
+        if callable(original_run_all):
+            def _run_all(payload):
+                payload = _musicclip_ltx_with_raw_padding_payload(dict(payload or {}))
+                try:
+                    for _key in ("ltx_director_plan_path", "director_plan_path", "plan_path"):
+                        _p = str(payload.get(_key) or "").strip()
+                        if _p:
+                            _musicclip_ltx_apply_raw_padding_to_plan_file(_p, payload, "LTX full-run plan")
+                            break
+                except Exception:
+                    pass
+                if _musicclip_krea2_is_mode(payload or {}):
+                    prep = _musicclip_prepare_krea2_full_run_payload(dict(payload or {}))
+                    if not prep.get("ok"): return {"ok": False, "message": str(prep.get("message") or "Krea 2 full-run preparation failed.")}
+                    return original_run_all(_musicclip_ltx_with_raw_padding_payload(dict(prep.get("payload") or {})))
+                return original_run_all(payload)
+            setattr(mod, "run_all_ltx_director_shots", _run_all)
+        setattr(mod, "_framevision_krea2_ltx_patched", True)
+    except Exception:
+        pass
+    return mod
+
+
+
+def _musicclip_patch_own_prompts_bridge(mod):
+    """Force exact own prompts through planning, image generation, and I2V."""
+    if mod is None or bool(getattr(mod, "_framevision_own_prompts_patched", False)):
+        return mod
+    try:
+        original_create_director = getattr(mod, "create_ltx_director_plan", None)
+        if callable(original_create_director):
+            def _create_director_with_own_prompts(payload):
+                payload = dict(payload or {})
+                result = original_create_director(payload)
+                if not isinstance(result, dict) or not bool(result.get("ok")):
+                    return result
+                config = _musicclip_own_prompt_config(payload)
+                if not config.get("enabled"):
+                    return result
+                plan_path = ""
+                for key in ("ltx_director_plan_path", "director_plan_path", "plan_path"):
+                    plan_path = str(result.get(key) or "").strip()
+                    if plan_path:
+                        break
+                report = _musicclip_apply_own_prompts_to_plan_file(plan_path, payload, "LTX director plan")
+                result["own_prompts_report"] = report
+                if not bool(report.get("ok")):
+                    failed = dict(result)
+                    failed["ok"] = False
+                    failed["message"] = str(report.get("message") or "Could not apply own prompts.")
+                    return failed
+                result["ltx_shot_count"] = int(report.get("shot_count") or result.get("ltx_shot_count") or 0)
+                warnings = result.get("warnings") if isinstance(result.get("warnings"), list) else []
+                warnings.append(str(report.get("message") or "Own prompts applied."))
+                result["warnings"] = warnings
+                return result
+            setattr(mod, "create_ltx_director_plan", _create_director_with_own_prompts)
+
+        original_gen = getattr(mod, "generate_ltx_start_image_for_shot", None)
+        if callable(original_gen):
+            def _generate_with_exact_image_prompt(payload):
+                p = dict(payload or {})
+                plan_path = _musicclip_own_prompt_plan_path(p)
+                shot_id = str(p.get("shot_id") or "").strip()
+                enabled, exact = _musicclip_own_prompt_for_shot(plan_path, shot_id, "image")
+                if enabled:
+                    if not exact:
+                        return {"ok": False, "message": f"Exact own image prompt was not found for {shot_id}."}
+                    p["image_prompt_override"] = exact
+                    p["image_prompt"] = exact
+                    p["prompt"] = exact
+                    for key_name in (
+                        "prompt_prefix", "prompt_suffix", "image_prompt_prefix", "image_prompt_suffix",
+                        "prompt_additions", "prompt_append", "style_prompt", "style_theme",
+                        "camera_prompt", "camera_choreography", "negative_prompt",
+                        "negative_prompt_override", "image_negative_prompt", "default_negative_prompt",
+                    ):
+                        p[key_name] = ""
+                    p["creative_brief"] = {}
+                    p["exact_prompt_passthrough"] = True
+                    p["prompt_passthrough"] = True
+                    p["disable_prompt_rewrite"] = True
+                    p["disable_prompt_enhancement"] = True
+                    p["disable_negative_prompt"] = True
+                    p["disable_default_negative_prompt"] = True
+                    p["disable_automatic_negative_prompt"] = True
+                    p["own_prompts_enabled"] = True
+                return original_gen(p)
+            setattr(mod, "generate_ltx_start_image_for_shot", _generate_with_exact_image_prompt)
+
+        original_single = getattr(mod, "run_single_ltx_shot_test", None)
+        if callable(original_single):
+            def _single_with_exact_video_prompt(payload):
+                p = dict(payload or {})
+                plan_path = _musicclip_own_prompt_plan_path(p)
+                shot_id = str(p.get("shot_id") or "").strip()
+                enabled, exact = _musicclip_own_prompt_for_shot(plan_path, shot_id, "video")
+                # Review/recreate is allowed to replace the saved own prompt for
+                # this one render.  Previously this wrapper always restored the
+                # original exact prompt after the review UI had supplied a new
+                # clip_prompt_override, producing the same clip for every edit
+                # when the seed stayed fixed.
+                explicit_override = str(
+                    p.get("clip_prompt_override")
+                    or p.get("video_prompt_override")
+                    or p.get("director_timestamped_video_prompt_override")
+                    or p.get("timestamped_video_prompt_override")
+                    or p.get("clip_prompt")
+                    or ""
+                ).strip()
+                if enabled:
+                    selected_prompt = explicit_override or exact
+                    if not selected_prompt:
+                        return {"ok": False, "message": f"Exact own image-to-video prompt was not found for {shot_id}."}
+                    p["clip_prompt_override"] = selected_prompt
+                    p["video_prompt_override"] = selected_prompt
+                    p["video_prompt"] = selected_prompt
+                    p["clip_prompt"] = selected_prompt
+                    p["motion_prompt"] = selected_prompt
+                    p["prompt"] = selected_prompt
+                    for key_name in (
+                        "prompt_prefix", "prompt_suffix", "video_prompt_prefix", "video_prompt_suffix",
+                        "prompt_additions", "prompt_append", "style_prompt", "style_theme",
+                        "camera_prompt", "camera_choreography", "negative_prompt",
+                        "negative_prompt_override", "video_negative_prompt", "default_negative_prompt",
+                    ):
+                        p[key_name] = ""
+                    p["creative_brief"] = {}
+                    p["exact_prompt_passthrough"] = True
+                    p["prompt_passthrough"] = True
+                    p["disable_prompt_rewrite"] = True
+                    p["disable_prompt_enhancement"] = True
+                    p["disable_negative_prompt"] = True
+                    p["disable_default_negative_prompt"] = True
+                    p["disable_automatic_negative_prompt"] = True
+                    p["own_prompts_enabled"] = True
+                return original_single(p)
+            setattr(mod, "run_single_ltx_shot_test", _single_with_exact_video_prompt)
+
+        original_run_all = getattr(mod, "run_all_ltx_director_shots", None)
+        if callable(original_run_all):
+            def _run_all_with_exact_prompts(payload):
+                p = dict(payload or {})
+                plan_path = _musicclip_own_prompt_plan_path(p)
+                if plan_path:
+                    try:
+                        with open(plan_path, "r", encoding="utf-8") as f:
+                            plan_data = json.load(f)
+                    except Exception:
+                        plan_data = {}
+                    config = _musicclip_own_prompt_config(p, plan_data if isinstance(plan_data, dict) else {})
+                    if config.get("enabled"):
+                        report = _musicclip_apply_own_prompts_to_plan_file(plan_path, p, "LTX full-run plan")
+                        if not bool(report.get("ok")):
+                            return {"ok": False, "message": str(report.get("message") or "Could not apply own prompts before generation.")}
+                        p["own_prompts_enabled"] = True
+                        p["exact_prompt_passthrough"] = True
+                        p["prompt_passthrough"] = True
+                        p["disable_prompt_rewrite"] = True
+                        p["disable_prompt_enhancement"] = True
+                        p["disable_negative_prompt"] = True
+                        p["disable_default_negative_prompt"] = True
+                        p["disable_automatic_negative_prompt"] = True
+                        p["negative_prompt"] = ""
+                        p["negative_prompt_override"] = ""
+                return original_run_all(p)
+            setattr(mod, "run_all_ltx_director_shots", _run_all_with_exact_prompts)
+
+        setattr(mod, "_framevision_own_prompts_patched", True)
+        # INT4 adapters can delegate their full-run loop to a loaded base bridge.
+        # Patch that module too so internal per-shot calls receive the same exact
+        # prompt overrides instead of only relying on the rewritten JSON fields.
+        base_bridge = getattr(mod, "_BASE", None)
+        if base_bridge is not None and base_bridge is not mod:
+            _musicclip_patch_own_prompts_bridge(base_bridge)
+    except Exception:
+        pass
+    return mod
+
+
+_MUSICCLIP_OWN_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
+
+
+def _musicclip_valid_own_image_path(value: Any) -> str:
+    try:
+        candidate = os.path.abspath(os.path.expanduser(str(value or "").strip().strip('"')))
+    except Exception:
+        return ""
+    if not candidate or not os.path.isfile(candidate):
+        return ""
+    try:
+        if Path(candidate).suffix.lower() not in _MUSICCLIP_OWN_IMAGE_EXTENSIONS:
+            return ""
+        if os.path.getsize(candidate) <= 0:
+            return ""
+    except Exception:
+        return ""
+    return candidate
+
+
+def _musicclip_own_images_config(payload: dict | None = None, plan_data: dict | None = None) -> dict:
+    try:
+        src = dict(payload or {})
+    except Exception:
+        src = {}
+    settings = src.get("bridge_generation_settings")
+    if not isinstance(settings, dict):
+        settings = {}
+    meta = plan_data.get("own_images") if isinstance(plan_data, dict) else {}
+    if not isinstance(meta, dict):
+        meta = {}
+
+    selected_value = src.get(
+        "own_images_selected",
+        src.get("own_images_enabled", settings.get("own_images_selected", settings.get("own_images_enabled", meta.get("enabled", False)))),
+    )
+    selected = _musicclip_bool_value(selected_value, False)
+
+    raw_paths = []
+    # A fresh UI payload is authoritative, including an intentionally empty list.
+    # Do not merge it with a previous plan, saved settings, or a folder scan.
+    if bool(src.get("own_image_paths_authoritative")) or "own_image_paths" in src:
+        value = src.get("own_image_paths")
+        raw_paths = list(value) if isinstance(value, list) else []
+    else:
+        for container in (settings, meta):
+            if not isinstance(container, dict):
+                continue
+            for key in ("own_image_paths", "source_paths", "images", "paths"):
+                value = container.get(key)
+                if isinstance(value, list) and value:
+                    raw_paths = list(value)
+                    break
+            if raw_paths:
+                break
+
+    valid_paths = []
+    seen = set()
+    for value in raw_paths:
+        candidate = _musicclip_valid_own_image_path(value)
+        if not candidate:
+            continue
+        norm = os.path.normcase(candidate)
+        if norm in seen:
+            continue
+        seen.add(norm)
+        valid_paths.append(candidate)
+
+    signature_parts = []
+    for candidate in valid_paths:
+        try:
+            st = os.stat(candidate)
+            signature_parts.append([os.path.normcase(candidate), int(st.st_size), int(st.st_mtime_ns)])
+        except Exception:
+            signature_parts.append([os.path.normcase(candidate), 0, 0])
+    signature_source = json.dumps(signature_parts, ensure_ascii=False, sort_keys=True)
+    signature = hashlib.sha256(signature_source.encode("utf-8", errors="replace")).hexdigest()
+    return {
+        "enabled": bool(selected and valid_paths),
+        "selected": bool(selected),
+        "paths": valid_paths,
+        "count": len(valid_paths),
+        "signature": signature,
+    }
+
+
+def _musicclip_plan_uses_own_images(plan_path: str) -> bool:
+    path = str(plan_path or "").strip()
+    if not path or not os.path.isfile(path):
+        return False
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            plan = json.load(f)
+        meta = plan.get("own_images") if isinstance(plan, dict) else {}
+        return bool(isinstance(meta, dict) and _musicclip_bool_value(meta.get("enabled"), False))
+    except Exception:
+        return False
+
+
+def _musicclip_safe_own_image_shot_stem(shot_id: Any, fallback_index: int = 1) -> str:
+    sid = str(shot_id or f"LTX{fallback_index:02d}").strip() or f"LTX{fallback_index:02d}"
+    return re.sub(r"[^A-Za-z0-9_.-]+", "_", sid).strip("._") or f"LTX{fallback_index:02d}"
+
+
+def _musicclip_latest_ltx_full_run_dir(plan_path: str, preferred_output_dir: str = "") -> str:
+    preferred = str(preferred_output_dir or "").strip()
+    if preferred:
+        try:
+            pp = Path(preferred).expanduser().resolve()
+            if pp.is_dir():
+                return str(pp)
+        except Exception:
+            pass
+    try:
+        root = Path(str(plan_path or "")).expanduser().resolve().parent / "ltx_full_run"
+        if not root.is_dir():
+            return ""
+        dirs = [item for item in root.iterdir() if item.is_dir()]
+        if not dirs:
+            return ""
+        dirs.sort(key=lambda item: (item.stat().st_mtime_ns, item.name), reverse=True)
+        return str(dirs[0].resolve())
+    except Exception:
+        return ""
+
+
+def _musicclip_full_run_start_image_for_shot(plan_path: str, shot_id: str, preferred_output_dir: str = "") -> str:
+    run_dir = _musicclip_latest_ltx_full_run_dir(plan_path, preferred_output_dir)
+    if not run_dir:
+        return ""
+    stem = _musicclip_safe_own_image_shot_stem(shot_id)
+    candidate = Path(run_dir) / f"{stem}_start.png"
+    try:
+        return str(candidate.resolve()) if candidate.is_file() and candidate.stat().st_size > 0 else ""
+    except Exception:
+        return ""
+
+
+def _musicclip_plan_start_image_for_shot(plan_path: str, shot_id: str, preferred_output_dir: str = "") -> str:
+    path = str(plan_path or "").strip()
+    sid = str(shot_id or "").strip()
+    if not path or not sid or not os.path.isfile(path):
+        return ""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            plan = json.load(f)
+        shots, _key = _musicclip_ltx_shot_list_ref(plan)
+        for shot in shots or []:
+            if not isinstance(shot, dict):
+                continue
+            current_id = str(shot.get("id") or shot.get("shot_id") or "").strip()
+            if current_id != sid:
+                continue
+            # Current/review replacements remain authoritative. A successful full
+            # run rewrites these fields to its exact LTXxx_start.png file.
+            for key in ("current_start_image_path", "start_image_path", "existing_start_image_path", "image_path", "own_image_source_path"):
+                candidate = _musicclip_valid_own_image_path(shot.get(key))
+                if candidate:
+                    return candidate
+            break
+        meta = plan.get("own_images") if isinstance(plan.get("own_images"), dict) else {}
+        for assignment in meta.get("assignments") or []:
+            if not isinstance(assignment, dict) or str(assignment.get("shot_id") or "").strip() != sid:
+                continue
+            for key in ("full_run_start_path", "assigned_path", "source_path"):
+                candidate = _musicclip_valid_own_image_path(assignment.get(key))
+                if candidate:
+                    return candidate
+    except Exception:
+        pass
+    return _musicclip_full_run_start_image_for_shot(path, sid, preferred_output_dir)
+
+
+def _musicclip_write_json_atomic(path: str | Path, data: dict) -> None:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temp = target.with_name(target.name + ".tmp")
+    temp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    os.replace(str(temp), str(target))
+
+
+def _musicclip_update_existing_own_image_review_state(plan_path: str, assignments: list[dict]) -> None:
+    """Repair an existing review state without creating review files/folders."""
+    try:
+        pp = Path(str(plan_path or "")).expanduser().resolve()
+    except Exception:
+        return
+    state_candidates = [pp.parent / "musicclip_ltx_review_state.json", pp.parent / "ltx_review_current" / "ltx_review_state.json"]
+    normalized = []
+    for item in assignments or []:
+        if not isinstance(item, dict):
+            continue
+        sid = str(item.get("shot_id") or "").strip()
+        assigned = _musicclip_valid_own_image_path(item.get("assigned_path") or item.get("full_run_start_path") or item.get("source_path"))
+        if sid and assigned:
+            normalized.append((sid, assigned, item))
+    if not normalized:
+        return
+    for state_path in state_candidates:
+        try:
+            if not state_path.is_file():
+                continue
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+            if not isinstance(state, dict):
+                continue
+            rows = state.get("shots")
+            if not isinstance(rows, dict):
+                continue
+            for sid, assigned, assignment in normalized:
+                row = rows.setdefault(sid, {})
+                if not isinstance(row, dict):
+                    row = {}
+                    rows[sid] = row
+                clip_ready = False
+                for clip_key in ("current_clip_path", "clip_path", "sync_clip_path", "ltx_clip_path", "current_raw_clip_path"):
+                    clip_path = str(row.get(clip_key) or "").strip()
+                    if clip_path and os.path.isfile(clip_path):
+                        clip_ready = True
+                        break
+                row.update({
+                    "current_start_image_path": assigned,
+                    "start_image_path": assigned,
+                    "existing_start_image_path": assigned,
+                    "image_path": assigned,
+                    "image_ready": True,
+                    "clip_ready": clip_ready,
+                    "image_mode": "existing",
+                    "image_model": "existing",
+                    "source_image_model": "own_images",
+                    "own_image_source_path": str(assignment.get("source_path") or ""),
+                    "own_image_source_index": int(assignment.get("source_index") or 0),
+                    "status": "Ready" if clip_ready else "Needs clip",
+                })
+                for bad_key in ("skip_image_generation", "skip_start_image_generation", "use_existing_start_images", "use_review_current_images"):
+                    row.pop(bad_key, None)
+            state["shots"] = rows
+            state["own_images_enabled"] = True
+            state["updated_at"] = datetime.now().isoformat(timespec="seconds")
+            _musicclip_write_json_atomic(state_path, state)
+        except Exception:
+            pass
+
+
+def _musicclip_sync_own_images_to_full_run(plan_path: str, output_dir: str = "") -> dict:
+    """Point the plan/review state at the normal full-run LTXxx_start.png files."""
+    path = str(plan_path or "").strip()
+    if not path or not os.path.isfile(path):
+        return {"ok": False, "changed": False, "message": "Own-image plan was not found."}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            plan = json.load(f)
+    except Exception as exc:
+        return {"ok": False, "changed": False, "message": f"Could not read own-image plan: {exc}"}
+    meta = plan.get("own_images") if isinstance(plan, dict) and isinstance(plan.get("own_images"), dict) else {}
+    if not _musicclip_bool_value(meta.get("enabled"), False):
+        return {"ok": True, "changed": False, "enabled": False, "message": "Own images are disabled."}
+
+    run_dir = _musicclip_latest_ltx_full_run_dir(path, output_dir)
+    if not run_dir:
+        return {"ok": True, "changed": False, "enabled": True, "message": "No full-run folder exists yet."}
+
+    shots, key = _musicclip_ltx_shot_list_ref(plan)
+    shots = [shot for shot in (shots or []) if isinstance(shot, dict)]
+    assignment_by_id = {
+        str(item.get("shot_id") or "").strip(): item
+        for item in (meta.get("assignments") or [])
+        if isinstance(item, dict) and str(item.get("shot_id") or "").strip()
+    }
+    synced = []
+    for idx, shot in enumerate(shots, start=1):
+        sid = str(shot.get("id") or shot.get("shot_id") or f"LTX{idx:02d}").strip() or f"LTX{idx:02d}"
+        normal_start = _musicclip_full_run_start_image_for_shot(path, sid, run_dir)
+        if not normal_start:
+            continue
+        shot.update({
+            "start_image_path": normal_start,
+            "current_start_image_path": normal_start,
+            "existing_start_image_path": normal_start,
+            "image_path": normal_start,
+            "image_ready": True,
+            "image_mode": "existing",
+            "image_model": "existing",
+            "source_image_model": "own_images",
+            "own_images_enabled": True,
+        })
+        for bad_key in ("skip_image_generation", "skip_start_image_generation", "use_existing_start_images", "use_review_current_images"):
+            shot.pop(bad_key, None)
+        assignment = assignment_by_id.get(sid)
+        if assignment is not None:
+            assignment["full_run_start_path"] = normal_start
+            assignment["assigned_path"] = normal_start
+        synced.append((sid, normal_start))
+
+    if not synced:
+        return {"ok": True, "changed": False, "enabled": True, "output_dir": run_dir, "message": "The full-run folder exists, but no normal start images are present yet."}
+
+    plan[key] = shots
+    meta["latest_full_run_dir"] = run_dir
+    meta["full_run_synced_count"] = len(synced)
+    meta["updated_at"] = datetime.now().isoformat(timespec="seconds")
+    plan["own_images"] = meta
+    for bad_key in ("skip_image_generation", "skip_start_image_generation", "use_existing_start_images", "use_review_current_images"):
+        plan.pop(bad_key, None)
+    try:
+        _musicclip_write_json_atomic(path, plan)
+    except Exception as exc:
+        return {"ok": False, "changed": False, "message": f"Could not save normal full-run start-image paths: {exc}"}
+
+    # Only update review state if it already exists. Plan preparation must never
+    # manufacture ltx_review_current or review-style filenames.
+    pp = Path(path).expanduser().resolve()
+    state_candidates = [pp.parent / "musicclip_ltx_review_state.json", pp.parent / "ltx_review_current" / "ltx_review_state.json"]
+    for state_path in state_candidates:
+        try:
+            if not state_path.is_file():
+                continue
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+            if not isinstance(state, dict):
+                continue
+            rows = state.get("shots")
+            if not isinstance(rows, dict):
+                continue
+            for sid, normal_start in synced:
+                row = rows.setdefault(sid, {})
+                if not isinstance(row, dict):
+                    row = {}
+                    rows[sid] = row
+                clip_ready = False
+                for clip_key in ("current_clip_path", "clip_path", "sync_clip_path", "ltx_clip_path", "current_raw_clip_path"):
+                    clip_path = str(row.get(clip_key) or "").strip()
+                    if clip_path and os.path.isfile(clip_path):
+                        clip_ready = True
+                        break
+                row.update({
+                    "current_start_image_path": normal_start,
+                    "start_image_path": normal_start,
+                    "existing_start_image_path": normal_start,
+                    "image_path": normal_start,
+                    "image_ready": True,
+                    "image_mode": "existing",
+                    "image_model": "existing",
+                    "source_image_model": "own_images",
+                    "status": "Ready" if clip_ready else "Needs clip",
+                })
+            state["shots"] = rows
+            state["own_images_enabled"] = True
+            state["updated_at"] = datetime.now().isoformat(timespec="seconds")
+            _musicclip_write_json_atomic(state_path, state)
+        except Exception:
+            pass
+
+    return {
+        "ok": True,
+        "changed": True,
+        "enabled": True,
+        "output_dir": run_dir,
+        "synced_count": len(synced),
+        "message": f"Linked {len(synced)} shot(s) to normal full-run start images.",
+    }
+
+
+def _musicclip_apply_own_images_to_plan_file(plan_path: str, payload: dict | None = None, label: str = "LTX director plan") -> dict:
+    """Assign supplied images as existing starts; the real LTX run copies them.
+
+    This deliberately does not create ltx_review_current. The regular bridge is
+    left in charge of creating <job>/ltx_full_run/<timestamp>/LTXxx_start.png.
+    """
+    path = str(plan_path or "").strip()
+    if not path or not os.path.isfile(path):
+        return {"ok": False, "changed": False, "message": f"{label}: plan not found"}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            plan = json.load(f)
+    except Exception as exc:
+        return {"ok": False, "changed": False, "message": f"{label}: could not read plan ({exc})"}
+    if not isinstance(plan, dict):
+        return {"ok": False, "changed": False, "message": f"{label}: plan is not an object"}
+
+    config = _musicclip_own_images_config(payload, plan)
+    old_meta = plan.get("own_images") if isinstance(plan.get("own_images"), dict) else {}
+    was_enabled = _musicclip_bool_value(old_meta.get("enabled"), False)
+    if not config.get("selected") and not was_enabled:
+        return {"ok": True, "changed": False, "enabled": False, "message": "own images disabled"}
+
+    shots, key = _musicclip_ltx_shot_list_ref(plan)
+    shots = [shot for shot in (shots or []) if isinstance(shot, dict)]
+    if not shots:
+        return {"ok": False, "changed": False, "message": f"{label}: no shots were found"}
+
+    source_paths = list(config.get("paths") or [])
+    if not source_paths:
+        # Resumes remain valid after a successful full run, because the plan is
+        # synced to its normal LTXxx_start.png copies. Do not demand the originals.
+        existing_assignments = []
+        for idx, shot in enumerate(shots, start=1):
+            sid = str(shot.get("id") or shot.get("shot_id") or f"LTX{idx:02d}").strip() or f"LTX{idx:02d}"
+            existing = ""
+            for path_key in ("current_start_image_path", "start_image_path", "existing_start_image_path", "image_path", "own_image_source_path"):
+                existing = _musicclip_valid_own_image_path(shot.get(path_key))
+                if existing:
+                    break
+            if not existing:
+                existing = _musicclip_full_run_start_image_for_shot(path, sid)
+            if not existing:
+                return {
+                    "ok": False,
+                    "changed": False,
+                    "enabled": True,
+                    "message": "Use own images is enabled, but a supplied/full-run start image is missing. Re-add the original images or restore the job's full-run folder.",
+                }
+            existing_assignments.append({
+                "shot_id": sid,
+                "source_index": int(shot.get("own_image_source_index") or 0),
+                "source_path": str(shot.get("own_image_source_path") or existing),
+                "assigned_path": existing,
+            })
+        if was_enabled:
+            return {
+                "ok": True,
+                "changed": False,
+                "enabled": True,
+                "shot_count": len(shots),
+                "source_count": int(old_meta.get("source_count") or 0),
+                "assignments": existing_assignments,
+                "message": "Using the existing supplied/full-run start images stored by this job.",
+            }
+        return {"ok": False, "changed": False, "message": "Use own images is selected, but no readable images were supplied."}
+
+    source_count = len(source_paths)
+    shot_count = len(shots)
+    same_mapping = (
+        str(old_meta.get("signature") or "") == str(config.get("signature") or "")
+        and int(old_meta.get("shot_count") or 0) == shot_count
+        and isinstance(old_meta.get("assignments"), list)
+        and len(old_meta.get("assignments") or []) == shot_count
+    )
+    assignment_indices = []
+    if same_mapping:
+        try:
+            assignment_indices = [int(item.get("source_index")) for item in old_meta.get("assignments")]
+            if any(index < 0 or index >= source_count for index in assignment_indices):
+                same_mapping = False
+        except Exception:
+            same_mapping = False
+    if not same_mapping:
+        seed = random.SystemRandom().randrange(1, 2**31 - 1)
+        rng = random.Random(seed)
+        if source_count == shot_count:
+            assignment_indices = list(range(source_count))
+        elif source_count > shot_count:
+            # Randomly skip extras, but keep the selected survivors in list order.
+            assignment_indices = sorted(rng.sample(range(source_count), shot_count))
+        else:
+            # Use each supplied image once in list order, then randomly reuse.
+            assignment_indices = list(range(source_count))
+            assignment_indices.extend(rng.randrange(source_count) for _ in range(shot_count - source_count))
+    else:
+        seed = int(old_meta.get("assignment_seed") or 0)
+
+    assignments = []
+    for idx, shot in enumerate(shots, start=1):
+        sid = str(shot.get("id") or shot.get("shot_id") or f"LTX{idx:02d}").strip() or f"LTX{idx:02d}"
+        shot["id"] = sid
+        if "shot_id" in shot:
+            shot["shot_id"] = sid
+        source_index = int(assignment_indices[idx - 1])
+        source_path = source_paths[source_index]
+        normal_full_run_path = _musicclip_full_run_start_image_for_shot(path, sid) if same_mapping else ""
+        assigned_path = normal_full_run_path or source_path
+        shot.update({
+            "start_image_path": assigned_path,
+            "current_start_image_path": assigned_path,
+            "existing_start_image_path": assigned_path,
+            "image_path": assigned_path,
+            "image_ready": True,
+            "image_mode": "existing",
+            "image_model": "existing",
+            "source_image_model": "own_images",
+            "own_images_enabled": True,
+            "own_image_source_path": source_path,
+            "own_image_source_index": source_index,
+        })
+        for bad_key in ("skip_image_generation", "skip_start_image_generation", "use_existing_start_images", "use_review_current_images", "use_existing_start_image"):
+            shot.pop(bad_key, None)
+        assignments.append({
+            "shot_id": sid,
+            "source_index": source_index,
+            "source_path": source_path,
+            "assigned_path": assigned_path,
+            "full_run_start_path": normal_full_run_path,
+        })
+
+    plan[key] = shots
+    plan["own_images"] = {
+        "enabled": True,
+        "source_paths": source_paths,
+        "source_count": source_count,
+        "shot_count": shot_count,
+        "signature": str(config.get("signature") or ""),
+        "assignment_seed": int(seed),
+        "assignments": assignments,
+        "full_run_naming": "ltx_full_run/<timestamp>/LTXxx_start.png",
+        "updated_at": datetime.now().isoformat(timespec="seconds"),
+    }
+    plan["own_images_enabled"] = True
+    plan["image_mode"] = "existing"
+    plan["image_model"] = "existing"
+    for bad_key in ("skip_image_generation", "skip_start_image_generation", "use_existing_start_images", "use_review_current_images"):
+        plan.pop(bad_key, None)
+
+    try:
+        _musicclip_write_json_atomic(path, plan)
+    except Exception as exc:
+        return {"ok": False, "changed": False, "message": f"{label}: could not save own-image assignments ({exc})"}
+
+    _musicclip_update_existing_own_image_review_state(path, assignments)
+
+    skipped = max(0, source_count - shot_count)
+    reused = max(0, shot_count - source_count)
+    detail = []
+    if skipped:
+        detail.append(f"randomly skipped {skipped} extra image(s)")
+    if reused:
+        detail.append(f"randomly reused images for {reused} additional shot(s)")
+    suffix_text = f"; {', '.join(detail)}" if detail else ""
+    return {
+        "ok": True,
+        "changed": True,
+        "enabled": True,
+        "shot_count": shot_count,
+        "source_count": source_count,
+        "assignments": assignments,
+        "message": f"Assigned {source_count} supplied image(s) to {shot_count} LTX shot(s){suffix_text}. The normal full run will copy them to LTXxx_start.png.",
+    }
+
+
+def _musicclip_copy_own_image_for_requested_output(source_path: str, output_dir: str, start_image_name: str) -> str:
+    source = _musicclip_valid_own_image_path(source_path)
+    if not source:
+        return ""
+    out_dir = str(output_dir or "").strip()
+    name = str(start_image_name or "").strip()
+    if not out_dir or not name:
+        return source
+    try:
+        target = (Path(out_dir).expanduser().resolve() / os.path.basename(name)).resolve()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            if target.exists() and os.path.samefile(source, target):
+                return str(target)
+        except Exception:
+            pass
+        if target.suffix.lower() == Path(source).suffix.lower():
+            shutil.copy2(source, target)
+        else:
+            pixmap = QPixmap(source)
+            if pixmap.isNull() or not pixmap.save(str(target), "PNG"):
+                shutil.copy2(source, target)
+        return str(target) if target.is_file() and target.stat().st_size > 0 else ""
+    except Exception:
+        return ""
+
+
+
+def _musicclip_prepare_own_images_full_run(plan_path: str, payload: dict | None = None) -> dict:
+    """Materialize supplied images as the normal LTXxx_start.png job assets.
+
+    The first run creates one dated full-run folder. Every later call reuses that
+    exact folder and only restores files that are genuinely missing. This makes
+    own images indistinguishable from successfully generated start images to all
+    LTX backends without creating duplicate run folders on resume/review.
+    """
+    path = str(plan_path or "").strip()
+    if not path or not os.path.isfile(path):
+        return {"ok": False, "message": "Own-images full run: director plan not found."}
+    try:
+        plan = json.loads(Path(path).read_text(encoding="utf-8"))
+    except Exception as exc:
+        return {"ok": False, "message": f"Own-images full run: could not read director plan ({exc})."}
+    if not isinstance(plan, dict):
+        return {"ok": False, "message": "Own-images full run: invalid director plan."}
+
+    shots, key = _musicclip_ltx_shot_list_ref(plan)
+    shots = [shot for shot in (shots or []) if isinstance(shot, dict)]
+    if not shots:
+        return {"ok": False, "message": "Own-images full run: no shots found."}
+
+    payload = dict(payload or {})
+    meta = plan.get("own_images") if isinstance(plan.get("own_images"), dict) else {}
+    run_root = (Path(path).expanduser().resolve().parent / "ltx_full_run").resolve()
+    run_root.mkdir(parents=True, exist_ok=True)
+
+    # Reuse only a real child of this job's ltx_full_run folder. Never accept the
+    # review folder or an arbitrary output base as the permanent start-image dir.
+    candidates = []
+    for raw in (
+        payload.get("output_dir"),
+        meta.get("prepared_full_run_dir"),
+        meta.get("full_run_dir"),
+    ):
+        try:
+            candidate = Path(str(raw or "")).expanduser().resolve()
+        except Exception:
+            continue
+        if candidate.parent == run_root and candidate.is_dir():
+            candidates.append(candidate)
+    run_dir = candidates[0] if candidates else None
+
+    if run_dir is None:
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        run_dir = run_root / stamp
+        suffix = 1
+        while run_dir.exists():
+            run_dir = run_root / f"{stamp}_{suffix:02d}"
+            suffix += 1
+        try:
+            run_dir.mkdir(parents=True, exist_ok=False)
+        except Exception as exc:
+            return {"ok": False, "message": f"Own-images full run: could not create {run_dir} ({exc})."}
+
+    copied = []
+    reused = 0
+    try:
+        assignments = meta.get("assignments") if isinstance(meta.get("assignments"), list) else []
+        assignment_by_id = {str(item.get("shot_id") or ""): item for item in assignments if isinstance(item, dict)}
+        for idx, shot in enumerate(shots, start=1):
+            sid = str(shot.get("id") or shot.get("shot_id") or f"LTX{idx:02d}").strip() or f"LTX{idx:02d}"
+            stem = _musicclip_safe_own_image_shot_stem(sid, idx)
+            target = (run_dir / f"{stem}_start.png").resolve()
+
+            # Existing normal start images are permanent job assets. Never copy
+            # over them merely because Start/Resume/Review was clicked again.
+            if target.is_file() and target.stat().st_size > 0:
+                target_s = str(target)
+                reused += 1
+                source = str((assignment_by_id.get(sid) or {}).get("source_path") or shot.get("own_image_source_path") or target_s)
+            else:
+                source = ""
+                assignment = assignment_by_id.get(sid) or {}
+                for value in (
+                    assignment.get("source_path"),
+                    shot.get("own_image_source_path"),
+                    shot.get("existing_start_image_path"),
+                    shot.get("current_start_image_path"),
+                    shot.get("start_image_path"),
+                    shot.get("image_path"),
+                ):
+                    candidate = _musicclip_valid_own_image_path(value)
+                    if candidate and os.path.normcase(candidate) != os.path.normcase(str(target)):
+                        source = candidate
+                        break
+                if not source:
+                    raise RuntimeError(f"No readable supplied image is assigned to {sid}.")
+                # LTX/Pillow detects the real image format from file contents;
+                # a byte-for-byte copy is safer here than constructing QPixmap in
+                # a worker/headless queue thread. The normal LTXxx_start.png name
+                # is retained as the workflow contract.
+                shutil.copy2(source, target)
+                if not target.is_file() or target.stat().st_size <= 0:
+                    raise RuntimeError(f"The prepared start image is empty: {target.name}")
+                target_s = str(target)
+
+            shot.update({
+                "start_image_path": target_s,
+                "current_start_image_path": target_s,
+                "existing_start_image_path": target_s,
+                "image_path": target_s,
+                "image_ready": True,
+                "image_mode": "existing",
+                "image_model": "existing",
+                "source_image_model": "own_images",
+                "own_images_enabled": True,
+            })
+            copied.append({"shot_id": sid, "source_path": source, "start_image_path": target_s})
+
+            assignment = assignment_by_id.get(sid)
+            if assignment is not None:
+                assignment["assigned_path"] = target_s
+                assignment["full_run_start_path"] = target_s
+
+        plan[key] = shots
+        meta["enabled"] = True
+        meta["prepared_full_run_dir"] = str(run_dir)
+        meta["full_run_dir"] = str(run_dir)
+        meta["prepared_at"] = datetime.now().isoformat(timespec="seconds")
+        meta["prepared_images"] = copied
+        meta["assignments"] = assignments
+        plan["own_images"] = meta
+        plan["own_images_enabled"] = True
+        plan["image_mode"] = "existing"
+        plan["image_model"] = "existing"
+        _musicclip_write_json_atomic(path, plan)
+    except Exception as exc:
+        return {"ok": False, "message": f"Own-images full run preparation failed: {exc}"}
+
+    return {
+        "ok": True,
+        "output_dir": str(run_dir),
+        "copied_count": max(0, len(copied) - reused),
+        "reused_count": reused,
+        "images": copied,
+        "message": f"Own images ready: {len(copied)} normal LTX start image(s) in the active full-run folder.",
+    }
+
+def _musicclip_patch_own_images_bridge(mod):
+    """Route supplied images through the bridge's normal existing-image path."""
+    if mod is None or bool(getattr(mod, "_framevision_own_images_patched", False)):
+        return mod
+    try:
+        original_create_director = getattr(mod, "create_ltx_director_plan", None)
+        if callable(original_create_director):
+            def _create_director_with_own_images(payload):
+                p = dict(payload or {})
+                if _musicclip_bool_value(p.get("msr_enabled"), False):
+                    p.update({"own_images_enabled": False, "own_images_selected": False, "own_image_paths": []})
+                    return original_create_director(p)
+                result = original_create_director(p)
+                if not isinstance(result, dict) or not bool(result.get("ok")):
+                    return result
+                plan_path = ""
+                for name in ("ltx_director_plan_path", "director_plan_path", "plan_path"):
+                    plan_path = str(result.get(name) or "").strip()
+                    if plan_path:
+                        break
+                report = _musicclip_apply_own_images_to_plan_file(plan_path, p, "LTX director plan")
+                result["own_images_report"] = report
+                if _musicclip_own_images_config(p).get("selected") and not bool(report.get("ok")):
+                    failed = dict(result)
+                    failed["ok"] = False
+                    failed["message"] = str(report.get("message") or "Could not assign supplied images.")
+                    return failed
+                if report.get("enabled"):
+                    warnings = result.get("warnings") if isinstance(result.get("warnings"), list) else []
+                    warnings.append(str(report.get("message") or "Supplied images assigned."))
+                    result["warnings"] = warnings
+                return result
+            setattr(mod, "create_ltx_director_plan", _create_director_with_own_images)
+
+        original_generate = getattr(mod, "generate_ltx_start_image_for_shot", None)
+        if callable(original_generate):
+            def _reuse_supplied_start_image(payload):
+                p = dict(payload or {})
+                if _musicclip_bool_value(p.get("msr_enabled"), False):
+                    return original_generate(p)
+                plan_path = _musicclip_own_prompt_plan_path(p)
+                if plan_path and _musicclip_plan_uses_own_images(plan_path):
+                    shot_id = str(p.get("shot_id") or "").strip()
+                    # Never re-run/randomize own-image assignment during a shot or
+                    # review action. The caller's explicit current image is
+                    # authoritative; otherwise resolve the already-saved mapping.
+                    source_path = _musicclip_valid_own_image_path(
+                        p.get("existing_start_image_path")
+                        or p.get("current_start_image_path")
+                        or p.get("start_image_path")
+                    ) or _musicclip_plan_start_image_for_shot(plan_path, shot_id)
+                    if source_path:
+                        final_path = _musicclip_copy_own_image_for_requested_output(
+                            source_path,
+                            str(p.get("output_dir") or ""),
+                            str(p.get("start_image_name") or ""),
+                        ) or source_path
+                        return {
+                            "ok": True,
+                            "shot_id": shot_id,
+                            "start_image_path": final_path,
+                            "image_model": "existing",
+                            "source_image_model": "own_images",
+                            "message": "Using the saved shot-specific image; text-to-image generation was skipped.",
+                        }
+                return original_generate(p)
+            setattr(mod, "generate_ltx_start_image_for_shot", _reuse_supplied_start_image)
+
+        original_single = getattr(mod, "run_single_ltx_shot_test", None)
+        if callable(original_single):
+            def _single_with_own_image(payload):
+                p = dict(payload or {})
+                if _musicclip_bool_value(p.get("msr_enabled"), False):
+                    p.update({"own_images_enabled": False, "own_images_selected": False, "own_image_paths": []})
+                    return original_single(p)
+                plan_path = _musicclip_own_prompt_plan_path(p)
+                if plan_path and _musicclip_plan_uses_own_images(plan_path):
+                    shot_id = str(p.get("shot_id") or "").strip()
+                    # The review/full-run caller already knows the exact image for
+                    # this shot. Preserve it instead of reapplying the complete
+                    # random assignment table on every single-shot call.
+                    start_path = _musicclip_valid_own_image_path(
+                        p.get("existing_start_image_path")
+                        or p.get("current_start_image_path")
+                        or p.get("start_image_path")
+                    ) or _musicclip_plan_start_image_for_shot(plan_path, shot_id)
+                    if not start_path:
+                        return {"ok": False, "message": f"Saved start image was not found for {shot_id}."}
+                    p.update({
+                        "image_mode": "existing",
+                        "image_model": "existing",
+                        "existing_start_image_path": start_path,
+                        "own_images_enabled": True,
+                        "character_reference": {"enabled": False, "mode": "disabled", "reason": "own_images"},
+                    })
+                    for bad_key in ("skip_image_generation", "skip_start_image_generation", "use_existing_start_images"):
+                        p.pop(bad_key, None)
+                return original_single(p)
+            setattr(mod, "run_single_ltx_shot_test", _single_with_own_image)
+
+        original_run_all = getattr(mod, "run_all_ltx_director_shots", None)
+        if callable(original_run_all):
+            def _run_all_with_own_images(payload):
+                p = dict(payload or {})
+                if _musicclip_bool_value(p.get("msr_enabled"), False):
+                    p.update({"own_images_enabled": False, "own_images_selected": False, "own_image_paths": [], "own_images_prepared": False})
+                    return original_run_all(p)
+                plan_path = _musicclip_own_prompt_plan_path(p)
+                own_enabled = False
+                if plan_path:
+                    report = _musicclip_apply_own_images_to_plan_file(plan_path, p, "LTX full-run plan")
+                    selected_now = bool(_musicclip_own_images_config(p).get("selected"))
+                    if selected_now and not bool(report.get("ok")):
+                        return {"ok": False, "message": str(report.get("message") or "Could not assign supplied images before generation.")}
+                    own_enabled = bool(report.get("enabled") or _musicclip_plan_uses_own_images(plan_path))
+                    if own_enabled:
+                        p["image_mode"] = "existing"
+                        p["image_model"] = "existing"
+                        p["own_images_enabled"] = True
+                        p["own_images_selected"] = True
+                        p["character_reference"] = {"enabled": False, "mode": "disabled", "reason": "own_images"}
+                        p.pop("skip_image_generation", None)
+                        p.pop("skip_start_image_generation", None)
+
+                        # This is the missing hand-off: create the exact files a
+                        # normal image-generation phase would have produced, then
+                        # point the selected LTX backend at that one active folder.
+                        # Review continuation already has its own routing and must
+                        # not create/copy a full-run folder again.
+                        is_review_continue = bool(
+                            _musicclip_bool_value(p.get("review_continue_missing_only"), False)
+                            or _musicclip_bool_value(p.get("use_review_current_images"), False)
+                        )
+                        if not is_review_continue:
+                            prepared_dir = str(p.get("output_dir") or "").strip()
+                            already_prepared = bool(
+                                _musicclip_bool_value(p.get("own_images_prepared"), False)
+                                and prepared_dir
+                                and os.path.isdir(prepared_dir)
+                                and Path(prepared_dir).resolve().parent.name.lower() == "ltx_full_run"
+                            )
+                            if not already_prepared:
+                                prepared = _musicclip_prepare_own_images_full_run(plan_path, p)
+                                if not bool(prepared.get("ok")):
+                                    return {"ok": False, "message": str(prepared.get("message") or "Could not prepare supplied images for LTX.")}
+                                p["output_dir"] = str(prepared.get("output_dir") or "")
+                                p["own_images_prepared"] = True
+                                p["own_images_prepared_count"] = int(len(prepared.get("images") or []))
+                result = original_run_all(p)
+                if own_enabled and plan_path:
+                    result_dict = result if isinstance(result, dict) else {}
+                    sync_report = _musicclip_sync_own_images_to_full_run(plan_path, str(result_dict.get("output_dir") or p.get("output_dir") or ""))
+                    if isinstance(result, dict):
+                        result["own_images_full_run_sync"] = sync_report
+                return result
+            setattr(mod, "run_all_ltx_director_shots", _run_all_with_own_images)
+
+        original_load_review = getattr(mod, "load_ltx_review_state", None)
+        if callable(original_load_review):
+            def _load_review_with_own_images(payload):
+                p = dict(payload or {})
+                if _musicclip_bool_value(p.get("msr_enabled"), False):
+                    return original_load_review(p)
+                plan_path = _musicclip_own_prompt_plan_path(p)
+                if plan_path and _musicclip_plan_uses_own_images(plan_path):
+                    _musicclip_sync_own_images_to_full_run(plan_path)
+                    _musicclip_apply_own_images_to_plan_file(plan_path, p, "LTX review plan")
+                result = original_load_review(p)
+                if not isinstance(result, dict) or not plan_path or not _musicclip_plan_uses_own_images(plan_path):
+                    return result
+                try:
+                    with open(plan_path, "r", encoding="utf-8") as f:
+                        plan = json.load(f)
+                    by_id = {}
+                    shots, _key = _musicclip_ltx_shot_list_ref(plan)
+                    for shot in shots or []:
+                        if not isinstance(shot, dict):
+                            continue
+                        sid = str(shot.get("id") or shot.get("shot_id") or "").strip()
+                        if sid:
+                            by_id[sid] = shot
+
+                    rows_value = result.get("shots")
+                    if isinstance(rows_value, dict):
+                        iterable = [(str(sid), row) for sid, row in rows_value.items() if isinstance(row, dict)]
+                    else:
+                        iterable = []
+                        for row in (rows_value or []):
+                            if isinstance(row, dict):
+                                iterable.append((str(row.get("shot_id") or row.get("id") or "").strip(), row))
+                    for sid, row in iterable:
+                        if not sid:
+                            continue
+                        shot = by_id.get(sid, {})
+                        row_start = ""
+                        for path_key in ("current_start_image_path", "start_image_path", "existing_start_image_path", "image_path"):
+                            row_start = _musicclip_valid_own_image_path(row.get(path_key))
+                            if row_start:
+                                break
+                        start_path = row_start or _musicclip_plan_start_image_for_shot(plan_path, sid)
+                        if not start_path:
+                            continue
+                        clip_ready = bool(row.get("clip_ready"))
+                        if not clip_ready:
+                            for clip_key in ("current_clip_path", "clip_path", "sync_clip_path", "ltx_clip_path", "current_raw_clip_path"):
+                                clip_path = str(row.get(clip_key) or "").strip()
+                                if clip_path and os.path.isfile(clip_path):
+                                    clip_ready = True
+                                    break
+                        row.update({
+                            "start_image_path": start_path,
+                            "current_start_image_path": start_path,
+                            "existing_start_image_path": start_path,
+                            "image_path": start_path,
+                            "image_ready": True,
+                            "clip_ready": clip_ready,
+                            "image_mode": "existing",
+                            "image_model": "existing",
+                            "source_image_model": "own_images",
+                            "status": "Ready" if clip_ready else "Needs clip",
+                        })
+                        if not row.get("image_prompt"):
+                            row["image_prompt"] = str(shot.get("director_image_prompt") or shot.get("image_prompt") or "Supplied image")
+                    result["own_images_enabled"] = True
+                except Exception:
+                    pass
+                return result
+            setattr(mod, "load_ltx_review_state", _load_review_with_own_images)
+
+        setattr(mod, "_framevision_own_images_patched", True)
+        base_bridge = getattr(mod, "_BASE", None)
+        if base_bridge is not None and base_bridge is not mod:
+            _musicclip_patch_own_images_bridge(base_bridge)
+    except Exception:
+        pass
+    return mod
+
+
+_MUSICCLIP_INT4_AUTO_VRAM_THRESHOLD_GB = 23.0
+_MUSICCLIP_CUDA_VRAM_GB_CACHE: Optional[float] = None
+_MUSICCLIP_CUDA_VRAM_PROBED = False
+
+
+def _musicclip_detect_cuda_vram_gb(int4_module=None) -> Optional[float]:
+    """Detect total CUDA VRAM once without importing Torch into the UI process.
+
+    Prefer nvidia-smi because it is fast and does not reserve CUDA memory. Fall
+    back to the isolated .ltx23 Python only when nvidia-smi is unavailable.
+    Unknown cards keep the conservative automatic VRAM planner enabled.
+    """
+    global _MUSICCLIP_CUDA_VRAM_GB_CACHE, _MUSICCLIP_CUDA_VRAM_PROBED
+    if _MUSICCLIP_CUDA_VRAM_PROBED:
+        return _MUSICCLIP_CUDA_VRAM_GB_CACHE
+    _MUSICCLIP_CUDA_VRAM_PROBED = True
+
+    # Optional explicit override for portable/debug installations.
+    for env_name in ("FRAMEVISION_MUSICCLIP_CUDA_VRAM_GB", "FRAMEVISION_LTX23_VRAM_GB"):
+        try:
+            raw = str(os.environ.get(env_name) or "").strip()
+            if raw:
+                value = float(raw)
+                if value > 0:
+                    _MUSICCLIP_CUDA_VRAM_GB_CACHE = value
+                    return value
+        except Exception:
+            pass
+
+    creationflags = 0
+    try:
+        creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    except Exception:
+        creationflags = 0
+
+    candidates = []
+    try:
+        found = shutil.which("nvidia-smi") or shutil.which("nvidia-smi.exe")
+        if found:
+            candidates.append(found)
+    except Exception:
+        pass
+    for base in (os.environ.get("ProgramW6432"), os.environ.get("ProgramFiles")):
+        if base:
+            candidates.append(os.path.join(base, "NVIDIA Corporation", "NVSMI", "nvidia-smi.exe"))
+
+    seen = set()
+    for exe in candidates:
+        try:
+            key = os.path.normcase(os.path.abspath(str(exe)))
+            if key in seen:
+                continue
+            seen.add(key)
+            if os.path.isabs(str(exe)) and not os.path.isfile(str(exe)):
+                continue
+            proc = subprocess.run(
+                [str(exe), "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=6,
+                creationflags=creationflags,
+            )
+            if proc.returncode != 0:
+                continue
+            values = []
+            for line in str(proc.stdout or "").splitlines():
+                match = re.search(r"([0-9]+(?:\.[0-9]+)?)", line)
+                if match:
+                    values.append(float(match.group(1)) / 1024.0)
+            if values:
+                # FrameVision normally uses one card. Respect CUDA_VISIBLE_DEVICES
+                # when it starts with a numeric physical GPU index.
+                selected = 0
+                visible = str(os.environ.get("CUDA_VISIBLE_DEVICES") or "").strip().split(",")[0].strip()
+                if visible.isdigit():
+                    selected = max(0, min(int(visible), len(values) - 1))
+                value = float(values[selected])
+                _MUSICCLIP_CUDA_VRAM_GB_CACHE = value
+                return value
+        except Exception:
+            continue
+
+    # Reliable fallback through the isolated LTX environment. This happens only
+    # once per Music Clip Creator process and does not affect the generation CLI.
+    python_exe = ""
+    try:
+        status_fn = getattr(int4_module, "int4_install_status", None)
+        if callable(status_fn):
+            status = status_fn(Path(_musicclip_project_root()))
+            if isinstance(status, dict):
+                python_exe = str(status.get("python_exe") or "").strip()
+    except Exception:
+        python_exe = ""
+    if not python_exe:
+        root = Path(_musicclip_project_root())
+        for candidate in (
+            root / "environments" / ".ltx23" / "python.exe",
+            root / "environments" / ".ltx23" / "Scripts" / "python.exe",
+            root / "environments" / ".ltx23" / "bin" / "python",
+        ):
+            if candidate.is_file():
+                python_exe = str(candidate)
+                break
+    if python_exe and os.path.isfile(python_exe):
+        try:
+            code = (
+                "import torch; "
+                "print(torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory/(1024**3) "
+                "if torch.cuda.is_available() else '')"
+            )
+            proc = subprocess.run(
+                [python_exe, "-c", code],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=25,
+                creationflags=creationflags,
+            )
+            if proc.returncode == 0:
+                value = float(str(proc.stdout or "").strip().splitlines()[-1])
+                if value > 0:
+                    _MUSICCLIP_CUDA_VRAM_GB_CACHE = value
+                    return value
+        except Exception:
+            pass
+    return None
+
+
+def _musicclip_patch_int4_vram_policy(mod):
+    """Match Music Clip Creator INT4 VRAM flags to the fast LTX UI policy.
+
+    Cards with at least 23 GB use the CLI's fixed per-card profile, which keeps
+    Stage 1 resident enough for the ~9-10 second steps seen on a 24 GB card.
+    Smaller or unknown cards retain the automatic VRAM planner for safety.
+    """
+    if mod is None or bool(getattr(mod, "_framevision_musicclip_int4_vram_policy_patched", False)):
+        return mod
+    try:
+        original_build = getattr(mod, "_build_int4_args", None)
+        if not callable(original_build):
+            return mod
+
+        def _build_with_card_policy(*args, **kwargs):
+            command = list(original_build(*args, **kwargs))
+            command = [
+                item for item in command
+                if str(item) not in {"--int4-auto-vram", "--no-int4-auto-vram"}
+            ]
+            detected_gb = _musicclip_detect_cuda_vram_gb(mod)
+            policy_flag = (
+                "--no-int4-auto-vram"
+                if detected_gb is not None and detected_gb >= _MUSICCLIP_INT4_AUTO_VRAM_THRESHOLD_GB
+                else "--int4-auto-vram"
+            )
+            insert_at = len(command)
+            try:
+                profile_index = command.index("--vram-profile")
+                insert_at = min(len(command), profile_index + 2)
+            except ValueError:
+                try:
+                    insert_at = command.index("--prompt")
+                except ValueError:
+                    pass
+            command.insert(insert_at, policy_flag)
+            return command
+
+        setattr(mod, "_build_int4_args", _build_with_card_policy)
+        base_bridge = getattr(mod, "_BASE", None)
+        if base_bridge is not None:
+            setattr(base_bridge, "_ltx23_build_vramlab_direct_args", _build_with_card_policy)
+        setattr(mod, "_framevision_musicclip_int4_vram_policy_patched", True)
+    except Exception:
+        pass
+    return mod
+
+
+def _musicclip_patch_msr_location_override_bridge(mod):
+    """Let MSR V2 reuse the user-entered Locations / world list for backgrounds."""
+    if mod is None or bool(getattr(mod, "_framevision_msr_location_override_patched", False)):
+        return mod
+    try:
+        original_create_director = getattr(mod, "create_ltx_director_plan", None)
+        if callable(original_create_director):
+            def _create_director_with_msr_location_metadata(payload):
+                result = original_create_director(payload)
+                if not isinstance(result, dict) or not bool(result.get("ok")):
+                    return result
+                try:
+                    src = dict(payload or {})
+                    if not (_musicclip_bool_value(src.get("msr_enabled") or src.get("use_msr")) and _musicclip_bool_value(src.get("msr_automate_backgrounds"))):
+                        return result
+                    plan_path = ""
+                    for key in ("ltx_director_plan_path", "director_plan_path", "plan_path"):
+                        plan_path = str(result.get(key) or "").strip()
+                        if plan_path:
+                            break
+                    if not plan_path:
+                        return result
+                    try:
+                        with open(plan_path, "r", encoding="utf-8") as f:
+                            plan = json.load(f)
+                    except Exception:
+                        plan = {}
+                    locations = _musicclip_msr_location_override_list(src, plan)
+                    if locations:
+                        assignments = []
+                        shots, _key = _musicclip_ltx_shot_list_ref(plan if isinstance(plan, dict) else {})
+                        if isinstance(shots, list):
+                            for idx, shot in enumerate(shots):
+                                if isinstance(shot, dict):
+                                    sid = str(shot.get("id") or shot.get("shot_id") or shot.get("ltx_id") or shot.get("name") or f"LTX{idx + 1:02d}").strip() or f"LTX{idx + 1:02d}"
+                                    assignments.append({"shot_id": sid, "location": locations[idx % len(locations)], "prompt": _musicclip_msr_background_prompt_for_location(locations[idx % len(locations)], src, shot), "path": ""})
+                        _musicclip_apply_msr_location_override_metadata(plan_path, assignments, locations)
+                        warnings = result.get("warnings") if isinstance(result.get("warnings"), list) else []
+                        warnings.append(f"MSR automated backgrounds will use {len(locations)} user location(s) from Locations / world when the full run starts.")
+                        result["warnings"] = warnings
+                except Exception:
+                    pass
+                return result
+            setattr(mod, "create_ltx_director_plan", _create_director_with_msr_location_metadata)
+
+        original_run_all = getattr(mod, "run_all_ltx_director_shots", None)
+        if callable(original_run_all):
+            def _run_all_with_msr_location_override(payload):
+                prepared_payload = dict(payload or {})
+                prep = _musicclip_prepare_msr_location_override_backgrounds(mod, prepared_payload)
+                if isinstance(prep, dict) and not bool(prep.get("ok", True)):
+                    return {"ok": False, "message": str(prep.get("message") or "MSR location override preparation failed.")}
+                if isinstance(prep, dict) and isinstance(prep.get("payload"), dict):
+                    prepared_payload = dict(prep.get("payload") or {})
+                result = original_run_all(prepared_payload)
+                if isinstance(result, dict) and bool(prep.get("changed")):
+                    warnings = result.get("warnings") if isinstance(result.get("warnings"), list) else []
+                    warnings.append(str(prep.get("message") or "MSR background location overrides prepared."))
+                    result["warnings"] = warnings
+                return result
+            setattr(mod, "run_all_ltx_director_shots", _run_all_with_msr_location_override)
+
+        original_single = getattr(mod, "run_single_ltx_shot_test", None)
+        if callable(original_single):
+            def _single_with_msr_location_override(payload):
+                prepared_payload = dict(payload or {})
+                prep = _musicclip_prepare_msr_location_override_backgrounds(mod, prepared_payload)
+                if isinstance(prep, dict) and bool(prep.get("changed")) and isinstance(prep.get("payload"), dict):
+                    single_payload = dict(prep.get("payload") or {})
+                    shot_id = str(single_payload.get("shot_id") or "").strip()
+                    bg_paths = list(single_payload.get("msr_background_paths") or [])
+                    if shot_id and bg_paths:
+                        plan_path = _musicclip_own_prompt_plan_path(single_payload)
+                        try:
+                            with open(plan_path, "r", encoding="utf-8") as f:
+                                plan = json.load(f)
+                            shots, _key = _musicclip_ltx_shot_list_ref(plan)
+                            if isinstance(shots, list):
+                                for idx, shot in enumerate(shots):
+                                    sid = str((shot or {}).get("id") or (shot or {}).get("shot_id") or (shot or {}).get("ltx_id") or (shot or {}).get("name") or f"LTX{idx + 1:02d}").strip() or f"LTX{idx + 1:02d}"
+                                    if sid == shot_id:
+                                        single_payload["msr_background_paths"] = [bg_paths[idx % len(bg_paths)]]
+                                        break
+                        except Exception:
+                            pass
+                    prepared_payload = single_payload
+                elif isinstance(prep, dict) and not bool(prep.get("ok", True)):
+                    return {"ok": False, "message": str(prep.get("message") or "MSR location override preparation failed.")}
+                return original_single(prepared_payload)
+            setattr(mod, "run_single_ltx_shot_test", _single_with_msr_location_override)
+
+        setattr(mod, "_framevision_msr_location_override_patched", True)
+    except Exception:
+        pass
+    return mod
+
+
 def _load_musicclip_planner_bridge():
     # Original/Wan2GP bridge. Keep this separate so the option can hide again
     # when this file is removed.
-    return _load_musicclip_bridge_file("musicclip_planner_bridge.py", "_framevision_musicclip_planner_bridge")
+    return _musicclip_patch_msr_location_override_bridge(_musicclip_patch_own_images_bridge(_musicclip_patch_own_prompts_bridge(_musicclip_patch_qwen2511_bridge(_musicclip_patch_krea2_bridge(_load_musicclip_bridge_file("musicclip_planner_bridge.py", "_framevision_musicclip_planner_bridge"))))))
+
+
+def _musicclip_patch_vramlab_fp16_checkpoint_guard(mod):
+    """Prevent the normal FP16/FP8 VRAM-Lab bridge from using INT4 paths.
+
+    Only repairs an invalid checkpoint selection. Valid existing FP16/FP8
+    checkpoint files remain untouched, and the INT4 bridge is not modified.
+    """
+    if mod is None or bool(getattr(mod, "_framevision_fp16_checkpoint_guard_patched", False)):
+        return mod
+
+    def _patch_target(target):
+        if target is None or bool(getattr(target, "_framevision_fp16_checkpoint_guard_target", False)):
+            return
+        original = getattr(target, "_ltx23_vramlab_ui_settings", None)
+        if not callable(original):
+            return
+
+        def _guarded_settings(*args, **kwargs):
+            settings = original(*args, **kwargs)
+            if not isinstance(settings, dict):
+                return settings
+            result = dict(settings)
+            root = Path(_musicclip_project_root())
+            fallback = root / "models" / "ltx23" / "distilled-1.1" / "ltx-2.3-22b-distilled-1.1.safetensors"
+            raw = str(result.get("checkpoint_path") or "").strip().strip('"')
+            invalid = not raw
+            if raw:
+                try:
+                    candidate = Path(raw)
+                    if not candidate.is_absolute():
+                        candidate = root / candidate
+                    candidate = candidate.resolve()
+                    low = str(candidate).replace("\\", "/").lower()
+                    invalid = (
+                        "models/ltx23_int4" in low
+                        or candidate.is_dir()
+                        or not candidate.is_file()
+                    )
+                except Exception:
+                    invalid = True
+            if invalid:
+                result["checkpoint_path"] = str(fallback)
+            return result
+
+        setattr(target, "_ltx23_vramlab_ui_settings", _guarded_settings)
+        setattr(target, "_framevision_fp16_checkpoint_guard_target", True)
+
+    try:
+        _patch_target(mod)
+        base = getattr(mod, "_BASE", None)
+        if base is not None and base is not mod:
+            _patch_target(base)
+        setattr(mod, "_framevision_fp16_checkpoint_guard_patched", True)
+    except Exception:
+        pass
+    return mod
 
 
 def _load_clip2ltx_bridge():
-    # Own LTX-VRAMLab bridge. This is the copy of the original bridge that calls
-    # helpers/ltx23_vram_lab_cli.py directly. It must not depend on the Wan2GP bridge.
-    return _load_musicclip_bridge_file("clip2ltx_cli.py", "_framevision_clip2ltx_bridge")
+    # Own LTX-VRAMLab FP16/FP8 bridge. This is the copy of the original bridge
+    # that calls helpers/ltx23_vram_lab_cli.py directly.
+    bridge = _load_musicclip_bridge_file("clip2ltx_cli.py", "_framevision_clip2ltx_bridge")
+    bridge = _musicclip_patch_vramlab_fp16_checkpoint_guard(bridge)
+    return _musicclip_patch_msr_location_override_bridge(_musicclip_patch_own_images_bridge(_musicclip_patch_own_prompts_bridge(_musicclip_patch_qwen2511_bridge(_musicclip_patch_krea2_bridge(bridge)))))
+
+
+def _load_music_ltx_int4_bridge():
+    # Isolated INT4 adapter. It reuses clip2ltx_cli.py planning/assembly but
+    # routes only the generation command to helpers/ltx_int4_cli.py.
+    bridge = _load_musicclip_bridge_file("music_ltx_int4.py", "_framevision_music_ltx_int4_bridge")
+    bridge = _musicclip_patch_int4_vram_policy(bridge)
+    return _musicclip_patch_msr_location_override_bridge(_musicclip_patch_own_images_bridge(_musicclip_patch_own_prompts_bridge(_musicclip_patch_qwen2511_bridge(_musicclip_patch_krea2_bridge(bridge)))))
+
+
+def _load_music_ltx25_fp16_bridge():
+    # LTX 2.5 keeps the mature clip2ltx planning/review/assembly contract and
+    # replaces only the final renderer with helpers/ltx25_helper.py.
+    bridge = _load_musicclip_bridge_file("music_ltx25_fp16.py", "_framevision_music_ltx25_fp16_bridge")
+    return _musicclip_patch_msr_location_override_bridge(_musicclip_patch_own_images_bridge(_musicclip_patch_own_prompts_bridge(_musicclip_patch_qwen2511_bridge(_musicclip_patch_krea2_bridge(bridge)))))
+
+
+def _load_music_ltx25_convrot_bridge():
+    # Same planner/assembly path, rendered by the isolated LTX 2.5 ConvRot worker.
+    bridge = _load_musicclip_bridge_file("music_ltx25_convrot.py", "_framevision_music_ltx25_convrot_bridge")
+    return _musicclip_patch_own_images_bridge(_musicclip_patch_own_prompts_bridge(_musicclip_patch_qwen2511_bridge(_musicclip_patch_krea2_bridge(bridge))))
+
+
+def _musicclip_default_llama_runner() -> str:
+    """Best-effort portable llama-server lookup for Music Clip Creator LTX.
+
+    Kept local to Music Clip Creator so this workflow no longer has to send new
+    users to Planner just to select an own GGUF text model.
+    """
+    try:
+        bin_dir = Path(_musicclip_project_root()) / "presets" / "bin"
+        for name in ("llama-server.exe", "llama-server", "server.exe", "server"):
+            cand = bin_dir / name
+            if cand.is_file():
+                return str(cand.resolve())
+    except Exception:
+        pass
+    return ""
 
 
 def _musicclip_abs_path(root: str, path: str) -> str:
@@ -317,6 +4345,11 @@ def _musicclip_whisper_model_dir(root: Optional[str] = None) -> str:
 
 def _musicclip_default_whisper_output_dir(root: Optional[str] = None) -> str:
     return os.path.join(str(root or _musicclip_project_root()), "output", "whisper")
+
+
+def _musicclip_default_ltx_videoclip_output_dir(root: Optional[str] = None) -> str:
+    """Default output folder for LTX Music Clip Creator jobs."""
+    return os.path.join(str(root or _musicclip_project_root()), "output", "videoclips", "ltx")
 
 
 def _musicclip_temp_dir(root: Optional[str] = None) -> str:
@@ -2639,6 +6672,161 @@ def _segments_from_list(items: list) -> list:
                 pass
     return out
 
+
+
+def _musicclip_load_ltx_bridge_module_for_queue(root_dir: str, backend: str = ""):
+    """Load the selected LTX bridge for a headless FrameVision Queue job."""
+    import importlib.util
+
+    root = Path(str(root_dir or _musicclip_project_root())).resolve()
+    selected = str(backend or "").strip().lower().replace("_", "-")
+    if selected in {"ltx25-fp16", "ltx25_fp16", "2.5-fp16", "25-fp16"}:
+        filenames = ["music_ltx25_fp16.py"]
+    elif selected in {"ltx25-convrot", "ltx25_convrot", "2.5-convrot", "25-convrot"}:
+        filenames = ["music_ltx25_convrot.py"]
+    elif selected in {"int4", "ltx-int4", "ltx23-int4", "sdnq-int4"}:
+        filenames = ["music_ltx_int4.py"]
+    elif selected in {"vramlab", "vram-lab", "ltx-vramlab"}:
+        filenames = ["clip2ltx_cli.py"]
+    elif selected in {"wan2gp", "wangp", "wan-gp", "wgp"}:
+        filenames = ["musicclip_planner_bridge.py"]
+    else:
+        # Old queue payloads did not store the selected backend. Preserve their
+        # old preference order; new 2.5 payloads always store an explicit backend.
+        filenames = ["music_ltx_int4.py", "clip2ltx_cli.py", "musicclip_planner_bridge.py"]
+
+    errors = []
+    for filename in filenames:
+        candidates = [root / "helpers" / filename, root / filename]
+        bridge_path = next((candidate for candidate in candidates if candidate.is_file()), None)
+        if bridge_path is None:
+            errors.append(f"{filename}: file not found")
+            continue
+        try:
+            module_name = f"_framevision_musicclip_queue_{bridge_path.stem}_{abs(hash(str(bridge_path)))}"
+            spec = importlib.util.spec_from_file_location(module_name, str(bridge_path))
+            if spec is None or spec.loader is None:
+                raise RuntimeError(f"Could not load module spec: {bridge_path}")
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)  # type: ignore[attr-defined]
+            available = getattr(module, "is_available", None)
+            if callable(available) and not bool(available()):
+                status_fn = getattr(module, "int4_install_status", None)
+                status = status_fn(root) if callable(status_fn) else {}
+                note = str(status.get("message") or "bridge reported unavailable") if isinstance(status, dict) else "bridge reported unavailable"
+                errors.append(f"{filename}: {note}")
+                continue
+            if not callable(getattr(module, "run_all_ltx_director_shots", None)):
+                errors.append(f"{filename}: run_all_ltx_director_shots is missing")
+                continue
+            if filename == "music_ltx_int4.py":
+                module = _musicclip_patch_int4_vram_policy(module)
+            return _musicclip_patch_own_images_bridge(_musicclip_patch_own_prompts_bridge(_musicclip_patch_qwen2511_bridge(_musicclip_patch_krea2_bridge(module))))
+        except BaseException as exc:
+            errors.append(f"{filename}: {type(exc).__name__}: {exc}")
+
+    raise FileNotFoundError("No usable queued LTX bridge was found. " + " | ".join(errors))
+
+
+def run_ltx_full_queue_payload(payload_path: str) -> int:
+    """Headless entrypoint used by FrameVision Queue for Music Clip Creator LTX full runs."""
+    try:
+        payload_path = str(payload_path or "")
+        if not payload_path or not os.path.isfile(payload_path):
+            print(f"[musicclip_ltx_queue] ERROR: payload not found: {payload_path}", flush=True)
+            return 2
+        with open(payload_path, "r", encoding="utf-8") as f:
+            payload = json.load(f)
+        if not isinstance(payload, dict):
+            print("[musicclip_ltx_queue] ERROR: payload JSON must be an object.", flush=True)
+            return 3
+
+        root_dir = str(payload.get("root_dir") or _musicclip_project_root())
+        selected_backend = str(payload.get("ltx_backend") or payload.get("ltx_generation_backend") or "")
+        bridge = _musicclip_load_ltx_bridge_module_for_queue(root_dir, selected_backend)
+
+        def _progress(text):
+            msg = str(text or "").strip()
+            if msg:
+                print(f"[musicclip_ltx_queue] {msg}", flush=True)
+
+        run_fn = getattr(bridge, "run_all_ltx_director_shots", None)
+        if not callable(run_fn):
+            print("[musicclip_ltx_queue] ERROR: run_all_ltx_director_shots is not available.", flush=True)
+            return 4
+
+        run_payload = dict(payload)
+        run_payload["progress_callback"] = _progress
+        run_payload.pop("cancel_check", None)
+        _progress(f"Starting queued LTX full run using backend: {run_payload.get('ltx_backend') or run_payload.get('ltx_generation_backend') or 'auto'}")
+        run_result = run_fn(run_payload)
+        if not isinstance(run_result, dict) or not bool(run_result.get("ok")):
+            msg = str(run_result.get("message") if isinstance(run_result, dict) else "LTX full run failed.")
+            print(f"[musicclip_ltx_queue] ERROR: {msg}", flush=True)
+            return 10
+
+        final_output = ""
+        assembly_result = {}
+        if bool(payload.get("assemble_after", True)):
+            assemble_fn = getattr(bridge, "assemble_ltx_music_video", None)
+            if not callable(assemble_fn):
+                print("[musicclip_ltx_queue] ERROR: assemble_ltx_music_video is not available.", flush=True)
+                return 11
+            assemble_payload = dict(payload)
+            assemble_payload["progress_callback"] = _progress
+            assemble_payload["output_dir"] = str(run_result.get("output_dir") or payload.get("output_dir") or "")
+            _progress("Starting queued LTX assembly...")
+            assembly_result = assemble_fn(assemble_payload)
+            if not isinstance(assembly_result, dict) or not bool(assembly_result.get("ok")):
+                msg = str(assembly_result.get("message") if isinstance(assembly_result, dict) else "LTX assembly failed.")
+                print(f"[musicclip_ltx_queue] ERROR: {msg}", flush=True)
+                return 12
+            final_output = str(assembly_result.get("final_output_path") or "")
+            if final_output and (bool(payload.get("use_hypir_x1_upscale", False)) or bool(payload.get("use_lanczos_x2_upsampling", False))):
+                try:
+                    try:
+                        from helpers.musicclip_postprocess import postprocess_music_video
+                    except Exception:
+                        from musicclip_postprocess import postprocess_music_video
+                    postprocess_music_video(
+                        final_output,
+                        use_hypir_x1=bool(payload.get("use_hypir_x1_upscale", False)),
+                        use_lanczos_x2=bool(payload.get("use_lanczos_x2_upsampling", False)),
+                        progress=_progress,
+                    )
+                except Exception as exc:
+                    print(f"[musicclip_ltx_queue] ERROR: final video upscale/restoration failed: {exc}", flush=True)
+                    return 14
+
+        queue_output_file = str(payload.get("queue_output_file") or "").strip()
+        if queue_output_file:
+            try:
+                Path(queue_output_file).parent.mkdir(parents=True, exist_ok=True)
+                if final_output and os.path.isfile(final_output):
+                    shutil.copy2(final_output, queue_output_file)
+                else:
+                    # Keep the queue from reporting an invisible success when only shot generation was requested.
+                    with open(queue_output_file, "w", encoding="utf-8") as marker:
+                        marker.write(json.dumps({"ok": True, "run_result": run_result, "assembly_result": assembly_result}, indent=2))
+            except Exception as copy_exc:
+                print(f"[musicclip_ltx_queue] ERROR: could not write queue output file: {copy_exc}", flush=True)
+                return 13
+
+        report_path = str(payload.get("queue_report_path") or "").strip()
+        if report_path:
+            try:
+                Path(report_path).parent.mkdir(parents=True, exist_ok=True)
+                with open(report_path, "w", encoding="utf-8") as f:
+                    json.dump({"ok": True, "run_result": run_result, "assembly_result": assembly_result, "queue_output_file": queue_output_file}, f, indent=2, ensure_ascii=False)
+            except Exception:
+                pass
+
+        _progress("Queued LTX job finished.")
+        return 0
+    except Exception as exc:
+        print(f"[musicclip_ltx_queue] ERROR: {exc}", flush=True)
+        return 1
+
 def run_queue_payload(payload_path: str) -> int:
     """Headless entrypoint used by queued jobs.
 
@@ -2675,6 +6863,8 @@ def run_queue_payload(payload_path: str) -> int:
         intro_fade = bool(payload.get("intro_fade", True))
         outro_fade = bool(payload.get("outro_fade", True))
         keep_source_bitrate = bool(payload.get("keep_source_bitrate", False))
+        use_hypir_x1_upscale = bool(payload.get("use_hypir_x1_upscale", False))
+        use_lanczos_x2_upsampling = bool(payload.get("use_lanczos_x2_upsampling", False))
         use_visual_overlay = bool(payload.get("use_visual_overlay", False))
         visual_strategy = int(payload.get("visual_strategy") or 0)
         visual_section_overrides = payload.get("visual_section_overrides") or None
@@ -2770,6 +6960,8 @@ def run_queue_payload(payload_path: str) -> int:
         intro_fade=intro_fade,
         outro_fade=outro_fade,
         keep_source_bitrate=keep_source_bitrate,
+        use_hypir_x1_upscale=use_hypir_x1_upscale,
+        use_lanczos_x2_upsampling=use_lanczos_x2_upsampling,
         use_visual_overlay=use_visual_overlay,
         visual_strategy=visual_strategy,
         visual_section_overrides=visual_section_overrides,
@@ -5116,6 +9308,150 @@ class LtxDirectorPlanWorker(QThread):
             self.failed.emit(str(exc))
 
 
+class LtxQueuePrepareWorker(QThread):
+    """Prepare Prompt Plan -> LTX Shot Plan -> LTX Director Plan off the UI thread.
+
+    This is used by the one-click LTX Queue/Generate button so the user does not
+    have to click three preparation buttons manually and the main app stays
+    responsive while the bridge creates JSON plans.
+    """
+
+    progress_text = Signal(str)
+    finished_result = Signal(dict)
+    failed = Signal(str)
+
+    def __init__(self, bridge_module, payload: dict, parent=None) -> None:
+        super().__init__(parent)
+        self.bridge_module = bridge_module
+        self.payload = dict(payload or {})
+
+    def _emit_progress(self, text: str) -> None:
+        try:
+            msg = str(text or "").strip()
+            if msg:
+                self.progress_text.emit(msg)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _message_from_result(result: dict, fallback: str) -> str:
+        try:
+            return str((result or {}).get("message") or fallback)
+        except Exception:
+            return str(fallback)
+
+    def run(self) -> None:
+        try:
+            bridge = self.bridge_module
+            if bridge is None:
+                self.failed.emit("Planner Bridge is not available in this build.")
+                return
+
+            create_prompt = getattr(bridge, "create_prompt_plan", None)
+            create_shot = getattr(bridge, "create_ltx_shot_plan", None)
+            create_director = getattr(bridge, "create_ltx_director_plan", None)
+            if not callable(create_prompt):
+                self.failed.emit("Prompt plan creation is not available in this bridge file.")
+                return
+            if not callable(create_shot):
+                self.failed.emit("LTX shot plan creation is not available in this bridge file.")
+                return
+            if not callable(create_director):
+                self.failed.emit("LTX director plan creation is not available in this bridge file.")
+                return
+
+            payload = dict(self.payload or {})
+            root_dir = str(payload.get("root_dir") or _musicclip_project_root())
+            scene_plan_path = str(payload.get("scene_plan_path") or "").strip()
+            if not scene_plan_path or not os.path.isfile(scene_plan_path):
+                self.failed.emit("Scene plan was not found; could not prepare LTX queue job.")
+                return
+
+            creative_brief = dict(payload.get("creative_brief") or {})
+            generation_settings = dict(payload.get("bridge_generation_settings") or {})
+            character_reference = dict(payload.get("character_reference") or {})
+
+            def _progress_callback(text):
+                self._emit_progress(text)
+
+            self._emit_progress("Creating prompt plan...")
+            prompt_payload = {
+                "scene_plan_path": scene_plan_path,
+                "creative_brief": creative_brief,
+                "prompt_backend": str(payload.get("prompt_backend") or "template_rule_based"),
+                "use_vocal_scene_roles": bool(payload.get("use_vocal_scene_roles", True)),
+                "bridge_generation_settings": generation_settings,
+                "character_reference": character_reference,
+                "progress_callback": _progress_callback,
+            }
+            prompt_result = create_prompt(prompt_payload)
+            if not isinstance(prompt_result, dict) or not bool(prompt_result.get("ok")):
+                self.failed.emit(self._message_from_result(prompt_result if isinstance(prompt_result, dict) else {}, "Prompt plan creation failed."))
+                return
+            prompt_plan_path = str(prompt_result.get("prompt_plan_path") or "").strip()
+            if not prompt_plan_path or not os.path.isfile(prompt_plan_path):
+                self.failed.emit("Prompt plan was created but the saved JSON file could not be found.")
+                return
+
+            self._emit_progress("Creating LTX shot plan...")
+            shot_payload = {
+                "root_dir": root_dir,
+                "prompt_plan_path": prompt_plan_path,
+                "scene_plan_path": scene_plan_path,
+                "creative_brief": creative_brief,
+                "grouping_mode": str(payload.get("grouping_mode") or "Auto"),
+                "export_audio_chunks": bool(payload.get("export_audio_chunks", True)),
+                "fps": int(payload.get("fps") or 24),
+                "bridge_generation_settings": generation_settings,
+                "character_reference": character_reference,
+                "progress_callback": _progress_callback,
+            }
+            shot_result = create_shot(shot_payload)
+            if not isinstance(shot_result, dict) or not bool(shot_result.get("ok")):
+                self.failed.emit(self._message_from_result(shot_result if isinstance(shot_result, dict) else {}, "LTX shot plan creation failed."))
+                return
+            ltx_shot_plan_path = str(shot_result.get("ltx_shot_plan_path") or "").strip()
+            if not ltx_shot_plan_path or not os.path.isfile(ltx_shot_plan_path):
+                self.failed.emit("LTX shot plan was created but the saved JSON file could not be found.")
+                return
+
+            self._emit_progress("Creating LTX director plan...")
+            director_payload = {
+                "root_dir": root_dir,
+                "ltx_shot_plan_path": ltx_shot_plan_path,
+                "creative_brief": creative_brief,
+                "director_backend": str(payload.get("director_backend") or "Template cleanup"),
+                "bridge_generation_settings": generation_settings,
+                "character_reference": character_reference,
+                "progress_callback": _progress_callback,
+            }
+            if isinstance(payload.get("llama_settings"), dict):
+                director_payload["llama_settings"] = dict(payload.get("llama_settings") or {})
+            director_result = create_director(director_payload)
+            if not isinstance(director_result, dict) or not bool(director_result.get("ok")):
+                self.failed.emit(self._message_from_result(director_result if isinstance(director_result, dict) else {}, "LTX director plan creation failed."))
+                return
+            director_plan_path = str(director_result.get("ltx_director_plan_path") or "").strip()
+            if not director_plan_path or not os.path.isfile(director_plan_path):
+                self.failed.emit("LTX director plan was created but the saved JSON file could not be found.")
+                return
+
+            self.finished_result.emit({
+                "ok": True,
+                "scene_plan_path": scene_plan_path,
+                "prompt_plan_path": prompt_plan_path,
+                "ltx_shot_plan_path": ltx_shot_plan_path,
+                "ltx_director_plan_path": director_plan_path,
+                "prompt_result": prompt_result,
+                "shot_result": shot_result,
+                "director_result": director_result,
+                "ltx_shot_count": int(director_result.get("ltx_shot_count") or shot_result.get("ltx_shot_count") or 0),
+                "director_backend": str(director_result.get("director_backend") or director_result.get("requested_director_backend") or payload.get("director_backend") or ""),
+            })
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
 class LtxSingleShotTestWorker(QThread):
     progress_text = Signal(str)
     finished_result = Signal(dict)
@@ -5733,6 +10069,8 @@ class RenderWorker(QThread):
         intro_fade: bool,
         outro_fade: bool,
         keep_source_bitrate: bool = False,
+        use_hypir_x1_upscale: bool = False,
+        use_lanczos_x2_upsampling: bool = False,
         use_visual_overlay: bool = False,
         visual_strategy: int = 0,
         visual_section_overrides: Optional[Dict[str, Optional[str]]] = None,
@@ -5756,6 +10094,8 @@ class RenderWorker(QThread):
         self.intro_fade = intro_fade
         self.outro_fade = outro_fade
         self.keep_source_bitrate = bool(keep_source_bitrate)
+        self.use_hypir_x1_upscale = bool(use_hypir_x1_upscale)
+        self.use_lanczos_x2_upsampling = bool(use_lanczos_x2_upsampling)
         # When True, render a music-player visual track and overlay it.
         self.use_visual_overlay = bool(use_visual_overlay)
         # 0 = single visual, 1 = per segment, 2 = per section type
@@ -9271,6 +13611,25 @@ class RenderWorker(QThread):
             if code != 0 or not os.path.exists(out_final):
                 raise RuntimeError("Failed to mux video and audio:\n" + out)
 
+            if self.use_hypir_x1_upscale or self.use_lanczos_x2_upsampling:
+                try:
+                    try:
+                        from helpers.musicclip_postprocess import postprocess_music_video
+                    except Exception:
+                        from musicclip_postprocess import postprocess_music_video
+                    def _post_progress(text):
+                        self.progress.emit(98, str(text or "Post-processing final video..."))
+                    postprocess_music_video(
+                        out_final,
+                        use_hypir_x1=self.use_hypir_x1_upscale,
+                        use_lanczos_x2=self.use_lanczos_x2_upsampling,
+                        ffmpeg=self.ffmpeg,
+                        ffprobe=self.ffprobe,
+                        progress=_post_progress,
+                    )
+                except Exception as exc:
+                    raise RuntimeError(f"Final video upscale/restoration failed: {exc}") from exc
+
             self.progress.emit(100, "Done.")
             self.finished_ok.emit(out_final)
         finally:
@@ -9298,6 +13657,8 @@ class AutoMusicSyncWidget(QWidget):
         self._pending_audio: Optional[str] = None
         self._pending_video: Optional[str] = None
         self._pending_out_dir: Optional[str] = None
+        self._footer_queue_watch_timer = None
+        self._footer_queue_watch: Dict[str, Any] = {}
         self.clip_sources = []
         self.image_sources = []  # List for loaded images
         # User-controlled interval (number of segments) between still images
@@ -9344,10 +13705,15 @@ class AutoMusicSyncWidget(QWidget):
         self._visual_thumbs = VisualThumbManager(self, ffmpeg=self._ffmpeg)
 
         # Optional/private LTX bridge files. Missing/broken helpers must not affect public builds.
+        # music_ltx25_fp16.py / music_ltx25_convrot.py = LTX 2.5 render adapters.
+        # music_ltx_int4.py = isolated LTX 2.3 INT4 adapter.
+        # clip2ltx_cli.py = LTX 2.3 VRAM-Lab FP16/FP8 bridge.
         # musicclip_planner_bridge.py = original/Wan2GP bridge.
-        # clip2ltx_cli.py = own LTX-VRAMLab bridge.
-        self._planner_bridge = _load_musicclip_planner_bridge()
+        self._ltx25_fp16_bridge = _load_music_ltx25_fp16_bridge()
+        self._ltx25_convrot_bridge = _load_music_ltx25_convrot_bridge()
+        self._ltx_int4_bridge = _load_music_ltx_int4_bridge()
         self._ltx_vramlab_bridge = _load_clip2ltx_bridge()
+        self._planner_bridge = _load_musicclip_planner_bridge()
         self._ltx_director_worker = None
         self._ltx_director_running = False
 
@@ -9502,6 +13868,19 @@ class AutoMusicSyncWidget(QWidget):
         form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
         form.setFormAlignment(Qt.AlignLeft | Qt.AlignTop)
         form.setSpacing(4)
+        self.label_normal_workflow_intro = QLabel(
+            "Normal (fast) workflow: select clips (or a folder with clips) → "
+            "select a music track → select settings for effects and/or transitions "
+            "(or use a one click preset) → generate",
+            page_main,
+        )
+        self.label_normal_workflow_intro.setWordWrap(True)
+        try:
+            self.label_normal_workflow_intro.setStyleSheet("font-weight: 700;")
+        except Exception:
+            pass
+        main.addWidget(self.label_normal_workflow_intro)
+
 
         # Settings tab: keep normal creation workflow simple, and move
         # detailed timing/render/director options out of the Generation page.
@@ -9786,6 +14165,30 @@ class AutoMusicSyncWidget(QWidget):
         row_br.addStretch(1)
         gen_settings_lay.addLayout(row_br)
 
+        # final assembled video restoration / upscale
+        post_box = QGroupBox("Final video upscale / restoration", self.box_generation_settings)
+        post_lay = QVBoxLayout(post_box)
+        post_lay.setContentsMargins(8, 6, 8, 6)
+        post_lay.setSpacing(4)
+        self.check_hypir_x1_upscale = QCheckBox("Use HyPiR x1 Upscale", post_box)
+        self.check_hypir_x1_upscale.setToolTip(
+            "Runs HyPiR at 1x on the assembled final music video. Resolution stays the same, "
+            "but restored/generated detail may slightly change face details."
+        )
+        hypir_note = QLabel("May slightly change face details.", post_box)
+        hypir_note.setWordWrap(True)
+        self.check_lanczos_x2_upsampling = QCheckBox("Use Lanczos x2 upsampling", post_box)
+        self.check_lanczos_x2_upsampling.setToolTip(
+            "Upsamples the assembled final music video to 2x width and 2x height with FFmpeg Lanczos scaling."
+        )
+        order_note = QLabel("If both are selected, HyPiR x1 is applied first and Lanczos x2 second.", post_box)
+        order_note.setWordWrap(True)
+        post_lay.addWidget(self.check_hypir_x1_upscale)
+        post_lay.addWidget(hypir_note)
+        post_lay.addWidget(self.check_lanczos_x2_upsampling)
+        post_lay.addWidget(order_note)
+        gen_settings_lay.addWidget(post_box)
+
         # frame fit mode
         row_fit = QHBoxLayout()
         row_fit.addWidget(QLabel("Frame fit:", self))
@@ -10022,6 +14425,23 @@ class AutoMusicSyncWidget(QWidget):
         # helper exists and imports cleanly, so public builds can omit the file.
         self.box_planner_bridge = None
         self.edit_bridge_main_idea = None
+        self.check_ltx_use_own_prompts = None
+        self.box_ltx_own_prompts = None
+        self.edit_ltx_own_image_prompts = None
+        self.edit_ltx_own_video_prompts = None
+        self.label_ltx_own_prompt_counts = None
+        self.label_ltx_own_prompts_hint = None
+        self.check_ltx_use_own_images = None
+        self.list_ltx_own_images = None
+        self.btn_ltx_add_own_images = None
+        self.btn_ltx_remove_own_image = None
+        self.btn_ltx_move_own_image_up = None
+        self.btn_ltx_move_own_image_down = None
+        self.btn_ltx_clear_own_images = None
+        self.label_ltx_own_images_status = None
+        self.label_bridge_character_source_field = None
+        self.label_ltx_single_image_mode_field = None
+        self.label_ltx_own_image_prompts_field = None
         self.edit_bridge_style_theme = None
         self.edit_bridge_characters_subjects = None
         self.edit_bridge_locations_world = None
@@ -10038,6 +14458,14 @@ class AutoMusicSyncWidget(QWidget):
         self.check_bridge_ltx_export_audio_chunks = None
         self.spin_bridge_ltx_fps = None
         self.combo_bridge_director_backend = None
+        self.check_bridge_own_llama = None
+        self.bridge_own_llama_block = None
+        self.edit_bridge_own_llama_runner = None
+        self.btn_bridge_own_llama_runner = None
+        self.edit_bridge_own_llama_model = None
+        self.btn_bridge_own_llama_model = None
+        self.cmb_bridge_own_llama_template = None
+        self.spin_bridge_own_llama_ctx = None
         self.btn_export_planner_scene_plan = None
         self.btn_create_planner_prompt_plan = None
         self.btn_create_ltx_shot_plan = None
@@ -10052,12 +14480,21 @@ class AutoMusicSyncWidget(QWidget):
         self.btn_browse_ltx_single_start_image = None
         self.row_ltx_single_start_image = None
         self.check_ltx_single_use_lora = None
+        self.check_ltx_use_framevision_queue = None
         self.edit_ltx_single_lora_file = None
         self.btn_browse_ltx_single_lora_file = None
         self.edit_ltx_single_lora_json = None
         self.btn_browse_ltx_single_lora_json = None
         self.spin_ltx_single_lora_multiplier = None
+        self.check_krea2_use_loras = None
+        self.krea2_lora_edits = []
+        self.krea2_lora_browse_buttons = []
+        self.krea2_lora_strength_spins = []
         self.btn_test_ltx_single_shot = None
+        self.edit_ltx_audio = None
+        self.btn_browse_ltx_audio = None
+        self.edit_ltx_output_dir = None
+        self.btn_browse_ltx_output_dir = None
         self.label_planner_bridge_status = None
         self.ltx_section_review_placeholder = None
         self.box_ltx_review = None
@@ -10096,6 +14533,47 @@ class AutoMusicSyncWidget(QWidget):
         self._ltx_review_loading = False
         self._ltx_review_busy = False
         self._ltx_review_selected_shot_id = ""
+        self.check_ltx_use_msr = None
+        self.ltx_section_msr = None
+        self.list_ltx_msr_backgrounds = None
+        self.list_ltx_msr_references = None
+        self.check_ltx_msr_use_reference_pool = None
+        self.label_ltx_msr_reference_pool_info = None
+        self.list_ltx_msr_reference_packs = None
+        self.btn_ltx_msr_add_reference_pack = None
+        self.btn_ltx_msr_ref_pack_up = None
+        self.btn_ltx_msr_ref_pack_down = None
+        self.btn_ltx_msr_ref_pack_remove = None
+        self.btn_ltx_msr_ref_pack_clear = None
+        self.check_ltx_msr_reference_pool_first_clip_default = None
+        self.check_ltx_msr_automate_backgrounds = None
+        self.check_ltx_msr_enhance_prompts = None
+        self.label_ltx_msr_automation_info = None
+        self.list_ltx_msr_transparent_characters = None
+        self.btn_ltx_msr_add_transparent_characters = None
+        self.btn_ltx_msr_transparent_remove = None
+        self.btn_ltx_msr_transparent_clear = None
+        self.check_ltx_msr_use_end_frames = None
+        self.label_ltx_msr_end_frames_info = None
+        self.list_ltx_msr_end_frames = None
+        self.btn_ltx_msr_add_end_frames = None
+        self.btn_ltx_msr_end_up = None
+        self.btn_ltx_msr_end_down = None
+        self.btn_ltx_msr_end_remove = None
+        self.btn_ltx_msr_end_clear = None
+        self.combo_ltx_msr_background_mode = None
+        self.spin_ltx_msr_reference_frames = None
+        self.check_ltx_msr_remove_backgrounds = None
+        self.label_ltx_msr_status = None
+        self._ltx_backend_before_msr = ""
+        self.row_ltx_int8_text_encoder = None
+        self.check_ltx_use_int8_text_encoder = None
+        self.label_ltx_use_int8_text_encoder = None
+        self.btn_ltx_download_int8_text_encoder = None
+        self.label_ltx_int8_text_encoder_status = None
+        self._ltx_int8_text_encoder_download_thread = None
+        self._ltx_int8_text_encoder_download_timer = None
+        self._ltx_int8_text_encoder_download_phase = 0
         if self._has_any_ltx_bridge() and ltx_workflow_main is not None:
             self.box_planner_bridge = QGroupBox("Planner Bridge / LTX workflow", page_ltx_workflow)
             bridge_lay = QVBoxLayout(self.box_planner_bridge)
@@ -10172,13 +14650,55 @@ class AutoMusicSyncWidget(QWidget):
                 section_box = _LtxCollapsibleSection(title, self.box_planner_bridge, expanded=expanded)
                 return section_box, section_box.content_layout
 
+            self.ltx_section_music_track, ltx_music_lay = _make_ltx_section("Music track", expanded=True)
             self.ltx_section_idea, ltx_idea_lay = _make_ltx_section("Idea / project setup", expanded=True)
+            self.ltx_section_own_images, ltx_own_images_lay = _make_ltx_section("Use own images", expanded=False)
+            self.ltx_section_msr, ltx_msr_lay = _make_ltx_section("MSR reference workflow", expanded=False)
             self.ltx_section_reference_images, ltx_ref_lay = _make_ltx_section("Reference image section", expanded=False)
-            self.ltx_section_videoclip_settings, ltx_video_lay = _make_ltx_section("Videoclip settings / LTX backend", expanded=True)
+            self.ltx_section_videoclip_settings, ltx_video_lay = _make_ltx_section("Effects and Loras", expanded=False)
             self.ltx_section_lyrics_lipsync, ltx_lipsync_lay = _make_ltx_section("Lyrics / lipsync", expanded=False)
             self.ltx_section_shot_list, ltx_shot_list_lay = _make_ltx_section("LTX Shot list", expanded=False)
             self.ltx_section_settings_advanced, ltx_advanced_lay = _make_ltx_section("Settings and advanced features", expanded=False)
-            self.ltx_section_review_placeholder, ltx_review_lay = _make_ltx_section("Review / edit / correct", expanded=False)
+            self.ltx_section_review_placeholder = None
+
+            ltx_music_hint = QLabel(
+                "Load the music track for this LTX music-video job here. This is not a fast workflow, "
+                "clicking 'generate ltx video' will first create a shotlist and prompts and split the music track in small chuncks, next it will create images,clips .",
+                self.ltx_section_music_track,
+            )
+            ltx_music_hint.setWordWrap(True)
+            ltx_music_lay.addWidget(ltx_music_hint)
+
+            ltx_music_form = QFormLayout()
+            ltx_music_form.setContentsMargins(0, 0, 0, 0)
+            ltx_music_form.setSpacing(6)
+            row_ltx_audio = QHBoxLayout()
+            row_ltx_audio.setContentsMargins(0, 0, 0, 0)
+            row_ltx_audio.setSpacing(6)
+            self.edit_ltx_audio = QLineEdit(self.ltx_section_music_track)
+            self.edit_ltx_audio.setPlaceholderText("Path to music/audio file")
+            self.btn_browse_ltx_audio = QPushButton("Browse...", self.ltx_section_music_track)
+            row_ltx_audio.addWidget(self.edit_ltx_audio, 1)
+            row_ltx_audio.addWidget(self.btn_browse_ltx_audio)
+            ltx_music_form.addRow("Music / Audio:", row_ltx_audio)
+
+            row_ltx_output = QHBoxLayout()
+            row_ltx_output.setContentsMargins(0, 0, 0, 0)
+            row_ltx_output.setSpacing(6)
+            self.edit_ltx_output_dir = QLineEdit(self.ltx_section_music_track)
+            self.edit_ltx_output_dir.setPlaceholderText("Default: output/videoclips/ltx")
+            self.edit_ltx_output_dir.setToolTip(
+                "Optional output folder for this LTX music-video workflow. "
+                "Leave empty to use FrameVision/output/videoclips/ltx."
+            )
+            self.btn_browse_ltx_output_dir = QPushButton("Browse...", self.ltx_section_music_track)
+            self.btn_browse_ltx_output_dir.setToolTip("Choose where LTX music-videoclip jobs should be saved.")
+            row_ltx_output.addWidget(self.edit_ltx_output_dir, 1)
+            row_ltx_output.addWidget(self.btn_browse_ltx_output_dir)
+            ltx_music_form.addRow("Output folder:", row_ltx_output)
+
+            ltx_music_lay.addLayout(ltx_music_form)
+            bridge_lay.addWidget(self.ltx_section_music_track)
 
             ltx_idea_lay.addWidget(bridge_hint)
 
@@ -10187,18 +14707,73 @@ class AutoMusicSyncWidget(QWidget):
             backend_form.setSpacing(6)
             self.combo_ltx_generation_backend = QComboBox(self.ltx_section_idea)
             self.combo_ltx_generation_backend.setToolTip(
-                "Choose which backend generates the LTX clips for this Music Clip Creator workflow. "
-                "LTX-VRAMLab uses helpers/clip2ltx_cli.py plus your own helpers/ltx23_vram_lab_cli.py settings. "
-                "Wan2GP is shown only when helpers/musicclip_planner_bridge.py and a valid Wan2GP/wgp.py are found."
+                "Choose which installed LTX backend generates the clips for this Music Clip Creator workflow."
             )
             backend_form.addRow("LTX Music Workflow:", self.combo_ltx_generation_backend)
             ltx_idea_lay.addLayout(backend_form)
+
+            self.check_ltx_use_msr = QCheckBox("Use MSR V2 reference workflow", self.ltx_section_idea)
+            self.check_ltx_use_msr.setToolTip(
+                "Use the LTX 2.3 MSR V2 reference workflow with the currently selected LTX backend. "
+                "The first reference is the selected background, followed by the fixed subject/object references."
+            )
+            ltx_idea_lay.addWidget(self.check_ltx_use_msr)
+
+            self.row_ltx_int8_text_encoder = QWidget(self.ltx_section_idea)
+            row_ltx_int8_wrap = QVBoxLayout(self.row_ltx_int8_text_encoder)
+            row_ltx_int8_wrap.setContentsMargins(20, 0, 0, 0)
+            row_ltx_int8_wrap.setSpacing(2)
+            self.check_ltx_use_int8_text_encoder = QCheckBox("Use INT8 text encoder", self.row_ltx_int8_text_encoder)
+            self.check_ltx_use_int8_text_encoder.setToolTip("Only for the LTX INT4 music workflow. Uses an external SDNQ INT8 text encoder for prompt encoding only.")
+            row_ltx_int8_wrap.addWidget(self.check_ltx_use_int8_text_encoder)
+            self.label_ltx_use_int8_text_encoder = QLabel("(little slower, needs more vram, gives better results)", self.row_ltx_int8_text_encoder)
+            self.label_ltx_use_int8_text_encoder.setStyleSheet("color: #8a8a8a;")
+            self.label_ltx_use_int8_text_encoder.setWordWrap(True)
+            row_ltx_int8_wrap.addWidget(self.label_ltx_use_int8_text_encoder)
+            row_ltx_int8_actions = QHBoxLayout()
+            row_ltx_int8_actions.setContentsMargins(0, 0, 0, 0)
+            row_ltx_int8_actions.setSpacing(6)
+            self.btn_ltx_download_int8_text_encoder = QPushButton("Download INT8 text encoder", self.row_ltx_int8_text_encoder)
+            self.btn_ltx_download_int8_text_encoder.setToolTip("Download only the INT8 text_encoder folder into models/int8 so the Music Clip Creator can use it with INT4.")
+            row_ltx_int8_actions.addWidget(self.btn_ltx_download_int8_text_encoder)
+            self.label_ltx_int8_text_encoder_status = QLabel("", self.row_ltx_int8_text_encoder)
+            self.label_ltx_int8_text_encoder_status.setWordWrap(True)
+            self.label_ltx_int8_text_encoder_status.setStyleSheet("color: #8a8a8a;")
+            row_ltx_int8_actions.addWidget(self.label_ltx_int8_text_encoder_status, 1)
+            row_ltx_int8_wrap.addLayout(row_ltx_int8_actions)
+            ltx_idea_lay.addWidget(self.row_ltx_int8_text_encoder)
+
+            row_ltx_queue_mode = QHBoxLayout()
+            row_ltx_queue_mode.setContentsMargins(0, 0, 0, 0)
+            row_ltx_queue_mode.setSpacing(6)
+            self.check_ltx_use_framevision_queue = QCheckBox("Use FrameVision Queue", self.ltx_section_idea)
+            self.check_ltx_use_framevision_queue.setChecked(True)
+            self.check_ltx_use_framevision_queue.setToolTip(
+                "When enabled, the LTX workflow prepares the needed JSON plans in the background and then adds the heavy LTX render/assembly job to FrameVision Queue. "
+                "Turn it off for direct in-UI testing."
+            )
+            row_ltx_queue_mode.addWidget(self.check_ltx_use_framevision_queue)
+            row_ltx_queue_mode.addStretch(1)
+            ltx_idea_lay.addLayout(row_ltx_queue_mode)
+
             self._refresh_ltx_generation_backend_choices()
             try:
                 self.combo_ltx_generation_backend.currentIndexChanged.connect(lambda _i: self._apply_ltx_backend_duration_limits())
+                self.combo_ltx_generation_backend.currentIndexChanged.connect(lambda _i: self._save_settings())
+                self.combo_ltx_generation_backend.currentIndexChanged.connect(lambda _i: self._update_ltx_int8_text_encoder_ui())
+                self.combo_ltx_generation_backend.currentIndexChanged.connect(lambda _i: self._update_ltx_msr_ui())
+            except Exception:
+                pass
+            try:
+                if getattr(self, "check_ltx_use_int8_text_encoder", None) is not None:
+                    self.check_ltx_use_int8_text_encoder.toggled.connect(lambda _v: self._update_ltx_int8_text_encoder_ui())
+                    self.check_ltx_use_int8_text_encoder.toggled.connect(lambda _v: self._save_settings())
+                if getattr(self, "btn_ltx_download_int8_text_encoder", None) is not None:
+                    self.btn_ltx_download_int8_text_encoder.clicked.connect(self._download_ltx_int8_text_encoder)
             except Exception:
                 pass
             self._apply_ltx_backend_duration_limits()
+            self._update_ltx_int8_text_encoder_ui()
 
             bridge_form = QFormLayout()
             bridge_form.setContentsMargins(0, 0, 0, 0)
@@ -10229,9 +14804,10 @@ class AutoMusicSyncWidget(QWidget):
             self.combo_bridge_character_source.addItem("Reference images", "reference_images")
             self.combo_bridge_character_source.setToolTip(
                 "Built-in character bible uses the typed character/subject description with the selected image model. "
-                "Reference images switches to the HiDream reference/edit workflow and shows the reference sheet section."
+                "Reference images shows the reference sheet section and limits the image model to HiDream or Qwen 2511 INT4."
             )
             bridge_form.addRow("Character source:", self.combo_bridge_character_source)
+            self.label_bridge_character_source_field = bridge_form.labelForField(self.combo_bridge_character_source)
             self.label_bridge_character_source_note = QLabel(
                 "Built-in character bible mode — reference image section auto-hidden.",
                 self.box_planner_bridge,
@@ -10243,17 +14819,308 @@ class AutoMusicSyncWidget(QWidget):
             self.combo_ltx_single_image_mode = QComboBox(self.box_planner_bridge)
             self.combo_ltx_single_image_mode.addItem("Use existing start image", "existing")
             self.combo_ltx_single_image_mode.addItem("Z-Image Turbo", "z_image")
+            self.combo_ltx_single_image_mode.addItem("Krea 2", "krea2")
             self.combo_ltx_single_image_mode.addItem("Flux Klein 9B", "flux_klein_9b")
             self.combo_ltx_single_image_mode.addItem("HiDream", "hidream")
+            self.combo_ltx_single_image_mode.addItem("Qwen 2511 INT4", "qwen2511_int4")
             self.combo_ltx_single_image_mode.setCurrentIndex(1)
             self.combo_ltx_single_image_mode.setToolTip(
                 "Choose whether to use a ready-made start image or generate one with an image model. "
-                "When Reference images is selected, this is locked to HiDream."
+                "When Reference images is selected, only HiDream and Qwen 2511 INT4 are shown."
             )
             bridge_form.addRow("Start image mode:", self.combo_ltx_single_image_mode)
+            self.label_ltx_single_image_mode_field = bridge_form.labelForField(self.combo_ltx_single_image_mode)
 
             ltx_idea_lay.addLayout(bridge_form)
+
+            self.check_ltx_use_own_prompts = QCheckBox("Use own prompts", self.ltx_section_idea)
+            self.check_ltx_use_own_prompts.setChecked(False)
+            self.check_ltx_use_own_prompts.setToolTip(
+                "Use your own exact prompt pairs instead of generated prompt text. "
+                "Nothing from Main idea, Style, Characters, Locations, Camera, Director brain or the LLM is added to the prompts sent to the image and image-to-video models."
+            )
+            ltx_idea_lay.addWidget(self.check_ltx_use_own_prompts)
+
+            self.box_ltx_own_prompts = QGroupBox("Own prompt lists", self.ltx_section_idea)
+            own_prompts_lay = QVBoxLayout(self.box_ltx_own_prompts)
+            own_prompts_lay.setContentsMargins(10, 8, 10, 8)
+            own_prompts_lay.setSpacing(6)
+            own_prompts_hint = QLabel(
+                "Enter matching image and image-to-video prompts. Press Enter twice (leave one full empty line) to start the next prompt. "
+                "Prompt pair 1 creates shot 1, pair 2 creates shot 2, and so on. The entered text is passed through exactly without additions.",
+                self.box_ltx_own_prompts,
+            )
+            self.label_ltx_own_prompts_hint = own_prompts_hint
+            own_prompts_hint.setWordWrap(True)
+            own_prompts_lay.addWidget(own_prompts_hint)
+
+            own_prompts_form = QFormLayout()
+            own_prompts_form.setContentsMargins(0, 0, 0, 0)
+            own_prompts_form.setSpacing(6)
+            self.edit_ltx_own_image_prompts = QTextEdit(self.box_ltx_own_prompts)
+            self.edit_ltx_own_image_prompts.setMinimumHeight(170)
+            self.edit_ltx_own_image_prompts.setPlaceholderText(
+                "Image prompt 1\n\nImage prompt 2\n\nImage prompt 3"
+            )
+            self.edit_ltx_own_image_prompts.setToolTip(
+                "Exact prompts for the selected start-image model. One completely blank line separates prompts."
+            )
+            own_prompts_form.addRow("Image model prompts:", self.edit_ltx_own_image_prompts)
+            self.label_ltx_own_image_prompts_field = own_prompts_form.labelForField(self.edit_ltx_own_image_prompts)
+
+            self.edit_ltx_own_video_prompts = QTextEdit(self.box_ltx_own_prompts)
+            self.edit_ltx_own_video_prompts.setMinimumHeight(170)
+            self.edit_ltx_own_video_prompts.setPlaceholderText(
+                "Image-to-video prompt 1\n\nImage-to-video prompt 2\n\nImage-to-video prompt 3"
+            )
+            self.edit_ltx_own_video_prompts.setToolTip(
+                "Exact movement/action prompts for LTX image-to-video. One completely blank line separates prompts."
+            )
+            own_prompts_form.addRow("Image-to-video prompts:", self.edit_ltx_own_video_prompts)
+            own_prompts_lay.addLayout(own_prompts_form)
+
+            self.label_ltx_own_prompt_counts = QLabel("Image prompts: 0 | Image-to-video prompts: 0", self.box_ltx_own_prompts)
+            self.label_ltx_own_prompt_counts.setWordWrap(True)
+            self.label_ltx_own_prompt_counts.setStyleSheet("color: #8a8a8a;")
+            own_prompts_lay.addWidget(self.label_ltx_own_prompt_counts)
+            self.box_ltx_own_prompts.setVisible(False)
+            ltx_idea_lay.addWidget(self.box_ltx_own_prompts)
+
             bridge_lay.addWidget(self.ltx_section_idea)
+
+            own_images_hint = QLabel(
+                "Use finished images instead of running the text-to-image stage. The selected files are copied into the LTX job folder, assigned to the final shot list, and reused by the review workflow.",
+                self.ltx_section_own_images,
+            )
+            own_images_hint.setWordWrap(True)
+            ltx_own_images_lay.addWidget(own_images_hint)
+
+            self.check_ltx_use_own_images = QCheckBox("Use own images and skip text-to-image generation", self.ltx_section_own_images)
+            self.check_ltx_use_own_images.setChecked(False)
+            self.check_ltx_use_own_images.setToolTip(
+                "Activates only when at least one readable image is in the list. With an empty list the normal image-generation workflow stays unchanged."
+            )
+            ltx_own_images_lay.addWidget(self.check_ltx_use_own_images)
+
+            self.list_ltx_own_images = QListWidget(self.ltx_section_own_images)
+            try:
+                self.list_ltx_own_images.setSelectionMode(QAbstractItemView.ExtendedSelection)
+            except Exception:
+                pass
+            self.list_ltx_own_images.setIconSize(QSize(112, 72))
+            self.list_ltx_own_images.setMinimumHeight(190)
+            self.list_ltx_own_images.setAlternatingRowColors(True)
+            self.list_ltx_own_images.setToolTip("Double-click an image to open it. Use Up and Down to control the normal one-to-one shot order.")
+            ltx_own_images_lay.addWidget(self.list_ltx_own_images)
+
+            own_images_buttons = QHBoxLayout()
+            own_images_buttons.setContentsMargins(0, 0, 0, 0)
+            own_images_buttons.setSpacing(6)
+            self.btn_ltx_add_own_images = QPushButton("Add images...", self.ltx_section_own_images)
+            self.btn_ltx_move_own_image_up = QPushButton("Up", self.ltx_section_own_images)
+            self.btn_ltx_move_own_image_down = QPushButton("Down", self.ltx_section_own_images)
+            self.btn_ltx_remove_own_image = QPushButton("Remove", self.ltx_section_own_images)
+            self.btn_ltx_clear_own_images = QPushButton("Clear list", self.ltx_section_own_images)
+            own_images_buttons.addWidget(self.btn_ltx_add_own_images)
+            own_images_buttons.addWidget(self.btn_ltx_move_own_image_up)
+            own_images_buttons.addWidget(self.btn_ltx_move_own_image_down)
+            own_images_buttons.addWidget(self.btn_ltx_remove_own_image)
+            own_images_buttons.addWidget(self.btn_ltx_clear_own_images)
+            own_images_buttons.addStretch(1)
+            ltx_own_images_lay.addLayout(own_images_buttons)
+
+            self.label_ltx_own_images_status = QLabel("No own images added. Normal text-to-image workflow is active.", self.ltx_section_own_images)
+            self.label_ltx_own_images_status.setWordWrap(True)
+            self.label_ltx_own_images_status.setStyleSheet("color: #8a8a8a;")
+            ltx_own_images_lay.addWidget(self.label_ltx_own_images_status)
+            bridge_lay.addWidget(self.ltx_section_own_images)
+
+            msr_credit = QLabel(
+                "LTX 2.3 MSR V2 / LiconStudio Multiple Subject Reference workflow, executed through Wan2GP. "
+                "For every shot FrameVision packs the chosen background first, then the subject/object references.",
+                self.ltx_section_msr,
+            )
+            msr_credit.setWordWrap(True)
+            ltx_msr_lay.addWidget(msr_credit)
+
+            self.check_ltx_msr_automate_backgrounds = QCheckBox("Automate background & end frames", self.ltx_section_msr)
+            self.check_ltx_msr_automate_backgrounds.setChecked(False)
+            self.check_ltx_msr_automate_backgrounds.setToolTip(
+                "After the final shot list is ready, generate one empty location background per shot with the selected image model. "
+                "When matching end frames are enabled, transparent character PNGs are flattened over each generated background automatically."
+            )
+            ltx_msr_lay.addWidget(self.check_ltx_msr_automate_backgrounds)
+
+            self.check_ltx_msr_enhance_prompts = QCheckBox("Enhance prompts with Qwen3-VL", self.ltx_section_msr)
+            self.check_ltx_msr_enhance_prompts.setChecked(False)
+            self.check_ltx_msr_enhance_prompts.setToolTip(
+                "After automated backgrounds/end frames are ready, Qwen3-VL reads both existing prompts, "
+                "the matching background, and the fixed reference image(s), then appends one grounded cinematic clip script. "
+                "The original prompt stays first. End frames are not sent to the prompt enhancer."
+            )
+            ltx_msr_lay.addWidget(self.check_ltx_msr_enhance_prompts)
+            self.label_ltx_msr_automation_info = QLabel(
+                "Automation uses the normal image-model selector and existing image settings. Background prompts are derived from each final shot and forced to contain no people or large foreground objects.",
+                self.ltx_section_msr,
+            )
+            self.label_ltx_msr_automation_info.setWordWrap(True)
+            self.label_ltx_msr_automation_info.setStyleSheet("color: #8a8a8a;")
+            ltx_msr_lay.addWidget(self.label_ltx_msr_automation_info)
+
+            msr_bg_label = QLabel("Background pool", self.ltx_section_msr)
+            msr_bg_label.setStyleSheet("font-weight: 600;")
+            ltx_msr_lay.addWidget(msr_bg_label)
+            self.list_ltx_msr_backgrounds = QListWidget(self.ltx_section_msr)
+            self.list_ltx_msr_backgrounds.setSelectionMode(QAbstractItemView.ExtendedSelection)
+            self.list_ltx_msr_backgrounds.setIconSize(QSize(112, 72))
+            self.list_ltx_msr_backgrounds.setMinimumHeight(170)
+            self.list_ltx_msr_backgrounds.setAlternatingRowColors(True)
+            self.list_ltx_msr_backgrounds.setToolTip("Backgrounds are assigned to shots in sequence or with a shuffled unique bag. Double-click to open.")
+            ltx_msr_lay.addWidget(self.list_ltx_msr_backgrounds)
+            bg_btns = QHBoxLayout()
+            self.btn_ltx_msr_add_backgrounds = QPushButton("Add backgrounds...", self.ltx_section_msr)
+            self.btn_ltx_msr_bg_up = QPushButton("Up", self.ltx_section_msr)
+            self.btn_ltx_msr_bg_down = QPushButton("Down", self.ltx_section_msr)
+            self.btn_ltx_msr_bg_remove = QPushButton("Remove", self.ltx_section_msr)
+            self.btn_ltx_msr_bg_clear = QPushButton("Clear", self.ltx_section_msr)
+            for w in (self.btn_ltx_msr_add_backgrounds, self.btn_ltx_msr_bg_up, self.btn_ltx_msr_bg_down, self.btn_ltx_msr_bg_remove, self.btn_ltx_msr_bg_clear): bg_btns.addWidget(w)
+            bg_btns.addStretch(1)
+            ltx_msr_lay.addLayout(bg_btns)
+
+            msr_ref_label = QLabel("Fixed subject / object references (1 to 4)", self.ltx_section_msr)
+            msr_ref_label.setStyleSheet("font-weight: 600;")
+            ltx_msr_lay.addWidget(msr_ref_label)
+            self.list_ltx_msr_references = QListWidget(self.ltx_section_msr)
+            self.list_ltx_msr_references.setSelectionMode(QAbstractItemView.ExtendedSelection)
+            self.list_ltx_msr_references.setIconSize(QSize(112, 72))
+            self.list_ltx_msr_references.setMinimumHeight(170)
+            self.list_ltx_msr_references.setAlternatingRowColors(True)
+            self.list_ltx_msr_references.setToolTip("These references stay fixed for all shots. Their order follows the background in the MSR pack.")
+            ltx_msr_lay.addWidget(self.list_ltx_msr_references)
+            ref_btns = QHBoxLayout()
+            self.btn_ltx_msr_add_refs = QPushButton("Add references...", self.ltx_section_msr)
+            self.btn_ltx_msr_ref_up = QPushButton("Up", self.ltx_section_msr)
+            self.btn_ltx_msr_ref_down = QPushButton("Down", self.ltx_section_msr)
+            self.btn_ltx_msr_ref_remove = QPushButton("Remove", self.ltx_section_msr)
+            self.btn_ltx_msr_ref_clear = QPushButton("Clear", self.ltx_section_msr)
+            for w in (self.btn_ltx_msr_add_refs, self.btn_ltx_msr_ref_up, self.btn_ltx_msr_ref_down, self.btn_ltx_msr_ref_remove, self.btn_ltx_msr_ref_clear): ref_btns.addWidget(w)
+            ref_btns.addStretch(1)
+            ltx_msr_lay.addLayout(ref_btns)
+
+            self.check_ltx_msr_use_reference_pool = QCheckBox("Use MSR shot reference pool", self.ltx_section_msr)
+            self.check_ltx_msr_use_reference_pool.setChecked(False)
+            self.check_ltx_msr_use_reference_pool.setToolTip(
+                "Use alternative MSR reference packs for individual generated shot clips. Each pool place is one coherent shot-reference pack, not a merge of several different packs. "
+                "When enabled, one pack can be used per generated shot; if there are too many packs some are skipped randomly, and if there are too few the normal fixed MSR references fill the remaining shots."
+            )
+            ltx_msr_lay.addWidget(self.check_ltx_msr_use_reference_pool)
+            self.label_ltx_msr_reference_pool_info = QLabel(
+                "Optional variation pool. Add one or more reference pack places. Each pool place can contain multiple matching reference images for one shot clip. "
+                "The pool is used per generated shot clip, not for combining several pool places into one image.",
+                self.ltx_section_msr,
+            )
+            self.label_ltx_msr_reference_pool_info.setWordWrap(True)
+            self.label_ltx_msr_reference_pool_info.setStyleSheet("color: #8a8a8a;")
+            self.label_ltx_msr_reference_pool_info.setToolTip(self.check_ltx_msr_use_reference_pool.toolTip())
+            ltx_msr_lay.addWidget(self.label_ltx_msr_reference_pool_info)
+
+            self.list_ltx_msr_reference_packs = QListWidget(self.ltx_section_msr)
+            self.list_ltx_msr_reference_packs.setSelectionMode(QAbstractItemView.ExtendedSelection)
+            self.list_ltx_msr_reference_packs.setIconSize(QSize(112, 72))
+            self.list_ltx_msr_reference_packs.setMinimumHeight(145)
+            self.list_ltx_msr_reference_packs.setAlternatingRowColors(True)
+            self.list_ltx_msr_reference_packs.setToolTip(self.check_ltx_msr_use_reference_pool.toolTip())
+            ltx_msr_lay.addWidget(self.list_ltx_msr_reference_packs)
+            ref_pack_btns = QHBoxLayout()
+            self.btn_ltx_msr_add_reference_pack = QPushButton("Add pool place...", self.ltx_section_msr)
+            self.btn_ltx_msr_ref_pack_up = QPushButton("Up", self.ltx_section_msr)
+            self.btn_ltx_msr_ref_pack_down = QPushButton("Down", self.ltx_section_msr)
+            self.btn_ltx_msr_ref_pack_remove = QPushButton("Remove", self.ltx_section_msr)
+            self.btn_ltx_msr_ref_pack_clear = QPushButton("Clear", self.ltx_section_msr)
+            for w in (self.btn_ltx_msr_add_reference_pack, self.btn_ltx_msr_ref_pack_up, self.btn_ltx_msr_ref_pack_down, self.btn_ltx_msr_ref_pack_remove, self.btn_ltx_msr_ref_pack_clear):
+                ref_pack_btns.addWidget(w)
+            ref_pack_btns.addStretch(1)
+            ltx_msr_lay.addLayout(ref_pack_btns)
+            self.check_ltx_msr_reference_pool_first_clip_default = QCheckBox("First clip use default refs", self.ltx_section_msr)
+            self.check_ltx_msr_reference_pool_first_clip_default.setChecked(True)
+            self.check_ltx_msr_reference_pool_first_clip_default.setToolTip(
+                "Keep the first generated shot clip on the normal fixed MSR reference image(s). This avoids the randomizer starting the full video clip with another pool place when that is not wanted."
+            )
+            ltx_msr_lay.addWidget(self.check_ltx_msr_reference_pool_first_clip_default)
+
+            msr_transparent_label = QLabel("Transparent character PNG(s) for automated end frames", self.ltx_section_msr)
+            msr_transparent_label.setObjectName("label_ltx_msr_transparent_characters")
+            msr_transparent_label.setStyleSheet("font-weight: 600;")
+            ltx_msr_lay.addWidget(msr_transparent_label)
+            self.list_ltx_msr_transparent_characters = QListWidget(self.ltx_section_msr)
+            self.list_ltx_msr_transparent_characters.setSelectionMode(QAbstractItemView.ExtendedSelection)
+            self.list_ltx_msr_transparent_characters.setIconSize(QSize(112, 72))
+            self.list_ltx_msr_transparent_characters.setMinimumHeight(120)
+            self.list_ltx_msr_transparent_characters.setToolTip("Add one or more transparent PNGs. They are assigned in stable list order and flattened over the matching generated backgrounds.")
+            ltx_msr_lay.addWidget(self.list_ltx_msr_transparent_characters)
+            transparent_btns = QHBoxLayout()
+            self.btn_ltx_msr_add_transparent_characters = QPushButton("Add transparent PNG(s)...", self.ltx_section_msr)
+            self.btn_ltx_msr_transparent_remove = QPushButton("Remove", self.ltx_section_msr)
+            self.btn_ltx_msr_transparent_clear = QPushButton("Clear", self.ltx_section_msr)
+            for w in (self.btn_ltx_msr_add_transparent_characters, self.btn_ltx_msr_transparent_remove, self.btn_ltx_msr_transparent_clear): transparent_btns.addWidget(w)
+            transparent_btns.addStretch(1)
+            ltx_msr_lay.addLayout(transparent_btns)
+
+            self.check_ltx_msr_use_end_frames = QCheckBox("Use matching end frames", self.ltx_section_msr)
+            self.check_ltx_msr_use_end_frames.setChecked(False)
+            self.check_ltx_msr_use_end_frames.setToolTip(
+                "Optional consistency anchor. Add end frames that contain the desired characters/instruments, often composited over the matching background. "
+                "Matching names such as 01.png + 01a.png or 01_background.png + 01_end.png are detected automatically. "
+                "Arbitrary filenames also work: FrameVision pairs remaining files by their stable list order and stages internal names without changing your originals."
+            )
+            ltx_msr_lay.addWidget(self.check_ltx_msr_use_end_frames)
+
+            self.label_ltx_msr_end_frames_info = QLabel(
+                "Optional: use a final frame containing the intended characters and instruments. This gives LTX a strong target to return to at the end of the shot.",
+                self.ltx_section_msr,
+            )
+            self.label_ltx_msr_end_frames_info.setWordWrap(True)
+            self.label_ltx_msr_end_frames_info.setStyleSheet("color: #8a8a8a;")
+            self.label_ltx_msr_end_frames_info.setToolTip(self.check_ltx_msr_use_end_frames.toolTip())
+            ltx_msr_lay.addWidget(self.label_ltx_msr_end_frames_info)
+
+            self.list_ltx_msr_end_frames = QListWidget(self.ltx_section_msr)
+            self.list_ltx_msr_end_frames.setSelectionMode(QAbstractItemView.ExtendedSelection)
+            self.list_ltx_msr_end_frames.setIconSize(QSize(112, 72))
+            self.list_ltx_msr_end_frames.setMinimumHeight(150)
+            self.list_ltx_msr_end_frames.setAlternatingRowColors(True)
+            self.list_ltx_msr_end_frames.setToolTip(self.check_ltx_msr_use_end_frames.toolTip())
+            ltx_msr_lay.addWidget(self.list_ltx_msr_end_frames)
+            end_btns = QHBoxLayout()
+            self.btn_ltx_msr_add_end_frames = QPushButton("Add end frames...", self.ltx_section_msr)
+            self.btn_ltx_msr_end_up = QPushButton("Up", self.ltx_section_msr)
+            self.btn_ltx_msr_end_down = QPushButton("Down", self.ltx_section_msr)
+            self.btn_ltx_msr_end_remove = QPushButton("Remove", self.ltx_section_msr)
+            self.btn_ltx_msr_end_clear = QPushButton("Clear", self.ltx_section_msr)
+            for w in (self.btn_ltx_msr_add_end_frames, self.btn_ltx_msr_end_up, self.btn_ltx_msr_end_down, self.btn_ltx_msr_end_remove, self.btn_ltx_msr_end_clear): end_btns.addWidget(w)
+            end_btns.addStretch(1)
+            ltx_msr_lay.addLayout(end_btns)
+
+            msr_form = QFormLayout()
+            self.combo_ltx_msr_background_mode = QComboBox(self.ltx_section_msr)
+            self.combo_ltx_msr_background_mode.addItems(["Sequence", "Random (unique bag)"])
+            msr_form.addRow("Background order:", self.combo_ltx_msr_background_mode)
+            self.spin_ltx_msr_reference_frames = QSpinBox(self.ltx_section_msr)
+            self.spin_ltx_msr_reference_frames.setRange(17, 129)
+            self.spin_ltx_msr_reference_frames.setSingleStep(8)
+            self.spin_ltx_msr_reference_frames.setValue(41)
+            self.spin_ltx_msr_reference_frames.setToolTip("Wan2GP's MSR reference-video length. 41 is the model default; 65 is a useful longer setting.")
+            msr_form.addRow("MSR reference frames:", self.spin_ltx_msr_reference_frames)
+            self.check_ltx_msr_remove_backgrounds = QCheckBox("Remove backgrounds from subject/object references", self.ltx_section_msr)
+            self.check_ltx_msr_remove_backgrounds.setChecked(True)
+            msr_form.addRow("Reference cleanup:", self.check_ltx_msr_remove_backgrounds)
+            ltx_msr_lay.addLayout(msr_form)
+            self.label_ltx_msr_status = QLabel("Add at least one background and one subject/object reference.", self.ltx_section_msr)
+            self.label_ltx_msr_status.setWordWrap(True)
+            self.label_ltx_msr_status.setStyleSheet("color: #8a8a8a;")
+            ltx_msr_lay.addWidget(self.label_ltx_msr_status)
+            self.ltx_section_msr.setVisible(False)
+            bridge_lay.addWidget(self.ltx_section_msr)
 
             row_bridge_roles = QHBoxLayout()
             self.check_bridge_use_vocal_roles = QCheckBox("Use vocal/non-vocal scene roles", self.box_planner_bridge)
@@ -10421,11 +15288,82 @@ class AutoMusicSyncWidget(QWidget):
             )
             ltx_form.addRow("Director brain:", self.combo_bridge_director_backend)
 
+            self.check_bridge_own_llama = QCheckBox("Load own llama for Music Clip LTX", ltx_box)
+            self.check_bridge_own_llama.setToolTip(
+                "Use a Music Clip Creator-specific GGUF + llama-server for the LTX director brain.\n"
+                "When this is off, the old behavior stays: Local LLM can still reuse Planner settings if they exist, otherwise the template fallback is used."
+            )
+            self.check_bridge_own_llama.setChecked(False)
+            try:
+                f = self.check_bridge_own_llama.font()
+                f.setBold(True)
+                self.check_bridge_own_llama.setFont(f)
+            except Exception:
+                pass
+            ltx_form.addRow("", self.check_bridge_own_llama)
+
+            self.bridge_own_llama_block = QGroupBox("Music Clip LTX own llama", ltx_box)
+            own_llama_form = QFormLayout(self.bridge_own_llama_block)
+            own_llama_form.setContentsMargins(10, 8, 10, 8)
+            own_llama_form.setSpacing(6)
+
+            row_own_llama_runner = QWidget(self.bridge_own_llama_block)
+            row_own_llama_runner_lay = QHBoxLayout(row_own_llama_runner)
+            row_own_llama_runner_lay.setContentsMargins(0, 0, 0, 0)
+            row_own_llama_runner_lay.setSpacing(6)
+            self.edit_bridge_own_llama_runner = QLineEdit(row_own_llama_runner)
+            self.edit_bridge_own_llama_runner.setPlaceholderText("FrameVision/presets/bin/llama-server.exe")
+            self.edit_bridge_own_llama_runner.setText(_musicclip_default_llama_runner())
+            self.btn_bridge_own_llama_runner = QPushButton("Browse", row_own_llama_runner)
+            row_own_llama_runner_lay.addWidget(self.edit_bridge_own_llama_runner, 1)
+            row_own_llama_runner_lay.addWidget(self.btn_bridge_own_llama_runner)
+            own_llama_form.addRow("llama-server runner:", row_own_llama_runner)
+
+            row_own_llama_model = QWidget(self.bridge_own_llama_block)
+            row_own_llama_model_lay = QHBoxLayout(row_own_llama_model)
+            row_own_llama_model_lay.setContentsMargins(0, 0, 0, 0)
+            row_own_llama_model_lay.setSpacing(6)
+            self.edit_bridge_own_llama_model = QLineEdit(row_own_llama_model)
+            self.edit_bridge_own_llama_model.setPlaceholderText("Path to a GGUF text model")
+            self.btn_bridge_own_llama_model = QPushButton("Browse", row_own_llama_model)
+            row_own_llama_model_lay.addWidget(self.edit_bridge_own_llama_model, 1)
+            row_own_llama_model_lay.addWidget(self.btn_bridge_own_llama_model)
+            own_llama_form.addRow("GGUF model:", row_own_llama_model)
+
+            self.cmb_bridge_own_llama_template = QComboBox(self.bridge_own_llama_block)
+            self.cmb_bridge_own_llama_template.addItem("Smart guess from model", ("smart", ""))
+            self.cmb_bridge_own_llama_template.addItem("Auto", ("auto", ""))
+            self.cmb_bridge_own_llama_template.addItem("ChatML", ("builtin", "chatml"))
+            self.cmb_bridge_own_llama_template.addItem("Llama 3", ("builtin", "llama3"))
+            self.cmb_bridge_own_llama_template.addItem("Llama 4", ("builtin", "llama4"))
+            self.cmb_bridge_own_llama_template.addItem("Gemma", ("builtin", "gemma"))
+            self.cmb_bridge_own_llama_template.addItem("Mistral v7", ("builtin", "mistral-v7"))
+            self.cmb_bridge_own_llama_template.addItem("DeepSeek 3", ("builtin", "deepseek3"))
+            self.cmb_bridge_own_llama_template.addItem("ChatGLM 4", ("builtin", "chatglm4"))
+            self.cmb_bridge_own_llama_template.addItem("GPT-OSS", ("builtin", "gpt-oss"))
+            own_llama_form.addRow("Template:", self.cmb_bridge_own_llama_template)
+
+            self.spin_bridge_own_llama_ctx = QSpinBox(self.bridge_own_llama_block)
+            self.spin_bridge_own_llama_ctx.setRange(1024, 131072)
+            self.spin_bridge_own_llama_ctx.setSingleStep(1024)
+            self.spin_bridge_own_llama_ctx.setValue(8192)
+            own_llama_form.addRow("Context size:", self.spin_bridge_own_llama_ctx)
+
+            own_llama_note = QLabel(
+                "Only used when Director brain is set to Local LLM / Planner-style. "
+                "These settings are saved in Music Clip Creator JSON and override Planner own-llama settings for this LTX workflow only.",
+                self.bridge_own_llama_block,
+            )
+            own_llama_note.setWordWrap(True)
+            own_llama_form.addRow("", own_llama_note)
+            self.bridge_own_llama_block.setVisible(False)
+            ltx_form.addRow("", self.bridge_own_llama_block)
+
             self.combo_bridge_ltx_grouping_mode = QComboBox(ltx_box)
             self.combo_bridge_ltx_grouping_mode.addItems(["Auto", "No grouping"])
             self.combo_bridge_ltx_grouping_mode.setToolTip(
-                "Auto merges short Music Clip Creator scenes into fewer 6-10 second LTX test shots. "
-                "No grouping keeps one LTX shot per source scene."
+                "Auto may combine short source scenes into fewer LTX shots. "
+                "No grouping prefers one LTX shot per source scene. In both modes, final LTX render shots are kept at least 3.0 seconds / 73 frames."
             )
             ltx_form.addRow("Grouping:", self.combo_bridge_ltx_grouping_mode)
 
@@ -10488,6 +15426,21 @@ class AutoMusicSyncWidget(QWidget):
             self.edit_ltx_generated_start_image.setReadOnly(True)
             self.edit_ltx_generated_start_image.setPlaceholderText("Generated start image path appears here")
             ltx_single_form.addRow("Generated start image:", self.edit_ltx_generated_start_image)
+
+            # Keep the start-image widgets available for the existing internal/test
+            # code paths, but remove these old debugging rows from the visible UI.
+            self.row_ltx_single_start_image.hide()
+            self.edit_ltx_generated_start_image.hide()
+            try:
+                _existing_start_label = ltx_single_form.labelForField(self.row_ltx_single_start_image)
+                if _existing_start_label is not None:
+                    _existing_start_label.hide()
+                _generated_start_label = ltx_single_form.labelForField(self.edit_ltx_generated_start_image)
+                if _generated_start_label is not None:
+                    _generated_start_label.hide()
+            except Exception:
+                pass
+
             ltx_single_lay.addLayout(ltx_single_form)
 
             row_ltx_start_gen = QHBoxLayout()
@@ -10543,6 +15496,46 @@ class AutoMusicSyncWidget(QWidget):
             self.spin_ltx_single_lora_multiplier.setValue(1.0)
             lora_form.addRow("LoRA multiplier:", self.spin_ltx_single_lora_multiplier)
             ltx_video_lay.addLayout(lora_form)
+
+            krea_lora_toggle_row = QHBoxLayout()
+            self.check_krea2_use_loras = QCheckBox("Use Krea 2 LoRA(s)", self.ltx_section_videoclip_settings)
+            self.check_krea2_use_loras.setChecked(False)
+            self.check_krea2_use_loras.setToolTip(
+                "Apply up to four LoRAs to Krea 2 start-image generation. "
+                "The selected files and strengths are remembered after restart and when starting a new LTX job."
+            )
+            krea_lora_toggle_row.addWidget(self.check_krea2_use_loras)
+            krea_lora_toggle_row.addStretch(1)
+            ltx_video_lay.addLayout(krea_lora_toggle_row)
+
+            self.krea2_lora_edits = []
+            self.krea2_lora_browse_buttons = []
+            self.krea2_lora_strength_spins = []
+            krea_lora_form = QFormLayout()
+            krea_lora_form.setContentsMargins(0, 0, 0, 0)
+            krea_lora_form.setSpacing(6)
+            for _idx in range(4):
+                _row = QWidget(self.ltx_section_videoclip_settings)
+                _row_lay = QHBoxLayout(_row)
+                _row_lay.setContentsMargins(0, 0, 0, 0)
+                _row_lay.setSpacing(6)
+                _edit = QLineEdit(_row)
+                _edit.setPlaceholderText("Optional Krea 2 .safetensors LoRA")
+                _strength = QDoubleSpinBox(_row)
+                _strength.setRange(-10.0, 10.0)
+                _strength.setSingleStep(0.05)
+                _strength.setDecimals(2)
+                _strength.setValue(1.0)
+                _strength.setPrefix("Strength ")
+                _browse = QPushButton("Browse", _row)
+                _row_lay.addWidget(_edit, 1)
+                _row_lay.addWidget(_strength)
+                _row_lay.addWidget(_browse)
+                krea_lora_form.addRow(f"Krea LoRA {_idx + 1}:", _row)
+                self.krea2_lora_edits.append(_edit)
+                self.krea2_lora_strength_spins.append(_strength)
+                self.krea2_lora_browse_buttons.append(_browse)
+            ltx_video_lay.addLayout(krea_lora_form)
             bridge_lay.addWidget(self.ltx_section_videoclip_settings)
 
             row_ltx_single_actions = QHBoxLayout()
@@ -10562,11 +15555,16 @@ class AutoMusicSyncWidget(QWidget):
                 "Creates final assembly from an existing ltx_full_run folder. "
                 "Each generated LTX video is retimed to its song timeline duration, then the original full music track is used as master audio."
             )
+
+            # These were useful while developing/testing the LTX workflow, but the
+            # finished one-click action now lives in the footer. Keep the objects
+            # alive for compatibility with existing handlers and busy-state code.
+            self.btn_generate_all_ltx_shots.hide()
+            self.btn_cancel_all_ltx_shots.hide()
+            self.btn_assemble_ltx_music_video.hide()
+
             row_ltx_single_actions.addWidget(self.btn_refresh_ltx_single_shots)
             row_ltx_single_actions.addWidget(self.btn_test_ltx_single_shot)
-            row_ltx_single_actions.addWidget(self.btn_generate_all_ltx_shots)
-            row_ltx_single_actions.addWidget(self.btn_cancel_all_ltx_shots)
-            row_ltx_single_actions.addWidget(self.btn_assemble_ltx_music_video)
             row_ltx_single_actions.addStretch(1)
             shot_tools_hint = QLabel("The shot list auto-refreshes after creating the LTX Director Plan.", self.ltx_section_settings_advanced)
             shot_tools_hint.setWordWrap(True)
@@ -10618,16 +15616,9 @@ class AutoMusicSyncWidget(QWidget):
             row_bridge_actions.addWidget(self.btn_create_ltx_director_plan)
             row_bridge_actions.addStretch(1)
             ltx_advanced_lay.addLayout(row_bridge_actions)
-            bridge_lay.addWidget(self.ltx_section_settings_advanced)
 
-            review_hint = QLabel(
-                "Review tools are available in the LTX Review tab after shots are created.",
-                self.ltx_section_review_placeholder,
-            )
-            review_hint.setWordWrap(True)
-            ltx_review_lay.addWidget(review_hint)
-            self.ltx_section_review_placeholder.setChecked(False)
-            bridge_lay.addWidget(self.ltx_section_review_placeholder)
+            # Queue mode lives in the visible Idea / project setup section now.
+            bridge_lay.addWidget(self.ltx_section_settings_advanced)
 
             self.label_planner_bridge_status = QLabel("Planner Bridge: ready", self.box_planner_bridge)
             self.label_planner_bridge_status.setWordWrap(True)
@@ -11987,7 +16978,6 @@ class AutoMusicSyncWidget(QWidget):
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
         self.progress.setFormat("Ready.")
-        main.addWidget(self.progress)
 
         # compact analysis summary
         self.label_summary = QLabel("", self)
@@ -12006,11 +16996,16 @@ class AutoMusicSyncWidget(QWidget):
         footer_outer.setContentsMargins(0, 0, 0, 0)
         footer_outer.setSpacing(4)
 
-        footer_row_top = QHBoxLayout()
+        # Keep each workflow row in its own widget so the complete row can be
+        # hidden without leaving empty layout spacing. The progress/logger stays
+        # directly in footer_outer and therefore remains visible on every tab.
+        self.footer_normal_row_widget = QWidget(self.footer_bar)
+        footer_row_top = QHBoxLayout(self.footer_normal_row_widget)
         footer_row_top.setContentsMargins(0, 0, 0, 0)
         footer_row_top.setSpacing(6)
 
-        footer_row_bottom = QHBoxLayout()
+        self.footer_ltx_row_widget = QWidget(self.footer_bar)
+        footer_row_bottom = QHBoxLayout(self.footer_ltx_row_widget)
         footer_row_bottom.setContentsMargins(0, 0, 0, 0)
         footer_row_bottom.setSpacing(6)
 
@@ -12060,6 +17055,7 @@ class AutoMusicSyncWidget(QWidget):
         self.btn_footer_start_new_ltx_job = None
         self.btn_footer_create_ltx_director_plan = None
         self.btn_footer_generate_ltx_videoclip = None
+        self.btn_footer_queue_ltx_videoclip = None
         self.btn_footer_cancel_ltx_generation = None
         if getattr(self, "box_planner_bridge", None) is not None:
             self.btn_footer_start_new_ltx_job = QPushButton("Start New LTX Job", self.footer_bar)
@@ -12067,13 +17063,14 @@ class AutoMusicSyncWidget(QWidget):
                 "Start a fresh LTX job. This does not generate anything. "
                 "It clears old/stale LTX job data and refreshes settings so the next director plan starts clean."
             )
-            # Footer shortcut removed on purpose: director-plan creation is now
-            # handled inside the full LTX workflow instead of shown as a separate
-            # footer button. Keep the attribute as None so older enable/disable
-            # code paths stay safe.
-            self.btn_footer_generate_ltx_videoclip = QPushButton("Generate LTX Video", self.footer_bar)
-            self.btn_footer_generate_ltx_videoclip.setToolTip(
-                "Run the LTX workflow from the current settings: create missing plans, refresh shots, generate needed images/clips, assemble the final video, and open the result."
+            # Direct Generate button removed from the footer. The single LTX action
+            # below obeys the "Use FrameVision Queue" toggle: queue by default,
+            # direct in-UI generation only when the user turns the toggle off.
+            self.btn_footer_generate_ltx_videoclip = None
+            self.btn_footer_queue_ltx_videoclip = QPushButton("Queue LTX Video", self.footer_bar)
+            self.btn_footer_queue_ltx_videoclip.setToolTip(
+                "Prepare the needed LTX plans in a background worker, then queue the heavy LTX generation/assembly job. "
+                "If Use FrameVision Queue is off, this same button runs the LTX video directly for testing."
             )
             self.btn_footer_cancel_ltx_generation = QPushButton("Cancel generation", self.footer_bar)
             self.btn_footer_cancel_ltx_generation.setToolTip(
@@ -12081,6 +17078,10 @@ class AutoMusicSyncWidget(QWidget):
                 "It stops at the next safe stage and does not delete generated files."
             )
             self.btn_footer_cancel_ltx_generation.setEnabled(False)
+            # Queue mode is the default, and cancellation then belongs in the
+            # FrameVision Queue tab. The toggle/update method reveals this only
+            # for direct in-UI LTX generation.
+            self.btn_footer_cancel_ltx_generation.hide()
 
         
         self.btn_presets.setToolTip(
@@ -12127,14 +17128,20 @@ class AutoMusicSyncWidget(QWidget):
         footer_row_bottom.addWidget(self.label_footer_ltx_workflow)
         if self.btn_footer_start_new_ltx_job is not None:
             footer_row_bottom.addWidget(self.btn_footer_start_new_ltx_job)
-        if self.btn_footer_generate_ltx_videoclip is not None:
-            footer_row_bottom.addWidget(self.btn_footer_generate_ltx_videoclip)
+        if getattr(self, "btn_footer_queue_ltx_videoclip", None) is not None:
+            footer_row_bottom.addWidget(self.btn_footer_queue_ltx_videoclip)
         if self.btn_footer_cancel_ltx_generation is not None:
             footer_row_bottom.addWidget(self.btn_footer_cancel_ltx_generation)
         footer_row_bottom.addStretch(1)
 
-        footer_outer.addLayout(footer_row_top)
-        footer_outer.addLayout(footer_row_bottom)
+        footer_outer.addWidget(self.footer_normal_row_widget)
+        footer_outer.addWidget(self.footer_ltx_row_widget)
+        # Keep render/queue progress attached to the sticky footer so it stays
+        # visible on every Music Clip Creator tab, even when both action rows are hidden.
+        try:
+            footer_outer.addWidget(self.progress)
+        except Exception:
+            pass
 
 
         if not self._sticky_footer:
@@ -12163,7 +17170,27 @@ class AutoMusicSyncWidget(QWidget):
         except Exception:
             pass
 
-        self.tabs.addTab(_scroll_tab_page(page_main), "Generation")
+        # Keep stable references to each workflow page.  The creator selector in
+        # OneClickVideoClipTab rebuilds the visible tab set from these objects, so
+        # users never see Normal and LTX pages mixed together.
+        self._tab_normal = _scroll_tab_page(page_main)
+        self._tab_ltx_workflow = _scroll_tab_page(page_ltx_workflow) if page_ltx_workflow is not None else None
+        self._tab_ltx_review = page_ltx_review if page_ltx_review is not None else None
+        self._tab_settings = _scroll_tab_page(page_settings)
+        self._creator_mode = "normal"
+
+        # QScrollArea pages are created with self.tabs as their parent before
+        # they are inserted into QTabWidget. On some Qt/Windows builds an
+        # uninserted page can still paint over the active page until the first
+        # creator switch. Keep inactive workflow pages explicitly hidden.
+        for _inactive_startup_page in (self._tab_ltx_workflow, self._tab_ltx_review):
+            if _inactive_startup_page is not None:
+                try:
+                    _inactive_startup_page.hide()
+                except Exception:
+                    pass
+
+        self.tabs.addTab(self._tab_normal, "Normal")
 
         # Music timeline tab lives in a separate helper module so it can grow
         # without bloating this file too much. Do not wrap this tab in a
@@ -12184,14 +17211,30 @@ class AutoMusicSyncWidget(QWidget):
             self.timeline_panel.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         except Exception:
             pass
-        self.tabs.addTab(self.timeline_panel, "Timeline")
-        if page_ltx_workflow is not None:
-            self.tabs.addTab(_scroll_tab_page(page_ltx_workflow), "LTX workflow")
-        if page_ltx_review is not None:
-            # LTX Review already contains its own scroll area plus a fixed bottom
-            # action bar, so do not wrap the whole tab in another scroll area.
-            self.tabs.addTab(page_ltx_review, "LTX Review")
-        self.tabs.addTab(_scroll_tab_page(page_settings), "Settings")
+        # The Timeline page is not inserted at startup. Keep the widget explicitly
+        # hidden too: after removeTab(), Qt can leave custom child widgets (notably
+        # video/preview surfaces inside the timeline panel) painted above the next
+        # tab if the page itself is still visible/parented to the tab stack.
+        try:
+            self.timeline_panel.setVisible(False)
+        except Exception:
+            pass
+        # Keep the normal-workflow Timeline tab hidden until the user analyzes
+        # a music track in this session. This avoids showing an empty/stale
+        # normal-workflow timeline to users who only use the LTX workflow.
+        self._timeline_tab_visible = False
+        self._timeline_tab_title = "Timeline"
+        # Startup mode is deliberately Normal-only.  LTX pages are inserted only
+        # when the top creator selector is switched to LTX Clip Creator.
+        self.tabs.addTab(self._tab_settings, "Settings")
+
+        # The sticky footer follows the active sub-tab. Review keeps only the
+        # logger/progress bar; Settings deliberately exposes both workflow rows.
+        try:
+            self.tabs.currentChanged.connect(self._update_footer_for_active_tab)
+            self._update_footer_for_active_tab(self.tabs.currentIndex())
+        except Exception:
+            pass
 
         # Preset manager safety: the UI is now split across Generation + Settings,
         # so capture all setting roots instead of only the old Options/Advanced boxes.
@@ -12216,6 +17259,17 @@ class AutoMusicSyncWidget(QWidget):
 
         # connections
         btn_a.clicked.connect(self._browse_audio)
+        try:
+            if getattr(self, "btn_browse_ltx_audio", None) is not None:
+                self.btn_browse_ltx_audio.clicked.connect(self._browse_audio)
+            if getattr(self, "edit_ltx_audio", None) is not None:
+                self.edit_ltx_audio.textChanged.connect(self._sync_audio_from_ltx_field)
+            if getattr(self, "btn_browse_ltx_output_dir", None) is not None:
+                self.btn_browse_ltx_output_dir.clicked.connect(self._browse_ltx_output_dir)
+            self.edit_audio.textChanged.connect(self._sync_audio_to_ltx_field)
+            self.edit_audio.textChanged.connect(self._on_normal_audio_path_changed)
+        except Exception:
+            pass
         btn_vf.clicked.connect(self._browse_video_file)
         btn_vd.clicked.connect(self._browse_video_dir)
         btn_vmf.clicked.connect(self._browse_video_files)
@@ -12293,6 +17347,8 @@ class AutoMusicSyncWidget(QWidget):
                 self.btn_footer_create_ltx_director_plan.clicked.connect(self._on_create_ltx_director_plan_one_click_clicked)
             if getattr(self, "btn_footer_generate_ltx_videoclip", None) is not None:
                 self.btn_footer_generate_ltx_videoclip.clicked.connect(self._on_generate_ltx_videoclip_clicked)
+            if getattr(self, "btn_footer_queue_ltx_videoclip", None) is not None:
+                self.btn_footer_queue_ltx_videoclip.clicked.connect(self._on_queue_ltx_videoclip_clicked)
             if getattr(self, "btn_footer_cancel_ltx_generation", None) is not None:
                 self.btn_footer_cancel_ltx_generation.clicked.connect(self._on_cancel_all_ltx_shots_clicked)
             if getattr(self, "btn_export_planner_scene_plan", None) is not None:
@@ -12312,6 +17368,83 @@ class AutoMusicSyncWidget(QWidget):
             ):
                 if _w is not None:
                     _w.editingFinished.connect(self._save_settings)
+            if getattr(self, "check_ltx_use_own_prompts", None) is not None:
+                self.check_ltx_use_own_prompts.toggled.connect(lambda _v: self._update_ltx_own_prompts_ui())
+                self.check_ltx_use_own_prompts.toggled.connect(self._queue_settings_save)
+            for _own_edit in (
+                getattr(self, "edit_ltx_own_image_prompts", None),
+                getattr(self, "edit_ltx_own_video_prompts", None),
+            ):
+                if _own_edit is not None:
+                    _own_edit.textChanged.connect(self._update_ltx_own_prompts_ui)
+                    _own_edit.textChanged.connect(self._queue_settings_save)
+            self._update_ltx_own_prompts_ui()
+            if getattr(self, "check_ltx_use_msr", None) is not None:
+                self.check_ltx_use_msr.toggled.connect(lambda _v: self._update_ltx_msr_ui())
+                self.check_ltx_use_msr.toggled.connect(lambda _v: self._apply_ltx_backend_duration_limits())
+                self.check_ltx_use_msr.toggled.connect(self._queue_settings_save)
+            if getattr(self, "check_ltx_msr_automate_backgrounds", None) is not None:
+                self.check_ltx_msr_automate_backgrounds.toggled.connect(lambda _v: self._update_ltx_msr_ui())
+                self.check_ltx_msr_automate_backgrounds.toggled.connect(self._queue_settings_save)
+            if getattr(self, "check_ltx_msr_enhance_prompts", None) is not None:
+                self.check_ltx_msr_enhance_prompts.toggled.connect(self._queue_settings_save)
+            if getattr(self, "check_ltx_msr_use_reference_pool", None) is not None:
+                self.check_ltx_msr_use_reference_pool.toggled.connect(lambda _v: self._update_ltx_msr_ui())
+                self.check_ltx_msr_use_reference_pool.toggled.connect(self._queue_settings_save)
+            if getattr(self, "check_ltx_msr_reference_pool_first_clip_default", None) is not None:
+                self.check_ltx_msr_reference_pool_first_clip_default.toggled.connect(self._queue_settings_save)
+            if getattr(self, "btn_ltx_msr_add_transparent_characters", None) is not None:
+                self.btn_ltx_msr_add_transparent_characters.clicked.connect(lambda: self._ltx_msr_add_images("transparent"))
+                self.btn_ltx_msr_transparent_remove.clicked.connect(lambda: self._ltx_msr_remove_selected(self.list_ltx_msr_transparent_characters))
+                self.btn_ltx_msr_transparent_clear.clicked.connect(lambda: self._ltx_msr_clear(self.list_ltx_msr_transparent_characters))
+            if getattr(self, "check_ltx_msr_use_end_frames", None) is not None:
+                self.check_ltx_msr_use_end_frames.toggled.connect(lambda _v: self._update_ltx_msr_ui())
+                self.check_ltx_msr_use_end_frames.toggled.connect(self._queue_settings_save)
+            if getattr(self, "btn_ltx_msr_add_end_frames", None) is not None:
+                self.btn_ltx_msr_add_end_frames.clicked.connect(lambda _checked=False: self._ltx_msr_add_images("end"))
+                self.btn_ltx_msr_end_up.clicked.connect(lambda _checked=False: self._ltx_msr_move_item(self.list_ltx_msr_end_frames, -1))
+                self.btn_ltx_msr_end_down.clicked.connect(lambda _checked=False: self._ltx_msr_move_item(self.list_ltx_msr_end_frames, 1))
+                self.btn_ltx_msr_end_remove.clicked.connect(lambda _checked=False: self._ltx_msr_remove_selected(self.list_ltx_msr_end_frames))
+                self.btn_ltx_msr_end_clear.clicked.connect(lambda _checked=False: self._ltx_msr_clear(self.list_ltx_msr_end_frames))
+                self.btn_ltx_msr_add_backgrounds.clicked.connect(lambda: self._ltx_msr_add_images("background"))
+                self.btn_ltx_msr_add_refs.clicked.connect(lambda: self._ltx_msr_add_images("reference"))
+                self.btn_ltx_msr_bg_up.clicked.connect(lambda: self._ltx_msr_move_item(self.list_ltx_msr_backgrounds, -1))
+                self.btn_ltx_msr_bg_down.clicked.connect(lambda: self._ltx_msr_move_item(self.list_ltx_msr_backgrounds, 1))
+                self.btn_ltx_msr_ref_up.clicked.connect(lambda: self._ltx_msr_move_item(self.list_ltx_msr_references, -1))
+                self.btn_ltx_msr_ref_down.clicked.connect(lambda: self._ltx_msr_move_item(self.list_ltx_msr_references, 1))
+                self.btn_ltx_msr_bg_remove.clicked.connect(lambda: self._ltx_msr_remove_selected(self.list_ltx_msr_backgrounds))
+                self.btn_ltx_msr_ref_remove.clicked.connect(lambda: self._ltx_msr_remove_selected(self.list_ltx_msr_references))
+                self.btn_ltx_msr_bg_clear.clicked.connect(lambda: self._ltx_msr_clear(self.list_ltx_msr_backgrounds))
+                self.btn_ltx_msr_ref_clear.clicked.connect(lambda: self._ltx_msr_clear(self.list_ltx_msr_references))
+                if getattr(self, "btn_ltx_msr_add_reference_pack", None) is not None:
+                    self.btn_ltx_msr_add_reference_pack.clicked.connect(self._ltx_msr_add_reference_pool_pack)
+                    self.btn_ltx_msr_ref_pack_up.clicked.connect(lambda: self._ltx_msr_move_item(self.list_ltx_msr_reference_packs, -1))
+                    self.btn_ltx_msr_ref_pack_down.clicked.connect(lambda: self._ltx_msr_move_item(self.list_ltx_msr_reference_packs, 1))
+                    self.btn_ltx_msr_ref_pack_remove.clicked.connect(lambda: self._ltx_msr_remove_selected(self.list_ltx_msr_reference_packs))
+                    self.btn_ltx_msr_ref_pack_clear.clicked.connect(lambda: self._ltx_msr_clear(self.list_ltx_msr_reference_packs))
+                    self.list_ltx_msr_reference_packs.itemDoubleClicked.connect(lambda item: self._on_open_ltx_own_image_item(item))
+                self.list_ltx_msr_backgrounds.itemDoubleClicked.connect(lambda item: self._on_open_ltx_own_image_item(item))
+                self.list_ltx_msr_references.itemDoubleClicked.connect(lambda item: self._on_open_ltx_own_image_item(item))
+                self.combo_ltx_msr_background_mode.currentIndexChanged.connect(self._queue_settings_save)
+                self.spin_ltx_msr_reference_frames.valueChanged.connect(self._queue_settings_save)
+                self.check_ltx_msr_remove_backgrounds.toggled.connect(self._queue_settings_save)
+
+            if getattr(self, "check_ltx_use_own_images", None) is not None:
+                self.check_ltx_use_own_images.toggled.connect(lambda _v: self._update_ltx_own_images_ui())
+                self.check_ltx_use_own_images.toggled.connect(self._queue_settings_save)
+            if getattr(self, "btn_ltx_add_own_images", None) is not None:
+                self.btn_ltx_add_own_images.clicked.connect(self._on_add_ltx_own_images_clicked)
+            if getattr(self, "btn_ltx_remove_own_image", None) is not None:
+                self.btn_ltx_remove_own_image.clicked.connect(self._on_remove_ltx_own_image_clicked)
+            if getattr(self, "btn_ltx_move_own_image_up", None) is not None:
+                self.btn_ltx_move_own_image_up.clicked.connect(lambda _checked=False: self._on_move_ltx_own_image(-1))
+            if getattr(self, "btn_ltx_move_own_image_down", None) is not None:
+                self.btn_ltx_move_own_image_down.clicked.connect(lambda _checked=False: self._on_move_ltx_own_image(1))
+            if getattr(self, "btn_ltx_clear_own_images", None) is not None:
+                self.btn_ltx_clear_own_images.clicked.connect(self._on_clear_ltx_own_images_clicked)
+            if getattr(self, "list_ltx_own_images", None) is not None:
+                self.list_ltx_own_images.itemDoubleClicked.connect(lambda item: self._on_open_ltx_own_image_item(item))
+            self._update_ltx_own_images_ui()
             if getattr(self, "check_bridge_use_vocal_roles", None) is not None:
                 self.check_bridge_use_vocal_roles.toggled.connect(self._save_settings)
                 self.check_bridge_use_vocal_roles.toggled.connect(lambda _v: self._update_ltx_lipsync_trim_lock())
@@ -12338,11 +17471,28 @@ class AutoMusicSyncWidget(QWidget):
                 self.combo_bridge_ltx_grouping_mode.currentTextChanged.connect(lambda _v: self._save_settings())
             if getattr(self, "combo_bridge_director_backend", None) is not None:
                 self.combo_bridge_director_backend.currentTextChanged.connect(lambda _v: self._save_settings())
+            if getattr(self, "check_bridge_own_llama", None) is not None:
+                self.check_bridge_own_llama.toggled.connect(self._on_bridge_own_llama_toggled)
+            if getattr(self, "edit_bridge_own_llama_runner", None) is not None:
+                self.edit_bridge_own_llama_runner.textChanged.connect(lambda _v: self._save_settings())
+            if getattr(self, "edit_bridge_own_llama_model", None) is not None:
+                self.edit_bridge_own_llama_model.textChanged.connect(lambda _v: self._save_settings())
+            if getattr(self, "cmb_bridge_own_llama_template", None) is not None:
+                self.cmb_bridge_own_llama_template.currentIndexChanged.connect(lambda _v: self._save_settings())
+            if getattr(self, "spin_bridge_own_llama_ctx", None) is not None:
+                self.spin_bridge_own_llama_ctx.valueChanged.connect(lambda _v: self._save_settings())
+            if getattr(self, "btn_bridge_own_llama_runner", None) is not None:
+                self.btn_bridge_own_llama_runner.clicked.connect(self._browse_bridge_own_llama_runner)
+            if getattr(self, "btn_bridge_own_llama_model", None) is not None:
+                self.btn_bridge_own_llama_model.clicked.connect(self._browse_bridge_own_llama_model)
             if getattr(self, "check_bridge_ltx_export_audio_chunks", None) is not None:
                 self.check_bridge_ltx_export_audio_chunks.toggled.connect(self._save_settings)
                 self.check_bridge_ltx_export_audio_chunks.toggled.connect(lambda _v: self._update_ltx_lipsync_trim_lock())
             if getattr(self, "spin_bridge_ltx_fps", None) is not None:
                 self.spin_bridge_ltx_fps.valueChanged.connect(lambda _v: self._save_settings())
+            if getattr(self, "check_ltx_use_framevision_queue", None) is not None:
+                self.check_ltx_use_framevision_queue.toggled.connect(lambda _v: self._save_settings())
+                self.check_ltx_use_framevision_queue.toggled.connect(lambda _v: self._update_ltx_footer_action_text())
             for _w in (
                 getattr(self, "check_bridge_timestamped_microclips", None),
                 getattr(self, "check_bridge_collage_effect", None),
@@ -12367,6 +17517,7 @@ class AutoMusicSyncWidget(QWidget):
                 self.btn_generate_ltx_start_image.clicked.connect(self._on_generate_ltx_start_image_clicked)
             if getattr(self, "combo_ltx_single_image_mode", None) is not None:
                 self.combo_ltx_single_image_mode.currentIndexChanged.connect(lambda _v: self._update_ltx_single_image_mode_ui())
+                self.combo_ltx_single_image_mode.currentIndexChanged.connect(lambda _v: self._update_ltx_character_source_ui())
                 self.combo_ltx_single_image_mode.currentIndexChanged.connect(lambda _v: self._save_settings())
                 self._update_ltx_character_source_ui()
                 self._update_ltx_lipsync_trim_lock()
@@ -12376,6 +17527,11 @@ class AutoMusicSyncWidget(QWidget):
                 self.btn_browse_ltx_single_lora_file.clicked.connect(self._on_browse_ltx_single_lora_file_clicked)
             if getattr(self, "btn_browse_ltx_single_lora_json", None) is not None:
                 self.btn_browse_ltx_single_lora_json.clicked.connect(self._on_browse_ltx_single_lora_json_clicked)
+            for _idx, _button in enumerate(getattr(self, "krea2_lora_browse_buttons", []) or []):
+                try:
+                    _button.clicked.connect(lambda _checked=False, i=_idx: self._on_browse_krea2_lora_clicked(i))
+                except Exception:
+                    pass
             if getattr(self, "btn_refresh_ltx_previous_jobs", None) is not None:
                 self.btn_refresh_ltx_previous_jobs.clicked.connect(self._on_refresh_ltx_previous_jobs_clicked)
             if getattr(self, "btn_load_ltx_previous_job", None) is not None:
@@ -13351,6 +18507,21 @@ class AutoMusicSyncWidget(QWidget):
         workflow or block Generate LTX Videoclip.
         """
         try:
+            if hasattr(self, "_ltx_own_images_active") and self._ltx_own_images_active():
+                return {
+                    "enabled": False,
+                    "reference_mode": False,
+                    "saved_references_present": False,
+                    "reference_sheet_path": "",
+                    "global_reference_sheet_path": "",
+                    "source": "none",
+                    "selected_image_model": "existing",
+                    "character_reference_sheets": {},
+                    "warnings": ["Own images are active; character-reference image generation is bypassed."],
+                }
+        except Exception:
+            pass
+        try:
             source_combo = getattr(self, "combo_bridge_character_source", None)
             source = str(source_combo.currentData() if source_combo is not None else "built_in")
         except Exception:
@@ -13388,6 +18559,13 @@ class AutoMusicSyncWidget(QWidget):
         if any_valid and not ref_mode:
             warnings.append("Reference image paths are saved, but Built-in character bible mode is active, so the reference-image workflow is not used.")
 
+        try:
+            image_combo = getattr(self, "combo_ltx_single_image_mode", None)
+            selected_image_model = str(image_combo.currentData() if image_combo is not None else "hidream")
+        except Exception:
+            selected_image_model = "hidream"
+        max_slots = 3 if selected_image_model == "qwen2511_int4" else 5
+        active_sheets = {k: v for k, v in sheets.items() if int(k[-2:]) <= max_slots} if active else {}
         return {
             "enabled": active,
             "reference_mode": bool(ref_mode),
@@ -13400,10 +18578,98 @@ class AutoMusicSyncWidget(QWidget):
             "hidream_multi_reference_policy": "slots_1_to_5_are_direct_subject_references",
             "future_hidream_group_image_workflow": "hidream_image_edit",
             "source": "user_loaded_image" if active else "none",
-            "max_character_reference_slots": 5,
-            "character_reference_sheets": sheets if active else {},
+            "max_character_reference_slots": max_slots,
+            "selected_image_model": selected_image_model,
+            "character_reference_sheets": active_sheets,
             "warnings": warnings,
         }
+
+
+    def _planner_bridge_normal_output_resolution_text(self) -> str:
+        """Return the visible normal Music Clip Creator output resolution."""
+        try:
+            fixed = self._get_fixed_resolution() if hasattr(self, "_get_fixed_resolution") else None
+            if fixed:
+                return f"{int(fixed[0])}x{int(fixed[1])}"
+        except Exception:
+            pass
+        try:
+            text = str(self.combo_res.currentText() or "") if getattr(self, "combo_res", None) is not None else ""
+        except Exception:
+            text = ""
+        low = text.lower()
+        if "1080×1920" in text or "1080x1920" in low:
+            return "1080x1920"
+        if "720×1280" in text or "720x1280" in low:
+            return "720x1280"
+        if "480×854" in text or "480x854" in low:
+            return "480x854"
+        if "1920×1080" in text or "1920x1080" in low:
+            return "1920x1080"
+        if "1280×720" in text or "1280x720" in low:
+            return "1280x720"
+        if "854×480" in text or "854x480" in low:
+            return "854x480"
+        # Auto/highest/lowest are source-dependent in the normal workflow.
+        # The LTX generator needs one fixed bucket, so default to the tuned 720p
+        # landscape bucket unless the visible label clearly asks for portrait.
+        if "9:16" in low or "portrait" in low:
+            return "720x1280"
+        return "1280x720"
+
+    def _planner_bridge_ltx_resolution(self) -> str:
+        """Map normal output resolution settings to the tuned LTX 2.3 buckets."""
+        raw = self._planner_bridge_normal_output_resolution_text()
+        try:
+            m = re.search(r"(\d{3,5})\s*[xX]\s*(\d{3,5})", str(raw or ""))
+            w = int(m.group(1)) if m else 1280
+            h = int(m.group(2)) if m else 720
+        except Exception:
+            w, h = 1280, 720
+        portrait = h > w
+        long_side = max(w, h)
+        short_side = min(w, h)
+        if portrait:
+            if long_side >= 1500 or short_side >= 1000:
+                return "1088x1920"
+            if long_side >= 1000 or short_side >= 700:
+                return "704x1280"
+            return "512x832"
+        if long_side >= 1500 or short_side >= 1000:
+            return "1920x1088"
+        if long_side >= 1000 or short_side >= 700:
+            return "1280x704"
+        return "832x512"
+
+    def _planner_bridge_ltx_resolution_for_plan(self, plan_path: str = "") -> str:
+        """Use the job's saved LTX bucket when reviewing an existing plan.
+
+        Review image recreation used to omit the resolution completely, causing
+        image backends to fall back to their landscape default.  Reading the
+        saved plan also prevents an older portrait job from changing aspect when
+        the visible output selector has since been switched to landscape.
+        """
+        try:
+            path = str(plan_path or "").strip()
+            if path and os.path.isfile(path):
+                data = _musicclip_read_json_file(path)
+                if isinstance(data, dict):
+                    containers = [
+                        data.get("bridge_generation_settings"),
+                        data.get("generation_settings"),
+                        data.get("settings"),
+                        data,
+                    ]
+                    for container in containers:
+                        if not isinstance(container, dict):
+                            continue
+                        raw = str(container.get("ltx_resolution") or "").strip()
+                        match = re.search(r"(\d{3,5})\s*[xX×]\s*(\d{3,5})", raw)
+                        if match:
+                            return f"{int(match.group(1))}x{int(match.group(2))}"
+        except Exception:
+            pass
+        return self._planner_bridge_ltx_resolution()
 
 
     def _planner_bridge_generation_settings(self) -> dict:
@@ -13433,17 +18699,45 @@ class AutoMusicSyncWidget(QWidget):
         preset = _combo("combo_director_preset", "Balanced")
         scene_cut_style = _combo("combo_scene_cut_style", "Auto")
         max_scene_mode = _combo("combo_smart_max_scene_mode", "Auto (source-aware)")
+        manual_min = _spin("spin_smart_min_scene_len", 1.5)
         manual_max = _spin("spin_smart_max_scene_len", 5.0)
         try:
             duration_guard = bool(getattr(self, "check_smart_scene_duration_guard", None) and self.check_smart_scene_duration_guard.isChecked())
         except Exception:
             duration_guard = True
 
+        try:
+            source_durations = _source_durations_from_sources(list(getattr(self, "clip_sources", []) or []))
+        except Exception:
+            source_durations = []
+        resolved_guard = _resolve_smart_scene_duration_guard(
+            enabled=duration_guard,
+            min_scene_len=manual_min,
+            max_scene_len=manual_max,
+            max_scene_mode=max_scene_mode,
+            source_clip_durations=source_durations,
+        )
+        resolved_min = float(resolved_guard.get("min_len") or 0.0) if duration_guard else 0.0
+        resolved_max = float(resolved_guard.get("max_len") or 0.0) if duration_guard else 0.0
+        # LTX never receives a shot shorter than 3.0 seconds / 73 frames.
+        resolved_ltx_min = max(_MUSICCLIP_LTX_MIN_SHOT_SECONDS, resolved_min)
+        try:
+            grouping_mode = _combo("combo_bridge_ltx_grouping_mode", "Auto")
+        except Exception:
+            grouping_mode = "Auto"
+        grouping_enabled = str(grouping_mode or "Auto").strip().lower() not in {"no grouping", "off", "disabled", "false", "0"}
+
         low = f"{max_scene_mode} {scene_cut_style}".lower()
-        if duration_guard and "manual" in low and manual_max > 0.0:
+        if duration_guard:
+            # Duration Guard is the timing authority. The director preset/cut style
+            # may still choose *where* a legal cut lands, but not a different length.
             clip_length_mode = "manual"
-            target_clip_seconds = float(manual_max)
-            max_ltx = float(manual_max)
+            if resolved_max > 0.0:
+                target_clip_seconds = (resolved_ltx_min + resolved_max) * 0.5 if resolved_ltx_min > 0.0 else resolved_max
+                max_ltx = resolved_max
+            else:
+                target_clip_seconds = max(resolved_ltx_min, 0.0)
+                max_ltx = 0.0
         elif "short" in low or "busy" in low:
             clip_length_mode = "short"
             target_clip_seconds = 4.0
@@ -13461,34 +18755,889 @@ class AutoMusicSyncWidget(QWidget):
             target_clip_seconds = 0.0
             max_ltx = 0.0
 
-        backend = self._current_ltx_generation_backend() if hasattr(self, "_current_ltx_generation_backend") else ""
-        if backend == "vramlab":
-            manual_max = min(float(manual_max), 10.0)
-            if target_clip_seconds > 0.0:
-                target_clip_seconds = min(float(target_clip_seconds), 10.0)
-            if max_ltx > 0.0:
-                max_ltx = min(float(max_ltx), 10.0)
+        try:
+            msr = self._ltx_msr_payload()
+        except Exception:
+            msr = {"msr_enabled": False}
 
+        backend = self._current_ltx_generation_backend() if hasattr(self, "_current_ltx_generation_backend") else ""
+        msr_v2_enabled = bool(msr.get("msr_enabled"))
+        if backend in {"int4", "vramlab", "ltx25_fp16", "ltx25_convrot"}:
+            # Normal LTX keeps the proven 9.9s plan cap. MSR V2 is the explicit
+            # exception and may plan up to 15.0s / 361 frames at 24 fps.
+            planned_ltx_cap = 15.0 if msr_v2_enabled else 9.9
+            manual_max = min(float(manual_max), planned_ltx_cap)
+            if resolved_max > 0.0:
+                resolved_max = min(float(resolved_max), planned_ltx_cap)
+            resolved_ltx_min = min(float(resolved_ltx_min), planned_ltx_cap)
+            if resolved_max > 0.0 and resolved_max < resolved_ltx_min:
+                resolved_max = resolved_ltx_min
+            if target_clip_seconds > 0.0:
+                target_clip_seconds = min(float(target_clip_seconds), planned_ltx_cap)
+            if max_ltx > 0.0:
+                max_ltx = min(float(max_ltx), planned_ltx_cap)
+
+        if resolved_max > 0.0 and resolved_max < resolved_ltx_min:
+            resolved_max = resolved_ltx_min
+        if max_ltx > 0.0 and max_ltx < resolved_ltx_min:
+            max_ltx = resolved_ltx_min
+        if target_clip_seconds > 0.0:
+            target_clip_seconds = max(resolved_ltx_min, target_clip_seconds)
+
+        output_resolution = self._planner_bridge_normal_output_resolution_text()
+        ltx_resolution = self._planner_bridge_ltx_resolution()
+        ltx_portrait = False
+        try:
+            _m = re.search(r"(\d{3,5})\s*[xX]\s*(\d{3,5})", ltx_resolution)
+            if _m:
+                ltx_portrait = int(_m.group(2)) > int(_m.group(1))
+        except Exception:
+            ltx_portrait = False
+
+        try:
+            own_prompts = self._ltx_own_prompts_payload()
+        except Exception:
+            own_prompts = {
+                "own_prompts_enabled": False,
+                "own_image_prompts": [],
+                "own_video_prompts": [],
+                "own_prompt_count": 0,
+                "own_prompts_signature": "",
+            }
+        try:
+            own_images = self._ltx_own_images_payload()
+        except Exception:
+            own_images = {
+                "own_images_enabled": False,
+                "own_images_selected": False,
+                "own_image_paths": [],
+                "own_image_count": 0,
+                "own_images_signature": "",
+            }
         return {
             "preset": preset,
             "director_preset": preset,
             "clip_length_mode": clip_length_mode,
-            "manual_max_clip_seconds": float(manual_max) if duration_guard and "manual" in str(max_scene_mode).lower() else None,
+            "duration_guard_overrides_pacing": bool(duration_guard),
+            "manual_min_clip_seconds": float(resolved_min) if duration_guard and resolved_min > 0.0 else None,
+            "manual_max_clip_seconds": float(resolved_max) if duration_guard and resolved_max > 0.0 else None,
+            "min_ltx_shot_seconds": float(resolved_ltx_min),
+            "min_ltx_shot_frames": int(_MUSICCLIP_LTX_MIN_SHOT_FRAMES),
+            "ltx_minimum_duration_enforced": True,
+            "grouping_mode": str(grouping_mode or "Auto"),
+            "ltx_grouping_enabled": bool(grouping_enabled),
+            "max_ltx_shot_seconds": float(resolved_max) if duration_guard and resolved_max > 0.0 else (float(max_ltx) if max_ltx > 0.0 else None),
             "target_clip_seconds": float(target_clip_seconds) if target_clip_seconds > 0.0 else None,
-            "max_ltx_shot_seconds": float(max_ltx) if max_ltx > 0.0 else None,
             "scene_cut_style": scene_cut_style,
             "beat_style": scene_cut_style,
+            "locations_world": self._planner_bridge_text("edit_bridge_locations_world"),
             "smart_scene_duration_guard": bool(duration_guard),
+            "smart_min_scene_len": float(manual_min),
             "smart_max_scene_mode": max_scene_mode,
             "smart_max_scene_len": float(manual_max),
+            "smart_resolved_min_scene_len": float(resolved_min) if duration_guard else 0.0,
+            "smart_resolved_max_scene_len": float(resolved_max) if duration_guard else 0.0,
+            "ltx_backend": str(backend or ""),
+            "use_int8_text_encoder": bool(self._ltx_musicclip_use_int8_text_encoder_enabled()),
+            "ltx_use_int8_text_encoder": bool(self._ltx_musicclip_use_int8_text_encoder_enabled()),
+            **msr,
+            "output_resolution": output_resolution,
+            "output_resolution_label": str(self.combo_res.currentText() or "") if getattr(self, "combo_res", None) is not None else "",
+            "ltx_resolution": ltx_resolution,
+            "ltx_aspect_mode": "portrait" if ltx_portrait else "landscape",
+            # MSR V2 is allowed 15s / 361 frames. Its raw render gets up to
+            # 16s / 385 frames for the same trim/lipsync breathing room.
+            "ltx_max_generation_seconds": (15.0 if msr_v2_enabled else 10.0) if backend in {"int4", "vramlab", "ltx25_fp16", "ltx25_convrot"} else None,
+            "ltx_max_generation_frames": (361 if msr_v2_enabled else 241) if backend in {"int4", "vramlab", "ltx25_fp16", "ltx25_convrot"} else None,
+            "hard_max_ltx_shot_seconds": (15.0 if msr_v2_enabled else 9.9) if backend in {"int4", "vramlab", "ltx25_fp16", "ltx25_convrot"} else None,
+            "ltx_raw_generation_seconds": (16.0 if msr_v2_enabled else 11.0) if backend in {"int4", "vramlab", "ltx25_fp16", "ltx25_convrot"} else None,
+            "ltx_raw_generation_frames": (385 if msr_v2_enabled else 265) if backend in {"int4", "vramlab", "ltx25_fp16", "ltx25_convrot"} else None,
+            "ltx_generation_tail_padding_seconds": 0.5 if backend in {"int4", "vramlab", "ltx25_fp16", "ltx25_convrot"} else None,
+            "ltx_trim_to_planned_shot_seconds": True if backend in {"int4", "vramlab", "ltx25_fp16", "ltx25_convrot"} else None,
             "timestamped_microclips_enabled": bool(getattr(self, "check_bridge_timestamped_microclips", None) and self.check_bridge_timestamped_microclips.isChecked()),
             "collage_effect_enabled": bool(getattr(self, "check_bridge_collage_effect", None) and self.check_bridge_collage_effect.isChecked()),
             "avoid_effects_in_first_clip": bool((getattr(self, "check_bridge_avoid_effects_first_clip", None) is None) or self.check_bridge_avoid_effects_first_clip.isChecked()),
             "avoid_effects_in_last_clip": bool((getattr(self, "check_bridge_avoid_effects_last_clip", None) is None) or self.check_bridge_avoid_effects_last_clip.isChecked()),
             "avoid_short_start_end_clips": bool((getattr(self, "check_ltx_avoid_short_start_end", None) is None) or self.check_ltx_avoid_short_start_end.isChecked()),
+            "own_prompts_enabled": bool(own_prompts.get("own_prompts_enabled")),
+            "own_image_prompts": list(own_prompts.get("own_image_prompts") or []),
+            "own_video_prompts": list(own_prompts.get("own_video_prompts") or []),
+            "own_prompt_count": int(own_prompts.get("own_prompt_count") or 0),
+            "own_prompts_signature": str(own_prompts.get("own_prompts_signature") or ""),
+            "prompt_passthrough": bool(own_prompts.get("own_prompts_enabled")),
+            "disable_prompt_rewrite": bool(own_prompts.get("own_prompts_enabled")),
+            "disable_prompt_enhancement": bool(own_prompts.get("own_prompts_enabled")),
+            "own_images_enabled": bool(own_images.get("own_images_enabled")),
+            "own_images_selected": bool(own_images.get("own_images_selected")),
+            "own_image_paths": list(own_images.get("own_image_paths") or []),
+            "own_image_count": int(own_images.get("own_image_count") or 0),
+            "own_images_signature": str(own_images.get("own_images_signature") or ""),
         }
 
+    def _ltx_own_image_paths(self) -> list[str]:
+        paths = []
+        seen = set()
+        lw = getattr(self, "list_ltx_own_images", None)
+        if lw is None:
+            return paths
+        try:
+            for row in range(lw.count()):
+                item = lw.item(row)
+                candidate = _musicclip_valid_own_image_path(item.data(Qt.UserRole) if item is not None else "")
+                if not candidate:
+                    continue
+                key = os.path.normcase(candidate)
+                if key in seen:
+                    continue
+                seen.add(key)
+                paths.append(candidate)
+        except Exception:
+            pass
+        return paths
+
+    def _ltx_own_images_selected(self) -> bool:
+        try:
+            return bool(getattr(self, "check_ltx_use_own_images", None) and self.check_ltx_use_own_images.isChecked())
+        except Exception:
+            return False
+
+    def _ltx_own_images_active(self) -> bool:
+        return bool(self._ltx_own_images_selected() and self._ltx_own_image_paths())
+
+    def _ltx_msr_enabled(self) -> bool:
+        try:
+            return bool(self.check_ltx_use_msr and self.check_ltx_use_msr.isChecked())
+        except Exception:
+            return False
+
+    def _ltx_msr_paths(self, widget) -> list:
+        out = []
+        if widget is None:
+            return out
+        for i in range(widget.count()):
+            item = widget.item(i)
+            path = str(item.data(Qt.UserRole) or "") if item else ""
+            if path and os.path.isfile(path):
+                out.append(os.path.abspath(path))
+        return out
+
+    def _ltx_msr_reference_pool_packs(self) -> list[list[str]]:
+        packs = []
+        widget = getattr(self, "list_ltx_msr_reference_packs", None)
+        if widget is None:
+            return packs
+        for i in range(widget.count()):
+            item = widget.item(i)
+            raw = item.data(Qt.UserRole + 1) if item is not None else []
+            vals = raw if isinstance(raw, list) else ([raw] if raw not in (None, "") else [])
+            pack = []
+            seen = set()
+            for value in vals:
+                candidate = str(value or "").strip()
+                if not candidate or not os.path.isfile(candidate):
+                    continue
+                candidate = os.path.abspath(candidate)
+                key = os.path.normcase(candidate)
+                if key in seen:
+                    continue
+                seen.add(key)
+                pack.append(candidate)
+            if pack:
+                packs.append(pack[:4])
+        return packs
+
+    def _ltx_msr_reference_pack_label(self, pack_paths: list[str], index: int | None = None) -> str:
+        names = [os.path.basename(str(x)) for x in list(pack_paths or []) if str(x or "").strip()]
+        prefix = f"Pool place {int(index) + 1}: " if index is not None else ""
+        if not names:
+            return prefix + "Empty"
+        shown = ", ".join(names[:2])
+        if len(names) > 2:
+            shown += f" +{len(names) - 2} more"
+        return f"{prefix}{len(names)} ref(s) · {shown}"
+
+    def _ltx_msr_add_reference_pool_pack(self) -> None:
+        files, _ = QFileDialog.getOpenFileNames(self, "Add MSR shot reference pool place", "", "Images (*.png *.jpg *.jpeg *.webp *.bmp)")
+        paths = []
+        seen = set()
+        for path in files or []:
+            full = os.path.abspath(str(path))
+            if not os.path.isfile(full):
+                continue
+            key = os.path.normcase(full)
+            if key in seen:
+                continue
+            seen.add(key)
+            paths.append(full)
+        if not paths:
+            return
+        paths = paths[:4]
+        item = QListWidgetItem(self._ltx_msr_reference_pack_label(paths, getattr(self, "list_ltx_msr_reference_packs", None).count() if getattr(self, "list_ltx_msr_reference_packs", None) is not None else None))
+        item.setData(Qt.UserRole, paths[0])
+        item.setData(Qt.UserRole + 1, list(paths))
+        item.setToolTip("This pool place contains:\n" + "\n".join(paths))
+        try:
+            item.setIcon(QIcon(paths[0]))
+        except Exception:
+            pass
+        self.list_ltx_msr_reference_packs.addItem(item)
+        self._update_ltx_msr_reference_pool_labels()
+        self._update_ltx_msr_ui()
+        self._queue_settings_save()
+
+    def _update_ltx_msr_reference_pool_labels(self) -> None:
+        widget = getattr(self, "list_ltx_msr_reference_packs", None)
+        if widget is None:
+            return
+        for row in range(widget.count()):
+            item = widget.item(row)
+            raw = item.data(Qt.UserRole + 1) if item is not None else []
+            vals = raw if isinstance(raw, list) else ([raw] if raw not in (None, "") else [])
+            pack = [os.path.abspath(str(x)) for x in vals if str(x or "").strip() and os.path.isfile(str(x))][:4]
+            if item is not None:
+                item.setText(self._ltx_msr_reference_pack_label(pack, row))
+                item.setToolTip("This pool place contains:\n" + "\n".join(pack) if pack else "Empty pool place")
+                if pack:
+                    item.setData(Qt.UserRole, pack[0])
+                    item.setData(Qt.UserRole + 1, list(pack))
+
+    def _ltx_msr_add_images(self, kind: str) -> None:
+        if kind == "transparent":
+            dialog_title = "Add transparent character PNGs"
+            file_filter = "Transparent PNG images (*.png)"
+            target = self.list_ltx_msr_transparent_characters
+            limit = 999
+        else:
+            dialog_title = "Add MSR images"
+            file_filter = "Images (*.png *.jpg *.jpeg *.webp *.bmp)"
+            if kind == "background":
+                target = self.list_ltx_msr_backgrounds
+                limit = 999
+            elif kind == "end":
+                target = self.list_ltx_msr_end_frames
+                limit = 999
+            else:
+                target = self.list_ltx_msr_references
+                limit = 4
+        files, _ = QFileDialog.getOpenFileNames(self, dialog_title, "", file_filter)
+        existing = {os.path.normcase(x) for x in self._ltx_msr_paths(target)}
+        for path in files or []:
+            if target.count() >= limit:
+                break
+            full = os.path.abspath(path)
+            if os.path.normcase(full) in existing or not os.path.isfile(full):
+                continue
+            item = QListWidgetItem(os.path.basename(full))
+            item.setData(Qt.UserRole, full)
+            try:
+                item.setIcon(QIcon(full))
+            except Exception:
+                pass
+            target.addItem(item)
+            existing.add(os.path.normcase(full))
+        self._update_ltx_msr_ui()
+        self._queue_settings_save()
+
+    def _ltx_msr_move_item(self, widget, delta: int) -> None:
+        if widget is None:
+            return
+        row = widget.currentRow()
+        new = row + int(delta)
+        if row < 0 or new < 0 or new >= widget.count():
+            return
+        item = widget.takeItem(row)
+        widget.insertItem(new, item)
+        widget.setCurrentRow(new)
+        if widget is getattr(self, "list_ltx_msr_reference_packs", None):
+            self._update_ltx_msr_reference_pool_labels()
+        self._queue_settings_save()
+
+    def _ltx_msr_remove_selected(self, widget) -> None:
+        if widget is None:
+            return
+        for item in list(widget.selectedItems()):
+            widget.takeItem(widget.row(item))
+        if widget is getattr(self, "list_ltx_msr_reference_packs", None):
+            self._update_ltx_msr_reference_pool_labels()
+        self._update_ltx_msr_ui()
+        self._queue_settings_save()
+
+    def _ltx_msr_clear(self, widget) -> None:
+        if widget is not None:
+            widget.clear()
+        if widget is getattr(self, "list_ltx_msr_reference_packs", None):
+            self._update_ltx_msr_reference_pool_labels()
+        self._update_ltx_msr_ui()
+        self._queue_settings_save()
+
+    def _update_ltx_msr_ui(self) -> None:
+        backend = self._current_ltx_generation_backend() if hasattr(self, "_current_ltx_generation_backend") else ""
+        # LTX 2.5 FP16 and ConvRot both support the learned-slot Licon MSR path.
+        # Keep the same Music Clip Creator reference/background controls enabled
+        # for either 2.5 backend.
+        try:
+            if getattr(self, "check_ltx_use_msr", None) is not None:
+                self.check_ltx_use_msr.setEnabled(True)
+                if backend in {"ltx25_fp16", "ltx25_convrot"}:
+                    self.check_ltx_use_msr.setText("Use LTX 2.5 MSR reference workflow")
+                    self.check_ltx_use_msr.setToolTip(
+                        "Use LiconStudio LTX 2.5 Multiple Subject Reference with "
+                        "independent learned reference slots. Works with FP16 and "
+                        "W4A8 ConvRot; the existing Music Clip Creator "
+                        "reference/background lists are reused."
+                    )
+                else:
+                    self.check_ltx_use_msr.setText("Use MSR V2 reference workflow")
+                    self.check_ltx_use_msr.setToolTip(
+                        "Use the LTX 2.3 MSR V2 reference workflow with the "
+                        "selected LTX 2.3/Wan2GP backend."
+                    )
+        except Exception:
+            pass
+        enabled = self._ltx_msr_enabled()
+        try:
+            spin = getattr(self, "spin_ltx_msr_reference_frames", None)
+            if spin is not None:
+                if backend in {"ltx25_fp16", "ltx25_convrot"}:
+                    # Licon 2.5 supports exactly 25 or 33 reference frames. Keep
+                    # the old spinbox but snap legacy 41/65 settings to 33.
+                    spin.blockSignals(True)
+                    spin.setRange(25, 33)
+                    spin.setSingleStep(8)
+                    if int(spin.value()) not in (25, 33):
+                        spin.setValue(33)
+                    spin.blockSignals(False)
+                    spin.setToolTip("LTX 2.5 MSR reference length. Supported values are 25 or 33 frames; 33 is recommended.")
+                else:
+                    spin.blockSignals(True)
+                    spin.setRange(17, 129)
+                    spin.setSingleStep(8)
+                    spin.blockSignals(False)
+                    spin.setToolTip("LTX 2.3/Wan2GP MSR reference-video length. 41 is the model default; 65 is a useful longer setting.")
+        except Exception:
+            pass
+        try:
+            self.ltx_section_msr.setVisible(enabled)
+            if enabled:
+                self.ltx_section_msr.setExpanded(True)
+        except Exception:
+            pass
+        # MSR V2 follows the user's selected LTX backend. Keep the selector available
+        # so INT4, FP16/FP8 VRAM Lab, and the private comparison backend can all be tested.
+        try:
+            if self.combo_ltx_generation_backend is not None:
+                self.combo_ltx_generation_backend.setEnabled(self.combo_ltx_generation_backend.count() > 0)
+        except Exception:
+            pass
+        if enabled:
+            try:
+                own_toggle = getattr(self, "check_ltx_use_own_images", None)
+                if own_toggle is not None and own_toggle.isChecked():
+                    own_toggle.blockSignals(True)
+                    own_toggle.setChecked(False)
+                    own_toggle.blockSignals(False)
+            except Exception:
+                pass
+        for attr in ("ltx_section_own_images", "ltx_section_reference_images"):
+            try:
+                w = getattr(self, attr, None)
+                if w is not None:
+                    w.setVisible(not enabled)
+            except Exception:
+                pass
+        automate = bool(enabled and getattr(self, "check_ltx_msr_automate_backgrounds", None) and self.check_ltx_msr_automate_backgrounds.isChecked())
+        # Automated MSR backgrounds intentionally re-enable only the normal image-model selector.
+        try:
+            image_combo = getattr(self, "combo_ltx_single_image_mode", None)
+            image_label = getattr(self, "label_ltx_single_image_mode_field", None)
+            if image_combo is not None:
+                image_combo.setVisible(bool(not enabled or automate))
+                image_combo.setEnabled(bool(not enabled or automate))
+            if image_label is not None:
+                image_label.setVisible(bool(not enabled or automate))
+        except Exception:
+            pass
+        # These are normal text-to-image/character-reference selectors. MSR owns
+        # visual conditioning and must not allow a hidden character bible or reference-sheet workflow to inject other outfits/characters.
+        for attr in (
+            "combo_bridge_character_source", "label_bridge_character_source_field",
+            "label_bridge_character_source_note",
+        ):
+            try:
+                w = getattr(self, attr, None)
+                if w is not None:
+                    w.setVisible(not enabled)
+                    w.setEnabled(not enabled)
+            except Exception:
+                pass
+        use_end = bool(enabled and getattr(self, "check_ltx_msr_use_end_frames", None) and self.check_ltx_msr_use_end_frames.isChecked())
+        automate = bool(enabled and getattr(self, "check_ltx_msr_automate_backgrounds", None) and self.check_ltx_msr_automate_backgrounds.isChecked())
+        pool_enabled = bool(enabled and getattr(self, "check_ltx_msr_use_reference_pool", None) and self.check_ltx_msr_use_reference_pool.isChecked())
+        for attr in (
+            "label_ltx_msr_reference_pool_info", "list_ltx_msr_reference_packs",
+            "btn_ltx_msr_add_reference_pack", "btn_ltx_msr_ref_pack_up", "btn_ltx_msr_ref_pack_down",
+            "btn_ltx_msr_ref_pack_remove", "btn_ltx_msr_ref_pack_clear", "check_ltx_msr_reference_pool_first_clip_default",
+        ):
+            try:
+                w = getattr(self, attr, None)
+                if w is not None:
+                    w.setVisible(bool(pool_enabled))
+            except Exception:
+                pass
+        for attr in (
+            "label_ltx_msr_end_frames_info", "list_ltx_msr_end_frames",
+            "btn_ltx_msr_add_end_frames", "btn_ltx_msr_end_up", "btn_ltx_msr_end_down",
+            "btn_ltx_msr_end_remove", "btn_ltx_msr_end_clear",
+        ):
+            try:
+                w = getattr(self, attr, None)
+                if w is not None:
+                    w.setVisible(bool(use_end and not automate))
+            except Exception:
+                pass
+        for attr in ("label_ltx_msr_transparent_characters", "list_ltx_msr_transparent_characters", "btn_ltx_msr_add_transparent_characters", "btn_ltx_msr_transparent_remove", "btn_ltx_msr_transparent_clear"):
+            try:
+                w = getattr(self, attr, None) if attr != "label_ltx_msr_transparent_characters" else self.ltx_section_msr.findChild(QLabel, attr)
+                if w is not None:
+                    w.setVisible(bool(use_end and automate))
+            except Exception:
+                pass
+        bg = len(self._ltx_msr_paths(self.list_ltx_msr_backgrounds))
+        refs = len(self._ltx_msr_paths(self.list_ltx_msr_references))
+        ref_pack_count = len(self._ltx_msr_reference_pool_packs()) if getattr(self, "list_ltx_msr_reference_packs", None) is not None else 0
+        transparent_count = len(self._ltx_msr_paths(self.list_ltx_msr_transparent_characters)) if getattr(self, "list_ltx_msr_transparent_characters", None) is not None else 0
+        ends = len(self._ltx_msr_paths(self.list_ltx_msr_end_frames)) if use_end else 0
+        try:
+            automate = bool(enabled and getattr(self, "check_ltx_msr_automate_backgrounds", None) and self.check_ltx_msr_automate_backgrounds.isChecked())
+            if enabled and refs and (bg or automate):
+                if automate:
+                    end_note = f" Automated end frames will use {transparent_count} transparent PNG(s)." if use_end else ""
+                    pool_note = f" Reference pool active: {ref_pack_count} pool place(s)." if pool_enabled and ref_pack_count else ""
+                    self.label_ltx_msr_status.setText(f"Ready: backgrounds will be generated for every shot before LTX starts; {refs} fixed reference(s).{end_note}{pool_note}")
+                else:
+                    end_note = f", {ends} end frame(s)" if use_end else ""
+                    pool_note = f" Reference pool active: {ref_pack_count} pool place(s)." if pool_enabled and ref_pack_count else ""
+                    self.label_ltx_msr_status.setText(f"Ready: {bg} background(s), {refs} fixed reference(s){end_note}. Each shot uses the resized background first, then references.{pool_note}")
+                self.label_ltx_msr_status.setStyleSheet("color: #7fbf7f;")
+            else:
+                needed = "Add at least one subject/object reference; automated backgrounds need no manual first background." if automate else "Add at least one background and one subject/object reference."
+                self.label_ltx_msr_status.setText(needed)
+                self.label_ltx_msr_status.setStyleSheet("color: #d79a5b;" if enabled else "color: #8a8a8a;")
+        except Exception:
+            pass
+
+    def _ltx_msr_payload(self) -> dict:
+        enabled = self._ltx_msr_enabled()
+        backgrounds = self._ltx_msr_paths(self.list_ltx_msr_backgrounds)
+        refs = self._ltx_msr_paths(self.list_ltx_msr_references)[:4]
+        end_frames = self._ltx_msr_paths(self.list_ltx_msr_end_frames)
+        use_end_frames = bool(self.check_ltx_msr_use_end_frames and self.check_ltx_msr_use_end_frames.isChecked())
+        automate = bool(self.check_ltx_msr_automate_backgrounds and self.check_ltx_msr_automate_backgrounds.isChecked())
+        transparent_paths = self._ltx_msr_paths(self.list_ltx_msr_transparent_characters) if getattr(self, "list_ltx_msr_transparent_characters", None) is not None else []
+        automation_model = str(self.combo_ltx_single_image_mode.currentData() or "z_image") if getattr(self, "combo_ltx_single_image_mode", None) is not None else "z_image"
+        if automation_model in {"existing", "qwen2511_int4"}:
+            automation_model = "z_image"
+        mode = "random" if self.combo_ltx_msr_background_mode and self.combo_ltx_msr_background_mode.currentIndex() == 1 else "sequence"
+        return {
+            "msr_enabled": bool(enabled),
+            "msr_version": (25 if (hasattr(self, "_current_ltx_generation_backend") and self._current_ltx_generation_backend() == "ltx25_fp16") else 2),
+            "msr_automate_backgrounds": bool(automate),
+            "msr_enhance_prompts": bool(getattr(self, "check_ltx_msr_enhance_prompts", None) and self.check_ltx_msr_enhance_prompts.isChecked()),
+            "msr_automation_image_model": automation_model,
+            "msr_transparent_character_paths": transparent_paths,
+            "msr_background_paths": backgrounds,
+            "msr_reference_paths": refs,
+            "msr_reference_pool_enabled": bool(getattr(self, "check_ltx_msr_use_reference_pool", None) and self.check_ltx_msr_use_reference_pool.isChecked()),
+            "msr_reference_packs": self._ltx_msr_reference_pool_packs(),
+            "msr_reference_pool_first_clip_default": bool(getattr(self, "check_ltx_msr_reference_pool_first_clip_default", None) and self.check_ltx_msr_reference_pool_first_clip_default.isChecked()),
+            "msr_use_end_frames": bool(use_end_frames),
+            "msr_end_frame_paths": end_frames if use_end_frames else [],
+            "msr_background_mode": mode,
+            "msr_reference_frames": int(self.spin_ltx_msr_reference_frames.value()) if self.spin_ltx_msr_reference_frames else 41,
+            "msr_remove_reference_backgrounds": bool(self.check_ltx_msr_remove_backgrounds and self.check_ltx_msr_remove_backgrounds.isChecked()),
+            "msr_backend": self._current_ltx_generation_backend() if hasattr(self, "_current_ltx_generation_backend") else "",
+            "msr_user_locations": _musicclip_parse_location_overrides(self._planner_bridge_text("edit_bridge_locations_world")),
+            "locations_world": self._planner_bridge_text("edit_bridge_locations_world"),
+        }
+
+    def _ltx_own_images_payload(self) -> dict:
+        # MSR supplies its own background-first reference pack. Hidden own-image
+        # controls must not remain logically active behind the UI.
+        if self._ltx_msr_enabled():
+            return {
+                "own_images_enabled": False,
+                "own_images_selected": False,
+                "own_image_paths": [],
+                "own_image_count": 0,
+                "own_images_signature": "",
+                "own_image_paths_authoritative": True,
+                "own_image_source": "disabled_by_msr",
+            }
+        paths = self._ltx_own_image_paths()
+        selected = self._ltx_own_images_selected()
+        signature_parts = []
+        for candidate in paths:
+            try:
+                st = os.stat(candidate)
+                signature_parts.append([os.path.normcase(candidate), int(st.st_size), int(st.st_mtime_ns)])
+            except Exception:
+                signature_parts.append([os.path.normcase(candidate), 0, 0])
+        signature = hashlib.sha256(json.dumps(signature_parts, ensure_ascii=False, sort_keys=True).encode("utf-8", errors="replace")).hexdigest()
+        return {
+            "own_images_enabled": bool(selected and paths),
+            "own_images_selected": bool(selected),
+            "own_image_paths": paths,
+            "own_image_count": len(paths),
+            "own_images_signature": signature,
+            "own_image_paths_authoritative": True,
+            "own_image_source": "visible_ui_list",
+        }
+
+    def _ltx_add_own_image_item(self, path: str, *, select: bool = False) -> bool:
+        candidate = _musicclip_valid_own_image_path(path)
+        lw = getattr(self, "list_ltx_own_images", None)
+        if not candidate or lw is None:
+            return False
+        norm = os.path.normcase(candidate)
+        try:
+            for row in range(lw.count()):
+                item = lw.item(row)
+                existing = str(item.data(Qt.UserRole) or "") if item is not None else ""
+                if os.path.normcase(os.path.abspath(existing)) == norm:
+                    if select:
+                        lw.setCurrentRow(row)
+                    return False
+        except Exception:
+            pass
+        item = QListWidgetItem(os.path.basename(candidate))
+        item.setData(Qt.UserRole, candidate)
+        item.setToolTip(candidate)
+        try:
+            pm = QPixmap(candidate)
+            if not pm.isNull():
+                item.setIcon(QIcon(pm.scaled(112, 72, Qt.KeepAspectRatio, Qt.SmoothTransformation)))
+        except Exception:
+            pass
+        lw.addItem(item)
+        if select:
+            lw.setCurrentItem(item)
+        return True
+
+    def _on_add_ltx_own_images_clicked(self) -> None:
+        start_dir = ""
+        current_paths = self._ltx_own_image_paths()
+        if current_paths:
+            start_dir = os.path.dirname(current_paths[-1])
+        try:
+            paths, _ = QFileDialog.getOpenFileNames(
+                self,
+                "Add finished images for LTX shots",
+                start_dir,
+                "Images (*.png *.jpg *.jpeg *.webp *.bmp *.tif *.tiff);;All files (*.*)",
+            )
+        except Exception:
+            paths = []
+        added = 0
+        for candidate in paths or []:
+            if self._ltx_add_own_image_item(candidate, select=True):
+                added += 1
+        if added:
+            try:
+                self.check_ltx_use_own_images.setChecked(True)
+            except Exception:
+                pass
+        self._update_ltx_own_images_ui()
+        self._queue_settings_save()
+
+    def _on_remove_ltx_own_image_clicked(self) -> None:
+        """Remove exactly the rows selected in the visible own-image list.
+
+        The list is authoritative. Never rescan the source folder and never leave
+        selected rows behind because only currentRow() was removed.
+        """
+        lw = getattr(self, "list_ltx_own_images", None)
+        if lw is None:
+            return
+        try:
+            rows = sorted({int(index.row()) for index in lw.selectedIndexes()}, reverse=True)
+        except Exception:
+            rows = []
+        if not rows:
+            row = int(lw.currentRow())
+            rows = [row] if row >= 0 else []
+        next_row = min(rows) if rows else -1
+        for row in rows:
+            if 0 <= row < lw.count():
+                lw.takeItem(row)
+        if lw.count() > 0 and next_row >= 0:
+            lw.setCurrentRow(min(next_row, lw.count() - 1))
+        if lw.count() <= 0 and getattr(self, "check_ltx_use_own_images", None) is not None:
+            self.check_ltx_use_own_images.setChecked(False)
+        self._update_ltx_own_images_ui()
+        self._queue_settings_save()
+
+    def _on_move_ltx_own_image(self, direction: int) -> None:
+        lw = getattr(self, "list_ltx_own_images", None)
+        if lw is None:
+            return
+        row = lw.currentRow()
+        target = row + int(direction)
+        if row < 0 or target < 0 or target >= lw.count():
+            return
+        item = lw.takeItem(row)
+        lw.insertItem(target, item)
+        lw.setCurrentRow(target)
+        self._update_ltx_own_images_ui()
+        self._queue_settings_save()
+
+    def _on_clear_ltx_own_images_clicked(self) -> None:
+        lw = getattr(self, "list_ltx_own_images", None)
+        if lw is not None:
+            lw.clear()
+        try:
+            if getattr(self, "check_ltx_use_own_images", None) is not None:
+                self.check_ltx_use_own_images.setChecked(False)
+        except Exception:
+            pass
+        self._update_ltx_own_images_ui()
+        self._queue_settings_save()
+
+    def _on_open_ltx_own_image_item(self, item=None) -> None:
+        try:
+            if item is None and getattr(self, "list_ltx_own_images", None) is not None:
+                item = self.list_ltx_own_images.currentItem()
+            path = _musicclip_valid_own_image_path(item.data(Qt.UserRole) if item is not None else "")
+            if path:
+                QDesktopServices.openUrl(QUrl.fromLocalFile(path))
+        except Exception:
+            pass
+
+    def _update_ltx_own_images_ui(self) -> None:
+        paths = self._ltx_own_image_paths()
+        selected = self._ltx_own_images_selected()
+        msr_enabled = self._ltx_msr_enabled()
+        active = bool(selected and paths and not msr_enabled)
+        count = len(paths)
+        try:
+            label = getattr(self, "label_ltx_own_images_status", None)
+            if label is not None:
+                if active:
+                    label.setText(f"Own images active: {count} image(s). Text-to-image generation will be skipped; the normal full run will create LTXxx_start.png copies.")
+                    label.setStyleSheet("color: #7fbf7f;")
+                elif selected:
+                    label.setText("Use own images is selected, but the list is empty. Normal text-to-image workflow remains active.")
+                    label.setStyleSheet("color: #d79a5b;")
+                else:
+                    label.setText(f"{count} image(s) loaded but not selected. Normal text-to-image workflow is active." if count else "No own images added. Normal text-to-image workflow is active.")
+                    label.setStyleSheet("color: #8a8a8a;")
+        except Exception:
+            pass
+
+        # These controls only choose or feed the text-to-image stage. Keep all
+        # prompt planning, clip prompts, timing, LTX settings, LoRAs and review tools.
+        for attr in (
+            "combo_bridge_character_source",
+            "label_bridge_character_source_field",
+            "label_bridge_character_source_note",
+            "combo_ltx_single_image_mode",
+            "label_ltx_single_image_mode_field",
+        ):
+            try:
+                widget = getattr(self, attr, None)
+                if widget is not None:
+                    widget.setVisible(bool(not active and not msr_enabled))
+            except Exception:
+                pass
+        try:
+            ref_section = getattr(self, "ltx_section_reference_images", None)
+            if ref_section is not None:
+                if active or msr_enabled:
+                    ref_section.setVisible(False)
+                else:
+                    source = str(self.combo_bridge_character_source.currentData() if getattr(self, "combo_bridge_character_source", None) is not None else "built_in")
+                    ref_section.setVisible(source == "reference_images")
+        except Exception:
+            pass
+        for attr in ("btn_generate_ltx_start_image", "check_ltx_use_generated_start_image"):
+            try:
+                widget = getattr(self, attr, None)
+                if widget is not None:
+                    widget.setVisible(bool(not active and not msr_enabled))
+            except Exception:
+                pass
+
+        # Own prompts still control the image-to-video movement prompts, but the
+        # image-model prompt box is irrelevant while supplied images are active.
+        for attr in ("edit_ltx_own_image_prompts", "label_ltx_own_image_prompts_field"):
+            try:
+                widget = getattr(self, attr, None)
+                if widget is not None:
+                    widget.setVisible(bool(not active and not msr_enabled))
+            except Exception:
+                pass
+        try:
+            self._update_ltx_own_prompts_ui()
+        except Exception:
+            pass
+        try:
+            self._update_ltx_single_image_mode_ui()
+        except Exception:
+            pass
+
+    def _ltx_own_prompts_enabled(self) -> bool:
+        try:
+            return bool(getattr(self, "check_ltx_use_own_prompts", None) and self.check_ltx_use_own_prompts.isChecked())
+        except Exception:
+            return False
+
+    def _ltx_own_prompts_payload(self) -> dict:
+        enabled = self._ltx_own_prompts_enabled()
+        try:
+            image_text = str(self.edit_ltx_own_image_prompts.toPlainText() or "") if getattr(self, "edit_ltx_own_image_prompts", None) is not None else ""
+        except Exception:
+            image_text = ""
+        try:
+            video_text = str(self.edit_ltx_own_video_prompts.toPlainText() or "") if getattr(self, "edit_ltx_own_video_prompts", None) is not None else ""
+        except Exception:
+            video_text = ""
+        image_prompts = _musicclip_split_own_prompt_blocks(image_text)
+        video_prompts = _musicclip_split_own_prompt_blocks(video_text)
+        own_images_active = self._ltx_own_images_active() if hasattr(self, "_ltx_own_images_active") else False
+        if not enabled:
+            # Keep the text saved in the UI/settings, but never expose disabled
+            # own prompts to planning, MSR enhancement, review, or generation.
+            image_prompts = []
+            video_prompts = []
+        elif own_images_active:
+            # No text-to-image model runs in this mode. Mirror the exact I2V text
+            # into image fields only as a harmless bridge fallback.
+            image_prompts = list(video_prompts)
+        signature_source = json.dumps(
+            {"enabled": bool(enabled), "image": image_prompts, "video": video_prompts, "own_images": bool(own_images_active)},
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+        return {
+            "own_prompts_enabled": bool(enabled),
+            "own_image_prompts": image_prompts,
+            "own_video_prompts": video_prompts,
+            "own_prompt_count": len(video_prompts) if own_images_active else min(len(image_prompts), len(video_prompts)),
+            "own_prompts_signature": hashlib.sha256(signature_source.encode("utf-8", errors="replace")).hexdigest(),
+            "own_prompts_with_own_images": bool(own_images_active),
+        }
+
+    def _update_ltx_own_prompts_ui(self) -> None:
+        enabled = self._ltx_own_prompts_enabled()
+        own_images_active = self._ltx_own_images_active() if hasattr(self, "_ltx_own_images_active") else False
+        msr_enabled = self._ltx_msr_enabled() if hasattr(self, "_ltx_msr_enabled") else False
+        try:
+            box = getattr(self, "box_ltx_own_prompts", None)
+            if box is not None:
+                box.setVisible(bool(enabled))
+        except Exception:
+            pass
+        own = self._ltx_own_prompts_payload()
+        image_count = len(own.get("own_image_prompts") or [])
+        video_count = len(own.get("own_video_prompts") or [])
+        try:
+            hint = getattr(self, "label_ltx_own_prompts_hint", None)
+            if hint is not None:
+                hint.setText(
+                    "Enter exact image-to-video movement prompts. Press Enter twice (leave one full empty line) to start the next prompt. Supplied images replace the image-model stage."
+                    if own_images_active
+                    else "Enter matching image and image-to-video prompts. Press Enter twice (leave one full empty line) to start the next prompt. Prompt pair 1 creates shot 1, pair 2 creates shot 2, and so on. The entered text is passed through exactly without additions."
+                )
+        except Exception:
+            pass
+        try:
+            for attr in ("edit_ltx_own_image_prompts", "label_ltx_own_image_prompts_field"):
+                widget = getattr(self, attr, None)
+                if widget is not None:
+                    widget.setVisible(bool(not own_images_active and not msr_enabled))
+        except Exception:
+            pass
+        try:
+            label = getattr(self, "label_ltx_own_prompt_counts", None)
+            if label is not None:
+                if own_images_active:
+                    if video_count > 0:
+                        label.setText(f"Image-to-video prompts: {video_count} | These {video_count} prompts define the final shot count.")
+                        label.setStyleSheet("color: #7fbf7f;")
+                    else:
+                        label.setText("Image-to-video prompts: 0")
+                        label.setStyleSheet("color: #8a8a8a;")
+                elif image_count == video_count and image_count > 0:
+                    label.setText(f"Prompt pairs: {image_count} | These {image_count} pairs define the final shot count.")
+                    label.setStyleSheet("color: #7fbf7f;")
+                elif image_count or video_count:
+                    label.setText(f"Image prompts: {image_count} | Image-to-video prompts: {video_count} | Counts must match.")
+                    label.setStyleSheet("color: #d79a5b;")
+                else:
+                    label.setText("Image prompts: 0 | Image-to-video prompts: 0")
+                    label.setStyleSheet("color: #8a8a8a;")
+        except Exception:
+            pass
+
+        # These controls only create automatic prompt text. Keep timing, image
+        # assignment, lipsync, effects, grouping, model selection and LoRAs available.
+        for attr in (
+            "edit_bridge_main_idea",
+            "edit_bridge_style_theme",
+            "edit_bridge_characters_subjects",
+            "edit_bridge_locations_world",
+            "edit_bridge_camera_choreography",
+            "combo_bridge_director_backend",
+            "check_bridge_own_llama",
+            "bridge_own_llama_block",
+        ):
+            try:
+                widget = getattr(self, attr, None)
+                if widget is not None:
+                    widget.setEnabled(not bool(enabled))
+            except Exception:
+                pass
+
+    def _validate_ltx_own_prompts(self, *, show_dialog: bool = True) -> bool:
+        if not self._ltx_own_prompts_enabled():
+            return True
+        own = self._ltx_own_prompts_payload()
+        image_count = len(own.get("own_image_prompts") or [])
+        video_count = len(own.get("own_video_prompts") or [])
+        own_images_active = self._ltx_own_images_active() if hasattr(self, "_ltx_own_images_active") else False
+        message = ""
+        if own_images_active:
+            if video_count <= 0:
+                message = "Use own prompts is enabled. Add at least one image-to-video prompt."
+        elif image_count <= 0 or video_count <= 0:
+            message = "Use own prompts is enabled. Add at least one image prompt and one matching image-to-video prompt."
+        elif image_count != video_count:
+            message = f"Own prompt count mismatch: {image_count} image prompt(s) and {video_count} image-to-video prompt(s)."
+        if not message:
+            return True
+        self._set_planner_bridge_status(f"Planner Bridge: {message}")
+        if show_dialog:
+            try:
+                QMessageBox.warning(self, "Own prompts", message, QMessageBox.Ok)
+            except Exception:
+                pass
+        return False
+
     def _planner_bridge_creative_brief(self) -> dict:
+        if self._ltx_own_prompts_enabled():
+            own = self._ltx_own_prompts_payload()
+            image_prompts = list(own.get("own_image_prompts") or [])
+            return {
+                # The bridge still needs a non-empty brief to build timing files.
+                # Use only user text here; the final plan is replaced by the exact
+                # image/video prompt pairs before any model is called.
+                "main_idea": image_prompts[0] if image_prompts else "",
+                "style_theme": "",
+                "characters_subjects": "",
+                "locations_world": "",
+                "camera_choreography": "",
+                "own_prompts_enabled": True,
+                "own_prompts_signature": str(own.get("own_prompts_signature") or ""),
+            }
         return {
             "main_idea": self._planner_bridge_text("edit_bridge_main_idea"),
             "style_theme": self._planner_bridge_text("edit_bridge_style_theme"),
@@ -13511,7 +19660,7 @@ class AutoMusicSyncWidget(QWidget):
         except Exception:
             src = {}
         parts = []
-        for key in ("main_idea", "style_theme", "characters_subjects", "locations_world", "camera_choreography"):
+        for key in ("main_idea", "style_theme", "characters_subjects", "locations_world", "camera_choreography", "own_prompts_signature"):
             try:
                 value = str((src or {}).get(key, "") or "").strip().lower()
             except Exception:
@@ -13527,6 +19676,43 @@ class AutoMusicSyncWidget(QWidget):
             return False
         try:
             data = _musicclip_read_json_file(p)
+            if isinstance(data, dict):
+                plan_own = data.get("own_prompts")
+                if not isinstance(plan_own, dict):
+                    plan_own = {}
+                current_own = self._ltx_own_prompts_payload() if hasattr(self, "_ltx_own_prompts_payload") else {}
+                plan_enabled = _musicclip_bool_value(plan_own.get("enabled"), False)
+                current_enabled = bool(current_own.get("own_prompts_enabled"))
+                if plan_enabled != current_enabled:
+                    self._set_planner_bridge_status("Planner Bridge: cached plan uses a different Own prompts mode. Rebuild the plan.")
+                    return False
+                if current_enabled:
+                    old_own_sig = str(plan_own.get("signature") or "").strip()
+                    new_own_sig = str(current_own.get("own_prompts_signature") or "").strip()
+                    if old_own_sig and new_own_sig and old_own_sig != new_own_sig:
+                        self._set_planner_bridge_status("Planner Bridge: own prompt lists changed. Rebuild the LTX director plan.")
+                        return False
+
+                plan_images = data.get("own_images")
+                if not isinstance(plan_images, dict):
+                    plan_images = {}
+                current_images = self._ltx_own_images_payload() if hasattr(self, "_ltx_own_images_payload") else {}
+                plan_images_enabled = _musicclip_bool_value(plan_images.get("enabled"), False)
+                current_images_enabled = bool(current_images.get("own_images_enabled"))
+                current_images_selected = bool(current_images.get("own_images_selected"))
+                if plan_images_enabled and current_images_selected and not current_images_enabled and _musicclip_plan_has_complete_own_image_copies(p):
+                    # The original files may have moved since the job was made.
+                    # Keep the cached job usable from its durable copied images.
+                    current_images_enabled = True
+                if plan_images_enabled != current_images_enabled:
+                    self._set_planner_bridge_status("Planner Bridge: cached plan uses a different Own images mode. Rebuild the plan.")
+                    return False
+                if current_images_enabled:
+                    old_images_sig = str(plan_images.get("signature") or "").strip()
+                    new_images_sig = str(current_images.get("own_images_signature") or "").strip()
+                    if old_images_sig and new_images_sig and old_images_sig != new_images_sig:
+                        self._set_planner_bridge_status("Planner Bridge: own image list or order changed. Rebuild the LTX director plan.")
+                        return False
             plan_brief = data.get("creative_brief") if isinstance(data, dict) else {}
             if not isinstance(plan_brief, dict):
                 return True
@@ -13773,15 +19959,9 @@ class AutoMusicSyncWidget(QWidget):
             return {"ok": False, "message": msg}
 
         try:
-            out_dir = str(self.edit_output.text().strip())
+            out_dir = self._ltx_videoclip_output_dir()
         except Exception:
-            out_dir = ""
-        if not out_dir:
-            out_dir = "output/videoclips"
-        try:
-            out_dir = _musicclip_abs_path(_musicclip_project_root(), out_dir)
-        except Exception:
-            pass
+            out_dir = _musicclip_default_ltx_videoclip_output_dir(_musicclip_project_root())
 
         if not self._ensure_bridge_analysis_for_audio(audio):
             return {"ok": False, "message": "Could not analyze music for scene plan."}
@@ -13818,6 +19998,10 @@ class AutoMusicSyncWidget(QWidget):
                 "cut_style": str(self.combo_scene_cut_style.currentText()) if hasattr(self, "combo_scene_cut_style") else "",
                 "scene_cut_style": str(self.combo_scene_cut_style.currentText()) if hasattr(self, "combo_scene_cut_style") else "",
                 "cut_timing_offset": float(self.spin_smart_cut_timing_offset.value()) if hasattr(self, "spin_smart_cut_timing_offset") else 0.0,
+                "smart_scene_duration_guard": bool(self.check_smart_scene_duration_guard.isChecked()) if hasattr(self, "check_smart_scene_duration_guard") else True,
+                "smart_min_scene_len": float(self.spin_smart_min_scene_len.value()) if hasattr(self, "spin_smart_min_scene_len") else 1.5,
+                "smart_max_scene_mode": str(self.combo_smart_max_scene_mode.currentText()) if hasattr(self, "combo_smart_max_scene_mode") else "Auto (source-aware)",
+                "smart_max_scene_len": float(self.spin_smart_max_scene_len.value()) if hasattr(self, "spin_smart_max_scene_len") else 5.0,
                 "creative_brief": self._planner_bridge_creative_brief(),
                 "smart_scene_map": _scene_map_to_list(scenes),
                 "lyric_segments": _lyric_segments_to_list(self._current_lyric_segments_for_bridge()),
@@ -13983,6 +20167,51 @@ class AutoMusicSyncWidget(QWidget):
             return
 
         prompt_plan_path = self._planner_bridge_existing_prompt_plan_path()
+        if not prompt_plan_path and bool(getattr(self, "_ltx_own_prompts_enabled", lambda: False)()):
+            # Exact own prompts do not need an AI-generated prompt plan. Build a
+            # timing-only compatibility plan from the current scene plan so the
+            # manual shot-list test button remains useful for counting shots.
+            try:
+                scene_plan_path = str(getattr(self, "_planner_bridge_last_scene_plan_path", "") or "").strip()
+                if not scene_plan_path or not os.path.isfile(scene_plan_path):
+                    exported = self._planner_bridge_export_scene_plan(show_dialogs=True, show_success=False)
+                    scene_plan_path = str((exported or {}).get("plan_path") or "").strip()
+                if scene_plan_path and os.path.isfile(scene_plan_path):
+                    with open(scene_plan_path, "r", encoding="utf-8") as _f:
+                        _scene_plan = json.load(_f)
+                    _scenes = []
+                    for _idx, _scene in enumerate((_scene_plan.get("scenes") or []), start=1):
+                        if not isinstance(_scene, dict):
+                            continue
+                        _row = dict(_scene)
+                        _start = float(_row.get("song_start", _row.get("start", 0.0)) or 0.0)
+                        _end = float(_row.get("song_end", _row.get("end", _start + float(_row.get("duration") or 0.0))) or 0.0)
+                        _row["id"] = str(_row.get("id") or f"S{_idx:02d}")
+                        _row["index"] = _idx
+                        _row["song_start"] = _start
+                        _row["song_end"] = _end
+                        _row["duration"] = max(0.05, _end - _start)
+                        _row.setdefault("image_prompt", "Own image supplied")
+                        _row.setdefault("video_prompt", "Own image-to-video prompt supplied later")
+                        _row.setdefault("timestamped_video_prompt", _row.get("video_prompt") or "Own image-to-video prompt supplied later")
+                        _scenes.append(_row)
+                    if _scenes:
+                        _prompt_plan = dict(_scene_plan)
+                        _prompt_plan.update({
+                            "version": "musicclip-prompt-plan-own-prompts-compat-v1",
+                            "source": "own_prompts_timing_only",
+                            "scene_plan_path": scene_plan_path,
+                            "scene_count": len(_scenes),
+                            "scenes": _scenes,
+                            "prompt_backend": "user_exact_passthrough",
+                            "own_prompts_enabled": True,
+                        })
+                        prompt_plan_path = os.path.join(os.path.dirname(scene_plan_path), "musicclip_prompt_plan.json")
+                        with open(prompt_plan_path, "w", encoding="utf-8") as _f:
+                            json.dump(_prompt_plan, _f, indent=2, ensure_ascii=False)
+                        self._planner_bridge_last_prompt_plan_path = prompt_plan_path
+            except Exception as _compat_exc:
+                self._set_planner_bridge_status(f"Planner Bridge: Could not create timing-only own-prompt plan: {_compat_exc}")
         if not prompt_plan_path:
             msg = "Create a prompt plan first."
             self._set_planner_bridge_status(f"Planner Bridge: {msg}")
@@ -14079,7 +20308,10 @@ class AutoMusicSyncWidget(QWidget):
         """
         try:
             path = str(getattr(self, "_planner_bridge_last_ltx_shot_plan_path", "") or "").strip()
-            if path and os.path.isfile(path) and self._planner_bridge_plan_matches_current_brief(path):
+            # A path stored by the just-finished shot-plan action is authoritative.
+            # Do not reject it because own-prompt/own-image compatibility plans use
+            # a different brief/signature shape than AI-generated prompt plans.
+            if path and os.path.isfile(path):
                 return path
         except Exception:
             pass
@@ -14115,7 +20347,9 @@ class AutoMusicSyncWidget(QWidget):
             "btn_footer_start_new_ltx_job",
             "btn_footer_create_ltx_director_plan",
             "btn_footer_generate_ltx_videoclip",
+            "btn_footer_queue_ltx_videoclip",
             "btn_ltx_review_continue_reassemble",
+            "check_ltx_use_framevision_queue",
         ):
             try:
                 btn = getattr(self, attr, None)
@@ -14150,6 +20384,18 @@ class AutoMusicSyncWidget(QWidget):
             result = {"ok": False, "message": "LTX director plan creation returned an invalid result."}
 
         director_plan_path = str(result.get("ltx_director_plan_path") or "")
+        try:
+            if director_plan_path and hasattr(self, "_ltx_own_images_payload"):
+                own_report = _musicclip_apply_own_images_to_plan_file(
+                    director_plan_path,
+                    self._ltx_own_images_payload(),
+                    "LTX director plan",
+                )
+                if own_report.get("enabled"):
+                    result["own_images_report"] = own_report
+                    result["ltx_shot_count"] = int(own_report.get("shot_count") or result.get("ltx_shot_count") or 0)
+        except Exception:
+            pass
         try:
             self._planner_bridge_last_ltx_director_plan_path = director_plan_path
             if director_plan_path:
@@ -14250,10 +20496,38 @@ class AutoMusicSyncWidget(QWidget):
             "root_dir": _musicclip_project_root(),
             "ltx_shot_plan_path": ltx_shot_plan_path,
             "creative_brief": self._planner_bridge_creative_brief(),
-            "director_backend": director_backend,
+            "director_backend": "Template cleanup" if self._ltx_own_prompts_enabled() else director_backend,
             "bridge_generation_settings": self._planner_bridge_generation_settings(),
             "character_reference": self._planner_bridge_character_reference_payload(),
         }
+        try:
+            payload.update(self._ltx_own_prompts_payload())
+            if payload.get("own_prompts_enabled"):
+                payload["exact_prompt_passthrough"] = True
+                payload["prompt_passthrough"] = True
+                payload["disable_prompt_rewrite"] = True
+                payload["disable_prompt_enhancement"] = True
+                payload["disable_negative_prompt"] = True
+        except Exception:
+            pass
+        try:
+            payload.update(self._ltx_own_images_payload())
+            if payload.get("own_images_enabled"):
+                payload["image_mode"] = "existing"
+                payload["image_model"] = "existing"
+                payload["character_reference"] = {"enabled": False, "reference_mode": False, "character_reference_sheets": {}}
+        except Exception:
+            pass
+        try:
+            payload.update(self._krea2_loras_payload())
+        except Exception:
+            pass
+        try:
+            llama_settings = None if payload.get("own_prompts_enabled") else self._bridge_own_llama_payload_if_enabled()
+            if llama_settings:
+                payload["llama_settings"] = llama_settings
+        except Exception:
+            pass
 
         self._set_ltx_director_busy(True)
         self._set_planner_bridge_status("Planner Bridge: Director plan is running...")
@@ -14348,6 +20622,20 @@ class AutoMusicSyncWidget(QWidget):
                     score += 20
                 if "base" in low:
                     score -= 8
+
+                # Music Clip Creator reference-model preference:
+                #   1) original Dev FP8
+                #   2) original Dev BF16
+                #   3) Dev 2604 BF16
+                # Newer/2604 builds must not silently outrank the original Dev
+                # model just because their folder name is newer or discovered first.
+                is_2604 = "2604" in low
+                if want == "fp8" and not is_2604:
+                    score += 100
+                elif want == "bf16" and not is_2604:
+                    score += 100
+                elif want == "bf16" and is_2604:
+                    score += 50
                 return score
 
             def _collect_candidates(want: str) -> list[Path]:
@@ -14417,12 +20705,29 @@ class AutoMusicSyncWidget(QWidget):
                 out.sort(key=lambda p: _score_candidate(p, want), reverse=True)
                 return out
 
+            # Restore the original Music Clip Creator preference order.
+            # FP8 Dev is first, then original BF16 Dev, then BF16 Dev 2604.
+            for cand in _collect_candidates("fp8"):
+                low = str(cand).replace("\\", "/").lower()
+                if "2604" not in low and _usable_model_dir(cand):
+                    return True, "HiDream Dev FP8"
             for cand in _collect_candidates("bf16"):
-                if _usable_model_dir(cand):
+                low = str(cand).replace("\\", "/").lower()
+                if "2604" not in low and _usable_model_dir(cand):
                     return True, "HiDream Dev BF16"
+            for cand in _collect_candidates("bf16"):
+                low = str(cand).replace("\\", "/").lower()
+                if "2604" in low and _usable_model_dir(cand):
+                    return True, "HiDream Dev 2604 BF16"
+
+            # Last-resort compatibility for installations that only have a
+            # differently named Dev FP8/Dev folder.
             for cand in _collect_candidates("fp8"):
                 if _usable_model_dir(cand):
                     return True, "HiDream Dev FP8"
+            for cand in _collect_candidates("bf16"):
+                if _usable_model_dir(cand):
+                    return True, "HiDream Dev BF16"
         except Exception:
             pass
         return False, ""
@@ -14458,8 +20763,10 @@ class AutoMusicSyncWidget(QWidget):
                 except Exception:
                     pass
                 return False
+            if not self._validate_ltx_own_prompts(show_dialog=True):
+                return False
             idea = str(getattr(self, "edit_bridge_main_idea", None).text() if getattr(self, "edit_bridge_main_idea", None) is not None else "").strip()
-            if not idea:
+            if not idea and not self._ltx_own_prompts_enabled():
                 msg = "Type a main idea/prompt before generating an LTX videoclip."
                 self._set_planner_bridge_status(f"Planner Bridge: {msg}")
                 try:
@@ -14467,6 +20774,25 @@ class AutoMusicSyncWidget(QWidget):
                 except Exception:
                     pass
                 return False
+            msr_cfg = self._ltx_msr_payload() if hasattr(self, "_ltx_msr_payload") else {"msr_enabled": False}
+            if bool(msr_cfg.get("msr_enabled")):
+                if not bool(msr_cfg.get("msr_automate_backgrounds")) and not list(msr_cfg.get("msr_background_paths") or []):
+                    msg = "MSR is enabled, but no readable background image is loaded."
+                    self._set_planner_bridge_status(f"Planner Bridge: {msg}")
+                    try:
+                        QMessageBox.warning(self, "Planner Bridge", msg, QMessageBox.Ok)
+                    except Exception:
+                        pass
+                    return False
+                if not list(msr_cfg.get("msr_reference_paths") or []):
+                    msg = "MSR is enabled, but no readable subject/object reference image is loaded."
+                    self._set_planner_bridge_status(f"Planner Bridge: {msg}")
+                    try:
+                        QMessageBox.warning(self, "Planner Bridge", msg, QMessageBox.Ok)
+                    except Exception:
+                        pass
+                    return False
+                return True
             refs = self._planner_bridge_character_reference_payload() if hasattr(self, "_planner_bridge_character_reference_payload") else {}
             if isinstance(refs, dict) and refs.get("enabled"):
                 ok, label = self._find_hidream_reference_dev_model_for_ltx()
@@ -14487,10 +20813,124 @@ class AutoMusicSyncWidget(QWidget):
             self._set_planner_bridge_status(f"Planner Bridge: LTX validation failed: {exc}")
             return False
 
+    def _ltx_use_framevision_queue_enabled(self) -> bool:
+        try:
+            w = getattr(self, "check_ltx_use_framevision_queue", None)
+            if w is None:
+                return True
+            return bool(w.isChecked())
+        except Exception:
+            return True
+
+    def _update_ltx_footer_action_text(self) -> None:
+        try:
+            use_queue = self._ltx_use_framevision_queue_enabled()
+
+            btn = getattr(self, "btn_footer_queue_ltx_videoclip", None)
+            if btn is not None:
+                if use_queue:
+                    btn.setText("Queue LTX Video")
+                    btn.setToolTip(
+                        "Prepare prompt plan, LTX shot plan and LTX director plan in a background worker, then add the heavy LTX render/assembly to FrameVision Queue."
+                    )
+                else:
+                    btn.setText("Generate LTX Video")
+                    btn.setToolTip(
+                        "Prepare prompt plan, LTX shot plan and LTX director plan in a background worker, then run the LTX render/assembly directly in this UI."
+                    )
+
+            # A queued job is cancelled from FrameVision Queue. This footer button
+            # only controls the direct in-UI worker, so do not show it in queue mode.
+            cancel_btn = getattr(self, "btn_footer_cancel_ltx_generation", None)
+            if cancel_btn is not None:
+                cancel_btn.setVisible(not use_queue)
+        except Exception:
+            pass
+
+    def _ltx_prepare_plan_payload_from_current_settings(self, scene_plan_path: str) -> dict:
+        """Collect UI values once, then let LtxQueuePrepareWorker run without touching widgets."""
+        try:
+            grouping_mode = str(self.combo_bridge_ltx_grouping_mode.currentText()) if getattr(self, "combo_bridge_ltx_grouping_mode", None) is not None else "Auto"
+        except Exception:
+            grouping_mode = "Auto"
+        try:
+            fps = int(self.spin_bridge_ltx_fps.value()) if getattr(self, "spin_bridge_ltx_fps", None) is not None else 24
+        except Exception:
+            fps = 24
+        try:
+            export_audio_chunks = bool(getattr(self, "check_bridge_ltx_export_audio_chunks", None) and self.check_bridge_ltx_export_audio_chunks.isChecked())
+        except Exception:
+            export_audio_chunks = True
+        try:
+            director_backend = str(self.combo_bridge_director_backend.currentText()) if getattr(self, "combo_bridge_director_backend", None) is not None else "Template cleanup"
+        except Exception:
+            director_backend = "Template cleanup"
+        payload = {
+            "root_dir": _musicclip_project_root(),
+            "scene_plan_path": str(scene_plan_path or ""),
+            "creative_brief": self._planner_bridge_creative_brief(),
+            "prompt_backend": "template_rule_based",
+            "use_vocal_scene_roles": bool(getattr(self, "check_bridge_use_vocal_roles", None) is None or self.check_bridge_use_vocal_roles.isChecked()),
+            "bridge_generation_settings": self._planner_bridge_generation_settings(),
+            "character_reference": self._planner_bridge_character_reference_payload(),
+            "grouping_mode": grouping_mode,
+            "export_audio_chunks": bool(export_audio_chunks),
+            "fps": int(fps),
+            "director_backend": director_backend,
+        }
+        try:
+            payload.update(self._ltx_own_prompts_payload())
+            if payload.get("own_prompts_enabled"):
+                # The existing bridge still creates timing/shot files first. Keep
+                # its supported lightweight template modes, then replace every
+                # final model prompt in the own-prompts wrapper.
+                payload["prompt_backend"] = "template_rule_based"
+                payload["director_backend"] = "Template cleanup"
+                payload["exact_prompt_passthrough"] = True
+                payload["prompt_passthrough"] = True
+                payload["disable_prompt_rewrite"] = True
+                payload["disable_prompt_enhancement"] = True
+                payload["disable_negative_prompt"] = True
+        except Exception:
+            pass
+        try:
+            payload.update(self._ltx_own_images_payload())
+            if payload.get("own_images_enabled"):
+                payload["image_mode"] = "existing"
+                payload["image_model"] = "existing"
+        except Exception:
+            pass
+        try:
+            payload.update(self._ltx_msr_payload())
+            if payload.get("msr_enabled"):
+                payload["image_mode"] = "msr"
+                payload["image_model"] = "msr"
+                payload["own_images_enabled"] = False
+                payload["own_images_selected"] = False
+                payload["own_image_paths"] = []
+                payload["character_reference"] = {"enabled": False, "reference_mode": False, "character_reference_sheets": {}, "reason": "msr"}
+        except Exception:
+            pass
+        try:
+            payload.update(self._krea2_loras_payload())
+        except Exception:
+            pass
+        try:
+            llama_settings = None if payload.get("own_prompts_enabled") else self._bridge_own_llama_payload_if_enabled()
+            if llama_settings:
+                payload["llama_settings"] = llama_settings
+        except Exception:
+            pass
+        return payload
+
+    def _ltx_queue_prepare_mode_label(self) -> str:
+        return "Queue" if self._ltx_use_framevision_queue_enabled() else "Generate"
+
     def _set_ltx_videoclip_workflow_busy(self, busy: bool) -> None:
         self._ltx_videoclip_workflow_running = bool(busy)
         for attr in (
             "btn_footer_generate_ltx_videoclip",
+            "btn_footer_queue_ltx_videoclip",
             "btn_footer_start_new_ltx_job",
             "btn_footer_create_ltx_director_plan",
             "btn_start_new_planner_bridge_job",
@@ -14508,28 +20948,445 @@ class AutoMusicSyncWidget(QWidget):
             except Exception:
                 pass
 
-    def _on_generate_ltx_videoclip_clicked(self) -> None:
-        if bool(getattr(self, "_ltx_videoclip_workflow_running", False)):
-            self._set_planner_bridge_status("Planner Bridge: LTX videoclip generation is already running...")
-            return
-        if not self._validate_ltx_videoclip_inputs():
-            return
-        self._set_ltx_videoclip_workflow_busy(True)
-        self._ltx_videoclip_workflow_stage = "planning"
-        self._ltx_videoclip_auto_after_director = True
-        self._ltx_videoclip_auto_after_generation = True
-        self._ltx_videoclip_auto_after_assembly = True
-        self._set_planner_bridge_status("Planner Bridge: Checking LTX settings...")
+    def _krea2_loras_payload(self) -> dict:
+        enabled = bool(getattr(self, "check_krea2_use_loras", None) and self.check_krea2_use_loras.isChecked())
+        items = []
+        edits = list(getattr(self, "krea2_lora_edits", []) or [])
+        spins = list(getattr(self, "krea2_lora_strength_spins", []) or [])
+        for idx in range(min(4, len(edits))):
+            try:
+                path = str(edits[idx].text() or "").strip()
+            except Exception:
+                path = ""
+            try:
+                strength = float(spins[idx].value()) if idx < len(spins) else 1.0
+            except Exception:
+                strength = 1.0
+            if path:
+                items.append({"path": path, "strength": strength})
+        return {"krea2_use_loras": bool(enabled), "krea2_loras": items}
+
+    def _ltx_full_run_payload_from_current_settings(self, plan_path: str, *, assemble_after: bool = False) -> dict:
+        """Build a reproducible full-run payload for direct or queued MusicClip-LTX."""
+        image_combo = getattr(self, "combo_ltx_single_image_mode", None)
+        image_mode = str(image_combo.currentData() if image_combo is not None else "flux_klein_9b")
+        if hasattr(self, "_ltx_own_images_active") and self._ltx_own_images_active():
+            image_mode = "existing"
+        payload = {
+            "root_dir": _musicclip_project_root(),
+            "ltx_backend": self._current_ltx_generation_backend(),
+            "ltx_director_plan_path": str(plan_path or ""),
+            "image_mode": image_mode,
+            "steps": 8,
+            "resolution": self._planner_bridge_ltx_resolution(),
+            "skip_completed": bool(getattr(self, "check_ltx_full_skip_completed", None) is None or self.check_ltx_full_skip_completed.isChecked()),
+            "trim_clips": bool(getattr(self, "check_ltx_full_trim_clips", None) is None or self.check_ltx_full_trim_clips.isChecked()),
+            "ltx_avoid_short_start_end": bool((getattr(self, "check_ltx_avoid_short_start_end", None) is None) or self.check_ltx_avoid_short_start_end.isChecked()),
+            "character_reference": self._planner_bridge_character_reference_payload(),
+            "assemble_after": bool(assemble_after),
+            "use_hypir_x1_upscale": bool(getattr(self, "check_hypir_x1_upscale", None) and self.check_hypir_x1_upscale.isChecked()),
+            "use_lanczos_x2_upsampling": bool(getattr(self, "check_lanczos_x2_upsampling", None) and self.check_lanczos_x2_upsampling.isChecked()),
+            "use_int8_text_encoder": bool(self._ltx_musicclip_use_int8_text_encoder_enabled()),
+            "ltx_use_int8_text_encoder": bool(self._ltx_musicclip_use_int8_text_encoder_enabled()),
+            "locations_world": self._planner_bridge_text("edit_bridge_locations_world"),
+        }
         try:
-            if hasattr(self, "progress"):
-                self.progress.setFormat("Checking LTX settings...")
+            settings = self._planner_bridge_generation_settings()
+            if isinstance(settings, dict) and settings:
+                payload["bridge_generation_settings"] = settings
+                for _key in (
+                    "ltx_raw_generation_seconds",
+                    "ltx_raw_generation_frames",
+                    "ltx_generation_tail_padding_seconds",
+                    "ltx_trim_to_planned_shot_seconds",
+                    "ltx_max_generation_seconds",
+                    "ltx_max_generation_frames",
+                    "hard_max_ltx_shot_seconds",
+                ):
+                    _val = settings.get(_key)
+                    if _val not in (None, ""):
+                        payload[_key] = _val
         except Exception:
             pass
         try:
-            self._set_planner_bridge_status("Planner Bridge: Creating prompt plan / shotlist / director plan...")
-            self._on_create_ltx_director_plan_one_click_clicked()
+            payload.update(self._ltx_own_prompts_payload())
+            if payload.get("own_prompts_enabled"):
+                payload["exact_prompt_passthrough"] = True
+                payload["prompt_passthrough"] = True
+                payload["disable_prompt_rewrite"] = True
+                payload["disable_prompt_enhancement"] = True
+                payload["disable_negative_prompt"] = True
+                payload["negative_prompt"] = ""
+                payload["negative_prompt_override"] = ""
+        except Exception:
+            pass
+        try:
+            payload.update(self._ltx_own_images_payload())
+            if payload.get("own_images_enabled"):
+                payload["image_mode"] = "existing"
+                payload["image_model"] = "existing"
+                payload["character_reference"] = {"enabled": False, "reference_mode": False, "character_reference_sheets": {}}
+        except Exception:
+            pass
+        try:
+            payload.update(self._ltx_msr_payload())
+            if payload.get("msr_enabled"):
+                payload["image_mode"] = "msr"
+                payload["image_model"] = "msr"
+                payload["own_images_enabled"] = False
+                payload["own_images_selected"] = False
+                payload["own_image_paths"] = []
+                payload["own_image_count"] = 0
+                payload["character_reference"] = {"enabled": False, "reference_mode": False, "character_reference_sheets": {}, "reason": "msr"}
+        except Exception:
+            pass
+        try:
+            if str(payload.get("ltx_backend") or "").strip().lower() in {"int4", "vramlab"}:
+                _msr_long = bool(payload.get("msr_enabled") or payload.get("use_msr"))
+                payload["ltx_raw_generation_seconds"] = 16.0 if _msr_long else 11.0
+                payload["ltx_raw_generation_frames"] = 385 if _msr_long else 265
+                payload["ltx_generation_tail_padding_seconds"] = 0.5
+                payload["ltx_trim_to_planned_shot_seconds"] = True
+        except Exception:
+            pass
+        # Do not pass output_dir to run_all_ltx_director_shots here.
+        # The bridge treats output_dir as the exact full-run folder, while this UI field
+        # is only the selected LTX job base folder. Let the bridge create
+        # <job>/ltx_full_run/<timestamp> beside the director plan.
+        try:
+            payload["ltx_output_base_dir"] = self._ltx_videoclip_output_dir()
+        except Exception:
+            payload["ltx_output_base_dir"] = _musicclip_default_ltx_videoclip_output_dir(_musicclip_project_root())
+        try:
+            use_lora = bool(getattr(self, "check_ltx_single_use_lora", None) and self.check_ltx_single_use_lora.isChecked())
+            if use_lora:
+                payload["ltx_lora_file"] = str(getattr(self, "edit_ltx_single_lora_file", None).text() if getattr(self, "edit_ltx_single_lora_file", None) is not None else "").strip()
+                payload["ltx_lora_json"] = str(getattr(self, "edit_ltx_single_lora_json", None).text() if getattr(self, "edit_ltx_single_lora_json", None) is not None else "").strip()
+                payload["ltx_lora_multiplier"] = float(getattr(self, "spin_ltx_single_lora_multiplier", None).value()) if getattr(self, "spin_ltx_single_lora_multiplier", None) is not None else 1.0
+        except Exception:
+            pass
+
+        # Own-images jobs are materialized before backend launch. Pass the exact
+        # dated full-run directory to queue/direct runners so they cannot create
+        # another folder and cannot look for a generated image that does not exist.
+        if payload.get("own_images_enabled"):
+            prepared_dir = str(getattr(self, "_ltx_prepared_own_images_run_dir", "") or "").strip()
+            if not prepared_dir:
+                try:
+                    with open(str(plan_path), "r", encoding="utf-8") as _f:
+                        _plan = json.load(_f)
+                    _meta = _plan.get("own_images") if isinstance(_plan, dict) and isinstance(_plan.get("own_images"), dict) else {}
+                    prepared_dir = str(_meta.get("prepared_full_run_dir") or _meta.get("full_run_dir") or "").strip()
+                except Exception:
+                    prepared_dir = ""
+            if prepared_dir and os.path.isdir(prepared_dir):
+                payload["output_dir"] = prepared_dir
+                payload["own_images_prepared"] = True
+        return payload
+
+    def _switch_to_queue_tab_after_enqueue(self) -> None:
+        try:
+            tabs = self.parent()
+            while tabs is not None and not isinstance(tabs, QTabWidget):
+                tabs = tabs.parent()
+            if isinstance(tabs, QTabWidget):
+                for i in range(tabs.count()):
+                    if str(tabs.tabText(i)).lower().startswith("queue"):
+                        tabs.setCurrentIndex(i)
+                        break
+        except Exception:
+            pass
+
+    def _on_queue_ltx_videoclip_clicked(self) -> None:
+        """One-click LTX action: prepare all plans, then queue or direct-run based on the toggle."""
+        if bool(getattr(self, "_ltx_videoclip_workflow_running", False)) or bool(getattr(self, "_ltx_full_run_running", False)) or bool(getattr(self, "_ltx_queue_prepare_running", False)):
+            self._set_planner_bridge_status("Planner Bridge: wait until the current LTX job is finished before starting another one.")
+            return
+        if not self._validate_ltx_videoclip_inputs():
+            return
+        bridge = self._current_ltx_bridge()
+        if bridge is None:
+            self._set_planner_bridge_status("Planner Bridge is not available in this build.")
+            return
+
+        self._set_ltx_videoclip_workflow_busy(True)
+        self._ltx_queue_prepare_running = True
+        self._ltx_videoclip_workflow_stage = "queue_prepare" if self._ltx_use_framevision_queue_enabled() else "direct_prepare"
+        self._ltx_videoclip_auto_after_director = False
+        self._ltx_videoclip_auto_after_generation = False
+        self._ltx_videoclip_auto_after_assembly = False
+        mode_label = self._ltx_queue_prepare_mode_label()
+        self._set_planner_bridge_status(f"Planner Bridge: Preparing LTX plans for {mode_label}...")
+        try:
+            if hasattr(self, "progress"):
+                self.progress.setValue(0)
+                self.progress.setFormat(f"Preparing LTX plans for {mode_label}...")
+        except Exception:
+            pass
+
+        try:
+            # Export is quick and needs current UI/timeline state. The heavier bridge
+            # plan creation below runs in LtxQueuePrepareWorker.
+            export_result = self._planner_bridge_export_scene_plan(show_dialogs=True, show_success=False)
+            if not bool(export_result.get("ok")):
+                self._ltx_finish_videoclip_workflow(False, "Could not export scene plan for LTX.")
+                self._ltx_queue_prepare_running = False
+                return
+            scene_plan_path = str(export_result.get("plan_path") or "").strip()
+            if not scene_plan_path or not os.path.isfile(scene_plan_path):
+                self._ltx_finish_videoclip_workflow(False, "Scene plan export did not create a usable JSON file.")
+                self._ltx_queue_prepare_running = False
+                return
+            payload = self._ltx_prepare_plan_payload_from_current_settings(scene_plan_path)
         except Exception as exc:
-            self._ltx_finish_videoclip_workflow(False, f"Could not start LTX director planning: {exc}")
+            self._ltx_queue_prepare_running = False
+            self._ltx_finish_videoclip_workflow(False, f"Could not prepare LTX planning payload: {exc}")
+            return
+
+        worker = LtxQueuePrepareWorker(bridge, payload, self)
+        worker.progress_text.connect(self._on_ltx_queue_prepare_progress)
+        worker.finished_result.connect(self._on_ltx_queue_prepare_finished)
+        worker.failed.connect(self._on_ltx_queue_prepare_failed)
+        try:
+            worker.finished.connect(worker.deleteLater)
+        except Exception:
+            pass
+        self._ltx_queue_prepare_worker = worker
+        worker.start()
+
+    def _on_generate_ltx_videoclip_clicked(self) -> None:
+        """Backward-compatible entry point for old signal paths.
+
+        The visible Generate footer button was removed. If any older build/action
+        still calls this, use the new one-click LTX path and obey the queue toggle.
+        """
+        self._on_queue_ltx_videoclip_clicked()
+
+    def _on_ltx_queue_prepare_progress(self, text: str) -> None:
+        msg = str(text or "").strip()
+        if not msg:
+            return
+        if not msg.lower().startswith("planner bridge:"):
+            msg = f"Planner Bridge: {msg}"
+        self._set_planner_bridge_status(msg)
+        try:
+            if hasattr(self, "progress"):
+                self.progress.setFormat(str(text or "Preparing LTX plans..."))
+        except Exception:
+            pass
+
+    def _on_ltx_queue_prepare_finished(self, result: dict) -> None:
+        self._ltx_queue_prepare_running = False
+        self._ltx_queue_prepare_worker = None
+        if not isinstance(result, dict):
+            result = {"ok": False, "message": "LTX preparation returned an invalid result."}
+        if not bool(result.get("ok")):
+            self._ltx_finish_videoclip_workflow(False, str(result.get("message") or "LTX preparation failed."))
+            return
+
+        scene_plan_path = str(result.get("scene_plan_path") or "").strip()
+        prompt_plan_path = str(result.get("prompt_plan_path") or "").strip()
+        shot_plan_path = str(result.get("ltx_shot_plan_path") or "").strip()
+        director_plan_path = str(result.get("ltx_director_plan_path") or "").strip()
+        try:
+            if director_plan_path and hasattr(self, "_ltx_own_images_payload"):
+                own_report = _musicclip_apply_own_images_to_plan_file(
+                    director_plan_path,
+                    self._ltx_own_images_payload(),
+                    "Prepared LTX director plan",
+                )
+                if self._ltx_own_images_active() and not bool(own_report.get("ok")):
+                    self._ltx_finish_videoclip_workflow(False, str(own_report.get("message") or "Could not assign own images."))
+                    return
+                if own_report.get("enabled"):
+                    result["own_images_report"] = own_report
+                    result["ltx_shot_count"] = int(own_report.get("shot_count") or result.get("ltx_shot_count") or 0)
+                    # Do not copy/convert dozens of images on the GUI thread.
+                    # The selected backend's full-run worker performs this stage,
+                    # then immediately starts LTX. This keeps the app responsive
+                    # and gives queue/direct runs one identical hand-off.
+                    self._ltx_prepared_own_images_run_dir = ""
+                    self._set_planner_bridge_status(
+                        "Planner Bridge: own images assigned. Starting the selected LTX backend..."
+                    )
+        except Exception as exc:
+            if hasattr(self, "_ltx_own_images_active") and self._ltx_own_images_active():
+                self._ltx_finish_videoclip_workflow(False, f"Could not prepare own images: {exc}")
+                return
+        try:
+            if scene_plan_path:
+                self._planner_bridge_last_scene_plan_path = scene_plan_path
+            if prompt_plan_path:
+                self._planner_bridge_last_prompt_plan_path = prompt_plan_path
+            if shot_plan_path:
+                self._planner_bridge_last_ltx_shot_plan_path = shot_plan_path
+            if director_plan_path:
+                self._planner_bridge_last_ltx_director_plan_path = director_plan_path
+                self._ltx_review_active_plan_path = director_plan_path
+            self._save_settings()
+        except Exception:
+            pass
+
+        try:
+            if director_plan_path:
+                self._ltx_review_update_job_metadata(director_plan_path)
+        except Exception:
+            pass
+        try:
+            self._refresh_ltx_single_shots()
+        except Exception:
+            pass
+        try:
+            self._on_refresh_ltx_review_clicked(silent=True)
+        except Exception:
+            pass
+
+        if not director_plan_path:
+            self._ltx_finish_videoclip_workflow(False, "No LTX director plan was created.")
+            return
+
+        self._set_planner_bridge_status("Planner Bridge: Applying start/end duration safety...")
+        if not self._apply_ltx_start_end_duration_safety(director_plan_path):
+            self._ltx_finish_videoclip_workflow(False, "Could not apply LTX start/end duration safety.")
+            return
+        try:
+            self._refresh_ltx_single_shots()
+            self._on_refresh_ltx_review_clicked(silent=True)
+        except Exception:
+            pass
+
+        if self._ltx_use_framevision_queue_enabled():
+            self._queue_ltx_videoclip_from_director_plan(director_plan_path)
+        else:
+            self._run_ltx_videoclip_direct_from_prepared_plan(director_plan_path)
+
+    def _on_ltx_queue_prepare_failed(self, message: str) -> None:
+        self._ltx_queue_prepare_running = False
+        self._ltx_queue_prepare_worker = None
+        msg = str(message or "LTX preparation failed.")
+        self._set_planner_bridge_status(f"Planner Bridge: {msg}")
+        try:
+            if hasattr(self, "progress"):
+                self.progress.setFormat("LTX preparation failed.")
+        except Exception:
+            pass
+        try:
+            QMessageBox.warning(self, "Planner Bridge", msg, QMessageBox.Ok)
+        except Exception:
+            pass
+        self._ltx_finish_videoclip_workflow(False, msg)
+
+    def _queue_ltx_videoclip_from_director_plan(self, plan_path: str) -> None:
+        try:
+            from helpers.queue_adapter import enqueue_musicclip_ltx_tool_job as _enqueue_musicclip_ltx_tool_job
+        except Exception:
+            try:
+                from queue_adapter import enqueue_musicclip_ltx_tool_job as _enqueue_musicclip_ltx_tool_job  # type: ignore
+            except Exception:
+                _enqueue_musicclip_ltx_tool_job = None
+        try:
+            from helpers.queue_adapter import enqueue_tool_job
+        except Exception:
+            from queue_adapter import enqueue_tool_job  # type: ignore
+
+        payload = self._ltx_full_run_payload_from_current_settings(plan_path, assemble_after=True)
+        try:
+            base_name = os.path.basename(os.path.dirname(plan_path)) or "Music Clip"
+            payload["label"] = f"Music Clip LTX 2.3: {base_name}"
+        except Exception:
+            base_name = "Music Clip"
+            payload["label"] = "Music Clip LTX 2.3"
+
+        try:
+            root = Path(_musicclip_project_root()).resolve()
+            plan_parent = Path(str(plan_path)).expanduser().resolve().parent
+            payload_dir = (plan_parent / "_queue_payloads").resolve()
+            payload_dir.mkdir(parents=True, exist_ok=True)
+            ts = datetime.now().strftime("%d%m%H%M%S")
+            safe_base = _sanitize_stem(base_name) if "_sanitize_stem" in globals() else re.sub(r"[^A-Za-z0-9_.-]+", "_", str(base_name)).strip("._-")
+            if not safe_base:
+                safe_base = "musicclip_ltx"
+            payload_path = payload_dir / f"ltx_full_queue_{ts}.json"
+            try:
+                out_dir = Path(self._ltx_videoclip_output_dir()).expanduser().resolve()
+            except Exception:
+                out_dir = Path(_musicclip_default_ltx_videoclip_output_dir(str(root))).expanduser().resolve()
+            out_dir.mkdir(parents=True, exist_ok=True)
+            out_final = out_dir / f"{safe_base}_ltx_{ts}.mp4"
+            queue_report = payload_dir / f"ltx_full_queue_{ts}_report.json"
+
+            payload["root_dir"] = str(root)
+            payload["queue_output_file"] = str(out_final)
+            payload["queue_report_path"] = str(queue_report)
+            payload["queued_by"] = "FrameVision Music Clip Creator"
+            with open(payload_path, "w", encoding="utf-8") as f:
+                json.dump(payload, f, indent=2, ensure_ascii=False)
+
+            py = sys.executable or "python"
+            payload_path_esc = str(payload_path).replace("\\", "\\\\").replace("'", "\\'")
+            cmd_code = (
+                "import sys\n"
+                f"p=r'{payload_path_esc}'\n"
+                "try:\n"
+                "    import helpers.auto_music_sync as m\n"
+                "except Exception:\n"
+                "    import auto_music_sync as m\n"
+                "sys.exit(m.run_ltx_full_queue_payload(p))\n"
+            )
+            args = {
+                "cmd": [py, "-u", "-c", cmd_code],
+                "outfile": str(out_final),
+                "label": str(payload.get("label") or "Music Clip LTX 2.3"),
+                "cwd": str(root),
+                "queue_family": "musicclip_ltx",
+                "engine": "musicclip_ltx",
+                "progress_owner": "Music Clip Creator LTX",
+                "payload_path": str(payload_path),
+            }
+            if callable(_enqueue_musicclip_ltx_tool_job):
+                ok = _enqueue_musicclip_ltx_tool_job(str(plan_path), str(out_dir), args, priority=570)
+            else:
+                ok = enqueue_tool_job("tools_ffmpeg", str(plan_path), str(out_dir), args, priority=570)
+            if not ok:
+                raise RuntimeError("Failed to enqueue LTX job (job file could not be written).")
+        except Exception as exc:
+            self._set_planner_bridge_status(f"Planner Bridge: Queue error: {exc}")
+            try:
+                QMessageBox.warning(self, "Queue error", str(exc), QMessageBox.Ok)
+            except Exception:
+                pass
+            self._ltx_finish_videoclip_workflow(False, f"Queue error: {exc}")
+            return
+
+        self._set_planner_bridge_status("Planner Bridge: LTX plans prepared and video added to FrameVision Queue.")
+        try:
+            if hasattr(self, "progress"):
+                self.progress.setValue(0)
+                self.progress.setFormat("Queued LTX video.")
+        except Exception:
+            pass
+        try:
+            self._start_footer_queue_watch(label=str(args.get("label") or payload.get("label") or "Music Clip LTX 2.3"), outfile=str(out_final), payload_path=str(payload_path))
+        except Exception:
+            pass
+        self._switch_to_queue_tab_after_enqueue()
+        try:
+            self._show_toast("LTX Video added to Queue")
+        except Exception:
+            pass
+        self._ltx_finish_videoclip_workflow(True, "LTX video added to Queue.")
+
+    def _run_ltx_videoclip_direct_from_prepared_plan(self, plan_path: str) -> None:
+        self._planner_bridge_last_ltx_director_plan_path = str(plan_path or "")
+        self._ltx_videoclip_auto_after_generation = True
+        self._ltx_videoclip_auto_after_assembly = True
+        self._set_planner_bridge_status("Planner Bridge: LTX plans prepared. Starting direct generation...")
+        try:
+            if hasattr(self, "progress"):
+                self.progress.setFormat("Starting direct LTX generation...")
+        except Exception:
+            pass
+        QTimer.singleShot(0, self._continue_ltx_videoclip_after_director_plan)
 
     def _ltx_finish_videoclip_workflow(self, ok: bool, message: str = "") -> None:
         self._ltx_videoclip_auto_after_director = False
@@ -14621,7 +21478,9 @@ class AutoMusicSyncWidget(QWidget):
                     sh["song_end"] = round(end, 3)
                     sh["duration"] = round(max(0.05, end - start), 3)
                     sh["target_fps"] = int(sh.get("target_fps") or fps or 24)
-                    sh["target_frames"] = max(1, int(round(float(sh["duration"]) * int(sh["target_fps"]))))
+                    sh["target_frames"] = _musicclip_ltx_frames_for_duration(
+                        float(sh["duration"]), int(sh["target_fps"])
+                    )
                     sh["duration_safety_changed"] = True
                     cursor = end
                 data["shots"] = shots
@@ -14707,11 +21566,114 @@ class AutoMusicSyncWidget(QWidget):
         # existing manual behavior and progress callbacks stay intact.
         self._on_create_ltx_director_plan_clicked()
 
+    def _set_bridge_own_llama_template_value(self, kind: str, value: str) -> None:
+        try:
+            combo = getattr(self, "cmb_bridge_own_llama_template", None)
+            if combo is None:
+                return
+            kind = str(kind or "smart")
+            value = str(value or "")
+            for i in range(combo.count()):
+                item = combo.itemData(i)
+                if isinstance(item, tuple) and len(item) == 2 and str(item[0]) == kind and str(item[1]) == value:
+                    combo.setCurrentIndex(i)
+                    return
+            combo.setCurrentIndex(0)
+        except Exception:
+            pass
+
+    def _bridge_own_llama_ui_payload(self) -> dict:
+        try:
+            item = self.cmb_bridge_own_llama_template.currentData() if getattr(self, "cmb_bridge_own_llama_template", None) is not None else ("smart", "")
+            if not (isinstance(item, tuple) and len(item) == 2):
+                item = ("smart", "")
+        except Exception:
+            item = ("smart", "")
+        try:
+            ctx_size = int(self.spin_bridge_own_llama_ctx.value()) if getattr(self, "spin_bridge_own_llama_ctx", None) is not None else 8192
+        except Exception:
+            ctx_size = 8192
+        try:
+            runner = str(self.edit_bridge_own_llama_runner.text()).strip() if getattr(self, "edit_bridge_own_llama_runner", None) is not None else ""
+        except Exception:
+            runner = ""
+        if not runner:
+            runner = _musicclip_default_llama_runner()
+        try:
+            model_path = str(self.edit_bridge_own_llama_model.text()).strip() if getattr(self, "edit_bridge_own_llama_model", None) is not None else ""
+        except Exception:
+            model_path = ""
+        enabled = bool(getattr(self, "check_bridge_own_llama", None) and self.check_bridge_own_llama.isChecked())
+        return {
+            "own_llama_enabled": bool(enabled),
+            "own_llama_runner_path": runner,
+            "own_llama_model_path": model_path,
+            "own_llama_template_kind": str(item[0] or "smart"),
+            "own_llama_template_value": str(item[1] or ""),
+            "own_llama_ctx_size": int(ctx_size or 8192),
+            "own_llama_top_p": 0.9,
+            "source": "musicclip_ltx_settings",
+        }
+
+    def _bridge_own_llama_payload_if_enabled(self) -> dict:
+        payload = self._bridge_own_llama_ui_payload()
+        return payload if bool(payload.get("own_llama_enabled")) else {}
+
+    def _update_bridge_own_llama_ui(self) -> None:
+        try:
+            on = bool(getattr(self, "check_bridge_own_llama", None) and self.check_bridge_own_llama.isChecked())
+            if getattr(self, "bridge_own_llama_block", None) is not None:
+                self.bridge_own_llama_block.setVisible(on)
+        except Exception:
+            pass
+
+    def _on_bridge_own_llama_toggled(self, on: bool) -> None:
+        try:
+            self._update_bridge_own_llama_ui()
+        except Exception:
+            pass
+        try:
+            if bool(on) and getattr(self, "combo_bridge_director_backend", None) is not None:
+                idx = self.combo_bridge_director_backend.findText("Local LLM / Planner-style", Qt.MatchFixedString)
+                if idx >= 0:
+                    self.combo_bridge_director_backend.setCurrentIndex(idx)
+        except Exception:
+            pass
+        self._save_settings()
+
+    def _browse_bridge_own_llama_runner(self) -> None:
+        try:
+            fn, _ = QFileDialog.getOpenFileName(self, "Select llama-server runner", "", "Programs (*.exe);;All files (*.*)")
+        except Exception:
+            fn = ""
+        if fn:
+            try:
+                self.edit_bridge_own_llama_runner.setText(fn)
+            except Exception:
+                pass
+
+    def _browse_bridge_own_llama_model(self) -> None:
+        try:
+            fn, _ = QFileDialog.getOpenFileName(self, "Select GGUF model", "", "GGUF models (*.gguf);;All files (*.*)")
+        except Exception:
+            fn = ""
+        if fn:
+            try:
+                self.edit_bridge_own_llama_model.setText(fn)
+            except Exception:
+                pass
+
     def _planner_bridge_existing_ltx_director_plan_path(self) -> str:
-        """Return the latest known LTX director plan path if it exists."""
+        """Return the latest known LTX director plan path if it exists.
+
+        A director plan produced by the just-finished preparation worker is
+        authoritative. Own-images/own-prompts intentionally rewrite metadata and
+        signatures, so re-validating it against the current creative-brief hash
+        here can reject the valid file that was created only milliseconds ago.
+        """
         try:
             path = str(getattr(self, "_planner_bridge_last_ltx_director_plan_path", "") or "").strip()
-            if path and os.path.isfile(path) and self._planner_bridge_plan_matches_current_brief(path):
+            if path and os.path.isfile(path):
                 return path
         except Exception:
             pass
@@ -14720,7 +21682,7 @@ class AutoMusicSyncWidget(QWidget):
                 base = str(getattr(self, attr, "") or "").strip()
                 if base:
                     cand = os.path.join(os.path.dirname(base), "musicclip_ltx_director_plan.json")
-                    if os.path.isfile(cand) and self._planner_bridge_plan_matches_current_brief(cand):
+                    if os.path.isfile(cand):
                         self._planner_bridge_last_ltx_director_plan_path = cand
                         return cand
             except Exception:
@@ -14741,43 +21703,70 @@ class AutoMusicSyncWidget(QWidget):
 
     def _update_ltx_character_source_ui(self) -> None:
         try:
+            msr_enabled = bool(hasattr(self, "_ltx_msr_enabled") and self._ltx_msr_enabled())
+            own_images_active = bool(hasattr(self, "_ltx_own_images_active") and self._ltx_own_images_active())
             source_combo = getattr(self, "combo_bridge_character_source", None)
             source = str(source_combo.currentData() if source_combo is not None else "built_in")
             ref_mode = source == "reference_images"
+            for attr in (
+                "combo_bridge_character_source",
+                "label_bridge_character_source_field",
+                "label_bridge_character_source_note",
+                "combo_ltx_single_image_mode",
+                "label_ltx_single_image_mode_field",
+            ):
+                widget = getattr(self, attr, None)
+                if widget is not None:
+                    widget.setVisible(bool(not own_images_active and not msr_enabled))
+                    widget.setEnabled(bool(not msr_enabled))
             ref_section = getattr(self, "ltx_section_reference_images", None)
             if ref_section is not None:
-                ref_section.setVisible(ref_mode)
+                ref_section.setVisible(bool(ref_mode and not own_images_active and not msr_enabled))
             chars = getattr(self, "edit_bridge_characters_subjects", None)
             if chars is not None:
                 chars.setPlaceholderText(
                     "Example: singers, dancers, creatures, objects"
-                    if ref_mode
+                    if ref_mode and not own_images_active
                     else "Example: a woman with wavy long black hair and a funny green alien"
                 )
             note = getattr(self, "label_bridge_character_source_note", None)
             if note is not None:
                 try:
                     note.setText(
-                        "Reference image mode — HiDream reference/edit workflow is used."
-                        if ref_mode
-                        else "Built-in character bible mode — reference image section auto-hidden."
+                        "Own images active — text-to-image and character-reference image generation are skipped."
+                        if own_images_active
+                        else (
+                            "Reference image mode — choose HiDream or Qwen 2511 INT4."
+                            if ref_mode
+                            else "Built-in character bible mode — reference image section auto-hidden."
+                        )
                     )
                 except Exception:
                     pass
             image_combo = getattr(self, "combo_ltx_single_image_mode", None)
-            if image_combo is not None:
-                if ref_mode:
-                    image_combo.blockSignals(True)
-                    self._ltx_combo_set_data(image_combo, "hidream")
-                    image_combo.blockSignals(False)
-                    image_combo.setEnabled(False)
-                    image_combo.setToolTip("Reference images are active, so the start-image workflow is locked to HiDream reference/edit mode.")
-                else:
-                    image_combo.setEnabled(True)
-                    image_combo.setToolTip(
-                        "Choose whether to use a ready-made start image or generate one with an image model. "
-                        "When Reference images is selected, this is locked to HiDream."
-                    )
+            if image_combo is not None and not own_images_active and not msr_enabled:
+                current = str(image_combo.currentData() or "hidream")
+                wanted = [("HiDream", "hidream"), ("Qwen 2511 INT4", "qwen2511_int4")] if ref_mode else [
+                    ("Use existing start image", "existing"), ("Z-Image Turbo", "z_image"), ("Krea 2", "krea2"),
+                    ("Flux Klein 9B", "flux_klein_9b"), ("HiDream", "hidream"), ("Qwen 2511 INT4", "qwen2511_int4")]
+                image_combo.blockSignals(True)
+                image_combo.clear()
+                for label, data in wanted:
+                    image_combo.addItem(label, data)
+                if not self._ltx_combo_set_data(image_combo, current):
+                    self._ltx_combo_set_data(image_combo, "hidream" if ref_mode else "z_image")
+                image_combo.blockSignals(False)
+                image_combo.setEnabled(True)
+                image_combo.setToolTip("Reference images are active: choose HiDream or Qwen 2511 INT4." if ref_mode else "Choose a ready-made start image or an installed image model.")
+            selected_ref_model = str(image_combo.currentData() or "hidream") if image_combo is not None else "hidream"
+            max_slots = 3 if (ref_mode and selected_ref_model == "qwen2511_int4") else 5
+            for idx in range(1, 6):
+                widgets = (getattr(self, "_planner_bridge_character_reference_widgets", {}) or {}).get(f"char_{idx:02d}", {})
+                for widget in widgets.values() if isinstance(widgets, dict) else []:
+                    try:
+                        widget.setVisible(bool(not own_images_active and idx <= max_slots))
+                    except Exception:
+                        pass
             self._update_ltx_single_image_mode_ui()
         except Exception:
             pass
@@ -14807,13 +21796,15 @@ class AutoMusicSyncWidget(QWidget):
             source_combo = getattr(self, "combo_bridge_character_source", None)
             if source_combo is not None and str(source_combo.currentData() or "") == "reference_images":
                 combo = getattr(self, "combo_ltx_single_image_mode", None)
-                if combo is not None and str(combo.currentData() or "") != "hidream":
+                if combo is not None and str(combo.currentData() or "") not in ("hidream", "qwen2511_int4"):
                     combo.blockSignals(True)
                     self._ltx_combo_set_data(combo, "hidream")
                     combo.blockSignals(False)
             combo = getattr(self, "combo_ltx_single_image_mode", None)
             mode = combo.currentData() if combo is not None else "existing"
-            visible = str(mode or "existing") == "existing"
+            own_images_active = bool(hasattr(self, "_ltx_own_images_active") and self._ltx_own_images_active())
+            msr_enabled = bool(hasattr(self, "_ltx_msr_enabled") and self._ltx_msr_enabled())
+            visible = bool(not own_images_active and not msr_enabled and str(mode or "existing") == "existing")
             row = getattr(self, "row_ltx_single_start_image", None)
             if row is not None:
                 row.setVisible(visible)
@@ -14858,6 +21849,29 @@ class AutoMusicSyncWidget(QWidget):
                 self.edit_ltx_single_lora_json.setText(path)
         except Exception as exc:
             self._set_planner_bridge_status(f"Planner Bridge: Could not select LoRA JSON: {exc}")
+
+    def _on_browse_krea2_lora_clicked(self, index: int) -> None:
+        try:
+            edits = list(getattr(self, "krea2_lora_edits", []) or [])
+            if index < 0 or index >= len(edits):
+                return
+            current = str(edits[index].text() or "").strip()
+            start_dir = os.path.dirname(current) if current else str(self._settings.get("ltx/krea2_lora_last_dir", "", str) or "")
+            path, _ = QFileDialog.getOpenFileName(
+                self,
+                f"Select Krea 2 LoRA {index + 1}",
+                start_dir,
+                "LoRA files (*.safetensors);;All files (*.*)",
+            )
+            if path:
+                edits[index].setText(path)
+                try:
+                    self._settings.set("ltx/krea2_lora_last_dir", os.path.dirname(path))
+                    self._settings.sync()
+                except Exception:
+                    pass
+        except Exception:
+            pass
 
     def _ltx_shot_browse_text(self, shot: dict) -> str:
         try:
@@ -14904,6 +21918,68 @@ class AutoMusicSyncWidget(QWidget):
                 active_note = f" Active render: {active}." if active else ""
                 self._set_planner_bridge_status(f"Planner Bridge: browsing {shot_id} during generation.{active_note}")
 
+    def _ltx_duration_guard_payload(self) -> dict:
+        """Build the small payload used by the LTX duration/audio-chunk guard.
+
+        This is intentionally limited to the guard inputs. It does not alter final
+        assembly or muxing; it only gives the splitter enough context to rebuild
+        per-shot WAV chunks from the original track when shot timings change.
+        """
+        payload = {
+            "ltx_backend": self._current_ltx_generation_backend(),
+            "root_dir": _musicclip_project_root(),
+        }
+        try:
+            settings = self._planner_bridge_generation_settings()
+            if isinstance(settings, dict):
+                payload["bridge_generation_settings"] = settings
+        except Exception:
+            pass
+        try:
+            export_chunks = bool(getattr(self, "check_bridge_ltx_export_audio_chunks", None) is None or self.check_bridge_ltx_export_audio_chunks.isChecked())
+            payload["export_audio_chunks"] = export_chunks
+        except Exception:
+            payload["export_audio_chunks"] = True
+        try:
+            audio = ""
+            if getattr(self, "edit_ltx_audio", None) is not None:
+                audio = str(self.edit_ltx_audio.text() or "").strip()
+            if not audio and getattr(self, "edit_audio", None) is not None:
+                audio = str(self.edit_audio.text() or "").strip()
+            if audio:
+                # Multiple names are deliberate: bridge/plan files used both
+                # audio_path and music_path over time. These are source paths,
+                # not generated chunk paths.
+                payload["source_audio"] = audio
+                payload["audio_path"] = audio
+                payload["music_path"] = audio
+                payload["media_path"] = audio
+                payload["full_song_path"] = audio
+        except Exception:
+            pass
+        for attr, key in (
+            ("_planner_bridge_last_scene_plan_path", "scene_plan_path"),
+            ("_planner_bridge_last_prompt_plan_path", "prompt_plan_path"),
+            ("_planner_bridge_last_ltx_shot_plan_path", "ltx_shot_plan_path"),
+            ("_planner_bridge_last_ltx_director_plan_path", "ltx_director_plan_path"),
+        ):
+            try:
+                val = str(getattr(self, attr, "") or "").strip()
+                if val:
+                    payload[key] = val
+            except Exception:
+                pass
+        return payload
+
+    def _apply_ltx_duration_guard_for_plan(self, plan_path: str, label: str = "LTX director plan") -> dict:
+        """Split overlong LTX shots and immediately rebuild only per-shot audio chunks."""
+        payload = self._ltx_duration_guard_payload()
+        report = _musicclip_ltx_sanitize_plan_file(plan_path, payload, label)
+        if isinstance(report, dict) and report.get("changed") and bool(report.get("timing_changed", True)):
+            audio_report = _musicclip_ltx_regenerate_audio_chunks_for_plan(plan_path, payload, label)
+            report["audio_chunk_report"] = audio_report
+        return report
+
     def _refresh_ltx_single_shots(self) -> None:
         combo = getattr(self, "combo_ltx_single_shot", None)
         if combo is None:
@@ -14914,6 +21990,23 @@ class AutoMusicSyncWidget(QWidget):
             self._set_planner_bridge_status("Planner Bridge: Create an LTX director plan first, then refresh LTX shots.")
             return
         try:
+            try:
+                report = self._apply_ltx_duration_guard_for_plan(path, "LTX director plan")
+                if isinstance(report, dict) and report.get("changed"):
+                    audio_report = report.get("audio_chunk_report") if isinstance(report.get("audio_chunk_report"), dict) else {}
+                    audio_note = " Audio chunks rebuilt." if audio_report.get("changed") else ""
+                    self._set_planner_bridge_status(f"Planner Bridge: {str(report.get('message') or 'Duration guard applied.')}.{audio_note}")
+            except Exception:
+                pass
+            try:
+                if hasattr(self, "_ltx_own_images_active") and self._ltx_own_images_active():
+                    own_report = _musicclip_apply_own_images_to_plan_file(path, self._ltx_own_images_payload(), "LTX director plan")
+                    if not bool(own_report.get("ok")):
+                        self._set_planner_bridge_status(f"Planner Bridge: {str(own_report.get('message') or 'Could not assign own images.')}")
+                        return
+            except Exception as exc:
+                self._set_planner_bridge_status(f"Planner Bridge: Could not assign own images: {exc}")
+                return
             with open(path, "r", encoding="utf-8") as f:
                 data = json.load(f)
             shots = [s for s in (data.get("shots") or []) if isinstance(s, dict)] if isinstance(data, dict) else []
@@ -15054,6 +22147,46 @@ class AutoMusicSyncWidget(QWidget):
                 pass
             return
 
+        if hasattr(self, "_ltx_own_images_active") and self._ltx_own_images_active():
+            try:
+                try:
+                    self._apply_ltx_duration_guard_for_plan(plan_path, "LTX director plan")
+                except Exception:
+                    pass
+                report = _musicclip_apply_own_images_to_plan_file(plan_path, self._ltx_own_images_payload(), "LTX start-image plan")
+                if not bool(report.get("ok")):
+                    raise RuntimeError(str(report.get("message") or "Could not assign supplied images."))
+                combo = getattr(self, "combo_ltx_single_shot", None)
+                if combo is None or combo.count() <= 0:
+                    self._refresh_ltx_single_shots()
+                    combo = getattr(self, "combo_ltx_single_shot", None)
+                shot_id = str(combo.currentData() or combo.currentText() or "").split(" ")[0].strip() if combo is not None else ""
+                start_path = _musicclip_plan_start_image_for_shot(plan_path, shot_id)
+                if not start_path:
+                    raise RuntimeError(f"No supplied image assignment was found for {shot_id or 'the selected shot'}.")
+                self._on_ltx_start_image_finished({
+                    "ok": True,
+                    "shot_id": shot_id,
+                    "start_image_path": start_path,
+                    "image_model": "existing",
+                    "source_image_model": "own_images",
+                    "message": "Using supplied image; text-to-image generation was skipped.",
+                })
+                return
+            except Exception as exc:
+                self._set_planner_bridge_status(f"Planner Bridge: {exc}")
+                return
+
+        try:
+            report = self._apply_ltx_duration_guard_for_plan(plan_path, "LTX director plan")
+            if isinstance(report, dict) and report.get("changed"):
+                audio_report = report.get("audio_chunk_report") if isinstance(report.get("audio_chunk_report"), dict) else {}
+                audio_note = " Audio chunks rebuilt." if audio_report.get("changed") else ""
+                self._set_planner_bridge_status(f"Planner Bridge: {str(report.get('message') or 'Duration guard applied')} before start-image generation.{audio_note}")
+                self._refresh_ltx_single_shots()
+        except Exception:
+            pass
+
         combo = getattr(self, "combo_ltx_single_shot", None)
         if combo is None or combo.count() <= 0:
             self._refresh_ltx_single_shots()
@@ -15068,7 +22201,7 @@ class AutoMusicSyncWidget(QWidget):
         image_combo = getattr(self, "combo_ltx_single_image_mode", None)
         image_model = str(image_combo.currentData() if image_combo is not None else "flux_klein_9b")
         if image_model == "existing":
-            msg = "Use existing start image does not need generation. Pick Flux Klein 9B, Z-Image Turbo, or HiDream."
+            msg = "Use existing start image does not need generation. Pick Flux Klein 9B, Z-Image Turbo, Krea 2, or HiDream."
             self._set_planner_bridge_status(f"Planner Bridge: {msg}")
             try:
                 QMessageBox.information(self, "Planner Bridge", msg, QMessageBox.Ok)
@@ -15076,12 +22209,15 @@ class AutoMusicSyncWidget(QWidget):
                 pass
             return
 
+        start_image_resolution = self._planner_bridge_ltx_resolution_for_plan(plan_path)
         payload = {
             "root_dir": _musicclip_project_root(),
             "ltx_backend": self._current_ltx_generation_backend(),
             "ltx_director_plan_path": plan_path,
             "shot_id": shot_id,
             "image_model": image_model,
+            "resolution": start_image_resolution,
+            "ltx_resolution": start_image_resolution,
             "character_reference": self._planner_bridge_character_reference_payload(),
         }
 
@@ -15176,6 +22312,7 @@ class AutoMusicSyncWidget(QWidget):
         self._ltx_full_run_running = bool(busy)
         for attr in (
             "btn_generate_all_ltx_shots",
+            "btn_footer_queue_ltx_videoclip",
             "btn_test_ltx_single_shot",
             "btn_generate_ltx_start_image",
             # Keep shot browsing live during a full run. The combo/refresh only read plan metadata
@@ -15347,21 +22484,22 @@ class AutoMusicSyncWidget(QWidget):
                 pass
             return
 
-        image_combo = getattr(self, "combo_ltx_single_image_mode", None)
-        image_mode = str(image_combo.currentData() if image_combo is not None else "flux_klein_9b")
+        try:
+            report = self._apply_ltx_duration_guard_for_plan(plan_path, "LTX director plan")
+            if isinstance(report, dict) and report.get("changed"):
+                audio_report = report.get("audio_chunk_report") if isinstance(report.get("audio_chunk_report"), dict) else {}
+                audio_note = " Audio chunks rebuilt." if audio_report.get("changed") else ""
+                self._set_planner_bridge_status(f"Planner Bridge: {str(report.get('message') or 'Duration guard applied')} before generation.{audio_note}")
+                self._refresh_ltx_single_shots()
+        except Exception:
+            pass
+
+        # Queue and direct generation must use one identical payload contract.
+        # This preserves the already-prepared own-image full-run directory instead
+        # of silently creating a second folder or losing the existing-image mode.
+        payload = self._ltx_full_run_payload_from_current_settings(plan_path, assemble_after=False)
         use_lora = bool(getattr(self, "check_ltx_single_use_lora", None) and self.check_ltx_single_use_lora.isChecked())
-        payload = {
-            "root_dir": _musicclip_project_root(),
-            "ltx_backend": self._current_ltx_generation_backend(),
-            "ltx_director_plan_path": plan_path,
-            "image_mode": image_mode,
-            "steps": 8,
-            "resolution": "1280x720",
-            "skip_completed": bool(getattr(self, "check_ltx_full_skip_completed", None) is None or self.check_ltx_full_skip_completed.isChecked()),
-            "trim_clips": bool(getattr(self, "check_ltx_full_trim_clips", None) is None or self.check_ltx_full_trim_clips.isChecked()),
-            "ltx_avoid_short_start_end": bool((getattr(self, "check_ltx_avoid_short_start_end", None) is None) or self.check_ltx_avoid_short_start_end.isChecked()),
-            "character_reference": self._planner_bridge_character_reference_payload(),
-        }
+
         if use_lora:
             payload["ltx_lora_file"] = str(getattr(self, "edit_ltx_single_lora_file", None).text() if getattr(self, "edit_ltx_single_lora_file", None) is not None else "").strip()
             payload["ltx_lora_json"] = str(getattr(self, "edit_ltx_single_lora_json", None).text() if getattr(self, "edit_ltx_single_lora_json", None) is not None else "").strip()
@@ -15408,7 +22546,9 @@ class AutoMusicSyncWidget(QWidget):
             "check_ltx_full_skip_completed",
             "check_ltx_full_trim_clips",
             "btn_footer_generate_ltx_videoclip",
+            "btn_footer_queue_ltx_videoclip",
             "btn_ltx_review_continue_reassemble",
+            "check_ltx_use_framevision_queue",
         ):
             try:
                 w = getattr(self, attr, None)
@@ -15439,6 +22579,32 @@ class AutoMusicSyncWidget(QWidget):
             result = {"ok": False, "message": "LTX assembly returned an invalid result."}
         msg = str(result.get("message") or "LTX music video assembly finished.")
         out_path = str(result.get("final_output_path") or "").strip()
+        if out_path and os.path.isfile(out_path) and (
+            bool(getattr(self, "check_hypir_x1_upscale", None) and self.check_hypir_x1_upscale.isChecked())
+            or bool(getattr(self, "check_lanczos_x2_upsampling", None) and self.check_lanczos_x2_upsampling.isChecked())
+        ):
+            try:
+                try:
+                    from helpers.musicclip_postprocess import postprocess_music_video
+                except Exception:
+                    from musicclip_postprocess import postprocess_music_video
+                def _post_progress(text):
+                    self._set_planner_bridge_status(f"Planner Bridge: {text}")
+                    try:
+                        self.progress.setFormat(str(text or "Post-processing final video..."))
+                    except Exception:
+                        pass
+                postprocess_music_video(
+                    out_path,
+                    use_hypir_x1=bool(getattr(self, "check_hypir_x1_upscale", None) and self.check_hypir_x1_upscale.isChecked()),
+                    use_lanczos_x2=bool(getattr(self, "check_lanczos_x2_upsampling", None) and self.check_lanczos_x2_upsampling.isChecked()),
+                    ffmpeg=self._ffmpeg,
+                    ffprobe=self._ffprobe,
+                    progress=_post_progress,
+                )
+                msg += " Final video post-processing complete."
+            except Exception as exc:
+                msg += f" Final video upscale/restoration failed: {exc}"
         if out_path and out_path not in msg:
             msg += f" Output: {out_path}"
         self._set_planner_bridge_status(f"Planner Bridge: {msg}")
@@ -15514,7 +22680,77 @@ class AutoMusicSyncWidget(QWidget):
         rows = result.get("shots")
         if not isinstance(rows, list) or not rows:
             raise RuntimeError("No LTX review shots were found for this job.")
-        return [r for r in rows if isinstance(r, dict)]
+        state = self._ltx_review_read_state(str(plan_path or ""))
+        shots_state = (state.get("shots") or {}) if isinstance(state, dict) else {}
+        fixed = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            sid = str(row.get("shot_id") or row.get("id") or "").strip()
+            state_item = shots_state.get(sid, {}) if isinstance(shots_state, dict) else {}
+            fixed.append(self._ltx_review_reconcile_row_assets(row, state_item, str(plan_path or "")))
+        return fixed
+
+    def _ltx_review_sync_reconciled_rows_to_state(self, plan_path: str, rows: list) -> None:
+        """Persist disk-reconciled review assets before resume/assembly.
+
+        Older review states can still mark every clip invalid after the initial
+        image pass, even though the review loader has found valid clips on disk.
+        The UI then shows Ready while the bridge reads stale state and starts
+        generation again at LTX01.  Make the persisted state match the rows that
+        were actually verified on disk.
+        """
+        if not plan_path or not isinstance(rows, list):
+            return
+        try:
+            state = self._ltx_review_read_state(plan_path)
+            if not isinstance(state, dict):
+                state = {}
+            shots_state = state.setdefault("shots", {})
+            if not isinstance(shots_state, dict):
+                shots_state = {}
+                state["shots"] = shots_state
+            changed = False
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                sid = str(row.get("shot_id") or row.get("id") or "").strip()
+                if not sid:
+                    continue
+                item = shots_state.get(sid)
+                if not isinstance(item, dict):
+                    item = {}
+                    shots_state[sid] = item
+                image_path = self._ltx_review_safe_existing_path(
+                    row.get("current_start_image_path") or row.get("start_image_path")
+                )
+                clip_path = self._ltx_review_safe_existing_path(
+                    row.get("current_clip_path") or row.get("clip_path")
+                )
+                if image_path and item.get("current_start_image_path") != image_path:
+                    item["current_start_image_path"] = image_path
+                    changed = True
+                if clip_path:
+                    if item.get("current_clip_path") != clip_path:
+                        item["current_clip_path"] = clip_path
+                        changed = True
+                    # A clip physically verified by the review reconciliation is
+                    # complete, regardless of a stale invalidation flag left by
+                    # the earlier image-generation pass.
+                    if item.get("clip_invalidated_by_new_image") is not False:
+                        item["clip_invalidated_by_new_image"] = False
+                        changed = True
+                    if item.get("status") != "Ready":
+                        item["status"] = "Ready"
+                        changed = True
+                elif image_path and item.get("status") != "Image ready - clip needs recreate":
+                    item["status"] = "Image ready - clip needs recreate"
+                    changed = True
+            if changed:
+                state["updated_at"] = datetime.now().isoformat(timespec="seconds")
+                self._ltx_review_write_state(plan_path, state)
+        except Exception:
+            pass
 
     def _on_ltx_review_continue_reassemble_clicked(self) -> None:
         """Rebuild the final LTX video from the active review job's latest clips only."""
@@ -15556,6 +22792,10 @@ class AutoMusicSyncWidget(QWidget):
             pass
         try:
             rows = self._ltx_review_load_rows_for_reassembly(plan_path)
+            # The review list may discover valid original/recreated clips that
+            # are missing from an older stale JSON state. Persist those findings
+            # before either the resume worker or assembly bridge reads the state.
+            self._ltx_review_sync_reconciled_rows_to_state(plan_path, rows)
         except Exception as exc:
             msg = f"Could not check reviewed clips: {exc}"
             self._set_planner_bridge_status(f"Planner Bridge: {msg}")
@@ -15589,11 +22829,14 @@ class AutoMusicSyncWidget(QWidget):
                     self.progress.setFormat("Continuing LTX generation for missing review clips...")
             except Exception:
                 pass
+            plan_uses_own_images = _musicclip_plan_uses_own_images(plan_path)
             try:
                 image_combo = getattr(self, "combo_ltx_single_image_mode", None)
                 image_mode = str(image_combo.currentData() if image_combo is not None else "flux_klein_9b")
             except Exception:
                 image_mode = "flux_klein_9b"
+            if plan_uses_own_images:
+                image_mode = "existing"
             full_run_dir = ""
             try:
                 latest_dir = self._ltx_review_find_latest_full_run_dir(Path(plan_path).resolve().parent)
@@ -15607,7 +22850,7 @@ class AutoMusicSyncWidget(QWidget):
                 "ltx_director_plan_path": plan_path,
                 "image_mode": image_mode,
                 "steps": 8,
-                "resolution": "1280x720",
+                "resolution": self._planner_bridge_ltx_resolution(),
                 "skip_completed": True,
                 "trim_clips": True,
                 "review_continue_missing_only": True,
@@ -15615,6 +22858,21 @@ class AutoMusicSyncWidget(QWidget):
                 "ltx_avoid_short_start_end": bool((getattr(self, "check_ltx_avoid_short_start_end", None) is None) or self.check_ltx_avoid_short_start_end.isChecked()),
                 "character_reference": self._planner_bridge_character_reference_payload(),
             }
+            if plan_uses_own_images:
+                run_payload.update({
+                    "image_mode": "existing",
+                    "image_model": "existing",
+                    "own_images_enabled": True,
+                    "character_reference": {"enabled": False, "mode": "disabled", "reason": "own_images"},
+                })
+            else:
+                recovered_msr = self._ltx_review_resolve_msr_job_config(plan_path)
+                if bool(recovered_msr.get("msr_enabled")):
+                    run_payload.update(recovered_msr)
+                    run_payload["image_mode"] = "msr"
+                    run_payload["image_model"] = "msr"
+                    run_payload["own_images_enabled"] = False
+                    run_payload["character_reference"] = {"enabled": False, "mode": "disabled", "reason": "msr"}
             if full_run_dir:
                 run_payload["output_dir"] = full_run_dir
             try:
@@ -15706,6 +22964,16 @@ class AutoMusicSyncWidget(QWidget):
                 pass
             return
 
+        try:
+            report = self._apply_ltx_duration_guard_for_plan(plan_path, "LTX director plan")
+            if isinstance(report, dict) and report.get("changed"):
+                audio_report = report.get("audio_chunk_report") if isinstance(report.get("audio_chunk_report"), dict) else {}
+                audio_note = " Audio chunks rebuilt." if audio_report.get("changed") else ""
+                self._set_planner_bridge_status(f"Planner Bridge: {str(report.get('message') or 'Duration guard applied')} before assembly.{audio_note}")
+                self._refresh_ltx_single_shots()
+        except Exception:
+            pass
+
         payload = {
             "root_dir": _musicclip_project_root(),
             "ltx_backend": self._current_ltx_generation_backend(),
@@ -15732,19 +23000,198 @@ class AutoMusicSyncWidget(QWidget):
         worker.start()
 
     def _has_any_ltx_bridge(self) -> bool:
-        return bool(getattr(self, "_ltx_vramlab_bridge", None) is not None or getattr(self, "_planner_bridge", None) is not None)
+        return bool(
+            getattr(self, "_ltx25_fp16_bridge", None) is not None
+            or getattr(self, "_ltx25_convrot_bridge", None) is not None
+            or getattr(self, "_ltx_int4_bridge", None) is not None
+            or getattr(self, "_ltx_vramlab_bridge", None) is not None
+            or getattr(self, "_planner_bridge", None) is not None
+        )
 
     def _current_ltx_bridge(self):
         backend = self._current_ltx_generation_backend() if hasattr(self, "_current_ltx_generation_backend") else ""
+        if backend == "ltx25_fp16":
+            return getattr(self, "_ltx25_fp16_bridge", None)
+        if backend == "ltx25_convrot":
+            return getattr(self, "_ltx25_convrot_bridge", None)
+        if backend == "int4":
+            return getattr(self, "_ltx_int4_bridge", None)
         if backend == "vramlab":
             return getattr(self, "_ltx_vramlab_bridge", None)
         if backend == "wan2gp":
             return getattr(self, "_planner_bridge", None)
-        # Safe fallback for startup/old saved settings. Prefer the own workflow when present.
-        return getattr(self, "_ltx_vramlab_bridge", None) or getattr(self, "_planner_bridge", None)
+        # Startup/legacy fallback keeps the proven old order unless a 2.5 choice
+        # has actually been selected/saved.
+        return (
+            getattr(self, "_ltx_int4_bridge", None)
+            or getattr(self, "_ltx_vramlab_bridge", None)
+            or getattr(self, "_ltx25_fp16_bridge", None)
+            or getattr(self, "_ltx25_convrot_bridge", None)
+            or getattr(self, "_planner_bridge", None)
+        )
+
+    def _ltx_musicclip_use_int8_text_encoder_enabled(self) -> bool:
+        """Return the external INT8 encoder toggle only for the native INT4 backend.
+
+        The checkbox may remain checked in saved settings while another backend is
+        selected. Never let that stale UI state leak into FP16/FP8 VRAM-Lab or
+        Wan2GP payloads.
+        """
+        try:
+            backend = self._current_ltx_generation_backend()
+        except Exception:
+            backend = ""
+        if backend != "int4":
+            return False
+        try:
+            return bool(getattr(self, "check_ltx_use_int8_text_encoder", None) and self.check_ltx_use_int8_text_encoder.isChecked())
+        except Exception:
+            return False
+
+    def _ltx_musicclip_int8_text_encoder_root(self) -> str:
+        try:
+            return _musicclip_find_int8_text_encoder_root(_musicclip_project_root())
+        except Exception:
+            return ""
+
+    def _animate_ltx_int8_text_encoder_download(self) -> None:
+        button = getattr(self, "btn_ltx_download_int8_text_encoder", None)
+        if button is None:
+            return
+        self._ltx_int8_text_encoder_download_phase = int(getattr(self, "_ltx_int8_text_encoder_download_phase", 0) or 0) + 1
+        dots = "." * (((self._ltx_int8_text_encoder_download_phase - 1) % 3) + 1)
+        button.setText(f"Downloading INT8 text encoder{dots}")
+
+    def _download_ltx_int8_text_encoder(self) -> None:
+        existing = getattr(self, "_ltx_int8_text_encoder_download_thread", None)
+        if existing is not None and getattr(existing, "isRunning", lambda: False)():
+            return
+        target_root = _musicclip_int8_text_encoder_download_root(_musicclip_project_root())
+        thread = _MusicClipInt8TextEncoderDownloadThread(target_root, self)
+        self._ltx_int8_text_encoder_download_thread = thread
+        try:
+            thread.status.connect(self._on_ltx_int8_text_encoder_download_status)
+            thread.done.connect(self._on_ltx_int8_text_encoder_download_done)
+            thread.failed.connect(self._on_ltx_int8_text_encoder_download_failed)
+        except Exception:
+            pass
+        timer = getattr(self, "_ltx_int8_text_encoder_download_timer", None)
+        if timer is None:
+            timer = QTimer(self)
+            timer.timeout.connect(self._animate_ltx_int8_text_encoder_download)
+            self._ltx_int8_text_encoder_download_timer = timer
+        self._ltx_int8_text_encoder_download_phase = 0
+        try:
+            timer.start(350)
+        except Exception:
+            pass
+        button = getattr(self, "btn_ltx_download_int8_text_encoder", None)
+        if button is not None:
+            button.setEnabled(False)
+            button.setText("Downloading INT8 text encoder")
+        label = getattr(self, "label_ltx_int8_text_encoder_status", None)
+        if label is not None:
+            label.setStyleSheet("color: #8a8a8a;")
+            label.setText("Preparing INT8 text encoder download...")
+        thread.start()
+        self._update_ltx_int8_text_encoder_ui()
+
+    def _on_ltx_int8_text_encoder_download_status(self, message: str) -> None:
+        label = getattr(self, "label_ltx_int8_text_encoder_status", None)
+        if label is not None:
+            label.setStyleSheet("color: #8a8a8a;")
+            label.setText(str(message or ""))
+
+    def _on_ltx_int8_text_encoder_download_done(self, resolved_path: str) -> None:
+        timer = getattr(self, "_ltx_int8_text_encoder_download_timer", None)
+        if timer is not None:
+            timer.stop()
+        button = getattr(self, "btn_ltx_download_int8_text_encoder", None)
+        if button is not None:
+            button.setEnabled(True)
+            button.setText("Download INT8 text encoder")
+        label = getattr(self, "label_ltx_int8_text_encoder_status", None)
+        if label is not None:
+            label.setStyleSheet("color: #6fbf73;")
+            label.setText(f"INT8 text encoder ready: {resolved_path}")
+        try:
+            QMessageBox.information(self, "INT8 text encoder", f"Download finished.\n\nUsing: {resolved_path}")
+        except Exception:
+            pass
+        self._update_ltx_int8_text_encoder_ui()
+
+    def _on_ltx_int8_text_encoder_download_failed(self, message: str) -> None:
+        timer = getattr(self, "_ltx_int8_text_encoder_download_timer", None)
+        if timer is not None:
+            timer.stop()
+        button = getattr(self, "btn_ltx_download_int8_text_encoder", None)
+        if button is not None:
+            button.setEnabled(True)
+            button.setText("Download INT8 text encoder")
+        label = getattr(self, "label_ltx_int8_text_encoder_status", None)
+        if label is not None:
+            label.setStyleSheet("color: #d26a6a;")
+            label.setText(str(message or "Download failed."))
+        try:
+            QMessageBox.warning(self, "INT8 text encoder", str(message or "Download failed."))
+        except Exception:
+            pass
+        self._update_ltx_int8_text_encoder_ui()
+
+    def _update_ltx_int8_text_encoder_ui(self) -> None:
+        widget = getattr(self, "row_ltx_int8_text_encoder", None)
+        check = getattr(self, "check_ltx_use_int8_text_encoder", None)
+        button = getattr(self, "btn_ltx_download_int8_text_encoder", None)
+        label = getattr(self, "label_ltx_int8_text_encoder_status", None)
+        backend = ""
+        try:
+            backend = self._current_ltx_generation_backend()
+        except Exception:
+            backend = ""
+        visible = backend == "int4"
+        if widget is not None:
+            widget.setVisible(bool(visible))
+        if not visible:
+            # This option is native-INT4-only. Clear a previously saved/checked
+            # state as soon as FP16/FP8 (VRAM Lab) or Wan2GP is selected so it
+            # cannot silently reappear in generated payloads.
+            if check is not None:
+                try:
+                    check.blockSignals(True)
+                    check.setChecked(False)
+                    check.setEnabled(False)
+                finally:
+                    check.blockSignals(False)
+            if button is not None:
+                button.setVisible(False)
+            if label is not None:
+                label.setText("")
+            return
+        if check is not None:
+            check.setEnabled(True)
+        enabled = bool(check and check.isChecked())
+        resolved = self._ltx_musicclip_int8_text_encoder_root()
+        downloading = bool(getattr(self, "_ltx_int8_text_encoder_download_thread", None) is not None and getattr(self._ltx_int8_text_encoder_download_thread, "isRunning", lambda: False)())
+        if button is not None:
+            button.setVisible(bool(enabled and not resolved))
+            button.setEnabled(not downloading)
+        if label is not None:
+            if downloading:
+                if not label.text().strip():
+                    label.setStyleSheet("color: #8a8a8a;")
+                    label.setText("Downloading INT8 text encoder...")
+            elif not enabled:
+                label.setStyleSheet("color: #8a8a8a;")
+                label.setText("")
+            elif resolved:
+                label.setStyleSheet("color: #6fbf73;")
+                label.setText(f"Using external INT8 text encoder: {resolved}")
+            else:
+                label.setStyleSheet("color: #d2a86a;")
+                label.setText("INT8 text encoder not found. Expected models/int8 or models/ltx23_int8.")
 
     def _refresh_ltx_generation_backend_choices(self) -> None:
-        """Populate Music Clip Creator LTX backend choices from the two real bridge files."""
+        """Populate LTX backends and prefer a complete INT4 installation once."""
         combo = getattr(self, "combo_ltx_generation_backend", None)
         if combo is None:
             return
@@ -15782,68 +23229,74 @@ class AutoMusicSyncWidget(QWidget):
             old = str(combo.currentData() or "")
             combo.blockSignals(True)
             combo.clear()
-            notes = []
+
+            ltx25_fp16_bridge = getattr(self, "_ltx25_fp16_bridge", None)
+            if ltx25_fp16_bridge is not None and (helpers / "music_ltx25_fp16.py").is_file() and (helpers / "ltx25_helper.py").is_file():
+                combo.addItem("LTX 2.5 FP16", "ltx25_fp16")
+
+            ltx25_convrot_bridge = getattr(self, "_ltx25_convrot_bridge", None)
+            if ltx25_convrot_bridge is not None and (helpers / "music_ltx25_convrot.py").is_file() and (helpers / "ltx25_convrot_worker.py").is_file():
+                combo.addItem("LTX 2.5 ConvRot (W4A8)", "ltx25_convrot")
+
+            int4_bridge = getattr(self, "_ltx_int4_bridge", None)
+            int4_adapter_file = helpers / "music_ltx_int4.py"
+            int4_cli_file = helpers / "ltx_int4_cli.py"
+            if int4_bridge is not None and int4_adapter_file.is_file() and int4_cli_file.is_file():
+                combo.addItem("LTX 2.3 INT4", "int4")
 
             vram_bridge = getattr(self, "_ltx_vramlab_bridge", None)
             vram_bridge_file = helpers / "clip2ltx_cli.py"
             raw_vram_cli = helpers / "ltx23_vram_lab_cli.py"
             if vram_bridge is not None and vram_bridge_file.is_file() and raw_vram_cli.is_file():
-                combo.addItem("LTX-VRAMLab", "vramlab")
-                notes.append("LTX-VRAMLab ready: clip2ltx_cli.py + ltx23_vram_lab_cli.py")
-            elif vram_bridge_file.is_file() and raw_vram_cli.is_file():
-                notes.append("LTX-VRAMLab hidden: clip2ltx_cli.py exists but failed to import")
-            elif vram_bridge_file.is_file():
-                notes.append("LTX-VRAMLab hidden: helpers/ltx23_vram_lab_cli.py is missing")
-            else:
-                notes.append("LTX-VRAMLab hidden: helpers/clip2ltx_cli.py is missing")
+                combo.addItem("LTX 2.3 VRAM-Lab (FP16/FP8)", "vramlab")
 
             wan_bridge = getattr(self, "_planner_bridge", None)
             wan_bridge_file = helpers / "musicclip_planner_bridge.py"
-            wan_root_ok, wan_root_note = _wan2gp_root_note(root)
+            wan_root_ok, _wan_root_note = _wan2gp_root_note(root)
             if wan_bridge is not None and wan_bridge_file.is_file() and wan_root_ok:
                 combo.addItem("Wan2GP", "wan2gp")
-                notes.append(f"Wan2GP ready: musicclip_planner_bridge.py + {wan_root_note}")
-            elif wan_bridge_file.is_file() and not wan_root_ok:
-                notes.append(f"Wan2GP hidden: {wan_root_note}")
-            elif wan_bridge_file.is_file():
-                notes.append("Wan2GP hidden: musicclip_planner_bridge.py exists but failed to import")
-            else:
-                notes.append("Wan2GP hidden: helpers/musicclip_planner_bridge.py is missing")
 
             if combo.count() <= 0:
                 combo.addItem("No LTX workflow bridge found", "")
                 combo.setEnabled(False)
             else:
                 combo.setEnabled(True)
-                wanted = old if old in {"vramlab", "wan2gp"} else "vramlab"
-                idx = -1
-                for i in range(combo.count()):
-                    if str(combo.itemData(i) or "") == wanted:
-                        idx = i
-                        break
-                if idx < 0:
-                    idx = 0
+                saved = ""
+                migrated = False
+                try:
+                    saved = str(self._settings.get("ltx/generation_backend", self._settings.get("musicclip_ltx_generation_backend", "", str), str) or "").strip().lower()
+                    migrated = bool(int(self._settings.get("ltx/int4_preference_initialized", 0)))
+                except Exception:
+                    saved = ""
+                    migrated = False
+                available = {str(combo.itemData(i) or "") for i in range(combo.count())}
+                if old in available:
+                    wanted = old
+                elif saved in available:
+                    wanted = saved
+                elif "int4" in available and not migrated:
+                    wanted = "int4"
+                elif "int4" in available:
+                    wanted = "int4"
+                elif "vramlab" in available:
+                    wanted = "vramlab"
+                else:
+                    wanted = next(iter(available), "")
+                idx = next((i for i in range(combo.count()) if str(combo.itemData(i) or "") == wanted), 0)
                 combo.setCurrentIndex(idx)
             combo.blockSignals(False)
             try:
                 self._apply_ltx_backend_duration_limits()
             except Exception:
                 pass
-            # No workflow status label in the UI. The combo itself is the status.
-        except Exception as exc:
+        except Exception:
             try:
                 combo.blockSignals(False)
             except Exception:
                 pass
-            # No workflow status label in the UI. Keep failures out of the normal layout.
 
     def _apply_ltx_backend_duration_limits(self) -> None:
-        """Keep the Smart Scene manual max aligned with the selected LTX backend.
-
-        Own LTX-VRAMLab currently supports up to about 241 frames in this Music
-        Clip Creator workflow, so its practical shot cap stays at 10 seconds.
-        Wan2GP keeps the wider manual range.
-        """
+        """Keep own-LTX backends under the proven Music Clip duration cap."""
         try:
             backend = self._current_ltx_generation_backend()
         except Exception:
@@ -15851,7 +23304,9 @@ class AutoMusicSyncWidget(QWidget):
         try:
             spin = getattr(self, "spin_smart_max_scene_len", None)
             if spin is not None:
-                max_allowed = 10.0 if backend == "vramlab" else 30.0
+                msr_v2 = bool(getattr(self, "check_ltx_use_msr", None) and self.check_ltx_use_msr.isChecked())
+                msr_long = bool(msr_v2 and backend in {"int4", "vramlab", "ltx25_fp16", "ltx25_convrot"})
+                max_allowed = 30.0 if backend == "wan2gp" else (15.0 if msr_long else 9.9)
                 try:
                     spin.setRange(0.5, float(max_allowed))
                 except Exception:
@@ -15862,28 +23317,45 @@ class AutoMusicSyncWidget(QWidget):
                 except Exception:
                     pass
                 try:
-                    if backend == "vramlab":
-                        spin.setToolTip(
-                            "Manual maximum smart scene length. LTX-VRAMLab is currently capped at 10 seconds "
-                            "(about 241 frames / 24 fps) in this Music Clip Creator workflow."
-                        )
+                    if backend == "wan2gp":
+                        spin.setToolTip("Manual maximum smart scene length. Auto mode ignores this value and uses source clip stats.")
+                    elif msr_v2:
+                        spin.setToolTip("MSR V2 exception: shots may be planned up to 15.0s / 361 frames at 24 fps, with a small extra raw-render tail.")
+                    elif backend == "ltx25_fp16":
+                        spin.setToolTip("Manual maximum smart scene length for LTX 2.5 FP16. It stops at 9.9s normally; LTX 2.5 MSR may use the 15s MSR exception.")
+                    elif backend == "ltx25_convrot":
+                        spin.setToolTip("Manual maximum smart scene length for LTX 2.5 ConvRot. It stops at 9.9s normally; LTX 2.5 MSR may use the 15s MSR exception.")
+                    elif backend == "int4":
+                        spin.setToolTip("Manual maximum smart scene length for LTX 2.3 INT4. It stops at 9.9s so the raw render has trim/lipsync breathing room.")
                     else:
-                        spin.setToolTip(
-                            "Manual maximum smart scene length. Auto mode ignores this value and uses source clip stats."
-                        )
+                        spin.setToolTip("Manual maximum smart scene length for LTX 2.3 VRAM-Lab FP16/FP8. It stops at 9.9s so the raw render has trim/lipsync breathing room.")
                 except Exception:
                     pass
         except Exception:
             pass
 
     def _current_ltx_generation_backend(self) -> str:
+        valid = {"ltx25_fp16", "ltx25_convrot", "int4", "vramlab", "wan2gp"}
         combo = getattr(self, "combo_ltx_generation_backend", None)
         if combo is not None:
             value = str(combo.currentData() or "").strip().lower()
-            if value in {"vramlab", "wan2gp"}:
+            if value in valid:
                 return value
+        try:
+            saved = str(self._settings.get("ltx/generation_backend", self._settings.get("musicclip_ltx_generation_backend", "", str), str) or "").strip().lower()
+            if saved in valid:
+                if saved != "int4" or getattr(self, "_ltx_int4_bridge", None) is not None:
+                    return saved
+        except Exception:
+            pass
+        if getattr(self, "_ltx_int4_bridge", None) is not None:
+            return "int4"
         if getattr(self, "_ltx_vramlab_bridge", None) is not None:
             return "vramlab"
+        if getattr(self, "_ltx25_fp16_bridge", None) is not None:
+            return "ltx25_fp16"
+        if getattr(self, "_ltx25_convrot_bridge", None) is not None:
+            return "ltx25_convrot"
         if getattr(self, "_planner_bridge", None) is not None:
             return "wan2gp"
         return ""
@@ -15916,6 +23388,16 @@ class AutoMusicSyncWidget(QWidget):
                 pass
             return
 
+        try:
+            report = self._apply_ltx_duration_guard_for_plan(plan_path, "LTX director plan")
+            if isinstance(report, dict) and report.get("changed"):
+                audio_report = report.get("audio_chunk_report") if isinstance(report.get("audio_chunk_report"), dict) else {}
+                audio_note = " Audio chunks rebuilt." if audio_report.get("changed") else ""
+                self._set_planner_bridge_status(f"Planner Bridge: {str(report.get('message') or 'Duration guard applied')} before testing.{audio_note}")
+                self._refresh_ltx_single_shots()
+        except Exception:
+            pass
+
         combo = getattr(self, "combo_ltx_single_shot", None)
         if combo is None or combo.count() <= 0:
             self._refresh_ltx_single_shots()
@@ -15931,14 +23413,29 @@ class AutoMusicSyncWidget(QWidget):
         image_combo = getattr(self, "combo_ltx_single_image_mode", None)
         image_mode = str(image_combo.currentData() if image_combo is not None else "existing")
         existing_start = str(getattr(self, "edit_ltx_single_start_image", None).text() if getattr(self, "edit_ltx_single_start_image", None) is not None else "").strip()
+        own_images_active = bool(hasattr(self, "_ltx_own_images_active") and self._ltx_own_images_active())
+        if own_images_active:
+            try:
+                own_report = _musicclip_apply_own_images_to_plan_file(plan_path, self._ltx_own_images_payload(), "LTX single-shot plan")
+                if not bool(own_report.get("ok")):
+                    raise RuntimeError(str(own_report.get("message") or "Could not assign supplied images."))
+                image_mode = "existing"
+                existing_start = _musicclip_plan_start_image_for_shot(plan_path, shot_id)
+            except Exception as exc:
+                self._set_planner_bridge_status(f"Planner Bridge: {exc}")
+                return
         use_generated = bool(getattr(self, "check_ltx_use_generated_start_image", None) and self.check_ltx_use_generated_start_image.isChecked())
         generated_start = str(getattr(self, "edit_ltx_generated_start_image", None).text() if getattr(self, "edit_ltx_generated_start_image", None) is not None else "").strip()
         generated_shot_id = str(getattr(self, "_ltx_generated_start_image_shot_id", "") or "").strip()
         if use_generated and generated_start and (not generated_shot_id or generated_shot_id == shot_id):
             image_mode = "existing"
             existing_start = generated_start
+        msr_enabled = bool(hasattr(self, "_ltx_msr_enabled") and self._ltx_msr_enabled())
+        if msr_enabled:
+            image_mode = "msr"
+            existing_start = ""
         if image_mode == "existing" and not existing_start:
-            msg = "Select an existing start image first, or generate one for the selected shot."
+            msg = "No supplied image was assigned to this shot." if own_images_active else "Select an existing start image first, or generate one for the selected shot."
             self._set_planner_bridge_status(f"Planner Bridge: {msg}")
             try:
                 QMessageBox.warning(self, "Planner Bridge", msg, QMessageBox.Ok)
@@ -15955,12 +23452,34 @@ class AutoMusicSyncWidget(QWidget):
             "image_mode": image_mode,
             "existing_start_image_path": existing_start,
             "steps": 8,
-            "resolution": "1280x720",
+            "resolution": self._planner_bridge_ltx_resolution(),
             "allow_no_audio": False,
             "ltx_avoid_short_start_end": bool((getattr(self, "check_ltx_avoid_short_start_end", None) is None) or self.check_ltx_avoid_short_start_end.isChecked()),
             "character_reference": self._planner_bridge_character_reference_payload(),
         }
-        if use_lora:
+        try:
+            payload.update(self._ltx_own_images_payload())
+            if payload.get("own_images_enabled"):
+                payload["image_mode"] = "existing"
+                payload["image_model"] = "existing"
+                payload["existing_start_image_path"] = existing_start
+                payload["start_image_path"] = existing_start
+                payload["use_existing_start_image"] = True
+                payload["character_reference"] = {"enabled": False, "reference_mode": False, "character_reference_sheets": {}}
+        except Exception:
+            pass
+        try:
+            payload.update(self._ltx_msr_payload())
+            if payload.get("msr_enabled"):
+                payload["image_mode"] = "msr"
+                payload["existing_start_image_path"] = ""
+                payload["own_images_enabled"] = False
+                payload["own_image_paths"] = []
+                payload["character_reference"] = {"enabled": False, "reference_mode": False, "character_reference_sheets": {}, "reason": "msr"}
+        except Exception:
+            pass
+
+        if use_lora and not payload.get("msr_enabled"):
             payload["ltx_lora_file"] = str(getattr(self, "edit_ltx_single_lora_file", None).text() if getattr(self, "edit_ltx_single_lora_file", None) is not None else "").strip()
             payload["ltx_lora_json"] = str(getattr(self, "edit_ltx_single_lora_json", None).text() if getattr(self, "edit_ltx_single_lora_json", None) is not None else "").strip()
             try:
@@ -16003,24 +23522,55 @@ class AutoMusicSyncWidget(QWidget):
         except Exception:
             return ""
 
-    def _ltx_review_read_state(self, plan_path: str) -> dict:
-        path = self._ltx_review_state_path_for_plan(plan_path)
+    def _ltx_review_legacy_state_path_for_plan(self, plan_path: str) -> str:
         try:
-            if path and os.path.isfile(path):
-                with open(path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                if isinstance(data, dict):
-                    data.setdefault("shots", {})
-                    return data
+            pp = Path(str(plan_path or "")).expanduser().resolve()
+            return str((pp.parent / "ltx_review_current" / "ltx_review_state.json").resolve())
         except Exception:
-            pass
-        return {
+            return ""
+
+    def _ltx_review_read_state(self, plan_path: str) -> dict:
+        """Read review state and merge legacy Krea 2 state when present."""
+        base = {
             "created_at": datetime.now().isoformat(timespec="seconds"),
             "updated_at": datetime.now().isoformat(timespec="seconds"),
             "director_plan_path": str(plan_path or ""),
             "review_dir": self._ltx_review_dir_for_plan(plan_path),
             "shots": {},
         }
+        paths = [self._ltx_review_legacy_state_path_for_plan(plan_path), self._ltx_review_state_path_for_plan(plan_path)]
+        loaded_any = False
+        for path in paths:
+            try:
+                if path and os.path.isfile(path):
+                    with open(path, "r", encoding="utf-8") as f:
+                        data = json.load(f)
+                    if not isinstance(data, dict):
+                        continue
+                    loaded_any = True
+                    for k, v in data.items():
+                        if k == "shots":
+                            continue
+                        base[k] = v
+                    base.setdefault("shots", {})
+                    for sid, item in (data.get("shots") or {}).items():
+                        if not isinstance(item, dict):
+                            continue
+                        cur = base["shots"].setdefault(str(sid), {})
+                        if not isinstance(cur, dict):
+                            base["shots"][str(sid)] = dict(item)
+                            continue
+                        for kk, vv in item.items():
+                            # Prefer canonical state values, but fill all missing
+                            # paths/prompts from the older Krea state file.
+                            if kk not in cur or cur.get(kk) in (None, ""):
+                                cur[kk] = vv
+            except Exception:
+                pass
+        base.setdefault("shots", {})
+        if not loaded_any:
+            return base
+        return base
 
     def _ltx_review_write_state(self, plan_path: str, state: dict) -> None:
         try:
@@ -16034,8 +23584,442 @@ class AutoMusicSyncWidget(QWidget):
             if out:
                 with open(out, "w", encoding="utf-8") as f:
                     json.dump(state, f, indent=2, ensure_ascii=False)
+            legacy = self._ltx_review_legacy_state_path_for_plan(plan_path)
+            if legacy and legacy != out:
+                try:
+                    Path(legacy).parent.mkdir(parents=True, exist_ok=True)
+                    with open(legacy, "w", encoding="utf-8") as f:
+                        json.dump(state, f, indent=2, ensure_ascii=False)
+                except Exception:
+                    pass
         except Exception:
             pass
+
+    def _ltx_review_safe_existing_path(self, value: str) -> str:
+        try:
+            path = str(value or "").strip().strip('"')
+            if path and os.path.isfile(path):
+                return os.path.abspath(path)
+        except Exception:
+            pass
+        return ""
+
+    def _ltx_review_find_asset_for_shot(self, plan_path: str, shot_id: str, kind: str) -> str:
+        """Find existing Krea/normal review assets for a shot.
+
+        This is intentionally filename-based, so older Krea 2 jobs remain
+        loadable even when the bridge review loader does not know the Krea
+        start-image filename pattern.
+        """
+        sid = str(shot_id or "").strip()
+        if not sid:
+            return ""
+        stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", sid).strip("._") or sid
+        roots: List[Path] = []
+        try:
+            pp = Path(str(plan_path or "")).expanduser().resolve()
+            roots.append((pp.parent / "ltx_review_current").resolve())
+            run_dir = self._ltx_review_find_latest_full_run_dir(pp.parent)
+            if run_dir:
+                roots.append(run_dir.resolve())
+        except Exception:
+            pass
+        if kind == "image":
+            names = (
+                f"{stem}_krea2_start.png",
+                f"{stem}_review_start.png",
+                f"{stem}_review_start_used.png",
+                f"{stem}_start.png",
+                f"{stem}_background.png",
+            )
+            globs = (
+                f"{stem}*_krea2_start.*",
+                f"{stem}*_review_start.*",
+                f"{stem}*_start.*",
+                f"{stem}_background_*.*",
+                f"{stem}*_msr_background.*",
+                f"{stem}*background*.*",
+            )
+            exts = {".png", ".jpg", ".jpeg", ".webp"}
+        else:
+            names = (
+                f"{stem}_review_ltx_trimmed.mp4",
+                f"{stem}_review_ltx_sync.mp4",
+                f"{stem}_review_ltx_raw.mp4",
+                f"{stem}_ltx_trimmed.mp4",
+                f"{stem}_ltx_sync.mp4",
+                f"{stem}_ltx_raw.mp4",
+            )
+            globs = (f"{stem}*_review_ltx*.mp4", f"{stem}*_ltx*.mp4")
+            exts = {".mp4", ".mov", ".mkv", ".webm"}
+        candidates: List[Path] = []
+        for root in roots:
+            try:
+                if not root or not root.is_dir():
+                    continue
+                for name in names:
+                    cand = root / name
+                    if cand.is_file():
+                        candidates.append(cand)
+                for pat in globs:
+                    for cand in root.glob(pat):
+                        if cand.is_file() and cand.suffix.lower() in exts:
+                            candidates.append(cand)
+                if kind == "image":
+                    # Older MSR jobs stored generated backgrounds below the full-run
+                    # folder (usually msr_assets/ or ltx_msr_auto_backgrounds/) and
+                    # did not write them into review state. Search those folders
+                    # recursively so old jobs migrate when opened for review.
+                    for pat in globs:
+                        for cand in root.rglob(pat):
+                            if cand.is_file() and cand.suffix.lower() in exts:
+                                candidates.append(cand)
+            except Exception:
+                pass
+        if not candidates:
+            return ""
+        try:
+            # Prefer trimmed/sync clips over raw clips, otherwise newest wins.
+            if kind != "image":
+                def score_clip(x: Path):
+                    low = x.name.lower()
+                    rank = 0 if "trimmed" in low else (1 if "sync" in low else 2)
+                    return (rank, -float(x.stat().st_mtime))
+                candidates.sort(key=score_clip)
+            else:
+                candidates.sort(key=lambda x: x.stat().st_mtime, reverse=True)
+            return str(candidates[0].resolve())
+        except Exception:
+            try:
+                return str(candidates[0].resolve())
+            except Exception:
+                return ""
+
+    def _ltx_review_resolve_msr_job_config(self, plan_path: str, shot_id: str = "") -> dict:
+        """Recover the complete MSR configuration from the loaded job itself.
+
+        Review/Continue must not depend on the current UI toggle or list widgets:
+        an older loaded job may have been created with MSR while the current UI
+        contains no MSR state. Recover payload JSON, prior command logs, plan
+        metadata and existing assets instead.
+        """
+        plan_path = str(plan_path or "").strip()
+        shot_id = str(shot_id or "").strip()
+        cfg: Dict[str, Any] = {
+            "msr_enabled": False,
+            "use_msr": False,
+            "msr_version": 2,
+            "msr_background_paths": [],
+            "msr_reference_paths": [],
+            "msr_reference_packs": [],
+            "msr_reference_pool_enabled": False,
+            "msr_reference_pool_first_clip_default": True,
+            "msr_end_frame_paths": [],
+            "msr_use_end_frames": False,
+            "msr_reference_frames": 41,
+            "msr_background_mode": "sequence",
+        }
+        plan_data = _musicclip_read_json_file(plan_path)
+        roots: List[Path] = []
+        try:
+            pp = Path(plan_path).resolve()
+            roots.append(pp.parent)
+            latest = self._ltx_review_find_latest_full_run_dir(pp.parent)
+            if latest:
+                roots.append(Path(latest).resolve())
+        except Exception:
+            pass
+
+        def _existing_list(value: Any) -> List[str]:
+            vals = value if isinstance(value, list) else ([value] if value not in (None, "") else [])
+            out: List[str] = []
+            seen = set()
+            for item in vals:
+                candidate = str(item or "").strip().strip('"')
+                if not candidate:
+                    continue
+                try:
+                    cp = Path(candidate).expanduser()
+                    if not cp.is_absolute() and plan_path:
+                        cp = Path(plan_path).resolve().parent / cp
+                    candidate = str(cp.resolve())
+                except Exception:
+                    pass
+                if not os.path.isfile(candidate):
+                    continue
+                key = os.path.normcase(candidate)
+                if key in seen:
+                    continue
+                seen.add(key)
+                out.append(candidate)
+            return out
+
+        def _merge_mapping(obj: Any) -> None:
+            if isinstance(obj, dict):
+                for key, value in obj.items():
+                    low = str(key or "").strip().lower()
+                    if low in {"msr_enabled", "use_msr"} and _musicclip_bool_value(value, False):
+                        cfg["msr_enabled"] = True
+                        cfg["use_msr"] = True
+                    elif low in {"msr_reference_paths", "msr_ref_paths", "reference_paths", "image_refs"}:
+                        refs = _existing_list(value)
+                        if refs:
+                            cfg["msr_reference_paths"] = list(dict.fromkeys(list(cfg["msr_reference_paths"]) + refs))[:4]
+                    elif low in {"msr_reference_packs", "msr_reference_pool_packs"} and isinstance(value, list):
+                        packs = []
+                        for raw_pack in value:
+                            pack = _existing_list(raw_pack)
+                            if pack:
+                                packs.append(pack[:4])
+                        if packs:
+                            cfg["msr_reference_packs"] = packs
+                    elif low in {"msr_reference_pool_enabled", "use_msr_reference_pool"}:
+                        cfg["msr_reference_pool_enabled"] = _musicclip_bool_value(value, False)
+                    elif low in {"msr_reference_pool_first_clip_default", "msr_reference_pool_first_clip_use_default"}:
+                        cfg["msr_reference_pool_first_clip_default"] = _musicclip_bool_value(value, True)
+                    elif low in {"msr_background_paths", "background_paths"}:
+                        bgs = _existing_list(value)
+                        if bgs:
+                            cfg["msr_background_paths"] = list(dict.fromkeys(list(cfg["msr_background_paths"]) + bgs))
+                    elif low in {"msr_background", "background_path"}:
+                        bgs = _existing_list(value)
+                        if bgs:
+                            cfg["msr_background_paths"] = list(dict.fromkeys(list(cfg["msr_background_paths"]) + bgs))
+                    elif low in {"msr_end_frame_paths", "end_frame_paths"}:
+                        ends = _existing_list(value)
+                        if ends:
+                            cfg["msr_end_frame_paths"] = list(dict.fromkeys(list(cfg["msr_end_frame_paths"]) + ends))
+                    elif low in {"msr_end_frame", "image_end"}:
+                        ends = _existing_list(value)
+                        if ends:
+                            cfg["msr_end_frame_paths"] = list(dict.fromkeys(list(cfg["msr_end_frame_paths"]) + ends))
+                    elif low in {"msr_reference_frames", "reference_frames"}:
+                        try:
+                            cfg["msr_reference_frames"] = max(17, int(value))
+                        except Exception:
+                            pass
+                    elif low in {"msr_lora", "msr_lora_file", "ltx_msr_lora", "ltx_lora_file"}:
+                        vals = _existing_list(value)
+                        if vals and ("msr" in Path(vals[0]).name.lower() or "licon" in Path(vals[0]).name.lower()):
+                            cfg["msr_lora"] = vals[0]
+                    elif low == "msr_background_mode" and str(value or "").strip().lower() in {"sequence", "random"}:
+                        cfg["msr_background_mode"] = str(value).strip().lower()
+                    _merge_mapping(value)
+            elif isinstance(obj, list):
+                for item in obj:
+                    _merge_mapping(item)
+
+        _merge_mapping(plan_data)
+        if isinstance(plan_data, dict):
+            assignments = plan_data.get("framevision_msr_background_assignments")
+            if isinstance(assignments, list):
+                for assignment in assignments:
+                    if not isinstance(assignment, dict):
+                        continue
+                    if shot_id and str(assignment.get("shot_id") or "").strip() != shot_id:
+                        continue
+                    paths = _existing_list(assignment.get("path"))
+                    if paths:
+                        cfg["msr_background_paths"] = paths
+                        cfg["msr_enabled"] = True
+                        cfg["use_msr"] = True
+                        break
+            if plan_data.get("framevision_msr_location_overrides"):
+                cfg["msr_enabled"] = True
+                cfg["use_msr"] = True
+
+        # Recover values from old payload/settings/report files.
+        inspected = 0
+        for root in roots:
+            try:
+                if not root.is_dir():
+                    continue
+                for candidate in root.rglob("*.json"):
+                    if inspected >= 350:
+                        break
+                    low_name = candidate.name.lower()
+                    if not any(token in low_name for token in ("payload", "settings", "report", "plan", "review_state")):
+                        continue
+                    inspected += 1
+                    try:
+                        data = json.loads(candidate.read_text(encoding="utf-8"))
+                    except Exception:
+                        continue
+                    _merge_mapping(data)
+            except Exception:
+                pass
+
+        # Old INT4 logs preserve the exact working MSR command even when JSON
+        # state did not preserve the references.
+        for root in roots:
+            try:
+                if not root.is_dir():
+                    continue
+                patterns = [f"{shot_id}*ltx23*.log.txt"] if shot_id else ["LTX*ltx23*.log.txt"]
+                logs: List[Path] = []
+                for pattern in patterns:
+                    logs.extend(list(root.rglob(pattern)))
+                logs.sort(key=lambda x: x.stat().st_mtime, reverse=True)
+                for log_path in logs[:8]:
+                    try:
+                        raw = log_path.read_text(encoding="utf-8", errors="replace")
+                    except Exception:
+                        continue
+                    if "--msr-enabled" not in raw:
+                        continue
+                    cfg["msr_enabled"] = True
+                    cfg["use_msr"] = True
+                    for flag, dest, many in (
+                        ("msr-background", "msr_background_paths", False),
+                        ("msr-ref", "msr_reference_paths", True),
+                        ("msr-end-frame", "msr_end_frame_paths", False),
+                    ):
+                        vals = re.findall(rf"--{flag}\s+(.+?)(?=\s+--[A-Za-z0-9_-]+(?:\s|$)|\n|$)", raw)
+                        vals = _existing_list(vals)
+                        if vals:
+                            if many:
+                                cfg[dest] = list(dict.fromkeys(list(cfg[dest]) + vals))[:4]
+                            elif not cfg[dest]:
+                                cfg[dest] = [vals[0]]
+                    match = re.search(r"--msr-reference-frames\s+(\d+)", raw)
+                    if match:
+                        cfg["msr_reference_frames"] = int(match.group(1))
+                    match = re.search(r"--msr-lora\s+(.+?)(?=\s+--[A-Za-z0-9_-]+(?:\s|$)|\n|$)", raw)
+                    if match:
+                        vals = _existing_list(match.group(1))
+                        if vals:
+                            cfg["msr_lora"] = vals[0]
+                    if cfg["msr_reference_paths"]:
+                        break
+            except Exception:
+                pass
+
+        # Recover the selected background from the job's actual assets.
+        selected_bg = ""
+        if shot_id:
+            selected_bg = self._ltx_review_find_asset_for_shot(plan_path, shot_id, "image")
+        if selected_bg:
+            cfg["msr_background_paths"] = [selected_bg]
+        elif cfg["msr_background_paths"] and shot_id:
+            # A full list can be present; choose the shot's stable sequence item.
+            try:
+                shots, _key = _musicclip_ltx_shot_list_ref(plan_data)
+                idx = next((i for i, shot in enumerate(shots or []) if isinstance(shot, dict) and str(shot.get("id") or shot.get("shot_id") or "").strip() == shot_id), 0)
+                bgs = list(cfg["msr_background_paths"])
+                cfg["msr_background_paths"] = [bgs[idx % len(bgs)]] if bgs else []
+            except Exception:
+                pass
+
+        # Current UI values are only a supplement, never the source of truth.
+        try:
+            ui_cfg = self._ltx_msr_payload()
+            if isinstance(ui_cfg, dict):
+                if not cfg["msr_reference_paths"]:
+                    cfg["msr_reference_paths"] = _existing_list(ui_cfg.get("msr_reference_paths"))[:4]
+                if not cfg["msr_end_frame_paths"]:
+                    cfg["msr_end_frame_paths"] = _existing_list(ui_cfg.get("msr_end_frame_paths"))
+                if not cfg.get("msr_reference_packs"):
+                    cfg["msr_reference_packs"] = [pack[:4] for pack in list(ui_cfg.get("msr_reference_packs") or []) if isinstance(pack, list)]
+                if not cfg.get("msr_reference_pool_enabled"):
+                    cfg["msr_reference_pool_enabled"] = bool(ui_cfg.get("msr_reference_pool_enabled"))
+                if ui_cfg.get("msr_reference_pool_first_clip_default") not in (None, ""):
+                    cfg["msr_reference_pool_first_clip_default"] = bool(ui_cfg.get("msr_reference_pool_first_clip_default"))
+                if not cfg.get("msr_lora"):
+                    vals = _existing_list(ui_cfg.get("msr_lora") or ui_cfg.get("ltx_lora_file"))
+                    if vals:
+                        cfg["msr_lora"] = vals[0]
+        except Exception:
+            pass
+
+        if not cfg.get("msr_lora"):
+            try:
+                root = Path(_musicclip_project_root())
+                candidates: List[Path] = []
+                for search_root in (root / "models" / "loras", root / "models" / "ltx23"):
+                    if search_root.is_dir():
+                        candidates.extend([x for x in search_root.rglob("*.safetensors") if "msr" in x.name.lower() or "licon" in x.name.lower()])
+                if candidates:
+                    candidates.sort(key=lambda x: x.stat().st_mtime, reverse=True)
+                    cfg["msr_lora"] = str(candidates[0].resolve())
+            except Exception:
+                pass
+
+        cfg["msr_reference_paths"] = _existing_list(cfg.get("msr_reference_paths"))[:4]
+        cfg["msr_background_paths"] = _existing_list(cfg.get("msr_background_paths"))
+        cfg["msr_end_frame_paths"] = _existing_list(cfg.get("msr_end_frame_paths"))
+        cfg["msr_reference_packs"] = [pack[:4] for pack in list(cfg.get("msr_reference_packs") or []) if isinstance(pack, list) and pack]
+        cfg["msr_use_end_frames"] = bool(cfg["msr_end_frame_paths"])
+        cfg["msr_automate_backgrounds"] = False
+        cfg["image_mode"] = "msr"
+        cfg["image_model"] = "msr"
+        cfg["msr_job_recovered_from_review"] = True
+        # A background alone is not enough to call this MSR. Require at least
+        # one recovered reference, which prevents normal I2V jobs from being
+        # misclassified merely because their image filename contains background.
+        valid = bool(cfg["msr_background_paths"] and cfg["msr_reference_paths"])
+        cfg["msr_enabled"] = bool(valid)
+        cfg["use_msr"] = bool(valid)
+        return cfg
+
+    def _ltx_review_reconcile_row_assets(self, row: dict, state_item: dict, plan_path: str) -> dict:
+        if not isinstance(row, dict):
+            row = {}
+        if not isinstance(state_item, dict):
+            state_item = {}
+        sid = str(row.get("shot_id") or row.get("id") or "").strip()
+        start_path = ""
+        for key in ("current_start_image_path", "start_image_path", "existing_start_image_path", "image_path"):
+            start_path = self._ltx_review_safe_existing_path(state_item.get(key) or row.get(key))
+            if start_path:
+                break
+        if not start_path:
+            start_path = self._ltx_review_safe_existing_path(_musicclip_plan_start_image_for_shot(plan_path, sid))
+        if not start_path:
+            try:
+                plan_data = _musicclip_read_json_file(str(plan_path or ""))
+                assignments = plan_data.get("framevision_msr_background_assignments") if isinstance(plan_data, dict) else []
+                if isinstance(assignments, list):
+                    for assignment in assignments:
+                        if not isinstance(assignment, dict):
+                            continue
+                        if str(assignment.get("shot_id") or "").strip() != sid:
+                            continue
+                        start_path = self._ltx_review_safe_existing_path(assignment.get("path"))
+                        if start_path:
+                            break
+            except Exception:
+                pass
+        if not start_path:
+            start_path = self._ltx_review_find_asset_for_shot(plan_path, sid, "image")
+        clip_path = ""
+        for key in ("current_clip_path", "clip_path", "sync_clip_path", "ltx_clip_path", "current_raw_clip_path"):
+            clip_path = self._ltx_review_safe_existing_path(state_item.get(key) or row.get(key))
+            if clip_path:
+                break
+        if not clip_path:
+            clip_path = self._ltx_review_find_asset_for_shot(plan_path, sid, "clip")
+        if start_path:
+            row["start_image_path"] = start_path
+            row["current_start_image_path"] = start_path
+            row["existing_start_image_path"] = start_path
+            row["image_ready"] = True
+        else:
+            row["image_ready"] = False
+        if clip_path:
+            row["clip_path"] = clip_path
+            row["current_clip_path"] = clip_path
+            row["clip_ready"] = True
+        else:
+            row["clip_ready"] = False
+        if row.get("image_ready") and not row.get("clip_ready"):
+            row["status"] = "Needs clip"
+        elif row.get("image_ready") and row.get("clip_ready"):
+            row["status"] = "Ready"
+        elif row.get("clip_ready"):
+            row["status"] = "Needs image check"
+        else:
+            row["status"] = "Needs image"
+        return row
 
     def _ltx_review_bridge_available(self) -> bool:
         bridge = self._current_ltx_bridge()
@@ -16078,7 +24062,12 @@ class AutoMusicSyncWidget(QWidget):
         except Exception:
             out_txt = ""
         _add(out_txt or os.path.join("output", "videoclips"))
+        try:
+            _add(self._ltx_videoclip_output_dir())
+        except Exception:
+            _add(os.path.join(root, "output", "videoclips", "ltx"))
         _add(os.path.join(root, "output", "videoclips"))
+        _add(os.path.join(root, "output", "videoclips", "ltx"))
         _add(os.path.join(root, "output", "musicclip_planner_bridge"))
         _add(os.path.join(root, "output"))
         for attr in (
@@ -16553,15 +24542,29 @@ class AutoMusicSyncWidget(QWidget):
         return payload if isinstance(payload, dict) else {}
 
     def _ltx_review_selected_image_model(self) -> tuple[str, str]:
+        plan_path = self._ltx_review_current_plan_path()
+        if plan_path and _musicclip_plan_uses_own_images(plan_path):
+            return "existing", "Using the supplied job image; text-to-image recreation is disabled for this job."
         payload = self._ltx_review_character_reference_payload()
         refs_enabled = self._ltx_review_has_real_character_refs(payload)
         if refs_enabled:
-            ok, label = self._find_hidream_reference_dev_model_for_ltx()
+            saved_model = str(payload.get("selected_image_model") or "").strip()
+            plan_path = self._ltx_review_current_plan_path()
+            try:
+                state = self._ltx_review_read_state(plan_path) if plan_path else {}
+                saved_model = str(state.get("image_model") or saved_model or "").strip()
+                if not saved_model and plan_path:
+                    data = _musicclip_read_json_file(plan_path)
+                    saved_model = str(data.get("image_model") or data.get("source_image_model") or "").strip()
+            except Exception:
+                pass
+            if saved_model == "qwen2511_int4":
+                key, _steps, label = _musicclip_qwen2511_best_model_key(_musicclip_project_root())
+                return ("qwen2511_int4", f"Using the job's Qwen 2511 INT4 model ({label}) for review.") if key else ("", label)
+            ok, _label = self._find_hidream_reference_dev_model_for_ltx()
             if ok:
-                if "FP8" in label.upper():
-                    return "hidream", "Falling back to HiDream Dev FP8 for reference-image review."
-                return "hidream", "Using HiDream BF16 Dev for reference-image review."
-            return "", "Required HiDream reference/edit model not available. The check now accepts renamed/newer Dev folders too; verify HiDream Dev BF16 or Dev FP8 is under the FrameVision models folder."
+                return "hidream", "Using the job's HiDream reference/edit model for review."
+            return "", "Required HiDream reference/edit model not available."
         combo = getattr(self, "combo_ltx_single_image_mode", None)
         mode = str(combo.currentData() if combo is not None else "z_image")
         if mode == "existing":
@@ -16633,6 +24636,7 @@ class AutoMusicSyncWidget(QWidget):
             sid = str(row.get("shot_id") or "").strip()
             shot = shot_lookup.get(sid, {})
             state_item = shots_state.get(sid, {}) if isinstance(shots_state, dict) else {}
+            row = self._ltx_review_reconcile_row_assets(row, state_item, plan_path)
             row["clip_prompt"] = str(state_item.get("clip_prompt") or row.get("clip_prompt") or shot.get("director_timestamped_video_prompt") or shot.get("director_video_prompt") or shot.get("video_prompt") or row.get("summary") or "")
             row["clip_seed"] = state_item.get("clip_seed", row.get("clip_seed", ""))
             row["image_seed"] = state_item.get("image_seed", row.get("image_seed", ""))
@@ -16733,6 +24737,10 @@ class AutoMusicSyncWidget(QWidget):
                 self.edit_ltx_review_image_seed.setText("" if val in (None, "") else str(val))
             if getattr(self, "edit_ltx_review_clip_prompt", None) is not None:
                 self.edit_ltx_review_clip_prompt.setPlainText(str(row.get("clip_prompt") or ""))
+                try:
+                    self.edit_ltx_review_clip_prompt.document().setModified(False)
+                except Exception:
+                    pass
             if getattr(self, "edit_ltx_review_clip_seed", None) is not None:
                 val = row.get("clip_seed", "")
                 self.edit_ltx_review_clip_seed.setText("" if val in (None, "") else str(val))
@@ -16765,6 +24773,14 @@ class AutoMusicSyncWidget(QWidget):
         if model_msg:
             self._set_planner_bridge_status(f"Planner Bridge: {model_msg}")
         self._ltx_review_release_previews()
+        review_resolution = self._planner_bridge_ltx_resolution_for_plan(plan_path)
+        _clip_prompt_editor = getattr(self, "edit_ltx_review_clip_prompt", None)
+        try:
+            _clip_prompt_user_edited = bool(_clip_prompt_editor is not None and _clip_prompt_editor.document().isModified())
+        except Exception:
+            _clip_prompt_user_edited = False
+        _visible_clip_prompt = str(_clip_prompt_editor.toPlainText() if _clip_prompt_editor is not None else row.get("clip_prompt") or "").strip()
+
         payload = {
             "root_dir": _musicclip_project_root(),
             "ltx_backend": self._current_ltx_generation_backend(),
@@ -16772,10 +24788,13 @@ class AutoMusicSyncWidget(QWidget):
             "shot_id": str(row.get("shot_id") or getattr(self, "_ltx_review_selected_shot_id", "") or "").strip(),
             "action": str(action or "image_and_clip"),
             "image_model": image_model,
+            "resolution": review_resolution,
+            "ltx_resolution": review_resolution,
             "character_reference": self._ltx_review_character_reference_payload(),
             "image_prompt": str(getattr(self, "edit_ltx_review_image_prompt", None).toPlainText() if getattr(self, "edit_ltx_review_image_prompt", None) is not None else row.get("image_prompt") or "").strip(),
             "image_seed": self._ltx_review_parse_seed(getattr(self, "edit_ltx_review_image_seed", None).text() if getattr(self, "edit_ltx_review_image_seed", None) is not None else row.get("image_seed", "")),
-            "clip_prompt": str(getattr(self, "edit_ltx_review_clip_prompt", None).toPlainText() if getattr(self, "edit_ltx_review_clip_prompt", None) is not None else row.get("clip_prompt") or "").strip(),
+            "clip_prompt": _visible_clip_prompt if _clip_prompt_user_edited else "",
+            "clip_prompt_user_edited": _clip_prompt_user_edited,
             "clip_seed": self._ltx_review_parse_seed(getattr(self, "edit_ltx_review_clip_seed", None).text() if getattr(self, "edit_ltx_review_clip_seed", None) is not None else row.get("clip_seed", "")),
             "current_start_image_path": str(row.get("start_image_path") or "").strip(),
             "current_clip_path": str(row.get("clip_path") or "").strip(),
@@ -16904,9 +24923,41 @@ class AutoMusicSyncWidget(QWidget):
             clip_prompt = str(payload.get("clip_prompt") or shot.get("director_timestamped_video_prompt") or shot.get("director_video_prompt") or shot.get("video_prompt") or "").strip()
             image_seed = payload.get("image_seed")
             clip_seed = payload.get("clip_seed")
-            image_model = str(payload.get("image_model") or "z_image").strip() or "z_image"
+            plan_uses_own_images = _musicclip_plan_uses_own_images(plan_path)
+            msr_cfg = self._ltx_review_resolve_msr_job_config(plan_path, shot_id)
+            msr_enabled = bool(msr_cfg.get("msr_enabled"))
+            if msr_enabled:
+                plan_uses_own_images = False
+            image_model = "msr" if msr_enabled else ("existing" if plan_uses_own_images else (str(payload.get("image_model") or "z_image").strip() or "z_image"))
+            review_resolution = str(payload.get("resolution") or payload.get("ltx_resolution") or "").strip()
+            if not review_resolution:
+                review_resolution = self._planner_bridge_ltx_resolution_for_plan(plan_path)
             character_reference = payload.get("character_reference") if isinstance(payload.get("character_reference"), dict) else {}
             start_path = str(item_state.get("current_start_image_path") or payload.get("current_start_image_path") or "").strip()
+            if msr_enabled:
+                try:
+                    backgrounds = list(msr_cfg.get("msr_background_paths") or [])
+                    if backgrounds:
+                        shot_index = next((i for i, it in enumerate(shots) if str(it.get("id") or "").strip() == shot_id), 0)
+                        mode = str(msr_cfg.get("msr_background_mode") or "sequence").lower()
+                        if mode == "random":
+                            import random as _random
+                            bag = list(backgrounds)
+                            _random.Random(str(plan_path) + "|" + str(msr_cfg.get("msr_reference_frames") or 41)).shuffle(bag)
+                            start_path = str(bag[shot_index % len(bag)])
+                        else:
+                            start_path = str(backgrounds[shot_index % len(backgrounds)])
+                        item_state["current_start_image_path"] = start_path
+                        item_state["start_image_path"] = start_path
+                except Exception:
+                    pass
+            elif plan_uses_own_images:
+                assigned_path = _musicclip_plan_start_image_for_shot(plan_path, shot_id)
+                if assigned_path and os.path.isfile(assigned_path):
+                    start_path = assigned_path
+                    item_state["current_start_image_path"] = assigned_path
+                    item_state["start_image_path"] = assigned_path
+                    item_state["existing_start_image_path"] = assigned_path
             if image_prompt:
                 item_state["image_prompt"] = image_prompt
             if clip_prompt:
@@ -16920,31 +24971,61 @@ class AutoMusicSyncWidget(QWidget):
             image_result = {}
             clip_result = {}
             if action in {"image", "image_and_clip", "both", "image_then_clip"}:
-                _emit(f"Recreating image for {shot_id}...")
-                gen_fn = getattr(bridge, "generate_ltx_start_image_for_shot", None)
-                if not callable(gen_fn):
-                    return {"ok": False, "message": "Start-image generation is not available in this bridge file."}
-                image_result = gen_fn({
-                    "root_dir": _musicclip_project_root(),
-                    "ltx_director_plan_path": plan_path,
-                    "shot_id": shot_id,
-                    "image_model": image_model,
-                    "image_prompt_override": image_prompt,
-                    "seed": image_seed,
-                    "output_dir": review_dir,
-                    "start_image_name": f"{stem}_review_start.png",
-                    "start_image_payload_name": f"{stem}_review_start_image_payload.json",
-                    "start_image_log_name": f"{stem}_review_imagegen.log.txt",
-                    "character_reference": character_reference,
-                    "progress_callback": progress_callback,
-                })
-                if not isinstance(image_result, dict) or not bool(image_result.get("ok")):
-                    return {"ok": False, "message": str(image_result.get("message") if isinstance(image_result, dict) else "Image recreate failed.")}
-                start_path = str(image_result.get("start_image_path") or "").strip()
+                if msr_enabled:
+                    _emit(f"Restoring assigned MSR background preview for {shot_id}...")
+                    if not start_path or not os.path.isfile(start_path):
+                        return {"ok": False, "message": f"The assigned MSR background for {shot_id} could not be found."}
+                    image_result = {
+                        "ok": True,
+                        "shot_id": shot_id,
+                        "start_image_path": start_path,
+                        "image_model": "msr",
+                        "source_image_model": "msr_background",
+                        "message": "MSR background preview restored; text-to-image generation was skipped.",
+                    }
+                elif plan_uses_own_images:
+                    _emit(f"Restoring supplied image for {shot_id}...")
+                    if not start_path or not os.path.isfile(start_path):
+                        return {"ok": False, "message": f"The supplied job image for {shot_id} could not be found."}
+                    image_result = {
+                        "ok": True,
+                        "shot_id": shot_id,
+                        "start_image_path": start_path,
+                        "image_model": "existing",
+                        "source_image_model": "own_images",
+                        "message": "Supplied image restored; text-to-image generation was skipped.",
+                    }
+                else:
+                    _emit(f"Recreating image for {shot_id}...")
+                    gen_fn = getattr(bridge, "generate_ltx_start_image_for_shot", None)
+                    if not callable(gen_fn):
+                        return {"ok": False, "message": "Start-image generation is not available in this bridge file."}
+                    image_result = gen_fn({
+                        "root_dir": _musicclip_project_root(),
+                        "ltx_backend": self._current_ltx_generation_backend(),
+                        "ltx_generation_backend": self._current_ltx_generation_backend(),
+                        "ltx_director_plan_path": plan_path,
+                        "shot_id": shot_id,
+                        "image_model": image_model,
+                        "image_prompt_override": image_prompt,
+                        "seed": image_seed,
+                        "resolution": review_resolution,
+                        "ltx_resolution": review_resolution,
+                        "output_dir": review_dir,
+                        "start_image_name": f"{stem}_review_start.png",
+                        "start_image_payload_name": f"{stem}_review_start_image_payload.json",
+                        "start_image_log_name": f"{stem}_review_imagegen.log.txt",
+                        "character_reference": character_reference,
+                        "qwen2511_allow_custom_seed": image_model == "qwen2511_int4",
+                        "progress_callback": progress_callback,
+                    })
+                    if not isinstance(image_result, dict) or not bool(image_result.get("ok")):
+                        return {"ok": False, "message": str(image_result.get("message") if isinstance(image_result, dict) else "Image recreate failed.")}
+                    start_path = str(image_result.get("start_image_path") or "").strip()
                 item_state.update({
-                    "status": "Image ready - clip needs recreate",
+                    "status": "MSR background ready - clip needs recreate" if msr_enabled else ("Supplied image ready - clip needs recreate" if plan_uses_own_images else "Image ready - clip needs recreate"),
                     "image_prompt": image_prompt,
-                    "image_seed": image_seed if image_seed not in (None, "") else image_result.get("seed", ""),
+                    "image_seed": "" if (msr_enabled or plan_uses_own_images) else (image_seed if image_seed not in (None, "") else image_result.get("seed", "")),
                     "current_start_image_path": start_path,
                     "current_raw_clip_path": "",
                     "current_clip_path": "",
@@ -16955,7 +25036,11 @@ class AutoMusicSyncWidget(QWidget):
                 if action == "image":
                     return {
                         "ok": True,
-                        "message": f"Review image recreated: {shot_id}. Review the image, then recreate the clip or Continue/Reassemble.",
+                        "message": (
+                            f"Supplied image restored: {shot_id}. Recreate the clip or use Continue/Reassemble."
+                            if plan_uses_own_images
+                            else f"Review image recreated: {shot_id}. Review the image, then recreate the clip or Continue/Reassemble."
+                        ),
                         "shot_id": shot_id,
                         "review_state_path": self._ltx_review_state_path_for_plan(plan_path),
                         "review_dir": review_dir,
@@ -16967,7 +25052,7 @@ class AutoMusicSyncWidget(QWidget):
                     }
                 action = "clip"
             if action in {"clip", "clip_only", "image_and_clip", "both", "image_then_clip"}:
-                if not start_path or not os.path.isfile(start_path):
+                if (not msr_enabled) and (not start_path or not os.path.isfile(start_path)):
                     return {"ok": False, "message": f"No current start image exists for {shot_id}. Recreate the image first."}
                 _emit(f"Recreating clip for {shot_id}...")
                 run_fn = getattr(bridge, "run_single_ltx_shot_test", None)
@@ -16989,8 +25074,10 @@ class AutoMusicSyncWidget(QWidget):
                     override_plan_path = os.path.join(review_dir, f"{stem}_review_director_plan_override.json")
                     with open(override_plan_path, "w", encoding="utf-8") as f:
                         json.dump(temp_plan, f, indent=2, ensure_ascii=False)
-                clip_result = run_fn({
+                single_payload = {
                     "root_dir": _musicclip_project_root(),
+                    "ltx_backend": self._current_ltx_generation_backend(),
+                    "ltx_generation_backend": self._current_ltx_generation_backend(),
                     "ltx_director_plan_path": override_plan_path,
                     "shot_id": shot_id,
                     "image_mode": "existing",
@@ -16999,9 +25086,11 @@ class AutoMusicSyncWidget(QWidget):
                     "clip_prompt_override": clip_prompt,
                     "video_prompt_override": clip_prompt,
                     "steps": 8,
-                    "resolution": "1280x720",
+                    "resolution": review_resolution,
+                    "ltx_resolution": review_resolution,
                     "allow_no_audio": False,
-                    "character_reference": character_reference,
+                    "character_reference": ({"enabled": False, "mode": "disabled", "reason": "own_images"} if plan_uses_own_images else character_reference),
+                    "own_images_enabled": bool(plan_uses_own_images),
                     "output_dir": review_dir,
                     "start_image_name": f"{stem}_review_start_used.png",
                     "raw_clip_name": f"{stem}_review_ltx_raw.mp4",
@@ -17010,7 +25099,32 @@ class AutoMusicSyncWidget(QWidget):
                     "log_name": f"{stem}_review_ltx23.log.txt",
                     "duration_report_name": f"{stem}_review_duration_report.json",
                     "progress_callback": progress_callback,
-                })
+                }
+                try:
+                    if msr_enabled:
+                        single_payload.update(msr_cfg)
+                        single_payload["image_mode"] = "msr"
+                        single_payload["existing_start_image_path"] = ""
+                        single_payload["own_images_enabled"] = False
+                        single_payload["character_reference"] = {"enabled": False, "reference_mode": False, "character_reference_sheets": {}, "reason": "msr"}
+                    settings = self._planner_bridge_generation_settings()
+                    if isinstance(settings, dict) and settings:
+                        single_payload["bridge_generation_settings"] = settings
+                        for _key in (
+                            "ltx_raw_generation_seconds",
+                            "ltx_raw_generation_frames",
+                            "ltx_generation_tail_padding_seconds",
+                            "ltx_trim_to_planned_shot_seconds",
+                            "ltx_max_generation_seconds",
+                            "ltx_max_generation_frames",
+                            "hard_max_ltx_shot_seconds",
+                        ):
+                            _val = settings.get(_key)
+                            if _val not in (None, ""):
+                                single_payload[_key] = _val
+                except Exception:
+                    pass
+                clip_result = run_fn(single_payload)
                 if not isinstance(clip_result, dict) or not bool(clip_result.get("ok")):
                     return {"ok": False, "message": str(clip_result.get("message") if isinstance(clip_result, dict) else "Clip recreate failed.")}
                 current_clip = str(clip_result.get("sync_clip_path") or clip_result.get("ltx_clip_path") or "").strip()
@@ -17032,6 +25146,156 @@ class AutoMusicSyncWidget(QWidget):
         except Exception as exc:
             return {"ok": False, "message": f"LTX review recreate failed: {exc}"}
 
+    def set_creator_mode(self, mode: str) -> None:
+        """Show only the tabs belonging to the selected creator workflow.
+
+        ``normal`` -> Normal (+ session Timeline) + Settings
+        ``ltx``    -> LTX workflow + LTX Review + Settings
+
+        MiniMax is hosted by the outer OneClickVideoClipTab and therefore hides
+        this entire widget instead of becoming another tab here.
+        """
+        mode = str(mode or "normal").strip().lower()
+        if mode not in {"normal", "ltx"}:
+            mode = "normal"
+        self._creator_mode = mode
+
+        tabs = getattr(self, "tabs", None)
+        if tabs is None:
+            return
+
+        # Build the exact page list first.  At application startup AutoMusicSyncWidget
+        # has already installed Normal + Settings.  Re-removing and re-adding those
+        # same QScrollArea instances before the parent window is shown can leave Qt
+        # with stale viewport geometry until the creator selector is changed once.
+        # If the requested creator is already represented by the current tab set, do
+        # not touch the tab ownership/layout at all.
+        if mode == "ltx":
+            desired_tabs = []
+            ltx = getattr(self, "_tab_ltx_workflow", None)
+            review = getattr(self, "_tab_ltx_review", None)
+            if ltx is not None:
+                desired_tabs.append((ltx, "LTX workflow"))
+            if review is not None:
+                desired_tabs.append((review, "LTX Review"))
+            desired_tabs.append((self._tab_settings, "Settings"))
+        else:
+            desired_tabs = [(self._tab_normal, "Normal")]
+            if bool(getattr(self, "_timeline_tab_visible", False)):
+                panel = getattr(self, "timeline_panel", None)
+                if panel is not None:
+                    desired_tabs.append((panel, getattr(self, "_timeline_tab_title", "Timeline")))
+            desired_tabs.append((self._tab_settings, "Settings"))
+
+        current_widgets = [tabs.widget(i) for i in range(tabs.count())]
+        desired_widgets = [widget for widget, _title in desired_tabs]
+        if current_widgets == desired_widgets:
+            # Make visibility explicit even when no rebuild is needed. This is
+            # important at startup because an uninserted LTX scroll page may
+            # otherwise remain visible as a child of QTabWidget.
+            for _managed_page in (
+                getattr(self, "_tab_normal", None),
+                getattr(self, "_tab_ltx_workflow", None),
+                getattr(self, "_tab_ltx_review", None),
+                getattr(self, "_tab_settings", None),
+                getattr(self, "timeline_panel", None),
+            ):
+                if _managed_page is None:
+                    continue
+                try:
+                    _managed_page.setVisible(_managed_page in desired_widgets)
+                except Exception:
+                    pass
+            self._update_footer_for_active_tab(tabs.currentIndex())
+            try:
+                tabs.updateGeometry()
+                tabs.update()
+            except Exception:
+                pass
+            return
+
+        # Removing a tab does not destroy its page. Hide all managed pages first
+        # so a removed page cannot float above the newly selected workflow.
+        for _managed_page in (
+            getattr(self, "_tab_normal", None),
+            getattr(self, "_tab_ltx_workflow", None),
+            getattr(self, "_tab_ltx_review", None),
+            getattr(self, "_tab_settings", None),
+            getattr(self, "timeline_panel", None),
+        ):
+            if _managed_page is not None:
+                try:
+                    _managed_page.hide()
+                except Exception:
+                    pass
+        while tabs.count():
+            tabs.removeTab(0)
+
+        if mode == "ltx":
+            try:
+                self.timeline_panel.hide()
+            except Exception:
+                pass
+
+        for widget, title in desired_tabs:
+            if mode == "normal" and widget is getattr(self, "timeline_panel", None):
+                try:
+                    widget.setParent(tabs)
+                except Exception:
+                    pass
+            tabs.addTab(widget, title)
+            try:
+                widget.show()
+            except Exception:
+                pass
+
+        tabs.setCurrentIndex(0)
+        self._update_footer_for_active_tab(0)
+        # Force one post-switch geometry pass.  This is cheap when the window is
+        # visible and avoids stale QScrollArea viewport sizes after a real switch.
+        try:
+            QTimer.singleShot(0, tabs.updateGeometry)
+            QTimer.singleShot(0, tabs.update)
+        except Exception:
+            pass
+
+    def _update_footer_for_active_tab(self, index: int = -1) -> None:
+        """Show only the workflow actions relevant to the active sub-tab.
+
+        Normal and Timeline belong to the normal workflow, LTX workflow gets only
+        the LTX actions, Review intentionally gets no workflow actions, and
+        Settings keeps the old combined footer. The progress/logger is not touched.
+        """
+        try:
+            if index is None or int(index) < 0:
+                index = self.tabs.currentIndex()
+            title = str(self.tabs.tabText(int(index)) or "").strip().lower()
+        except Exception:
+            title = "normal"
+
+        creator_mode = str(getattr(self, "_creator_mode", "normal") or "normal").lower()
+        if creator_mode == "ltx":
+            show_normal = False
+            show_ltx = title != "ltx review"
+        else:
+            # Normal and its optional Timeline page use only the normal workflow
+            # actions, including on the shared Settings page.
+            show_normal = True
+            show_ltx = False
+
+        try:
+            row = getattr(self, "footer_normal_row_widget", None)
+            if row is not None:
+                row.setVisible(bool(show_normal))
+        except Exception:
+            pass
+        try:
+            row = getattr(self, "footer_ltx_row_widget", None)
+            if row is not None:
+                row.setVisible(bool(show_ltx))
+        except Exception:
+            pass
+
     def _update_smart_director_visibility(self) -> None:
         """Keep Smart Director controls and the classic FX Level row in sync."""
         try:
@@ -17045,14 +25309,19 @@ class AutoMusicSyncWidget(QWidget):
             raw_smart_on = True
             guard_checked = False
 
-        # UI-only lock: when Duration Guard is active, the Smart Scene Map toggle
-        # stays visually checked/unchanged but cannot be toggled until the guard is off.
+        # Duration Guard depends on Smart Scene Map timing. Enabling the guard
+        # therefore turns Smart Scene Map on and locks it until the guard is off.
         try:
             if smart_cb is not None:
+                if guard_checked and not raw_smart_on:
+                    smart_cb.blockSignals(True)
+                    smart_cb.setChecked(True)
+                    smart_cb.blockSignals(False)
+                    raw_smart_on = True
                 smart_cb.setEnabled(not guard_checked)
                 if guard_checked:
                     smart_cb.setToolTip(
-                        "Duration Guard is active — Smart Scene Map toggle is locked because duration guard controls scene timing."
+                        "Duration Guard is active — Smart Scene Map is locked on because the selected minimum/maximum controls scene timing."
                     )
                 else:
                     smart_cb.setToolTip(
@@ -17139,6 +25408,10 @@ class AutoMusicSyncWidget(QWidget):
         try:
             if hasattr(self, "check_keep_source_bitrate"):
                 self.check_keep_source_bitrate.setChecked(True)
+            if hasattr(self, "check_hypir_x1_upscale"):
+                self.check_hypir_x1_upscale.setChecked(False)
+            if hasattr(self, "check_lanczos_x2_upsampling"):
+                self.check_lanczos_x2_upsampling.setChecked(False)
         except Exception:
             pass
         try:
@@ -17451,14 +25724,17 @@ class AutoMusicSyncWidget(QWidget):
 
         # Ask the timeline panel (if present) to forget any previous analysis.
         try:
-            if hasattr(self, "timeline_panel"):
-                for name in ("clear_timeline", "reset_view", "clear"):
-                    fn = getattr(self.timeline_panel, name, None)
-                    if callable(fn):
-                        fn()
-                        break
+            self._set_timeline_tab_visible(False, clear_panel=True)
         except Exception:
-            pass
+            try:
+                if hasattr(self, "timeline_panel"):
+                    for name in ("clear_timeline", "reset_view", "clear"):
+                        fn = getattr(self.timeline_panel, name, None)
+                        if callable(fn):
+                            fn()
+                            break
+            except Exception:
+                pass
 
         # Finally, forget persisted settings so a fresh session starts from defaults.
         # Keep the output folder so 'Reset all' doesn't wipe it.
@@ -18052,6 +26328,10 @@ class AutoMusicSyncWidget(QWidget):
         """Load last-used paths and options from visible project JSON."""
         s = self._settings
         self.edit_audio.setText(s.get("audio_path", "", str))
+        try:
+            self._sync_audio_to_ltx_field(self.edit_audio.text())
+        except Exception:
+            pass
         self.edit_video.setText(s.get("video_path", "", str))
         self.edit_output.setText(s.get("output_path", "output/videoclips", str))
         try:
@@ -18155,6 +26435,122 @@ class AutoMusicSyncWidget(QWidget):
                 self.edit_bridge_locations_world.setText(self._settings_bridge_text_value("planner_bridge_locations_world"))
             if getattr(self, "edit_bridge_camera_choreography", None) is not None:
                 self.edit_bridge_camera_choreography.setText(self._settings_bridge_text_value("planner_bridge_camera_choreography"))
+            if getattr(self, "check_ltx_use_own_prompts", None) is not None:
+                try:
+                    self.check_ltx_use_own_prompts.blockSignals(True)
+                    self.check_ltx_use_own_prompts.setChecked(bool(int(s.get("ltx/use_own_prompts", 0))))
+                finally:
+                    self.check_ltx_use_own_prompts.blockSignals(False)
+            if getattr(self, "edit_ltx_own_image_prompts", None) is not None:
+                try:
+                    self.edit_ltx_own_image_prompts.blockSignals(True)
+                    self.edit_ltx_own_image_prompts.setPlainText(str(s.get("ltx/own_image_prompts", "", str) or ""))
+                finally:
+                    self.edit_ltx_own_image_prompts.blockSignals(False)
+            if getattr(self, "edit_ltx_own_video_prompts", None) is not None:
+                try:
+                    self.edit_ltx_own_video_prompts.blockSignals(True)
+                    self.edit_ltx_own_video_prompts.setPlainText(str(s.get("ltx/own_video_prompts", "", str) or ""))
+                finally:
+                    self.edit_ltx_own_video_prompts.blockSignals(False)
+            if getattr(self, "check_ltx_use_msr", None) is not None:
+                def _restore_msr_list(widget, key):
+                    widget.clear()
+                    try:
+                        values = json.loads(str(s.get(key, "[]") or "[]"))
+                    except Exception:
+                        values = []
+                    for path in values if isinstance(values, list) else []:
+                        if os.path.isfile(str(path)):
+                            item = QListWidgetItem(os.path.basename(str(path)))
+                            item.setData(Qt.UserRole, os.path.abspath(str(path)))
+                            try: item.setIcon(QIcon(str(path)))
+                            except Exception: pass
+                            widget.addItem(item)
+                _restore_msr_list(self.list_ltx_msr_backgrounds, "ltx/msr_backgrounds")
+                _restore_msr_list(self.list_ltx_msr_references, "ltx/msr_references")
+                _restore_msr_list(self.list_ltx_msr_end_frames, "ltx/msr_end_frames")
+                if getattr(self, "list_ltx_msr_transparent_characters", None) is not None:
+                    _restore_msr_list(self.list_ltx_msr_transparent_characters, "ltx/msr_transparent_characters")
+                if getattr(self, "list_ltx_msr_reference_packs", None) is not None:
+                    self.list_ltx_msr_reference_packs.clear()
+                    try:
+                        values = json.loads(str(s.get("ltx/msr_reference_packs", "[]") or "[]"))
+                    except Exception:
+                        values = []
+                    for pack in values if isinstance(values, list) else []:
+                        paths = []
+                        for value in (pack if isinstance(pack, list) else [pack]):
+                            try:
+                                candidate = os.path.abspath(str(value))
+                            except Exception:
+                                candidate = ""
+                            if candidate and os.path.isfile(candidate):
+                                paths.append(candidate)
+                        if not paths:
+                            continue
+                        item = QListWidgetItem(self._ltx_msr_reference_pack_label(paths))
+                        item.setData(Qt.UserRole, paths[0])
+                        item.setData(Qt.UserRole + 1, list(paths[:4]))
+                        item.setToolTip("This pool place contains:\n" + "\n".join(paths[:4]))
+                        try:
+                            item.setIcon(QIcon(paths[0]))
+                        except Exception:
+                            pass
+                        self.list_ltx_msr_reference_packs.addItem(item)
+                    self._update_ltx_msr_reference_pool_labels()
+                    if getattr(self, "check_ltx_msr_use_reference_pool", None) is not None:
+                        self.check_ltx_msr_use_reference_pool.setChecked(bool(int(s.get("ltx/msr_use_reference_pool", 0) or 0)))
+                    if getattr(self, "check_ltx_msr_reference_pool_first_clip_default", None) is not None:
+                        self.check_ltx_msr_reference_pool_first_clip_default.setChecked(bool(int(s.get("ltx/msr_reference_pool_first_clip_default", 1) or 0)))
+                self.combo_ltx_msr_background_mode.setCurrentIndex(int(s.get("ltx/msr_background_mode", 0) or 0))
+                self.spin_ltx_msr_reference_frames.setValue(int(s.get("ltx/msr_reference_frames", 41) or 41))
+                self.check_ltx_msr_remove_backgrounds.setChecked(bool(int(s.get("ltx/msr_remove_backgrounds", 1) or 0)))
+                if getattr(self, "check_ltx_msr_automate_backgrounds", None) is not None:
+                    self.check_ltx_msr_automate_backgrounds.setChecked(bool(int(s.get("ltx/msr_automate_backgrounds", 0) or 0)))
+                if getattr(self, "check_ltx_msr_enhance_prompts", None) is not None:
+                    self.check_ltx_msr_enhance_prompts.setChecked(bool(int(s.get("ltx/msr_enhance_prompts", 0) or 0)))
+                self.check_ltx_msr_use_end_frames.setChecked(bool(int(s.get("ltx/msr_use_end_frames", 0) or 0)))
+                self.check_ltx_use_msr.setChecked(bool(int(s.get("ltx/use_msr", 0) or 0)))
+                self._update_ltx_msr_ui()
+
+            if getattr(self, "list_ltx_own_images", None) is not None:
+                try:
+                    self.list_ltx_own_images.blockSignals(True)
+                    self.list_ltx_own_images.clear()
+                    raw_paths = s.get("ltx/own_image_paths", "[]", str)
+                    try:
+                        loaded_paths = json.loads(raw_paths) if isinstance(raw_paths, str) else list(raw_paths or [])
+                    except Exception:
+                        loaded_paths = []
+                    if not isinstance(loaded_paths, list):
+                        loaded_paths = []
+                    for candidate in loaded_paths:
+                        self._ltx_add_own_image_item(str(candidate or ""))
+                finally:
+                    self.list_ltx_own_images.blockSignals(False)
+            if getattr(self, "check_ltx_use_own_images", None) is not None:
+                try:
+                    self.check_ltx_use_own_images.blockSignals(True)
+                    self.check_ltx_use_own_images.setChecked(bool(int(s.get("ltx/use_own_images", 0))))
+                finally:
+                    self.check_ltx_use_own_images.blockSignals(False)
+            try:
+                self._update_ltx_own_images_ui()
+                self._update_ltx_own_prompts_ui()
+            except Exception:
+                pass
+            try:
+                if getattr(self, "check_krea2_use_loras", None) is not None:
+                    self.check_krea2_use_loras.setChecked(bool(int(s.get("ltx/krea2_use_loras", 0))))
+                _edits = list(getattr(self, "krea2_lora_edits", []) or [])
+                _spins = list(getattr(self, "krea2_lora_strength_spins", []) or [])
+                for _idx in range(min(4, len(_edits))):
+                    _edits[_idx].setText(str(s.get(f"ltx/krea2_lora_{_idx + 1}", "", str) or ""))
+                    if _idx < len(_spins):
+                        _spins[_idx].setValue(float(s.get(f"ltx/krea2_lora_{_idx + 1}_strength", 1.0)))
+            except Exception:
+                pass
             if getattr(self, "check_bridge_use_vocal_roles", None) is not None:
                 try:
                     self.check_bridge_use_vocal_roles.blockSignals(True)
@@ -18171,6 +26567,42 @@ class AutoMusicSyncWidget(QWidget):
                     self.combo_bridge_director_backend.setCurrentIndex(idx)
                 finally:
                     self.combo_bridge_director_backend.blockSignals(False)
+            if getattr(self, "check_bridge_own_llama", None) is not None:
+                try:
+                    self.check_bridge_own_llama.blockSignals(True)
+                    self.check_bridge_own_llama.setChecked(bool(int(s.get("ltx/own_llama_enabled", s.get("musicclip_ltx_own_llama_enabled", 0)))))
+                finally:
+                    self.check_bridge_own_llama.blockSignals(False)
+            if getattr(self, "edit_bridge_own_llama_runner", None) is not None:
+                try:
+                    self.edit_bridge_own_llama_runner.blockSignals(True)
+                    self.edit_bridge_own_llama_runner.setText(str(s.get("ltx/own_llama_runner_path", s.get("musicclip_ltx_own_llama_runner_path", ""), str) or _musicclip_default_llama_runner()))
+                finally:
+                    self.edit_bridge_own_llama_runner.blockSignals(False)
+            if getattr(self, "edit_bridge_own_llama_model", None) is not None:
+                try:
+                    self.edit_bridge_own_llama_model.blockSignals(True)
+                    self.edit_bridge_own_llama_model.setText(str(s.get("ltx/own_llama_model_path", s.get("musicclip_ltx_own_llama_model_path", ""), str) or ""))
+                finally:
+                    self.edit_bridge_own_llama_model.blockSignals(False)
+            if getattr(self, "cmb_bridge_own_llama_template", None) is not None:
+                try:
+                    self.cmb_bridge_own_llama_template.blockSignals(True)
+                    tk = str(s.get("ltx/own_llama_template_kind", s.get("musicclip_ltx_own_llama_template_kind", "smart"), str) or "smart")
+                    tv = str(s.get("ltx/own_llama_template_value", s.get("musicclip_ltx_own_llama_template_value", ""), str) or "")
+                    self._set_bridge_own_llama_template_value(tk, tv)
+                finally:
+                    self.cmb_bridge_own_llama_template.blockSignals(False)
+            if getattr(self, "spin_bridge_own_llama_ctx", None) is not None:
+                try:
+                    self.spin_bridge_own_llama_ctx.blockSignals(True)
+                    self.spin_bridge_own_llama_ctx.setValue(int(s.get("ltx/own_llama_ctx_size", s.get("musicclip_ltx_own_llama_ctx_size", 8192))))
+                finally:
+                    self.spin_bridge_own_llama_ctx.blockSignals(False)
+            try:
+                self._update_bridge_own_llama_ui()
+            except Exception:
+                pass
             if getattr(self, "combo_bridge_ltx_grouping_mode", None) is not None:
                 try:
                     self.combo_bridge_ltx_grouping_mode.blockSignals(True)
@@ -18203,6 +26635,62 @@ class AutoMusicSyncWidget(QWidget):
                         self._ltx_combo_set_data(self.combo_ltx_single_image_mode, "z_image")
                 finally:
                     self.combo_ltx_single_image_mode.blockSignals(False)
+                try:
+                    # Settings restore changes the model combo after the earlier MSR UI refresh.
+                    # Re-apply MSR visibility last so automated-background mode shows the selector immediately after restart.
+                    self._update_ltx_msr_ui()
+                except Exception:
+                    pass
+            if getattr(self, "check_ltx_use_int8_text_encoder", None) is not None:
+                try:
+                    self.check_ltx_use_int8_text_encoder.blockSignals(True)
+                    self.check_ltx_use_int8_text_encoder.setChecked(bool(int(s.get("ltx/use_int8_text_encoder", 0) or 0)))
+                finally:
+                    self.check_ltx_use_int8_text_encoder.blockSignals(False)
+                try:
+                    self._update_ltx_int8_text_encoder_ui()
+                except Exception:
+                    pass
+            if getattr(self, "combo_ltx_generation_backend", None) is not None:
+                try:
+                    self.combo_ltx_generation_backend.blockSignals(True)
+                    backend = str(s.get("ltx/generation_backend", s.get("musicclip_ltx_generation_backend", "", str), str) or "").strip().lower()
+                    int4_ready = getattr(self, "_ltx_int4_bridge", None) is not None
+                    int4_migrated = bool(int(s.get("ltx/int4_preference_initialized", 0)))
+                    if int4_ready and not int4_migrated:
+                        self._ltx_combo_set_data(self.combo_ltx_generation_backend, "int4")
+                    elif backend in ("ltx25_fp16", "ltx25_convrot", "int4", "vramlab", "wan2gp"):
+                        self._ltx_combo_set_data(self.combo_ltx_generation_backend, backend)
+                finally:
+                    self.combo_ltx_generation_backend.blockSignals(False)
+                try:
+                    self._apply_ltx_backend_duration_limits()
+                except Exception:
+                    pass
+                try:
+                    self._update_ltx_int8_text_encoder_ui()
+                except Exception:
+                    pass
+                try:
+                    self._update_ltx_msr_ui()
+                except Exception:
+                    pass
+            if getattr(self, "check_ltx_use_framevision_queue", None) is not None:
+                try:
+                    self.check_ltx_use_framevision_queue.blockSignals(True)
+                    self.check_ltx_use_framevision_queue.setChecked(bool(int(s.get("ltx/use_framevision_queue", 1))))
+                finally:
+                    self.check_ltx_use_framevision_queue.blockSignals(False)
+                try:
+                    self._update_ltx_footer_action_text()
+                except Exception:
+                    pass
+            if getattr(self, "edit_ltx_output_dir", None) is not None:
+                try:
+                    self.edit_ltx_output_dir.blockSignals(True)
+                    self.edit_ltx_output_dir.setText(str(s.get("ltx/output_dir", s.get("musicclip_ltx_output_dir", "", str), str) or ""))
+                finally:
+                    self.edit_ltx_output_dir.blockSignals(False)
             if getattr(self, "combo_bridge_character_source", None) is not None:
                 try:
                     self.combo_bridge_character_source.blockSignals(True)
@@ -18292,6 +26780,10 @@ class AutoMusicSyncWidget(QWidget):
         self.combo_fit.setCurrentIndex(int(s.get("fit_mode", self.combo_fit.currentIndex())))
         if hasattr(self, "check_keep_source_bitrate"):
             self.check_keep_source_bitrate.setChecked(bool(int(s.get("keep_source_bitrate", int(self.check_keep_source_bitrate.isChecked())))))
+        if hasattr(self, "check_hypir_x1_upscale"):
+            self.check_hypir_x1_upscale.setChecked(bool(int(s.get("use_hypir_x1_upscale", 0))))
+        if hasattr(self, "check_lanczos_x2_upsampling"):
+            self.check_lanczos_x2_upsampling.setChecked(bool(int(s.get("use_lanczos_x2_upsampling", 0))))
 
         self.slider_sens.setValue(int(s.get("beat_sensitivity", self.slider_sens.value())))
         self.spin_beats_per_seg.setValue(int(s.get("beats_per_segment", self.spin_beats_per_seg.value())))
@@ -18651,6 +27143,8 @@ class AutoMusicSyncWidget(QWidget):
         _set("use_seed", _checked("check_use_seed", 0))
         _set("res_mode", _combo_index("combo_res", 3))
         _set("keep_source_bitrate", _checked("check_keep_source_bitrate", 1))
+        _set("use_hypir_x1_upscale", _checked("check_hypir_x1_upscale", 0))
+        _set("use_lanczos_x2_upsampling", _checked("check_lanczos_x2_upsampling", 0))
         _set("fit_mode", _combo_index("combo_fit", 0))
         _set("intro_fade", _checked("check_intro_fade", 1))
         _set("outro_fade", _checked("check_outro_fade", 1))
@@ -18694,11 +27188,50 @@ class AutoMusicSyncWidget(QWidget):
         _set("planner_bridge_characters_subjects", self._settings_clean_bridge_text("edit_bridge_characters_subjects"))
         _set("planner_bridge_locations_world", self._settings_clean_bridge_text("edit_bridge_locations_world"))
         _set("planner_bridge_camera_choreography", self._settings_clean_bridge_text("edit_bridge_camera_choreography"))
+        _set("ltx/use_own_prompts", _checked("check_ltx_use_own_prompts", 0))
+        try:
+            _set("ltx/own_image_prompts", str(self.edit_ltx_own_image_prompts.toPlainText() or "") if getattr(self, "edit_ltx_own_image_prompts", None) is not None else "")
+            _set("ltx/own_video_prompts", str(self.edit_ltx_own_video_prompts.toPlainText() or "") if getattr(self, "edit_ltx_own_video_prompts", None) is not None else "")
+        except Exception:
+            pass
+        _set("ltx/krea2_use_loras", _checked("check_krea2_use_loras", 0))
+        try:
+            _edits = list(getattr(self, "krea2_lora_edits", []) or [])
+            _spins = list(getattr(self, "krea2_lora_strength_spins", []) or [])
+            for _idx in range(4):
+                _path = str(_edits[_idx].text() or "").strip() if _idx < len(_edits) else ""
+                _strength = float(_spins[_idx].value()) if _idx < len(_spins) else 1.0
+                _set(f"ltx/krea2_lora_{_idx + 1}", _path)
+                _set(f"ltx/krea2_lora_{_idx + 1}_strength", _strength)
+                if _path:
+                    _set("ltx/krea2_lora_last_dir", os.path.dirname(_path))
+        except Exception:
+            pass
         _set("planner_bridge_use_vocal_roles", _checked("check_bridge_use_vocal_roles", 1))
         _set("planner_bridge_director_backend", _combo_text("combo_bridge_director_backend", "Template cleanup"))
+        _llama_payload = self._bridge_own_llama_ui_payload() if hasattr(self, "_bridge_own_llama_ui_payload") else {}
+        _set("ltx/own_llama_enabled", int(bool(_llama_payload.get("own_llama_enabled"))))
+        _set("musicclip_ltx_own_llama_enabled", int(bool(_llama_payload.get("own_llama_enabled"))))
+        _set("ltx/own_llama_runner_path", str(_llama_payload.get("own_llama_runner_path") or ""))
+        _set("musicclip_ltx_own_llama_runner_path", str(_llama_payload.get("own_llama_runner_path") or ""))
+        _set("ltx/own_llama_model_path", str(_llama_payload.get("own_llama_model_path") or ""))
+        _set("musicclip_ltx_own_llama_model_path", str(_llama_payload.get("own_llama_model_path") or ""))
+        _set("ltx/own_llama_template_kind", str(_llama_payload.get("own_llama_template_kind") or "smart"))
+        _set("musicclip_ltx_own_llama_template_kind", str(_llama_payload.get("own_llama_template_kind") or "smart"))
+        _set("ltx/own_llama_template_value", str(_llama_payload.get("own_llama_template_value") or ""))
+        _set("musicclip_ltx_own_llama_template_value", str(_llama_payload.get("own_llama_template_value") or ""))
+        _set("ltx/own_llama_ctx_size", int(_llama_payload.get("own_llama_ctx_size") or 8192))
+        _set("musicclip_ltx_own_llama_ctx_size", int(_llama_payload.get("own_llama_ctx_size") or 8192))
         _set("planner_bridge_ltx_grouping_mode", _combo_text("combo_bridge_ltx_grouping_mode", "Auto"))
         _set("planner_bridge_ltx_export_audio_chunks", _checked("check_bridge_ltx_export_audio_chunks", 1))
         _set("planner_bridge_ltx_fps", int(_spin_value("spin_bridge_ltx_fps", 24)))
+        _ltx_backend_value = self._current_ltx_generation_backend() if hasattr(self, "_current_ltx_generation_backend") else ""
+        if _ltx_backend_value in {"ltx25_fp16", "ltx25_convrot", "int4", "vramlab", "wan2gp"}:
+            _set("ltx/generation_backend", _ltx_backend_value)
+            _set("musicclip_ltx_generation_backend", _ltx_backend_value)
+            if getattr(self, "_ltx_int4_bridge", None) is not None:
+                _set("ltx/int4_preference_initialized", 1)
+        _set("ltx/use_framevision_queue", _checked("check_ltx_use_framevision_queue", 1))
         _set("planner_bridge_last_scene_plan_path", str(getattr(self, "_planner_bridge_last_scene_plan_path", "") or ""))
         _set("planner_bridge_last_prompt_plan_path", str(getattr(self, "_planner_bridge_last_prompt_plan_path", "") or ""))
         _set("planner_bridge_last_ltx_shot_plan_path", str(getattr(self, "_planner_bridge_last_ltx_shot_plan_path", "") or ""))
@@ -18786,16 +27319,75 @@ class AutoMusicSyncWidget(QWidget):
                 s.set("planner_bridge_locations_world", self._settings_clean_bridge_text("edit_bridge_locations_world"))
             if getattr(self, "edit_bridge_camera_choreography", None) is not None:
                 s.set("planner_bridge_camera_choreography", self._settings_clean_bridge_text("edit_bridge_camera_choreography"))
+            if getattr(self, "check_ltx_use_own_prompts", None) is not None:
+                s.set("ltx/use_own_prompts", int(self.check_ltx_use_own_prompts.isChecked()))
+            if getattr(self, "edit_ltx_own_image_prompts", None) is not None:
+                s.set("ltx/own_image_prompts", str(self.edit_ltx_own_image_prompts.toPlainText() or ""))
+            if getattr(self, "edit_ltx_own_video_prompts", None) is not None:
+                s.set("ltx/own_video_prompts", str(self.edit_ltx_own_video_prompts.toPlainText() or ""))
+            if getattr(self, "check_ltx_use_msr", None) is not None:
+                s.set("ltx/use_msr", int(self.check_ltx_use_msr.isChecked()))
+                s.set("ltx/msr_backgrounds", json.dumps(self._ltx_msr_paths(self.list_ltx_msr_backgrounds), ensure_ascii=False))
+                s.set("ltx/msr_references", json.dumps(self._ltx_msr_paths(self.list_ltx_msr_references), ensure_ascii=False))
+                s.set("ltx/msr_reference_packs", json.dumps(self._ltx_msr_reference_pool_packs(), ensure_ascii=False))
+                if getattr(self, "check_ltx_msr_use_reference_pool", None) is not None:
+                    s.set("ltx/msr_use_reference_pool", int(self.check_ltx_msr_use_reference_pool.isChecked()))
+                if getattr(self, "check_ltx_msr_reference_pool_first_clip_default", None) is not None:
+                    s.set("ltx/msr_reference_pool_first_clip_default", int(self.check_ltx_msr_reference_pool_first_clip_default.isChecked()))
+                s.set("ltx/msr_end_frames", json.dumps(self._ltx_msr_paths(self.list_ltx_msr_end_frames), ensure_ascii=False))
+                if getattr(self, "list_ltx_msr_transparent_characters", None) is not None:
+                    s.set("ltx/msr_transparent_characters", json.dumps(self._ltx_msr_paths(self.list_ltx_msr_transparent_characters), ensure_ascii=False))
+                if getattr(self, "check_ltx_msr_automate_backgrounds", None) is not None:
+                    s.set("ltx/msr_automate_backgrounds", int(self.check_ltx_msr_automate_backgrounds.isChecked()))
+                if getattr(self, "check_ltx_msr_enhance_prompts", None) is not None:
+                    s.set("ltx/msr_enhance_prompts", int(self.check_ltx_msr_enhance_prompts.isChecked()))
+                s.set("ltx/msr_use_end_frames", int(self.check_ltx_msr_use_end_frames.isChecked()))
+                s.set("ltx/msr_background_mode", int(self.combo_ltx_msr_background_mode.currentIndex()))
+                s.set("ltx/msr_reference_frames", int(self.spin_ltx_msr_reference_frames.value()))
+                s.set("ltx/msr_remove_backgrounds", int(self.check_ltx_msr_remove_backgrounds.isChecked()))
+            if getattr(self, "check_ltx_use_own_images", None) is not None:
+                s.set("ltx/use_own_images", int(self.check_ltx_use_own_images.isChecked()))
+            if hasattr(self, "_ltx_own_image_paths"):
+                s.set("ltx/own_image_paths", json.dumps(self._ltx_own_image_paths(), ensure_ascii=False))
             if getattr(self, "check_bridge_use_vocal_roles", None) is not None:
                 s.set("planner_bridge_use_vocal_roles", int(self.check_bridge_use_vocal_roles.isChecked()))
             if getattr(self, "combo_bridge_director_backend", None) is not None:
                 s.set("planner_bridge_director_backend", str(self.combo_bridge_director_backend.currentText()))
+            try:
+                _llama_payload = self._bridge_own_llama_ui_payload()
+                for _key, _value in {
+                    "enabled": int(bool(_llama_payload.get("own_llama_enabled"))),
+                    "runner_path": str(_llama_payload.get("own_llama_runner_path") or ""),
+                    "model_path": str(_llama_payload.get("own_llama_model_path") or ""),
+                    "template_kind": str(_llama_payload.get("own_llama_template_kind") or "smart"),
+                    "template_value": str(_llama_payload.get("own_llama_template_value") or ""),
+                    "ctx_size": int(_llama_payload.get("own_llama_ctx_size") or 8192),
+                }.items():
+                    s.set(f"ltx/own_llama_{_key}", _value)
+                    s.set(f"musicclip_ltx_own_llama_{_key}", _value)
+            except Exception:
+                pass
             if getattr(self, "combo_bridge_ltx_grouping_mode", None) is not None:
                 s.set("planner_bridge_ltx_grouping_mode", str(self.combo_bridge_ltx_grouping_mode.currentText()))
             if getattr(self, "check_bridge_ltx_export_audio_chunks", None) is not None:
                 s.set("planner_bridge_ltx_export_audio_chunks", int(self.check_bridge_ltx_export_audio_chunks.isChecked()))
             if getattr(self, "spin_bridge_ltx_fps", None) is not None:
                 s.set("planner_bridge_ltx_fps", int(self.spin_bridge_ltx_fps.value()))
+            if getattr(self, "combo_ltx_generation_backend", None) is not None:
+                _ltx_backend_value = self._current_ltx_generation_backend() if hasattr(self, "_current_ltx_generation_backend") else ""
+                if _ltx_backend_value in {"int4", "vramlab", "wan2gp"}:
+                    s.set("ltx/generation_backend", _ltx_backend_value)
+                    s.set("musicclip_ltx_generation_backend", _ltx_backend_value)
+                    if getattr(self, "_ltx_int4_bridge", None) is not None:
+                        s.set("ltx/int4_preference_initialized", 1)
+            if getattr(self, "check_ltx_use_int8_text_encoder", None) is not None:
+                s.set("ltx/use_int8_text_encoder", int(self.check_ltx_use_int8_text_encoder.isChecked()))
+            if getattr(self, "check_ltx_use_framevision_queue", None) is not None:
+                s.set("ltx/use_framevision_queue", int(self.check_ltx_use_framevision_queue.isChecked()))
+            if getattr(self, "edit_ltx_output_dir", None) is not None:
+                _ltx_out = str(self.edit_ltx_output_dir.text() or "").strip()
+                s.set("ltx/output_dir", _ltx_out)
+                s.set("musicclip_ltx_output_dir", _ltx_out)
             s.set("planner_bridge_character_reference_sheet_path", str(getattr(self, "_planner_bridge_character_reference_sheet_path", "") or ""))
             _char_ref_paths = getattr(self, "_planner_bridge_character_reference_sheet_paths", {}) or {}
             for _idx in range(1, 6):
@@ -18846,6 +27438,10 @@ class AutoMusicSyncWidget(QWidget):
         s.set("fit_mode", self.combo_fit.currentIndex())
         if hasattr(self, "check_keep_source_bitrate"):
             s.set("keep_source_bitrate", int(self.check_keep_source_bitrate.isChecked()))
+        if hasattr(self, "check_hypir_x1_upscale"):
+            s.set("use_hypir_x1_upscale", int(self.check_hypir_x1_upscale.isChecked()))
+        if hasattr(self, "check_lanczos_x2_upsampling"):
+            s.set("use_lanczos_x2_upsampling", int(self.check_lanczos_x2_upsampling.isChecked()))
 
         s.set("beat_sensitivity", self.slider_sens.value())
         s.set("beats_per_segment", self.spin_beats_per_seg.value())
@@ -18982,6 +27578,74 @@ class AutoMusicSyncWidget(QWidget):
 
     # dialogs / helpers
 
+    def _sync_audio_to_ltx_field(self, value: str = "") -> None:
+        """Mirror the normal workflow audio path into the LTX workflow audio field."""
+        w = getattr(self, "edit_ltx_audio", None)
+        if w is None:
+            return
+        try:
+            text = str(value if value is not None else self.edit_audio.text())
+            if w.text() == text:
+                return
+            w.blockSignals(True)
+            w.setText(text)
+        except Exception:
+            pass
+        finally:
+            try:
+                w.blockSignals(False)
+            except Exception:
+                pass
+
+    def _sync_audio_from_ltx_field(self, value: str = "") -> None:
+        """Mirror edits made in the LTX workflow audio field back to the real audio path."""
+        try:
+            text = str(value if value is not None else "")
+            if self.edit_audio.text() == text:
+                return
+            self.edit_audio.blockSignals(True)
+            self.edit_audio.setText(text)
+        except Exception:
+            pass
+        finally:
+            try:
+                self.edit_audio.blockSignals(False)
+            except Exception:
+                pass
+
+    def _ltx_videoclip_output_dir(self) -> str:
+        """Return selected LTX output folder, falling back to output/videoclips/ltx."""
+        try:
+            raw = str(getattr(self, "edit_ltx_output_dir", None).text() if getattr(self, "edit_ltx_output_dir", None) is not None else "").strip()
+        except Exception:
+            raw = ""
+        if raw:
+            try:
+                return _musicclip_abs_path(_musicclip_project_root(), raw)
+            except Exception:
+                return os.path.abspath(os.path.expanduser(raw))
+        return _musicclip_default_ltx_videoclip_output_dir(_musicclip_project_root())
+
+    def _browse_ltx_output_dir(self) -> None:
+        start_dir = ""
+        try:
+            current = str(getattr(self, "edit_ltx_output_dir", None).text() if getattr(self, "edit_ltx_output_dir", None) is not None else "").strip()
+            start_dir = self._ltx_videoclip_output_dir() if not current else _musicclip_abs_path(_musicclip_project_root(), current)
+        except Exception:
+            start_dir = _musicclip_default_ltx_videoclip_output_dir(_musicclip_project_root())
+        path = QFileDialog.getExistingDirectory(self, "Select LTX videoclip output folder", start_dir)
+        if path and getattr(self, "edit_ltx_output_dir", None) is not None:
+            try:
+                root = Path(_musicclip_project_root()).resolve()
+                p = Path(path).resolve()
+                try:
+                    shown = str(p.relative_to(root)).replace("\\", "/")
+                except Exception:
+                    shown = str(p)
+                self.edit_ltx_output_dir.setText(shown)
+            except Exception:
+                self.edit_ltx_output_dir.setText(str(path))
+
     def _browse_audio(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
             self,
@@ -18991,6 +27655,10 @@ class AutoMusicSyncWidget(QWidget):
         )
         if path:
             self.edit_audio.setText(path)
+            try:
+                self._sync_audio_to_ltx_field(path)
+            except Exception:
+                pass
             self._save_settings()
 
     def _browse_video_file(self) -> None:
@@ -20214,9 +28882,111 @@ class AutoMusicSyncWidget(QWidget):
             finally:
                 self.check_nofx.blockSignals(False)
 
+    def _set_timeline_tab_visible(self, visible: bool, clear_panel: bool = False) -> None:
+        """Show/hide the normal-workflow Timeline tab.
+
+        The timeline is session-only UI: hidden at startup, revealed after a
+        successful normal music analysis, and hidden again when a different
+        audio path is loaded.
+        
+        Important: do not only remove the tab. Some TimelinePanel children can
+        keep painting if the removed page remains visible/parented to the tab
+        widget, which creates the black overlay box seen above the LTX tab.
+        """
+        try:
+            panel = getattr(self, "timeline_panel", None)
+            tabs = getattr(self, "tabs", None)
+            if panel is None or tabs is None:
+                return
+
+            index = tabs.indexOf(panel)
+            if visible:
+                self._timeline_tab_visible = True
+                # The timeline belongs to Normal only.  If analysis code asks to
+                # reveal it while another creator is selected, remember that it
+                # is available but do not inject a Normal tab into the LTX view.
+                if str(getattr(self, "_creator_mode", "normal") or "normal").lower() != "normal":
+                    return
+                if index == -1:
+                    insert_at = 1 if tabs.count() >= 1 else tabs.count()
+                    try:
+                        panel.setParent(tabs)
+                    except Exception:
+                        pass
+                    tabs.insertTab(insert_at, panel, getattr(self, "_timeline_tab_title", "Timeline"))
+                try:
+                    panel.setVisible(True)
+                    panel.raise_()
+                except Exception:
+                    pass
+                self._timeline_tab_visible = True
+                try:
+                    if hasattr(self, "btn_check_timeline"):
+                        self.btn_check_timeline.setVisible(True)
+                except Exception:
+                    pass
+                return
+
+            if index != -1:
+                try:
+                    if tabs.currentIndex() == index:
+                        tabs.setCurrentIndex(0)
+                except Exception:
+                    pass
+                tabs.removeTab(index)
+
+            # Explicitly hide and detach the page after removeTab(). This prevents
+            # orphaned timeline preview/widgets from drawing over the active tab.
+            try:
+                panel.setVisible(False)
+                panel.hide()
+            except Exception:
+                pass
+            try:
+                panel.setParent(None)
+            except Exception:
+                pass
+            try:
+                QTimer.singleShot(0, panel.hide)
+            except Exception:
+                pass
+
+            self._timeline_tab_visible = False
+            try:
+                if hasattr(self, "btn_check_timeline"):
+                    self.btn_check_timeline.setVisible(False)
+            except Exception:
+                pass
+
+            if clear_panel:
+                for name in ("clear_timeline", "reset_view", "clear"):
+                    fn = getattr(panel, name, None)
+                    if callable(fn):
+                        fn()
+                        break
+        except Exception:
+            # Optional UI only; never break the creator if tab hiding fails.
+            pass
+
+    def _on_normal_audio_path_changed(self, _text: str = "") -> None:
+        """A newly loaded track invalidates the old normal-workflow timeline."""
+        try:
+            self._analysis = None
+            self._analysis_audio_path = ""
+            self._analysis_sensitivity = None
+            self._section_media.clear()
+        except Exception:
+            pass
+        try:
+            self.label_summary.setText("")
+        except Exception:
+            pass
+        self._set_timeline_tab_visible(False, clear_panel=True)
+
     def _on_check_timeline(self) -> None:
         """Switch to the Music timeline tab."""
         try:
+            self._set_timeline_tab_visible(True)
             index = self.tabs.indexOf(self.timeline_panel)
             if index != -1:
                 self.tabs.setCurrentIndex(index)
@@ -20405,10 +29175,14 @@ class AutoMusicSyncWidget(QWidget):
         # Single‑line summary only; full structure lives in the Music timeline tab.
         self.label_summary.setText(" \u2022 ".join(parts))
         try:
-            # Reveal the shortcut once we have something meaningful to show.
-            self.btn_check_timeline.setVisible(True)
+            # Reveal the Timeline tab and shortcut once there is a real analysis
+            # to show.
+            self._set_timeline_tab_visible(True)
         except Exception:
-            pass
+            try:
+                self.btn_check_timeline.setVisible(True)
+            except Exception:
+                pass
 
         # Update timeline tab with the latest analysis, if available.
         try:
@@ -20470,12 +29244,23 @@ class AutoMusicSyncWidget(QWidget):
             w = min(r[0] for r in res_list)
             h = min(r[1] for r in res_list)
             return w, h
+        # Fixed modes must match combo_res item order:
+        # 3/4/5 = landscape 1080/720/480, 6/7/8 = portrait 1080/720/480.
+        # _get_fixed_resolution() usually handles these first, but keep this
+        # fallback correct so queue/direct callers cannot silently get 480p
+        # when the UI says 1080p.
         if mode == 3:
-            return 854, 480
+            return 1920, 1080
         if mode == 4:
             return 1280, 720
         if mode == 5:
-            return 1920, 1080
+            return 854, 480
+        if mode == 6:
+            return 1080, 1920
+        if mode == 7:
+            return 720, 1280
+        if mode == 8:
+            return 480, 854
         return None
 
 
@@ -20653,6 +29438,217 @@ class AutoMusicSyncWidget(QWidget):
         # Reuse the same pipeline as Generate (analyze + scan + build timeline),
         # but the final step will enqueue a headless render job.
         self._on_generate()
+
+    def _start_footer_queue_watch(self, label: str = "", outfile: str = "", payload_path: str = "") -> None:
+        """Mirror FrameVision queue progress in the Music Clip Creator footer.
+
+        The Queue tab owns the real job lifecycle. This lightweight watcher only
+        scans recent queue job JSON files and any referenced stdout/log file so
+        the footer can keep showing useful status after a job is handed off.
+        It is deliberately best-effort: if the queue schema changes, rendering is
+        not affected.
+        """
+        try:
+            self._footer_queue_watch = {
+                "label": str(label or ""),
+                "outfile": str(outfile or ""),
+                "payload_path": str(payload_path or ""),
+                "ticks": 0,
+            }
+            if self._footer_queue_watch_timer is None:
+                self._footer_queue_watch_timer = QTimer(self)
+                self._footer_queue_watch_timer.setInterval(1000)
+                self._footer_queue_watch_timer.timeout.connect(self._poll_footer_queue_watch)
+            self._footer_queue_watch_timer.start()
+        except Exception:
+            pass
+
+    def _stop_footer_queue_watch(self) -> None:
+        try:
+            if self._footer_queue_watch_timer is not None:
+                self._footer_queue_watch_timer.stop()
+        except Exception:
+            pass
+
+    def _queue_job_dirs_for_footer_watch(self) -> List[Path]:
+        roots: List[Path] = []
+        try:
+            roots.append(Path(_musicclip_project_root()) / "jobs")
+        except Exception:
+            pass
+        try:
+            roots.append(Path.cwd() / "jobs")
+        except Exception:
+            pass
+        out: List[Path] = []
+        seen = set()
+        for root in roots:
+            try:
+                root = root.resolve()
+            except Exception:
+                pass
+            key = str(root).lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            for name in ("running", "pending", "done", "failed", "error"):
+                d = root / name
+                try:
+                    if d.is_dir():
+                        out.append(d)
+                except Exception:
+                    pass
+        return out
+
+    def _extract_footer_queue_status_from_text(self, text: str) -> Tuple[Optional[int], str]:
+        pct: Optional[int] = None
+        msg = ""
+        try:
+            lines = [ln.strip() for ln in str(text or "").splitlines() if ln.strip()]
+            for ln in reversed(lines[-80:]):
+                m = re.search(r"(^|[^0-9])(100|[0-9]{1,2})\s*%\s*(.*)$", ln)
+                if m:
+                    pct = max(0, min(100, int(m.group(2))))
+                    msg = str(m.group(3) or "").strip()
+                    break
+                m = re.search(r"progress[^0-9]*(100|[0-9]{1,2})", ln, re.I)
+                if m:
+                    pct = max(0, min(100, int(m.group(1))))
+                    msg = ln
+                    break
+            if not msg and lines:
+                msg = lines[-1]
+        except Exception:
+            pass
+        return pct, msg
+
+    def _read_footer_queue_job_file(self, path: Path) -> Tuple[Dict[str, Any], str]:
+        try:
+            text = path.read_text(encoding="utf-8", errors="ignore")
+        except Exception:
+            return {}, ""
+        try:
+            data = json.loads(text)
+            if not isinstance(data, dict):
+                data = {}
+        except Exception:
+            data = {}
+        return data, text
+
+    def _poll_footer_queue_watch(self) -> None:
+        watch = getattr(self, "_footer_queue_watch", {}) or {}
+        try:
+            watch["ticks"] = int(watch.get("ticks") or 0) + 1
+            self._footer_queue_watch = watch
+        except Exception:
+            pass
+
+        needles = []
+        for key in ("payload_path", "outfile", "label"):
+            val = str(watch.get(key) or "").strip()
+            if val:
+                needles.append(val)
+                try:
+                    needles.append(str(Path(val).name))
+                except Exception:
+                    pass
+        needles = [n for n in needles if n]
+        if not needles:
+            self._stop_footer_queue_watch()
+            return
+
+        best = None
+        for d in self._queue_job_dirs_for_footer_watch():
+            try:
+                files = sorted(d.glob("*.json"), key=lambda x: x.stat().st_mtime, reverse=True)[:80]
+            except Exception:
+                files = []
+            for jf in files:
+                data, text = self._read_footer_queue_job_file(jf)
+                if not text:
+                    continue
+                hay = text.replace("\\", "/").lower()
+                matched = False
+                for n in needles:
+                    nn = str(n).replace("\\", "/").lower()
+                    if nn and nn in hay:
+                        matched = True
+                        break
+                if not matched:
+                    continue
+                try:
+                    mt = jf.stat().st_mtime
+                except Exception:
+                    mt = 0
+                if best is None or mt > best[0]:
+                    best = (mt, jf, d.name.lower(), data, text)
+
+        if best is None:
+            # Keep the footer useful while the worker has not picked up the job yet,
+            # but do not poll forever if no queue file can be found.
+            try:
+                self.progress.setValue(0)
+                self.progress.setFormat("Queued — waiting for FrameVision Queue...")
+            except Exception:
+                pass
+            if int(watch.get("ticks") or 0) > 7200:
+                self._stop_footer_queue_watch()
+            return
+
+        _mt, jf, folder_state, data, text = best
+        state = str(data.get("status") or data.get("state") or folder_state or "").lower()
+        pct, msg = self._extract_footer_queue_status_from_text(text)
+
+        # Some queue builds store stdout/stderr/log paths in the job JSON. Read
+        # the tail to get the real render percentage.
+        for log_key in ("log", "log_path", "stdout", "stdout_path", "stderr", "stderr_path", "output_log"):
+            try:
+                lp = data.get(log_key)
+                if isinstance(lp, str) and lp and os.path.isfile(lp):
+                    tail = Path(lp).read_text(encoding="utf-8", errors="ignore")[-12000:]
+                    lpct, lmsg = self._extract_footer_queue_status_from_text(tail)
+                    if lpct is not None:
+                        pct, msg = lpct, lmsg
+            except Exception:
+                pass
+
+        # Direct progress/message fields, if present, win over weak text parsing.
+        for k in ("progress", "percent", "pct", "progress_percent"):
+            try:
+                if k in data:
+                    pct = max(0, min(100, int(float(data.get(k)))))
+                    break
+            except Exception:
+                pass
+        for k in ("message", "progress_text", "last_message", "status_text", "detail"):
+            try:
+                v = data.get(k)
+                if isinstance(v, str) and v.strip():
+                    msg = v.strip()
+                    break
+            except Exception:
+                pass
+
+        done_like = state in ("done", "finished", "complete", "completed", "success") or folder_state == "done"
+        failed_like = state in ("failed", "error", "cancelled", "canceled") or folder_state in ("failed", "error")
+
+        try:
+            if failed_like:
+                self.progress.setValue(max(0, min(100, int(pct or 0))))
+                self.progress.setFormat(f"Queue failed: {msg or jf.name}")
+                self._stop_footer_queue_watch()
+            elif done_like:
+                self.progress.setValue(100)
+                self.progress.setFormat(f"Queue done: {msg or 'finished.'}")
+                self._stop_footer_queue_watch()
+            elif folder_state == "pending" or state == "pending":
+                self.progress.setValue(max(0, min(100, int(pct or 0))))
+                self.progress.setFormat(f"Queued — waiting for worker{(': ' + msg) if msg else ''}")
+            else:
+                self.progress.setValue(max(0, min(100, int(pct if pct is not None else 0))))
+                self.progress.setFormat(f"Queue running{(' — ' + msg) if msg else '...'}")
+        except Exception:
+            pass
 
     def _continue_generate_with_sources(
         self,
@@ -21044,6 +30040,8 @@ class AutoMusicSyncWidget(QWidget):
             intro_fade=self.check_intro_fade.isChecked(),
             outro_fade=self.check_outro_fade.isChecked(),
             keep_source_bitrate=bool(getattr(self, "check_keep_source_bitrate", None) and self.check_keep_source_bitrate.isChecked()),
+            use_hypir_x1_upscale=bool(getattr(self, "check_hypir_x1_upscale", None) and self.check_hypir_x1_upscale.isChecked()),
+            use_lanczos_x2_upsampling=bool(getattr(self, "check_lanczos_x2_upsampling", None) and self.check_lanczos_x2_upsampling.isChecked()),
             use_visual_overlay=bool(getattr(self, "check_visual_overlay", None) and self.check_visual_overlay.isChecked()),
             visual_strategy=visual_strategy,
             visual_section_overrides=getattr(self, "_visual_section_overrides", None) if visual_strategy == 2 else None,
@@ -21086,6 +30084,13 @@ class AutoMusicSyncWidget(QWidget):
     ) -> None:
         """Serialize the current timeline and enqueue a headless render job in Queue."""
         try:
+            from helpers.queue_adapter import enqueue_musicclip_tool_job as _enqueue_musicclip_tool_job
+        except Exception:
+            try:
+                from queue_adapter import enqueue_musicclip_tool_job as _enqueue_musicclip_tool_job  # type: ignore
+            except Exception:
+                _enqueue_musicclip_tool_job = None
+        try:
             from helpers.queue_adapter import enqueue_tool_job
         except Exception:
             # Fallback when helpers is not a package (dev runs)
@@ -21113,6 +30118,8 @@ class AutoMusicSyncWidget(QWidget):
             "intro_fade": bool(self.check_intro_fade.isChecked()),
             "outro_fade": bool(self.check_outro_fade.isChecked()),
             "keep_source_bitrate": bool(getattr(self, "check_keep_source_bitrate", None) and self.check_keep_source_bitrate.isChecked()),
+            "use_hypir_x1_upscale": bool(getattr(self, "check_hypir_x1_upscale", None) and self.check_hypir_x1_upscale.isChecked()),
+            "use_lanczos_x2_upsampling": bool(getattr(self, "check_lanczos_x2_upsampling", None) and self.check_lanczos_x2_upsampling.isChecked()),
             "use_visual_overlay": bool(use_visual_overlay),
             "visual_strategy": int(visual_strategy),
             "visual_section_overrides": visual_section_overrides,
@@ -21157,6 +30164,10 @@ class AutoMusicSyncWidget(QWidget):
             "cmd": cmd,
             "outfile": out_final,
             "label": f"Music Clip Creator: {safe_base}",
+            "queue_family": "musicclip",
+            "engine": "musicclip",
+            "progress_owner": "Music Clip Creator",
+            "payload_path": str(payload_path),
         }
         try:
             # Ensure the command runs from app root so imports resolve.
@@ -21165,13 +30176,20 @@ class AutoMusicSyncWidget(QWidget):
             pass
 
         # Enqueue as a tools_ffmpeg job so the existing worker logic can run it.
-        ok = enqueue_tool_job("tools_ffmpeg", audio, out_dir, args, priority=560)
+        if callable(_enqueue_musicclip_tool_job):
+            ok = _enqueue_musicclip_tool_job(audio, out_dir, args, priority=560)
+        else:
+            ok = enqueue_tool_job("tools_ffmpeg", audio, out_dir, args, priority=560)
         if not ok:
             raise RuntimeError("Failed to enqueue job (job file could not be written).")
 
         try:
             self.progress.setValue(0)
             self.progress.setFormat("Queued.")
+        except Exception:
+            pass
+        try:
+            self._start_footer_queue_watch(label=str(args.get("label") or "Music Clip Creator"), outfile=str(out_final), payload_path=str(payload_path))
         except Exception:
             pass
 
@@ -21428,24 +30446,129 @@ class OneClickVideoClipTab(QWidget):
         outer.addWidget(banner_wrap)
         outer.addSpacing(4)
 
-        # Keep the Music Clip Creator's own tab bar fixed at the top.
-        # Each content page now owns one normal vertical scroller, so sections
-        # stay readable without making the tab row disappear while scrolling.
+        # Creator selector: this is intentionally a dropdown instead of another
+        # tab.  Each creator gets its own clean workspace so a new user does not
+        # have to infer that the Normal workflow is unrelated to LTX.
+        selector_wrap = QWidget(self)
+        selector_row = QHBoxLayout(selector_wrap)
+        selector_row.setContentsMargins(6, 0, 6, 2)
+        selector_row.setSpacing(8)
+        selector_label = QLabel("Clip creator:", selector_wrap)
+        selector_label.setStyleSheet("font-weight: 700;")
+        self.creator_selector = QComboBox(selector_wrap)
+        self.creator_selector.addItem("Normal clip creator", "normal")
+        self.creator_selector.addItem("LTX clip creator", "ltx")
+        self.creator_selector.addItem("MiniMax clip creator", "minimax")
+        self.creator_selector.setMinimumWidth(260)
+        self.creator_selector.setToolTip(
+            "Choose one complete music-clip workflow. Only tabs belonging to that creator are shown."
+        )
+        selector_row.addWidget(selector_label)
+        selector_row.addWidget(self.creator_selector)
+        selector_row.addStretch(1)
+        outer.addWidget(selector_wrap)
+
+        # Normal/LTX host.  AutoMusicSyncWidget itself filters its tab set based
+        # on the selector so Normal shows Normal + Settings and LTX shows only
+        # LTX workflow + LTX Review + Settings.
         self.inner = AutoMusicSyncWidget(parent=self, sticky_footer=True)
         outer.addWidget(self.inner, 1)
 
-        # Sticky footer: keep the main action buttons visible while scrolling.
+        # MiniMax is already an embeddable QWidget.  Load it lazily from the same
+        # helpers directory, but keep FrameVision usable if that optional helper
+        # is missing or has an import error.
+        self.minimax_widget = None
+        self.minimax_error_widget = None
         try:
-            div = QFrame(self)
-            div.setFrameShape(QFrame.HLine)
-            div.setFrameShadow(QFrame.Sunken)
-            outer.addWidget(div)
+            try:
+                from .minimax_music_clip import MiniMaxMusicClipWidget
+            except Exception:
+                mm_path = Path(__file__).resolve().with_name("minimax_music_clip.py")
+                spec = importlib.util.spec_from_file_location("framevision_minimax_music_clip", str(mm_path))
+                if spec is None or spec.loader is None:
+                    raise RuntimeError(f"Could not load {mm_path.name}")
+                mm_module = importlib.util.module_from_spec(spec)
+                sys.modules.setdefault(spec.name, mm_module)
+                spec.loader.exec_module(mm_module)
+                MiniMaxMusicClipWidget = mm_module.MiniMaxMusicClipWidget
+            self.minimax_widget = MiniMaxMusicClipWidget(parent=self)
+            self.minimax_widget.hide()
+            outer.addWidget(self.minimax_widget, 1)
+        except Exception as exc:
+            self.minimax_error_widget = QLabel(
+                "MiniMax Music Clip Creator could not be loaded.\n" + str(exc), self
+            )
+            self.minimax_error_widget.setWordWrap(True)
+            self.minimax_error_widget.setAlignment(Qt.AlignCenter)
+            self.minimax_error_widget.hide()
+            outer.addWidget(self.minimax_error_widget, 1)
+
+        # Sticky footer: keep the currently selected Normal/LTX action row visible.
+        self.footer_divider = QFrame(self)
+        self.footer_divider.setFrameShape(QFrame.HLine)
+        self.footer_divider.setFrameShadow(QFrame.Sunken)
+        outer.addWidget(self.footer_divider)
+        outer.addWidget(self.inner.footer_bar, 0)
+
+        self.creator_selector.currentIndexChanged.connect(self._on_creator_selection_changed)
+
+        # Restore the last selected creator from FrameVision's portable settings.
+        _saved_creator_mode = "normal"
+        try:
+            _creator_cfg_path = os.path.join(
+                _musicclip_project_root(), "presets", "setsave", "framevision_settings.json"
+            )
+            _creator_cfg = _musicclip_read_json_file(_creator_cfg_path)
+            _candidate = str(_creator_cfg.get("musicclip_creator_mode", "normal") or "normal").strip().lower()
+            if _candidate in {"normal", "ltx", "minimax"}:
+                _saved_creator_mode = _candidate
         except Exception:
             pass
+        _saved_index = self.creator_selector.findData(_saved_creator_mode)
+        if _saved_index < 0:
+            _saved_index = 0
+        self.creator_selector.setCurrentIndex(_saved_index)
+        self._on_creator_selection_changed(self.creator_selector.currentIndex())
+
+        # Fancy banner: shared working QLabel style and per-tab default palette.
         try:
-            outer.addWidget(self.inner.footer_bar, 0)
+            from helpers.fancy_banner import install_fancy_banner
+        except ModuleNotFoundError:
+            from fancy_banner import install_fancy_banner
+        install_fancy_banner(self, 'Music Clip Creator', 'production')
+        
+
+    def _save_creator_selection(self, mode: str) -> None:
+        try:
+            _creator_cfg_path = os.path.join(
+                _musicclip_project_root(), "presets", "setsave", "framevision_settings.json"
+            )
+            _creator_cfg = _musicclip_read_json_file(_creator_cfg_path)
+            if not isinstance(_creator_cfg, dict):
+                _creator_cfg = {}
+            _creator_cfg["musicclip_creator_mode"] = str(mode or "normal")
+            _musicclip_write_json_file(_creator_cfg_path, _creator_cfg)
         except Exception:
             pass
+
+    def _on_creator_selection_changed(self, _index: int = -1) -> None:
+        mode = str(self.creator_selector.currentData() or "normal")
+        is_minimax = mode == "minimax"
+        self._save_creator_selection(mode)
+
+        # MiniMax replaces the complete old creator body.  The selector itself
+        # stays visible so switching back is always one click away.
+        self.inner.setVisible(not is_minimax)
+        self.inner.footer_bar.setVisible(not is_minimax)
+        self.footer_divider.setVisible(not is_minimax)
+        if self.minimax_widget is not None:
+            self.minimax_widget.setVisible(is_minimax)
+        if self.minimax_error_widget is not None:
+            self.minimax_error_widget.setVisible(is_minimax and self.minimax_widget is None)
+
+        if not is_minimax:
+            self.inner.set_creator_mode(mode)
+
 
 # ------------------------- integration entry point -------------------------
 

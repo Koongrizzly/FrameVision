@@ -12,9 +12,11 @@ It only exports a clean scene-plan JSON that later Planner/LTX work can consume.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
+import random
 import re
 import shlex
 import shutil
@@ -44,6 +46,36 @@ def _project_root() -> Path:
     except Exception:
         return Path.cwd().resolve()
 
+
+
+
+def _default_ltx_videoclip_output_dir(root: Optional[Path] = None) -> Path:
+    """Default base folder for LTX Music Clip Creator job folders."""
+    base_root = Path(root).resolve() if root is not None else _project_root()
+    return (base_root / "output" / "videoclips" / "ltx").resolve()
+
+def _ltx_job_output_dir_from_payload(payload: Dict[str, Any], audio_path: str = "") -> Path:
+    """Return a fresh per-job LTX folder below the selected/default output base.
+
+    The UI passes output_dir as the base folder, not as the exact job folder.
+    Keep every scene/prompt/shot/director JSON plus chunks under one named job folder.
+    """
+    root_value = _safe_str(payload.get("root_dir")) if isinstance(payload, dict) else ""
+    root = Path(root_value).resolve() if root_value else _project_root()
+    base_raw = _safe_str(payload.get("output_dir")) if isinstance(payload, dict) else ""
+    base = Path(base_raw).expanduser().resolve() if base_raw else _default_ltx_videoclip_output_dir(root)
+    safe_song = _safe_stem((payload or {}).get("safe_song_stem") or audio_path or "musicclip_ltx")
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    candidate = (base / f"{safe_song}_{timestamp}").resolve()
+    if not candidate.exists():
+        candidate.mkdir(parents=True, exist_ok=False)
+        return candidate
+    for idx in range(2, 1000):
+        candidate = (base / f"{safe_song}_{timestamp}_{idx:02d}").resolve()
+        if not candidate.exists():
+            candidate.mkdir(parents=True, exist_ok=False)
+            return candidate
+    raise RuntimeError("Could not create a unique LTX music-clip job output folder.")
 
 def _safe_str(value: Any, default: str = "") -> str:
     try:
@@ -676,12 +708,7 @@ def export_musicclip_scene_plan(payload: dict) -> dict:
         if not os.path.isfile(audio_path):
             return {"ok": False, "message": f"Audio file was not found: {audio_path}"}
 
-        root_value = _safe_str(payload.get("root_dir"))
-        root = Path(root_value).resolve() if root_value else _project_root()
-        safe_song = _safe_stem(payload.get("safe_song_stem") or audio_path)
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        output_dir = (root / "output" / "musicclip_planner_bridge" / f"{safe_song}_{timestamp}").resolve()
-        output_dir.mkdir(parents=True, exist_ok=True)
+        output_dir = _ltx_job_output_dir_from_payload(payload, audio_path)
         plan_path = output_dir / "musicclip_scene_plan.json"
 
         scenes = _normalize_scenes(
@@ -827,6 +854,15 @@ def _normalize_bridge_generation_settings(*sources: Any) -> Dict[str, Any]:
     else:
         clip_mode = "auto"
 
+    ltx_backend = _clean_text(_bridge_first_value(
+        merged.get("ltx_backend"), merged.get("ltx_generation_backend"), merged.get("generation_backend")
+    )).lower()
+    ltx_resolution = _clean_text(_bridge_first_value(
+        merged.get("ltx_resolution"), merged.get("resolution"), merged.get("output_resolution")
+    ))
+    output_resolution = _clean_text(merged.get("output_resolution"))
+    ltx_aspect_mode = _clean_text(merged.get("ltx_aspect_mode"))
+
     cfg: Dict[str, Any] = {
         "preset": preset,
         "clip_length_mode": clip_mode,
@@ -834,6 +870,14 @@ def _normalize_bridge_generation_settings(*sources: Any) -> Dict[str, Any]:
         "scene_cut_style": scene_cut_style,
         "smart_max_scene_mode": max_mode,
         "beat_style": beat_style,
+        "ltx_backend": ltx_backend,
+        "ltx_resolution": ltx_resolution,
+        "resolution": ltx_resolution,
+        "output_resolution": output_resolution,
+        "ltx_aspect_mode": ltx_aspect_mode,
+        "ltx_max_generation_seconds": _safe_float(merged.get("ltx_max_generation_seconds"), 0.0) or None,
+        "ltx_max_generation_frames": _safe_int(merged.get("ltx_max_generation_frames"), 0) or None,
+        "hard_max_ltx_shot_seconds": _safe_float(merged.get("hard_max_ltx_shot_seconds"), 0.0) or None,
         "timestamped_microclips_enabled": _safe_bool(merged.get("timestamped_microclips_enabled"), False),
         "collage_effect_enabled": _safe_bool(merged.get("collage_effect_enabled"), False),
         "avoid_effects_in_first_clip": _safe_bool(merged.get("avoid_effects_in_first_clip"), True),
@@ -851,6 +895,12 @@ def _duration_profile_from_bridge_settings(settings: Optional[Dict[str, Any]] = 
     preset = _clean_text(settings.get("preset")) or "Balanced"
     mode = _clean_text(settings.get("clip_length_mode")).lower() or "auto"
     manual = _safe_float(settings.get("manual_max_clip_seconds"), 0.0)
+    explicit_target = _safe_float(settings.get("target_clip_seconds"), 0.0)
+    explicit_max = _safe_float(settings.get("max_ltx_shot_seconds"), 0.0)
+    explicit_hard = _safe_float(settings.get("hard_max_ltx_shot_seconds"), 0.0)
+    max_generation_seconds = _safe_float(settings.get("ltx_max_generation_seconds"), 0.0)
+    ltx_backend = _safe_str(settings.get("ltx_backend") or settings.get("ltx_generation_backend")).lower().replace("-", "_")
+    vramlab_strict_cap = bool(ltx_backend in {"vramlab", "vram_lab", "framevision_vramlab", "own_ltx"} or max_generation_seconds > 0.0 or _safe_int(settings.get("ltx_max_generation_frames"), 0) > 0)
     preset_low = preset.lower()
 
     # Small profile mapping only; no new UI/settings.
@@ -879,11 +929,25 @@ def _duration_profile_from_bridge_settings(settings: Optional[Dict[str, Any]] = 
     elif mode == "manual" and manual > 0.05:
         target, max_ltx, source = manual, manual, "manual"
 
+    if explicit_target > 0.05:
+        target = float(explicit_target)
+    if explicit_max > 0.05:
+        max_ltx = float(explicit_max)
+    if vramlab_strict_cap:
+        cap_seconds = max_generation_seconds if max_generation_seconds > 0.05 else 10.0
+        target = min(float(target), float(cap_seconds))
+        max_ltx = min(float(max_ltx), float(cap_seconds))
+
     hard = max_ltx + (0.6 if source == "manual" else 1.5)
     hard = max(hard, max_ltx)
     # Absolute fallback cap keeps old auto behavior compatible, but manual keeps control.
     if source != "manual":
         hard = max(hard, float(LTX_HARD_MAX_SHOT_SECONDS)) if mode == "auto" else hard
+    if explicit_hard > 0.05:
+        hard = float(explicit_hard)
+    if vramlab_strict_cap:
+        cap_seconds = max_generation_seconds if max_generation_seconds > 0.05 else 10.0
+        hard = min(float(hard), float(cap_seconds))
 
     return {
         "source": source,
@@ -894,6 +958,9 @@ def _duration_profile_from_bridge_settings(settings: Optional[Dict[str, Any]] = 
         "hard_max_ltx_shot_seconds": round(float(hard), 3),
         "min_lipsync_seconds": round(float(min_lip), 3),
         "prefer_fast_nonvocal_cuts": bool(fast),
+        "strict_generation_frame_cap": bool(vramlab_strict_cap),
+        "ltx_max_generation_seconds": round(float(max_generation_seconds), 3) if max_generation_seconds > 0.05 else None,
+        "ltx_max_generation_frames": _safe_int(settings.get("ltx_max_generation_frames"), 0) or None,
     }
 
 
@@ -3753,7 +3820,7 @@ def create_prompt_plan(payload: dict) -> dict:
             out_dir = Path(scene_plan_path).resolve().parent
         else:
             out_raw = _safe_str(payload.get("output_dir") or scene_plan.get("bridge_output_dir"))
-            out_dir = Path(out_raw).resolve() if out_raw else _project_root() / "output" / "musicclip_planner_bridge"
+            out_dir = Path(out_raw).resolve() if out_raw else _default_ltx_videoclip_output_dir()
         out_dir.mkdir(parents=True, exist_ok=True)
 
         use_vocal_roles = _safe_bool(payload.get("use_vocal_scene_roles", payload.get("use_vocal_nonvocal_scene_roles", True)), True)
@@ -4222,7 +4289,10 @@ def _group_prompt_scenes_for_ltx(scenes: List[Dict[str, Any]], grouping_mode: st
         next_impact = _scene_is_impact(scene)
 
         should_split = False
-        lyric_overflow_limit = hard_max + (0.35 if profile.get("source") == "manual" else 0.75)
+        if _safe_bool(profile.get("strict_generation_frame_cap"), False):
+            lyric_overflow_limit = hard_max
+        else:
+            lyric_overflow_limit = hard_max + (0.35 if profile.get("source") == "manual" else 0.75)
         if proposed > hard_max:
             if (boundary_splits_lyric or same_phrase) and proposed <= lyric_overflow_limit:
                 should_split = False
@@ -5112,6 +5182,54 @@ def _set_ltx_shot_timing_fields(shot: Dict[str, Any], start: float, end: float, 
     shot["duration_contract_seconds"] = round(duration, 3)
 
 
+def _ltx_vramlab_frame_cap_for_fps(fps: Any, max_frames_override: Any = 0, max_seconds_override: Any = 0.0) -> tuple[int, float]:
+    target_fps = max(1, int(round(_safe_float(fps, 24.0) or 24.0)))
+    requested_frames = _safe_int(max_frames_override, 0)
+    requested_seconds = _safe_float(max_seconds_override, 0.0)
+    if requested_frames > 0:
+        max_frames = requested_frames
+    elif requested_seconds > 0.05:
+        # LTX frame counts are 8n+1. Keep the supplied duration fully covered.
+        max_frames = int(math.ceil((requested_seconds * float(target_fps)) / 8.0 - 1e-9)) * 8 + 1
+    else:
+        max_frames = min(241, max(1, int(round(10.0 * float(target_fps)))))
+    max_seconds = requested_seconds if requested_seconds > 0.05 else float(max_frames) / float(target_fps)
+    return int(max_frames), float(max_seconds)
+
+
+def _cap_ltx_shot_timing_to_generation_limit(shot: Dict[str, Any], fps: Any, *, reason: str = "vramlab", max_frames_override: Any = 0, max_seconds_override: Any = 0.0) -> Dict[str, Any]:
+    """Clamp one shot's planned duration/frames to the own LTX-VRAMLab cap.
+
+    The previous code capped only the command frames. That could leave plan/debug
+    metadata saying 300+ planned frames while the command generated ~241 frames,
+    which later made sync/assembly think the clip was too short.
+    """
+    if not isinstance(shot, dict):
+        return {"changed": False, "max_frames": 241, "max_seconds": 10.0}
+    target_fps = max(1, int(round(_safe_float(fps, _safe_float(shot.get("target_fps"), 24.0)) or 24.0)))
+    max_frames, max_seconds = _ltx_vramlab_frame_cap_for_fps(target_fps, max_frames_override, max_seconds_override)
+    start, end, duration = _ltx_shot_start_end(shot)
+    current_frames = max(1, int(round(max(0.001, duration) * float(target_fps))))
+    if current_frames <= max_frames and duration <= max_seconds + 0.002:
+        shot["ltx_generation_frame_cap"] = int(max_frames)
+        shot["ltx_generation_seconds_cap"] = round(float(max_seconds), 6)
+        return {"changed": False, "max_frames": int(max_frames), "max_seconds": float(max_seconds)}
+    old = {
+        "song_start": round(float(start), 6),
+        "song_end": round(float(end), 6),
+        "duration": round(float(duration), 6),
+        "target_frames": int(current_frames),
+    }
+    new_end = float(start) + float(max_seconds)
+    _set_ltx_shot_timing_fields(shot, start, new_end, target_fps)
+    shot["ltx_generation_frame_cap_applied"] = True
+    shot["ltx_generation_frame_cap_reason"] = str(reason or "vramlab")
+    shot["ltx_generation_frame_cap"] = int(max_frames)
+    shot["ltx_generation_seconds_cap"] = round(float(max_seconds), 6)
+    shot["ltx_generation_frame_cap_previous"] = old
+    return {"changed": True, "max_frames": int(max_frames), "max_seconds": float(max_seconds), "previous": old}
+
+
 def _reduce_duration_pool(durations: List[float], amount: float, indexes: List[int], minimums: List[float]) -> float:
     remaining = max(0.0, float(amount))
     if remaining <= 0.0:
@@ -5528,7 +5646,7 @@ def create_ltx_shot_plan(payload: dict) -> dict:
         elif prompt_plan_path:
             out_dir = Path(prompt_plan_path).resolve().parent
         else:
-            out_dir = (_project_root() / "output" / "musicclip_planner_bridge").resolve()
+            out_dir = _default_ltx_videoclip_output_dir()
         out_dir.mkdir(parents=True, exist_ok=True)
 
         brief = _normalize_creative_brief(prompt_plan.get("creative_brief") or scene_plan.get("creative_brief") or payload.get("creative_brief"))
@@ -5691,6 +5809,9 @@ def create_ltx_shot_plan(payload: dict) -> dict:
             "character_reference": {k: v for k, v in character_reference.items() if k != "warnings"},
             "character_reference_warnings": _plan_character_reference_warnings(character_reference, passed_to_model=False),
             "fps": fps,
+            "resolution": _safe_str(bridge_generation_settings.get("ltx_resolution") or bridge_generation_settings.get("resolution"), "1280x704"),
+            "ltx_resolution": _safe_str(bridge_generation_settings.get("ltx_resolution") or bridge_generation_settings.get("resolution"), "1280x704"),
+            "ltx_aspect_mode": _safe_str(bridge_generation_settings.get("ltx_aspect_mode")),
             "ltx_shot_count": len(shots),
             "source_scene_count": len(scenes),
             "shot_grouping_mode": grouping_mode,
@@ -6747,6 +6868,17 @@ def _select_ltx_video_prompt_source(shot: Dict[str, Any], payload: Optional[Dict
     )
     if override:
         return override, "clip_prompt_override", bool(_LTX_TIMESTAMP_RE.search(override))
+
+    # Qwen's MSR two-pass enhancer stores the rich result in ``video_prompt``
+    # and marks the shot.  A later generic director-cleanup pass may replace the
+    # director_* fields with its compact fallback.  Never let that fallback win
+    # over the preserved enhanced prompt on a normal new-job run.
+    if _safe_bool(shot.get("msr_prompt_enhanced"), False):
+        for key in ("video_prompt", "timestamped_video_prompt", "msr_enhanced_script"):
+            value = _safe_str(shot.get(key))
+            if value:
+                return value, f"msr_enhanced_{key}", "timestamped" in key or bool(_LTX_TIMESTAMP_RE.search(value))
+
     for key in ("director_timestamped_video_prompt", "director_video_prompt", "video_prompt", "template_timestamped_video_prompt", "template_video_prompt"):
         value = _safe_str(shot.get(key))
         if value:
@@ -6756,19 +6888,45 @@ def _select_ltx_video_prompt_source(shot: Dict[str, Any], payload: Optional[Dict
 
 def _sanitize_final_ltx_prompt_for_model(raw_prompt: Any, *, brief: Dict[str, str], shot: Dict[str, Any], prompt_is_timestamped: bool = False) -> tuple[str, List[str]]:
     removed_all: List[str] = []
-    text = _clean_text(raw_prompt, 2400)
+    raw_text = _safe_str(raw_prompt)
+    # The Qwen MSR two-pass enhancer deliberately prefixes its rich prompt with
+    # ``#!PROMPT!:`` for Review/display.  That prompt can be several paragraphs
+    # long.  The old generic director compiler reduced every non-timestamped
+    # video prompt to 70 words, which discarded the later actions, camera cuts
+    # and ending development and left mostly the repeated opening tilt-up.
+    preserve_rich_msr_prompt = bool(
+        _safe_bool((shot or {}).get("msr_prompt_enhanced"), False)
+        or re.search(r"#!PROMPT!\s*:", raw_text[:1200], flags=re.IGNORECASE)
+    )
+    prompt_char_limit = 6500 if preserve_rich_msr_prompt else 2400
+    text = _clean_text(raw_text, prompt_char_limit)
+    # Keep the marker in Review and metadata, but never pass it to a backend.
+    # Identity text may have been prefixed before it, so remove the first marker
+    # wherever it appears rather than only at character zero.
+    text = re.sub(r"#!PROMPT!\s*:\s*", "", text, count=1, flags=re.IGNORECASE)
     text, removed = _director_strip_workflow_meta(text)
     removed_all.extend(removed)
     text, removed = _director_remove_full_main_idea_text(text, brief)
     removed_all.extend(removed)
     text, removed = _director_strip_visual_safety_for_video(text)
     removed_all.extend(removed)
-    text = _sanitize_prompt_no_visible_text(text, (shot or {}).get("lyrics"), image_prompt=False, max_len=2200)
+    text = _sanitize_prompt_no_visible_text(
+        text,
+        (shot or {}).get("lyrics"),
+        image_prompt=False,
+        max_len=6200 if preserve_rich_msr_prompt else 2200,
+    )
     if not _safe_bool((shot or {}).get("needs_lipsync"), False):
         text = _strip_non_lipsync_vocal_language(text)
-    max_words = 120 if prompt_is_timestamped or bool(_LTX_TIMESTAMP_RE.search(text)) else 70
-    text, removed = _director_clean_final_prompt(text, image_prompt=False, max_words=max_words, add_safety=False)
-    removed_all.extend(removed)
+    if preserve_rich_msr_prompt:
+        # Preserve the complete enhancer result.  Only perform lightweight
+        # whitespace/punctuation cleanup; do not run the legacy word limiter.
+        text = re.sub(r"[ \t]+", " ", text)
+        text = re.sub(r"\s*\n\s*", " ", text).strip()
+    else:
+        max_words = 120 if prompt_is_timestamped or bool(_LTX_TIMESTAMP_RE.search(text)) else 70
+        text, removed = _director_clean_final_prompt(text, image_prompt=False, max_words=max_words, add_safety=False)
+        removed_all.extend(removed)
     text, removed = _director_strip_visual_safety_for_video(text)
     removed_all.extend(removed)
     text, removed = _director_remove_full_main_idea_text(text, brief)
@@ -6778,7 +6936,8 @@ def _sanitize_final_ltx_prompt_for_model(raw_prompt: Any, *, brief: Dict[str, st
         text = _sanitize_ltx_timestamped_prompt(text, _safe_float((shot or {}).get("duration"), 0.0))
     text = re.sub(r"\b(?:in|on|at|inside|through)\s+([,.;])", r"\1", text, flags=re.IGNORECASE)
     text = re.sub(r"\s+([,.;])", r"\1", text).strip(" ,.;")
-    return _sentence(_clean_text(text, 2200)), _dedupe_texts(removed_all, max_items=40, max_len=2200)
+    final_limit = 6200 if preserve_rich_msr_prompt else 2200
+    return _sentence(_clean_text(text, final_limit)), _dedupe_texts(removed_all, max_items=40, max_len=2200)
 
 
 def _director_final_validation_warnings(shot: Dict[str, Any], brief: Dict[str, str]) -> List[str]:
@@ -8104,7 +8263,7 @@ def create_ltx_director_plan(payload: dict) -> dict:
         elif ltx_path:
             out_dir = Path(ltx_path).resolve().parent
         else:
-            out_dir = (_project_root() / "output" / "musicclip_planner_bridge").resolve()
+            out_dir = _default_ltx_videoclip_output_dir()
         out_dir.mkdir(parents=True, exist_ok=True)
 
         brief = _normalize_creative_brief(payload.get("creative_brief") or ltx_plan.get("creative_brief"))
@@ -8289,6 +8448,9 @@ def create_ltx_director_plan(payload: dict) -> dict:
             "character_reference": {k: v for k, v in character_reference.items() if k != "warnings"},
             "character_reference_warnings": _plan_character_reference_warnings(character_reference, passed_to_model=False),
             "fps": _safe_float(ltx_plan.get("fps"), 24.0),
+            "resolution": _safe_str(bridge_generation_settings.get("ltx_resolution") or ltx_plan.get("ltx_resolution") or ltx_plan.get("resolution"), "1280x704"),
+            "ltx_resolution": _safe_str(bridge_generation_settings.get("ltx_resolution") or ltx_plan.get("ltx_resolution") or ltx_plan.get("resolution"), "1280x704"),
+            "ltx_aspect_mode": _safe_str(bridge_generation_settings.get("ltx_aspect_mode") or ltx_plan.get("ltx_aspect_mode")),
             "bridge_generation_settings": bridge_generation_settings,
             "duration_profile": duration_profile,
             "microclip_profile": microclip_profile,
@@ -8363,6 +8525,25 @@ def _parse_resolution_value(value: Any, default: str = "1280x720") -> tuple[int,
     width = max(256, min(width, 4096))
     height = max(256, min(height, 4096))
     return width, height, f"{width}x{height}"
+
+
+def _normalize_ltx23_vramlab_resolution(value: Any, default: str = "1280x704") -> tuple[int, int, str]:
+    """Map normal video/image sizes to the tuned LTX 2.3 VRAMLab buckets."""
+    width, height, _ = _parse_resolution_value(value, default)
+    portrait = bool(height > width)
+    long_side = max(width, height)
+    short_side = min(width, height)
+    if portrait:
+        if long_side >= 1500 or short_side >= 1000:
+            return 1088, 1920, "1088x1920"
+        if long_side >= 1000 or short_side >= 700:
+            return 704, 1280, "704x1280"
+        return 512, 832, "512x832"
+    if long_side >= 1500 or short_side >= 1000:
+        return 1920, 1088, "1920x1088"
+    if long_side >= 1000 or short_side >= 700:
+        return 1280, 704, "1280x704"
+    return 832, 512, "832x512"
 
 
 def _make_ltx_test_dir(plan_path: Path, shot_id: str) -> Path:
@@ -8949,15 +9130,15 @@ def _pick_hidream_model_key(root: Path) -> str:
     """Pick the HiDream model for Character Sheet image creation/edit helpers.
 
     Character-sheet workflows should prefer Dev models only.
-    Preference order:
-    1) Dev 2604 BF16
-    2) Dev 2604 FP8
-    3) older Dev BF16
-    4) older Dev FP8
+    Preference order requested by the user:
+    1) Dev FP8
+    2) Dev BF16
+    3) Dev 2604 BF16
+    4) Dev 2604 FP8
 
     Base models are intentionally excluded from this picker.
     """
-    for key in ("dev_2604_bf16", "dev_2604_fp8", "dev", "dev_fp8"):
+    for key in ("dev_fp8", "dev", "dev_2604_bf16", "dev_2604_fp8"):
         if _hidream_model_installed(root, key) and _hidream_cli_supports_model_key(root, key):
             return key
     return ""
@@ -8970,6 +9151,500 @@ def _hidream_cli_path(root: Path) -> str:
         (root / "hidream_cli.py").resolve(),
         (root / "models" / "hidream_bf16" / "run_hidream.py").resolve(),
         (root / "models" / "hidream_bf16" / "run_hidream_bf16.py").resolve(),
+    ]
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                return str(cand)
+        except Exception:
+            continue
+    return ""
+
+
+
+
+class _LtxInt4WarmBatchSession:
+    """One persistent LTX INT4 subprocess for a complete Music Clip run.
+
+    Eligibility is intentionally narrow: the command must target
+    ``ltx_int4_cli.py``, use two-stage I2V, and carry the fixed 24 GB flag that
+    auto_music_sync adds only when at least 23 GB VRAM was detected. Any other
+    command silently keeps the original isolated subprocess path.
+    """
+
+    EVENT_PREFIX = "FVLTX_EVENT "
+
+    def __init__(self, root: Path, progress_callback: Optional[Callable[[str], None]] = None) -> None:
+        self.root = Path(root).resolve()
+        self.progress_callback = progress_callback
+        self.proc: Optional[subprocess.Popen] = None
+        self.python_exe = ""
+        self.cli_path = ""
+        self.eligible = False
+        self.disabled_reason = ""
+        self.jobs_sent = 0
+        self.jobs_completed = 0
+        self.restarts = 0
+
+    def _emit(self, message: str) -> None:
+        if callable(self.progress_callback):
+            try:
+                self.progress_callback(str(message or ""))
+            except Exception:
+                pass
+
+    @staticmethod
+    def can_run(command: List[str]) -> bool:
+        if not isinstance(command, list) or len(command) < 3:
+            return False
+        try:
+            cli_name = Path(str(command[1])).name.lower()
+        except Exception:
+            return False
+        if cli_name != "ltx_int4_cli.py":
+            return False
+        rendered = [str(item) for item in command]
+        if "--no-int4-auto-vram" not in rendered:
+            # auto_music_sync adds this only for detected VRAM >=23 GB.
+            return False
+        if "--pipeline" not in rendered:
+            return False
+        try:
+            if rendered[rendered.index("--pipeline") + 1] != "two_stages":
+                return False
+        except Exception:
+            return False
+        if "--lora" in rendered:
+            return False
+        return True
+
+    def _read_event(self, line: str) -> Optional[Dict[str, Any]]:
+        if not str(line).startswith(self.EVENT_PREFIX):
+            return None
+        try:
+            data = json.loads(str(line)[len(self.EVENT_PREFIX):])
+            return data if isinstance(data, dict) else None
+        except Exception:
+            return None
+
+    def start(self, command: List[str]) -> bool:
+        if not self.can_run(command):
+            return False
+        requested_python = str(command[0])
+        requested_cli = str(command[1])
+        if self.proc is not None and self.proc.poll() is None:
+            if self.python_exe == requested_python and self.cli_path == requested_cli and self.eligible:
+                return True
+            self.close()
+
+        if self.jobs_sent > 0:
+            self.restarts += 1
+        self.python_exe = requested_python
+        self.cli_path = requested_cli
+        env = os.environ.copy()
+        env.update({
+            "PYTHONUNBUFFERED": "1",
+            "PYTHONUTF8": "1",
+            "HF_HUB_OFFLINE": "1",
+            "TRANSFORMERS_OFFLINE": "1",
+            "DIFFUSERS_OFFLINE": "1",
+            "FRAMEVISION_ROOT": str(self.root),
+        })
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+        self.proc = subprocess.Popen(
+            [requested_python, "-u", requested_cli, "--server", "--ltx-root", str(self.root)],
+            cwd=str(self.root),
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+            creationflags=creationflags,
+        )
+        while True:
+            line = self.proc.stdout.readline() if self.proc.stdout is not None else ""
+            if line == "":
+                self.disabled_reason = f"backend stopped during startup (exit code {self.proc.poll()})"
+                self.close()
+                return False
+            clean = line.rstrip("\r\n")
+            event = self._read_event(clean)
+            if event is not None and _safe_str(event.get("event")) == "ready":
+                self.eligible = bool(event.get("eligible"))
+                if not self.eligible:
+                    self.disabled_reason = _safe_str(event.get("reason"), "persistent worker is not eligible")
+                    self.close()
+                    return False
+                detected = _safe_float(event.get("detected_vram_gb"), 0.0)
+                self._emit(f"Persistent LTX INT4 worker ready ({detected:.2f} GB detected, fixed 24 GB policy).")
+                return True
+            if clean:
+                self._emit(clean)
+
+    def generate(
+        self,
+        command: List[str],
+        *,
+        log_handle: Any,
+        progress_callback: Optional[Callable[[str], None]] = None,
+    ) -> Optional[int]:
+        if not self.can_run(command):
+            return None
+        if not self.start(command):
+            return None
+        if self.proc is None or self.proc.stdin is None or self.proc.stdout is None:
+            return None
+
+        request_id = f"ltx-{time.time_ns()}-{self.jobs_sent + 1}"
+        request = {
+            "command": "generate",
+            "request_id": request_id,
+            "argv": [str(item) for item in command[2:]],
+        }
+        self.jobs_sent += 1
+        try:
+            log_handle.write("[warm backend] Reusing persistent LTX INT4 worker.\n")
+            log_handle.flush()
+        except Exception:
+            pass
+        self.proc.stdin.write(json.dumps(request, ensure_ascii=False) + "\n")
+        self.proc.stdin.flush()
+
+        while True:
+            line = self.proc.stdout.readline()
+            if line == "":
+                exit_code = self.proc.poll()
+                self.close()
+                raise RuntimeError(f"Persistent LTX INT4 worker stopped during a clip (exit code {exit_code}).")
+            clean = line.rstrip("\r\n")
+            event = self._read_event(clean)
+            if event is not None:
+                if _safe_str(event.get("request_id")) not in {"", request_id}:
+                    continue
+                event_name = _safe_str(event.get("event"))
+                if event_name == "status":
+                    message = _safe_str(event.get("message"))
+                    if message and callable(progress_callback):
+                        try:
+                            progress_callback(message)
+                        except Exception:
+                            pass
+                    continue
+                if event_name == "result":
+                    rc = _safe_int(event.get("returncode"), 1)
+                    if rc == 0:
+                        self.jobs_completed += 1
+                    return int(rc)
+                continue
+
+            try:
+                log_handle.write(line)
+                log_handle.flush()
+            except Exception:
+                pass
+            if clean and callable(progress_callback):
+                try:
+                    progress_callback(clean[:240])
+                except Exception:
+                    pass
+
+    def close(self) -> None:
+        proc = self.proc
+        self.proc = None
+        self.eligible = False
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None and proc.stdin is not None:
+                proc.stdin.write(json.dumps({"command": "quit"}) + "\n")
+                proc.stdin.flush()
+                try:
+                    proc.wait(timeout=20)
+                except Exception:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except Exception:
+                        proc.kill()
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+
+_QWEN2511_INT4_MUSIC_QUALITY_ORDER = (
+    "best-low-step",
+    "fidelity",
+    "recommended",
+    "fastest",
+)
+
+
+def _qwen2511_int4_install(root: Path) -> Dict[str, Any]:
+    model_root = (root / "models" / "qwen2511_int").resolve()
+    env_python = (root / "environments" / ".qwen2511_int" / "Scripts" / "python.exe").resolve()
+    helper = (root / "helpers" / "qwen2511_int.py").resolve()
+    profiles_path = (model_root / "model_profiles.json").resolve()
+    base = (model_root / "base" / "Qwen-Image-Edit-2511").resolve()
+
+    required = (
+        base / "model_index.json",
+        base / "vae" / "config.json",
+        base / "text_encoder" / "config.json",
+        base / "tokenizer" / "tokenizer_config.json",
+        base / "processor" / "preprocessor_config.json",
+    )
+    if not env_python.is_file() or not helper.is_file() or not profiles_path.is_file():
+        return {}
+    if not all(path.is_file() and path.stat().st_size > 0 for path in required):
+        return {}
+
+    try:
+        payload = _read_json_file(str(profiles_path))
+        models = payload.get("models") if isinstance(payload, dict) else {}
+    except Exception:
+        return {}
+    if not isinstance(models, dict):
+        return {}
+
+    for key in _QWEN2511_INT4_MUSIC_QUALITY_ORDER:
+        profile = models.get(key)
+        if not isinstance(profile, dict):
+            continue
+        rel = _safe_str(profile.get("relative_path"))
+        filename = _safe_str(profile.get("filename"))
+        checkpoint = model_root / (rel or ("int4/" + filename))
+        if checkpoint.is_file() and checkpoint.stat().st_size > 1024 * 1024:
+            return {
+                "env_python": str(env_python),
+                "helper": str(helper),
+                "model_root": str(model_root),
+                "profile_key": key,
+                "profile_label": _safe_str(profile.get("label"), key),
+                "steps": _safe_int(profile.get("steps"), 4),
+                "checkpoint": str(checkpoint),
+            }
+    return {}
+
+
+class _Qwen2511Int4BatchSession:
+    def __init__(self, root: Path, progress_callback: Optional[Callable[[str], None]] = None) -> None:
+        self.root = Path(root).resolve()
+        self.progress_callback = progress_callback
+        self.proc: Optional[subprocess.Popen] = None
+        self.install = _qwen2511_int4_install(self.root)
+
+    def _emit(self, message: str) -> None:
+        if callable(self.progress_callback):
+            try:
+                self.progress_callback(str(message or ""))
+            except Exception:
+                pass
+
+    def start(self) -> None:
+        if self.proc is not None and self.proc.poll() is None:
+            return
+        if not self.install:
+            raise RuntimeError("Qwen2511 INT4 is selected, but no usable INT4 installation was found.")
+        env = os.environ.copy()
+        env.update({
+            "PYTHONUNBUFFERED": "1",
+            "PYTHONUTF8": "1",
+            "HF_HUB_OFFLINE": "1",
+            "TRANSFORMERS_OFFLINE": "1",
+            "FRAMEVISION_ROOT": str(self.root),
+        })
+        self.proc = subprocess.Popen(
+            [
+                self.install["env_python"],
+                "-u",
+                self.install["helper"],
+                "--server",
+                "--root",
+                str(self.root),
+            ],
+            cwd=str(self.root),
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+        )
+        while True:
+            line = self.proc.stdout.readline() if self.proc.stdout is not None else ""
+            if line == "":
+                raise RuntimeError(
+                    f"Qwen2511 INT4 backend stopped during startup (exit code {self.proc.poll()})."
+                )
+            line = line.rstrip("\r\n")
+            if line.startswith("FVQWEN_EVENT "):
+                event = json.loads(line[len("FVQWEN_EVENT "):])
+                if _safe_str(event.get("event")) == "ready":
+                    return
+            elif line:
+                self._emit(line)
+
+    def generate(self, job: Dict[str, Any]) -> Dict[str, Any]:
+        self.start()
+        if self.proc is None or self.proc.stdin is None or self.proc.stdout is None:
+            raise RuntimeError("Qwen2511 INT4 backend is unavailable.")
+
+        refs = _existing_unique_reference_paths(job.get("reference_paths"), limit=5)
+        if not refs:
+            raise RuntimeError("Qwen2511 INT4 reference edit requires at least one valid reference image.")
+
+        output_path = Path(_safe_str(job.get("start_image_path"))).resolve()
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        request = {
+            "command": "generate",
+            "prompt": _safe_str(job.get("prompt")),
+            "negative_prompt": _safe_str(job.get("negative_prompt")),
+            "references": refs,
+            "loras": [],
+            "model": self.install["profile_key"],
+            "width": _safe_int(job.get("width"), 1600),
+            "height": _safe_int(job.get("height"), 896),
+            "seed": _safe_int(job.get("seed"), -1),
+            "count": 1,
+            "true_cfg_scale": 1.0,
+            "steps": _safe_int(self.install.get("steps"), 4),
+            "max_sequence_length": 512,
+            "offload": "auto",
+            "blocks_on_gpu": 1,
+            "pin_memory": False,
+            "cleanup_between": False,
+            "output": {
+                "folder": str(output_path.parent),
+                "format": "png",
+                "jpeg_quality": 95,
+                "auto_name": False,
+                "manual_name": output_path.stem,
+            },
+        }
+        self.proc.stdin.write(json.dumps(request, ensure_ascii=False) + "\n")
+        self.proc.stdin.flush()
+
+        result = None
+        while True:
+            line = self.proc.stdout.readline()
+            if line == "":
+                raise RuntimeError(
+                    f"Qwen2511 INT4 backend stopped before returning an image (exit code {self.proc.poll()})."
+                )
+            line = line.rstrip("\r\n")
+            if not line.startswith("FVQWEN_EVENT "):
+                if line:
+                    self._emit(line)
+                continue
+            event = json.loads(line[len("FVQWEN_EVENT "):])
+            event_name = _safe_str(event.get("event"))
+            if event_name == "status":
+                self._emit(_safe_str(event.get("message")))
+            elif event_name == "model_loaded":
+                self._emit(
+                    f"Loaded {_safe_str(event.get('model_label'), self.install['profile_label'])} "
+                    f"· offload={_safe_str(event.get('offload'), 'auto')}"
+                )
+            elif event_name == "error":
+                raise RuntimeError(_safe_str(event.get("message"), "Qwen2511 INT4 generation failed."))
+            elif event_name == "result":
+                result = event
+                break
+
+        outputs = [Path(_safe_str(x)).resolve() for x in _as_list((result or {}).get("outputs")) if _safe_str(x)]
+        if not outputs or not outputs[0].is_file():
+            raise RuntimeError("Qwen2511 INT4 returned no output image.")
+        generated = outputs[0]
+        if generated != output_path:
+            if output_path.exists():
+                output_path.unlink()
+            try:
+                shutil.move(str(generated), str(output_path))
+            except Exception:
+                shutil.copy2(str(generated), str(output_path))
+                try:
+                    generated.unlink()
+                except Exception:
+                    pass
+        return {
+            "ok": True,
+            "shot_id": _safe_str(job.get("shot_id")),
+            "output_image": str(output_path),
+            "profile_key": self.install["profile_key"],
+            "profile_label": self.install["profile_label"],
+            "reference_paths_passed": refs,
+        }
+
+    def close(self) -> None:
+        proc = self.proc
+        self.proc = None
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None and proc.stdin is not None:
+                proc.stdin.write(json.dumps({"command": "quit"}) + "\n")
+                proc.stdin.flush()
+                try:
+                    proc.wait(timeout=20)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    proc.kill()
+        except Exception:
+            pass
+
+
+def _run_qwen2511_int4_batch_start_images(
+    root: Path,
+    *,
+    jobs: List[Dict[str, Any]],
+    progress_callback: Optional[Callable[[str], None]] = None,
+) -> Dict[str, Any]:
+    session = _Qwen2511Int4BatchSession(root, progress_callback=progress_callback)
+    results: List[Dict[str, Any]] = []
+    try:
+        for index, job in enumerate(jobs, start=1):
+            if callable(progress_callback):
+                progress_callback(
+                    f"Qwen2511 INT4 image {index}/{len(jobs)}: {_safe_str(job.get('shot_id'))}"
+                )
+            try:
+                results.append(session.generate(job))
+            except Exception as exc:
+                results.append({
+                    "ok": False,
+                    "shot_id": _safe_str(job.get("shot_id")),
+                    "error": str(exc),
+                })
+    finally:
+        session.close()
+    ok_count = sum(1 for item in results if _safe_bool(item.get("ok"), False))
+    return {
+        "ok": ok_count == len(results),
+        "jobs": results,
+        "message": f"Qwen2511 INT4 batch finished: {ok_count}/{len(results)} image(s).",
+    }
+
+
+def _hidream_batch_cli_path(root: Path) -> str:
+    root = Path(root).resolve()
+    candidates = [
+        (root / "helpers" / "hidream_batch_cli.py").resolve(),
+        (root / "hidream_batch_cli.py").resolve(),
     ]
     for cand in candidates:
         try:
@@ -9208,6 +9883,7 @@ def _run_hidream_start_image(root: Path, *, prompt: str, negative: str, output_p
         raise RuntimeError("HiDream selected but helpers/hidream_cli.py was not found.")
     py = _hidream_python_path(root)
     defaults = _hidream_defaults_for_key(model_key)
+    _emit("HiDream priority order: Dev FP8 -> Dev BF16 -> Dev 2604 BF16 -> Dev 2604 FP8")
     _emit(f"HiDream model selected: {defaults.get('label', model_key)} ({model_key})")
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -9248,6 +9924,7 @@ def _run_hidream_start_image(root: Path, *, prompt: str, negative: str, output_p
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with log_path.open("w", encoding="utf-8", errors="replace") as lf:
         lf.write("[musicclip bridge] LTX single-shot start image generation\n")
+        lf.write("HiDream priority order: Dev FP8 -> Dev BF16 -> Dev 2604 BF16 -> Dev 2604 FP8\n")
         lf.write(f"Image model: HiDream {defaults['label']}\n")
         lf.write(f"Output: {output_path}\n")
         lf.write("Command:\n")
@@ -9303,6 +9980,106 @@ def _run_hidream_start_image(root: Path, *, prompt: str, negative: str, output_p
         "rc": rc,
         "out_file": str(output_path),
     }
+
+
+def _run_hidream_batch_start_images(root: Path, *, jobs: List[Dict[str, Any]], progress_callback: Optional[Callable[[str], None]] = None) -> Dict[str, Any]:
+    def _emit(text: str) -> None:
+        if callable(progress_callback):
+            try:
+                progress_callback(str(text or ""))
+            except Exception:
+                pass
+
+    if not jobs:
+        return {"ok": True, "jobs": [], "job_count": 0}
+    root = Path(root).resolve()
+    model_key = _pick_hidream_model_key(root)
+    if not model_key:
+        raise RuntimeError(_hidream_missing_message(root))
+    cli = _hidream_batch_cli_path(root)
+    if not cli or not os.path.isfile(cli):
+        raise RuntimeError("HiDream batch selected but helpers/hidream_batch_cli.py was not found.")
+    py = _hidream_python_path(root)
+
+    first_job = jobs[0] if isinstance(jobs[0], dict) else {}
+    batch_root = Path(_safe_str(first_job.get("output_dir") or Path(_safe_str(first_job.get("start_image_path"))).parent or root)).expanduser().resolve()
+    batch_dir = (batch_root / "_hidream_batch").resolve()
+    batch_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = batch_dir / "hidream_batch_manifest.json"
+    results_path = batch_dir / "hidream_batch_results.json"
+
+    manifest_jobs: List[Dict[str, Any]] = []
+    for job in jobs:
+        manifest_jobs.append({
+            "shot_id": _safe_str(job.get("shot_id")),
+            "prompt": _safe_str(job.get("prompt")),
+            "negative_prompt": _safe_str(job.get("negative_prompt")),
+            "output_image": _safe_str(job.get("start_image_path")),
+            "payload_json_path": _safe_str(job.get("payload_path")),
+            "log_path": _safe_str(job.get("log_path")),
+            "width": _safe_int(job.get("width"), 1280),
+            "height": _safe_int(job.get("height"), 720),
+            "seed": _safe_int(job.get("seed"), -1),
+            "steps": _safe_int(job.get("steps"), 28),
+            "guidance_scale": _safe_float(job.get("guidance_scale"), 0.0),
+            "shift": _safe_float(job.get("shift"), 1.0),
+            "scheduler_name": _safe_str(job.get("scheduler_name"), "flash"),
+            "timesteps": _safe_str(job.get("timesteps"), "none"),
+            "noise_scale_start": _safe_float(job.get("noise_scale_start"), 7.5),
+            "noise_scale_end": _safe_float(job.get("noise_scale_end"), 7.5),
+            "noise_clip_std": _safe_float(job.get("noise_clip_std"), 2.5),
+            "keep_original_aspect": _safe_bool(job.get("keep_original_aspect"), False),
+            "reference_paths": list(job.get("reference_paths") or []),
+            "debug_payload_base": dict(job.get("debug_payload_base") or {}),
+        })
+    _write_json_file(manifest_path, {
+        "timestamp": datetime.now().isoformat(timespec="seconds"),
+        "model_key": model_key,
+        "jobs": manifest_jobs,
+    })
+
+    cmd = [
+        py,
+        cli,
+        "--manifest_json", str(manifest_path),
+        "--results_json", str(results_path),
+        "--resolution_mode", "framevision",
+    ]
+    _emit(f"Loading HiDream once for a warm batch of {len(manifest_jobs)} image(s)...")
+    env = os.environ.copy()
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(root),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        bufsize=1,
+        env=env,
+    )
+    if proc.stdout:
+        for raw in proc.stdout:
+            try:
+                line = raw.decode("utf-8", errors="replace").rstrip() if isinstance(raw, bytes) else str(raw).rstrip()
+            except Exception:
+                line = str(raw).rstrip()
+            if line:
+                _emit(line[:240])
+    rc = int(proc.wait() or 0)
+    results: Dict[str, Any] = {}
+    if results_path.is_file():
+        try:
+            results = _read_json_file(str(results_path))
+        except Exception:
+            results = {}
+    if rc != 0 and not isinstance(results, dict):
+        raise RuntimeError(f"HiDream batch CLI failed (exit code {rc}).")
+    if not isinstance(results, dict):
+        raise RuntimeError("HiDream batch CLI did not return a readable results JSON.")
+    results.setdefault("rc", rc)
+    results.setdefault("manifest_json", str(manifest_path))
+    results.setdefault("results_json", str(results_path))
+    return results
+
+
 
 
 def generate_ltx_start_image_for_shot(payload: dict) -> dict:
@@ -9370,14 +10147,21 @@ def generate_ltx_start_image_for_shot(payload: dict) -> dict:
             brief,
             character_reference,
             image_prompt_keys=["director_image_prompt"],
-            passed_to_model=(image_model == "hidream"),
+            passed_to_model=(image_model in {"hidream", "qwen2511_int4"}),
         )
         character_reference = dict(shot.get("character_reference") or character_reference)
-        shot_id = _safe_str(shot.get("id")) or shot_id
+        # The explicit review shot id is authoritative. Older cancelled jobs can
+        # contain a stale positional ``index`` (for example LTX16 with index 14).
+        # Never allow that positional value to redefine the shot identity.
+        shot = dict(shot)
+        shot["id"] = shot_id
+        _sid_match = re.search(r"(\d+)$", shot_id)
+        if _sid_match:
+            shot["index"] = int(_sid_match.group(1))
         _emit(f"Selected {shot_id}")
 
         if image_model in {"existing", "use existing start image", "existing_start_image"}:
-            return {"ok": False, "message": "Use existing start image does not need generation. Pick Flux Klein 9B, Z-Image Turbo, or HiDream."}
+            return {"ok": False, "message": "Use existing start image does not need generation. Pick Flux Klein 9B, Z-Image Turbo, Krea 2, HiDream, or Qwen 2511 INT4."}
 
         out_dir_raw = _safe_str(payload.get("output_dir"))
         if out_dir_raw:
@@ -9407,22 +10191,31 @@ def generate_ltx_start_image_for_shot(payload: dict) -> dict:
         )
         if not prompt:
             return {"ok": False, "message": f"{shot_id} image prompt became empty after safety cleanup."}
-        hidream_reference_edit_resolution = "1376x768"
-        default_resolution = "1280x720"
-        resolution_source = payload.get("resolution") or shot.get("resolution")
+        requested_resolution_source = payload.get("resolution") or shot.get("resolution") or director_plan.get("resolution")
+        _req_w, _req_h, _req_res = _parse_resolution_value(requested_resolution_source, "1280x704")
+        requested_portrait = bool(_req_h > _req_w)
+        hidream_reference_edit_resolution = "896x1600" if requested_portrait else "1600x896"
+        default_resolution = "1280x704"
+        resolution_source = requested_resolution_source
         if image_model == "z_image":
-            default_resolution = "1344x768"
+            default_resolution = "768x1344" if requested_portrait else "1344x768"
+        elif image_model == "krea2":
+            default_resolution = "768x1344" if requested_portrait else "1344x768"
         elif image_model == "hidream":
-            # Keep normal HiDream start-image generation unchanged. Reference/edit
+            # Keep normal HiDream start-image generation high quality, but obey
+            # the Music Clip Creator landscape/portrait choice. Reference/edit
             # shots are lowered after reference routing below.
-            default_resolution = "1920x1088"
-            resolution_source = default_resolution
+            default_resolution = "1088x1920" if requested_portrait else "1920x1088"
+        elif image_model == "qwen2511_int4":
+            default_resolution = "896x1600" if requested_portrait else "1600x896"
         width, height, resolution = _parse_resolution_value(resolution_source, default_resolution)
         seed_raw = payload.get("seed", None)
         if seed_raw in (None, ""):
             seed = int(time.time() * 1000) % 2147483647
         else:
             seed = _safe_int(seed_raw, int(time.time() * 1000) % 2147483647)
+
+        prepare_only = _safe_bool(payload.get("prepare_only"), False)
 
         selected_reference_paths, selected_reference_paths_source = _selected_reference_paths_for_start_image_handoff(shot, character_reference, payload, director_plan, limit=5)
         available_reference_sheet_paths = _reference_available_paths_from_normalized(character_reference, limit=5)
@@ -9433,29 +10226,151 @@ def generate_ltx_start_image_for_shot(payload: dict) -> dict:
         collapsed_to_single_ref_warning = bool(loaded_reference_count > 1 and wanted_reference_count > 1 and len(selected_reference_paths) == 1)
         shot_subject_mode = _safe_str(shot.get("shot_subject_mode"), "environment_only") or "environment_only"
         image_model_forced_to_hidream_for_reference = False
-        if selected_reference_paths and image_model == "hidream":
-            # HiDream reference/edit workflow test size: keep plain HiDream
-            # generation at its existing default, but use 1376x768 whenever
-            # direct reference images are actually selected for the shot.
-            width, height, resolution = _parse_resolution_value(hidream_reference_edit_resolution, hidream_reference_edit_resolution)
+        direct_reference_models = {"hidream", "qwen2511_int4"}
+        if selected_reference_paths and image_model in direct_reference_models:
+            width, height, resolution = _parse_resolution_value(
+                hidream_reference_edit_resolution,
+                hidream_reference_edit_resolution,
+            )
             shot["image_model_reference_resolution_override"] = hidream_reference_edit_resolution
-            shot["reference_routing_reason"] = _join_parts([shot.get("reference_routing_reason"), f"HiDream reference/edit resolution override: {hidream_reference_edit_resolution}"])
-        if selected_reference_paths and image_model != "hidream":
-            # At this point references have already been selected by the prompt
-            # director / character-reference router.  Do not let a text-only image
-            # model generate random people when direct reference paths exist.
+            model_label = "Qwen2511 INT4" if image_model == "qwen2511_int4" else "HiDream"
+            shot["reference_routing_reason"] = _join_parts([
+                shot.get("reference_routing_reason"),
+                f"{model_label} reference/edit resolution override: {hidream_reference_edit_resolution}",
+            ])
+        if selected_reference_paths and image_model not in direct_reference_models:
             image_model_forced_to_hidream_for_reference = True
             image_model = "hidream"
-            # Match the HiDream reference/edit workflow size when refs force a
-            # text-only selection over to HiDream. Plain HiDream generation still
-            # keeps its existing default above.
-            width, height, resolution = _parse_resolution_value(hidream_reference_edit_resolution, hidream_reference_edit_resolution)
+            width, height, resolution = _parse_resolution_value(
+                hidream_reference_edit_resolution,
+                hidream_reference_edit_resolution,
+            )
             shot["image_model_reference_resolution_override"] = hidream_reference_edit_resolution
             shot["image_model_reference_mode"] = "direct_reference_image"
-            shot["reference_routing_reason"] = _join_parts([shot.get("reference_routing_reason"), "start-image model forced to HiDream because selected reference paths are loaded"])
-        reference_paths_to_pass = selected_reference_paths if image_model == "hidream" else []
+            shot["reference_routing_reason"] = _join_parts([
+                shot.get("reference_routing_reason"),
+                "start-image model forced to HiDream because selected reference paths are loaded",
+            ])
+        reference_paths_to_pass = (
+            selected_reference_paths if image_model in direct_reference_models else []
+        )
         character_reference_passed = False
         image_model_reference_mode = "direct_reference_image_pending" if reference_paths_to_pass else ("environment_only" if shot_subject_mode == "environment_only" else (_safe_str(shot.get("image_model_reference_mode")) or "text_only"))
+
+        debug_payload_base: Dict[str, Any] = {
+            "timestamp": datetime.now().isoformat(timespec="seconds"),
+            "shot_id": shot_id,
+            "source_director_plan_path": str(plan_path),
+            "selected_shot": shot,
+            "image_model": image_model,
+            "image_model_forced_to_hidream_for_reference": bool(image_model_forced_to_hidream_for_reference),
+            "image_model_reference_resolution_override": _safe_str(shot.get("image_model_reference_resolution_override")),
+            "selected_prompt_source": selected_prompt_source,
+            "raw_selected_image_prompt": raw_prompt,
+            "sanitized_image_prompt_used": prompt,
+            "image_prompt_word_count": _director_word_count(prompt),
+            "removed_duplicate_phrases": prompt_removed_phrases,
+            "director_raw_llm_output": shot.get("director_raw_llm_output") if isinstance(shot.get("director_raw_llm_output"), dict) and shot.get("director_raw_llm_output") else {},
+            "fallback_reason": _safe_str(shot.get("fallback_reason") or ("director_raw_llm_output_empty" if not shot.get("director_raw_llm_output") else "")),
+            "negative_prompt_used": negative,
+            "seed": seed,
+            "resolution": resolution,
+            "width": width,
+            "height": height,
+            "output_path": str(start_path),
+            "command_summary": {"type": "pending_prepare_only"} if prepare_only else {},
+            "model_files_used": {},
+            "shot_subject_mode": shot_subject_mode,
+            "visible_subject_detected": bool(shot.get("visible_subject_detected")),
+            "reference_eligible": bool(shot.get("reference_eligible")),
+            "reference_routing_reason": _safe_str(shot.get("reference_routing_reason")),
+            "available_reference_sheet_paths": available_reference_sheet_paths,
+            "loaded_reference_count": loaded_reference_count,
+            "wanted_reference_count": wanted_reference_count,
+            "selected_reference_sheet_paths": selected_reference_paths,
+            "selected_reference_sheet_paths_source": selected_reference_paths_source,
+            "selection_reason": selection_reason,
+            "source_had_full_character_reference_sheets": source_had_full_character_reference_sheets,
+            "collapsed_to_single_ref_warning": collapsed_to_single_ref_warning,
+            "reference_paths_requested_for_handoff": reference_paths_to_pass,
+            "character_reference_passed_to_image_model": False,
+            "image_model_reference_mode": image_model_reference_mode,
+            "actual_image_model_reference_paths_passed": [],
+            "reference_handoff": {
+                "reference_paths_requested": reference_paths_to_pass,
+                "reference_paths_passed": [],
+                "reference_arg_name": "pending",
+                "reference_arg_source": "prepare_only",
+                "reference_handoff_supported": bool(reference_paths_to_pass),
+                "reference_handoff_reason": "prepare_only_pending_generation",
+            },
+            "skipped_reference_reason": _safe_str("selected_reference_paths_not_added_to_image_command" if selected_reference_paths and image_model in {"hidream", "qwen2511_int4"} else "image_model_has_no_direct_reference_input" if selected_reference_paths and image_model not in {"hidream", "qwen2511_int4"} else shot.get("skipped_reference_reason") or ""),
+            "environment_prompt_omitted_subjects": bool(shot.get("environment_prompt_omitted_subjects")),
+            "character_reference": {
+                "enabled": bool(_safe_bool(character_reference.get("enabled"), False)),
+                "global_reference_sheet_path": _safe_str(character_reference.get("global_reference_sheet_path")),
+                "global_reference_direct_model_use": False,
+                "global_reference_usage": "metadata_text_context_only",
+                "reference_sheet_path": selected_reference_paths[0] if selected_reference_paths else "",
+                "character_reference_sheets": character_reference.get("character_reference_sheets") if isinstance(character_reference.get("character_reference_sheets"), dict) else {},
+                "available_reference_sheet_paths": available_reference_sheet_paths,
+                "loaded_reference_count": loaded_reference_count,
+                "wanted_reference_count": wanted_reference_count,
+                "selected_reference_sheet_paths": selected_reference_paths,
+                "selected_reference_sheet_paths_source": selected_reference_paths_source,
+                "selection_reason": selection_reason,
+                "source_had_full_character_reference_sheets": source_had_full_character_reference_sheets,
+                "collapsed_to_single_ref_warning": collapsed_to_single_ref_warning,
+                "actual_image_model_reference_paths_passed": [],
+                "passed_to_model": False,
+                "global_reference_passed_to_model": False,
+                "model_reference_mode": image_model_reference_mode,
+                "hidream_multi_reference_policy": "per_character_sheets_only",
+                "mode": "reference_sheet",
+                "shot_subject_mode": shot_subject_mode,
+                "visible_subject_detected": bool(shot.get("visible_subject_detected")),
+                "reference_eligible": bool(shot.get("reference_eligible")),
+                "reference_routing_reason": _safe_str(shot.get("reference_routing_reason")),
+                "skipped_reference_reason": _safe_str(shot.get("skipped_reference_reason")),
+                "environment_prompt_omitted_subjects": bool(shot.get("environment_prompt_omitted_subjects")),
+            },
+            "character_reference_warnings": _plan_character_reference_warnings(character_reference, passed_to_model=False),
+        }
+        if prepare_only:
+            return {
+                "ok": True,
+                "prepared": True,
+                "shot_id": shot_id,
+                "image_model": image_model,
+                "output_dir": str(test_dir),
+                "start_image_path": str(start_path),
+                "payload_path": str(payload_path),
+                "log_path": str(log_path),
+                "prompt": prompt,
+                "negative_prompt": negative,
+                "seed": seed,
+                "resolution": resolution,
+                "width": width,
+                "height": height,
+                "steps": (
+                    _safe_int(_hidream_defaults_for_key(_pick_hidream_model_key(root) or "dev").get("steps"), 28)
+                    if image_model == "hidream"
+                    else _safe_int((_qwen2511_int4_install(root) or {}).get("steps"), 4)
+                    if image_model == "qwen2511_int4"
+                    else 0
+                ),
+                "guidance_scale": _safe_float(_hidream_defaults_for_key(_pick_hidream_model_key(root) or "dev").get("guidance_scale"), 0.0) if image_model == "hidream" else 0.0,
+                "shift": _safe_float(_hidream_defaults_for_key(_pick_hidream_model_key(root) or "dev").get("shift"), 1.0) if image_model == "hidream" else 1.0,
+                "scheduler_name": _safe_str(_hidream_defaults_for_key(_pick_hidream_model_key(root) or "dev").get("scheduler_name"), "flash") if image_model == "hidream" else "",
+                "timesteps": _safe_str(_hidream_defaults_for_key(_pick_hidream_model_key(root) or "dev").get("timesteps"), "none") if image_model == "hidream" else "",
+                "noise_scale_start": 7.5,
+                "noise_scale_end": 7.5,
+                "noise_clip_std": 2.5,
+                "keep_original_aspect": False,
+                "reference_paths": list(reference_paths_to_pass),
+                "debug_payload_base": debug_payload_base,
+                "message": "Start image prepared.",
+            }
 
         command_summary: Dict[str, Any] = {}
         model_files: Dict[str, Any] = {}
@@ -9489,6 +10404,31 @@ def generate_ltx_start_image_for_shot(payload: dict) -> dict:
             )
             command_summary = result.get("command") if isinstance(result.get("command"), dict) else {"summary": result.get("command") or []}
             model_files = result.get("model_files") if isinstance(result.get("model_files"), dict) else {}
+        elif image_model == "krea2":
+            try:
+                from auto_music_sync import _musicclip_generate_krea2_start_image as _framevision_krea2_generate
+            except Exception as exc:
+                raise RuntimeError(f"Krea 2 helper could not be imported from auto_music_sync.py: {exc}")
+            result = _framevision_krea2_generate({
+                "root_dir": str(root),
+                "ltx_director_plan_path": str(plan_path),
+                "shot_id": shot_id,
+                "image_model": "krea2",
+                "seed": seed,
+                "resolution": resolution,
+                "output_dir": str(test_dir),
+                "start_image_name": start_path.name,
+                "start_image_payload_name": payload_path.name,
+                "start_image_log_name": log_path.name,
+                "image_prompt_override": prompt,
+                "progress_callback": progress_callback,
+                "own_prompts_enabled": payload.get("own_prompts_enabled", False),
+                "exact_prompt_passthrough": payload.get("exact_prompt_passthrough", False),
+                "krea2_use_loras": payload.get("krea2_use_loras"),
+                "krea2_loras": payload.get("krea2_loras"),
+            })
+            command_summary = {"type": "krea2_sdcli_delegate", "delegate": "auto_music_sync._musicclip_generate_krea2_start_image"}
+            model_files = {"delegate": "auto_music_sync._musicclip_generate_krea2_start_image"}
         elif image_model == "hidream":
             result = _run_hidream_start_image(
                 root,
@@ -9506,10 +10446,43 @@ def generate_ltx_start_image_for_shot(payload: dict) -> dict:
             model_files = result.get("model_files") if isinstance(result.get("model_files"), dict) else {}
             actual_image_model_reference_paths_passed = _existing_unique_reference_paths(result.get("actual_image_model_reference_paths_passed") or ((result.get("reference_handoff") or {}).get("reference_paths_passed") if isinstance(result.get("reference_handoff"), dict) else []), limit=5)
             reference_handoff = result.get("reference_handoff") if isinstance(result.get("reference_handoff"), dict) else {}
+        elif image_model == "qwen2511_int4":
+            session = _Qwen2511Int4BatchSession(root, progress_callback=progress_callback)
+            try:
+                qresult = session.generate({
+                    "shot_id": shot_id,
+                    "prompt": prompt,
+                    "negative_prompt": negative,
+                    "reference_paths": reference_paths_to_pass,
+                    "start_image_path": str(start_path),
+                    "width": width,
+                    "height": height,
+                    "seed": seed,
+                })
+            finally:
+                session.close()
+            result = qresult
+            command_summary = {
+                "type": "qwen2511_int4_server",
+                "profile_key": qresult.get("profile_key"),
+                "profile_label": qresult.get("profile_label"),
+            }
+            model_files = (_qwen2511_int4_install(root) or {})
+            actual_image_model_reference_paths_passed = _existing_unique_reference_paths(
+                qresult.get("reference_paths_passed"), limit=5
+            )
+            reference_handoff = {
+                "reference_paths_requested": list(reference_paths_to_pass),
+                "reference_paths_passed": list(actual_image_model_reference_paths_passed),
+                "reference_arg_name": "references",
+                "reference_arg_source": "qwen2511_int4_server",
+                "reference_handoff_supported": True,
+                "reference_handoff_reason": "direct_reference_paths_passed_to_qwen2511_int4",
+            }
         else:
             return {"ok": False, "message": f"Unknown start-image model: {image_model}"}
 
-        character_reference_passed = bool(image_model == "hidream" and actual_image_model_reference_paths_passed)
+        character_reference_passed = bool(image_model in {"hidream", "qwen2511_int4"} and actual_image_model_reference_paths_passed)
         image_model_reference_mode = "direct_reference_image" if character_reference_passed else ("environment_only" if not selected_reference_paths and shot_subject_mode == "environment_only" else "text_only_reference_not_passed")
         shot["available_reference_sheet_paths"] = available_reference_sheet_paths
         shot["loaded_reference_count"] = loaded_reference_count
@@ -9579,7 +10552,7 @@ def generate_ltx_start_image_for_shot(payload: dict) -> dict:
             "image_model_reference_mode": image_model_reference_mode,
             "actual_image_model_reference_paths_passed": actual_image_model_reference_paths_passed,
             "reference_handoff": reference_handoff,
-            "skipped_reference_reason": "" if character_reference_passed else _safe_str("selected_reference_paths_not_added_to_hidream_command" if selected_reference_paths and image_model == "hidream" else "image_model_has_no_direct_reference_input" if selected_reference_paths and image_model != "hidream" else shot.get("skipped_reference_reason") or ""),
+            "skipped_reference_reason": "" if character_reference_passed else _safe_str("selected_reference_paths_not_added_to_image_command" if selected_reference_paths and image_model in {"hidream", "qwen2511_int4"} else "image_model_has_no_direct_reference_input" if selected_reference_paths and image_model not in {"hidream", "qwen2511_int4"} else shot.get("skipped_reference_reason") or ""),
             "environment_prompt_omitted_subjects": bool(shot.get("environment_prompt_omitted_subjects")),
             "character_reference": {
                 "enabled": bool(_safe_bool(character_reference.get("enabled"), False)),
@@ -9798,6 +10771,11 @@ def _ltx23_build_vramlab_direct_args(
     audio_path: str,
     seed: Optional[int],
     lora_file: str = "",
+    msr_enabled: bool = False,
+    msr_background: str = "",
+    msr_reference_paths: Optional[List[str]] = None,
+    msr_end_frame: str = "",
+    msr_reference_frames: int = 41,
 ) -> List[str]:
     """Build the real own-workflow command. No tiny wrapper CLI, no Wan2GP CLI dependency."""
     root = Path(root).resolve()
@@ -9806,11 +10784,7 @@ def _ltx23_build_vramlab_direct_args(
     if not vram_cli.is_file():
         raise FileNotFoundError(f"Missing own LTX VRAMLab CLI: {vram_cli}")
     python_exe = _ltx23_default_python(root, settings)
-    width, height, _ = _parse_resolution_value(resolution, "1280x704")
-    # LTX 2.3 two-stage audio/video currently requires 64-divisible dimensions.
-    # Music Clip Creator may hand us 720p from the normal video settings; for
-    # this own LTX-VRAMLab bridge, always run the proven 704p profile instead.
-    width, height = 1280, 704
+    width, height, normalized_resolution = _normalize_ltx23_vramlab_resolution(resolution, "1280x704")
 
     checkpoint = _ltx23_path_from_settings(root, settings.get("checkpoint_path"), root / "models" / "ltx23" / "distilled-1.1" / "ltx-2.3-22b-distilled-1.1.safetensors")
     gemma = _ltx23_path_from_settings(root, settings.get("gemma_root"), root / "models" / "ltx23" / "text_encoder" / "lightricks_gemma_original")
@@ -9820,9 +10794,13 @@ def _ltx23_build_vramlab_direct_args(
     profile = _safe_str(settings.get("vram_profile"), "24")
     if profile not in {"auto", "24", "16", "12"}:
         profile = "24"
-    vram_lab = _safe_str(settings.get("vram_lab"), "safe").lower()
-    if vram_lab not in {"off", "safe", "edge", "balanced", "aggressive"}:
-        vram_lab = "safe"
+    # Music Clip FP16/FP8 must always run through VRAM Lab.  Do not inherit
+    # the normal LTX UI's saved vram_lab=off state from ltx23_ui.json, because
+    # that setting belongs to the standalone LTX UI and can otherwise disable
+    # the required Music Clip memory path.  Keep the conservative supported
+    # profile here; INT4 uses its separate builder and retains its existing
+    # >=23 GB fixed-profile / no-auto-VRAM policy.
+    vram_lab = "safe"
 
     use_seed = int(seed if seed is not None else _safe_int(settings.get("seed"), 12345))
     cmd: List[str] = [
@@ -9872,7 +10850,7 @@ def _ltx23_build_vramlab_direct_args(
 
     try:
         image = Path(start_image_path).expanduser()
-        if image.is_file():
+        if image.is_file() and not bool(msr_enabled):
             cmd.extend([
                 "--i2v-image", str(image.resolve()),
                 "--i2v-image-frame", "0",
@@ -9882,12 +10860,42 @@ def _ltx23_build_vramlab_direct_args(
     except Exception:
         pass
 
+    if bool(msr_enabled):
+        cmd.append("--msr-enabled")
+        if msr_background and Path(msr_background).expanduser().is_file():
+            cmd.extend(["--msr-background", str(Path(msr_background).expanduser().resolve())])
+        refs = [str(Path(x).expanduser().resolve()) for x in list(msr_reference_paths or []) if x and Path(x).expanduser().is_file()]
+        for index, ref in enumerate(refs[:4], start=1):
+            cmd.extend([f"--msr-ref-{index}", ref])
+        allowed_ref_frames = min((17,25,33,41), key=lambda x: abs(x-int(msr_reference_frames or 41)))
+        cmd.extend(["--msr-frame-count", str(allowed_ref_frames)])
+        if msr_end_frame and Path(msr_end_frame).expanduser().is_file():
+            cmd.extend(["--msr-end-frame", str(Path(msr_end_frame).expanduser().resolve())])
+        msr_lora = _safe_str(lora_file)
+        if not msr_lora:
+            candidates = []
+            for search_root in (root / "models" / "loras", root / "models" / "ltx23"):
+                if not search_root.is_dir():
+                    continue
+                for candidate in search_root.rglob("*.safetensors"):
+                    name = candidate.name.lower().replace("-", "_").replace(" ", "_")
+                    if "msr" in name or ("ic" in name and "lora" in name) or ("multi" in name and "ref" in name):
+                        version_match = re.search(r"(?:^|[_\.])v(\d+)(?:[_\.]|$)", name)
+                        version = int(version_match.group(1)) if version_match else 0
+                        candidates.append((version, candidate.stat().st_mtime, candidate))
+            if candidates:
+                candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+                msr_lora = str(candidates[0][2])
+        if not msr_lora or not Path(msr_lora).is_file():
+            raise FileNotFoundError("Native MSR needs an MSR/IC-LoRA safetensors file under models/loras or models/ltx23, or in the selected LTX LoRA field.")
+        cmd.extend(["--lora", str(Path(msr_lora).resolve()), "1.0"])
+
     spatial = _ltx23_path_from_settings(root, settings.get("spatial_upsampler_path"), root / "models" / "ltx23" / "spatial_upsampler" / "ltx-2.3-spatial-upscaler-x2-1.1.safetensors")
     _ltx23_append_existing(cmd, "--spatial-upsampler-path", spatial)
 
     cmd.extend([
         "--extra",
-        "--video-cfg-guidance-scale", str(_safe_float(settings.get("video_cfg_guidance_scale"), 2.0)),
+        "--video-cfg-guidance-scale", str(_safe_float(settings.get("video_cfg_guidance_scale"), 3.0)),
         "--video-stg-guidance-scale", str(_safe_float(settings.get("video_stg_guidance_scale"), 0.0)),
         "--video-rescale-scale", str(_safe_float(settings.get("video_rescale_scale"), 0.7)),
         "--audio-cfg-guidance-scale", str(_safe_float(settings.get("audio_cfg_guidance_scale"), 1.0)),
@@ -10748,17 +11756,44 @@ def run_single_ltx_shot_test(payload: dict) -> dict:
         sync_clip_path = _safe_child_file_path(test_dir, payload.get("sync_clip_name"), f"{stem}_ltx_sync.mp4")
         duration_report_path = _safe_child_file_path(test_dir, payload.get("duration_report_name"), f"{stem}_duration_report.json")
 
-        image_mode = _safe_str(payload.get("image_mode"), "existing").lower() or "existing"
+        seed_raw = payload.get("seed", None)
+        seed = None
+        if seed_raw not in (None, ""):
+            seed = _safe_int(seed_raw, -1)
+
+        from musicclip_planner_bridge import (
+            _resolve_msr_shot_pack,
+            _stage_msr_background_for_resolution,
+            _stage_msr_end_frame_copy,
+            _prefix_msr_characters_subjects,
+        )
+        msr_pack = _resolve_msr_shot_pack(payload, director_plan, shot_id, seed)
+        if msr_pack.get("enabled"):
+            if not msr_pack.get("background"):
+                return {"ok": False, "message": "MSR is enabled, but no readable background image is available."}
+            if not msr_pack.get("references"):
+                return {"ok": False, "message": "MSR is enabled, but no readable subject/object reference is available."}
+
+        image_mode = "msr" if msr_pack.get("enabled") else (_safe_str(payload.get("image_mode"), "existing").lower() or "existing")
         if image_mode in {"use existing start image", "existing_start_image"}:
             image_mode = "existing"
-        if image_mode == "existing":
+        if image_mode == "msr":
+            start_image_path = _safe_str(msr_pack.get("background"))
+            image_generation_result = {
+                "msr_enabled": True,
+                "msr_background": start_image_path,
+                "msr_reference_paths": list(msr_pack.get("references") or []),
+                "msr_image_refs": list(msr_pack.get("image_refs") or []),
+            }
+            _emit(f"MSR background for {shot_id}: {os.path.basename(start_image_path)}")
+        elif image_mode == "existing":
             existing = _safe_str(payload.get("existing_start_image_path"))
             if not existing:
                 return {"ok": False, "message": "Use existing start image is selected, but no start image path was provided."}
             _emit("Using existing start image...")
             start_image_path = _copy_existing_start_image(existing, start_path)
             image_generation_result: Dict[str, Any] = {}
-        elif image_mode in {"flux_klein_9b", "z_image", "hidream"}:
+        elif image_mode in {"flux_klein_9b", "z_image", "krea2", "hidream"}:
             _emit(f"Preparing start image with {image_mode.replace('_', ' ')}...")
             start_payload: Dict[str, Any] = {
                 "root_dir": str(root),
@@ -10792,22 +11827,99 @@ def run_single_ltx_shot_test(payload: dict) -> dict:
             shot=shot,
             prompt_is_timestamped=prompt_is_timestamped,
         )
+        if msr_pack.get("enabled"):
+            prompt = _prefix_msr_characters_subjects(prompt, brief)
         negative = _safe_str(shot.get("director_negative_prompt"))
         if not prompt:
             return {"ok": False, "message": f"{shot_id} has no director timestamped video prompt."}
 
         fps = max(1, _safe_int(shot.get("target_fps"), _safe_int(director_plan.get("fps"), 24)))
+        backend = _normalize_ltx_generation_backend(payload.get("ltx_backend") or payload.get("ltx_generation_backend"), root)
+        max_generation_frames = 0
+        if backend == "vramlab":
+            bridge_settings = payload.get("bridge_generation_settings") if isinstance(payload.get("bridge_generation_settings"), dict) else {}
+            requested_cap_frames = _safe_int(payload.get("ltx_max_generation_frames"), _safe_int(bridge_settings.get("ltx_max_generation_frames"), 0))
+            requested_cap_seconds = _safe_float(payload.get("ltx_max_generation_seconds"), _safe_float(bridge_settings.get("ltx_max_generation_seconds"), 0.0))
+            cap_info = _cap_ltx_shot_timing_to_generation_limit(
+                shot, fps, reason="musicclip_ltx_vramlab",
+                max_frames_override=requested_cap_frames,
+                max_seconds_override=requested_cap_seconds,
+            )
+            max_generation_frames = _safe_int(cap_info.get("max_frames"), requested_cap_frames or 241)
+            if bool(cap_info.get("changed")):
+                _emit(f"LTX-VRAMLab cap active: clamped {shot_id} plan to {cap_info.get('max_seconds'):.2f}s / {max_generation_frames} frames before building the command.")
         timing_plan = _ltx_generation_timing_plan(shot, fps)
         planned_frames = _safe_int(timing_plan.get("planned_target_frames"), max(1, _safe_int(shot.get("target_frames"), int(round(max(0.1, _safe_float(shot.get("duration"), 5.0)) * fps)))))
         frames = max(1, _safe_int(timing_plan.get("requested_generation_frames"), planned_frames))
+        if backend == "vramlab" and max_generation_frames > 0:
+            frames = min(int(frames), int(max_generation_frames))
         steps = max(1, _safe_int(payload.get("steps"), 8))
-        resolution = _safe_str(payload.get("resolution") or shot.get("resolution"), "1280x720") or "1280x720"
-        seed_raw = payload.get("seed", None)
-        seed = None
-        if seed_raw not in (None, ""):
-            seed = _safe_int(seed_raw, -1)
+        resolution = _safe_str(payload.get("resolution") or shot.get("resolution") or director_plan.get("resolution"), "1280x704") or "1280x704"
+        if msr_pack.get("enabled"):
+            try:
+                staged_background = _stage_msr_background_for_resolution(
+                    _safe_str(msr_pack.get("background")), test_dir, shot_id, resolution, root
+                )
+            except Exception as exc:
+                return {"ok": False, "message": str(exc), "output_dir": str(test_dir)}
+            msr_pack["original_background"] = _safe_str(msr_pack.get("background"))
+            msr_pack["background"] = staged_background
+            msr_pack["image_refs"] = [staged_background] + list(msr_pack.get("references") or [])
+            if msr_pack.get("end_frame"):
+                msr_pack["original_end_frame"] = _safe_str(msr_pack.get("end_frame"))
+                msr_pack["end_frame"] = _stage_msr_end_frame_copy(
+                    _safe_str(msr_pack.get("end_frame")), test_dir, shot_id
+                )
+            start_image_path = staged_background
+            image_generation_result.update({
+                "msr_original_background": msr_pack.get("original_background"),
+                "msr_background": staged_background,
+                "msr_image_refs": list(msr_pack.get("image_refs") or []),
+                "msr_end_frame": _safe_str(msr_pack.get("end_frame")),
+            })
+            _emit(f"MSR background resized/staged for {shot_id}: {resolution}")
 
-        audio_path = _safe_str(shot.get("audio_clip_path"))
+        # Resolve the audio guide from the explicit shot identity only. Do not
+        # use ``index`` or a stale ``audio_clip_path`` from an old/cancelled job.
+        expected_stem = _safe_stem(shot_id).lower()
+        canonical_audio_path = (plan_path.parent / "audio_chunks" / f"{_safe_stem(shot_id)}.wav").resolve()
+        audio_path = ""
+
+        # Newer plans may already contain identity-safe fields. Accept them only
+        # when the filename itself matches the selected shot id.
+        for _audio_key in ("ltx_audio_chunk_path", "audio_chunk_path"):
+            _candidate = _safe_str(shot.get(_audio_key))
+            try:
+                if _candidate and Path(_candidate).stem.lower() == expected_stem and os.path.isfile(_candidate):
+                    audio_path = _candidate
+                    break
+            except Exception:
+                pass
+
+        if canonical_audio_path.is_file():
+            audio_path = str(canonical_audio_path)
+        else:
+            # Rebuild the canonical LTXxx.wav directly from this shot's own
+            # song_start/song_end timing. _refresh_ltx_audio_chunk_for_shot uses
+            # the shot id for the filename and does not rely on list position.
+            repair_warnings: List[str] = []
+            try:
+                _refresh_ltx_audio_chunk_for_shot(root, plan_path, director_plan, shot, repair_warnings)
+            except Exception as exc:
+                repair_warnings.append(str(exc))
+            for warning in repair_warnings:
+                _emit(f"Warning: {warning}")
+            if canonical_audio_path.is_file():
+                audio_path = str(canonical_audio_path)
+                _emit(f"Rebuilt identity-safe audio guide for {shot_id}: {canonical_audio_path.name}")
+
+        # Repair all in-memory aliases so the debug payload and any downstream
+        # backend builder see the same identity-safe path.
+        if audio_path:
+            shot["audio_clip_path"] = audio_path
+            shot["audio_chunk_path"] = audio_path
+            shot["ltx_audio_chunk_path"] = audio_path
+            _emit(f"Audio guide locked to {shot_id}: {Path(audio_path).name}")
         audio_ok = bool(audio_path and os.path.isfile(audio_path))
         needs_lipsync = _safe_bool(shot.get("needs_lipsync"), False)
         allow_no_audio = _safe_bool(payload.get("allow_no_audio"), False)
@@ -10817,15 +11929,6 @@ def run_single_ltx_shot_test(payload: dict) -> dict:
             _emit(f"Warning: no WAV audio guide found for {shot_id}; running without audio guide.")
             audio_path = ""
 
-        backend = _normalize_ltx_generation_backend(payload.get("ltx_backend") or payload.get("ltx_generation_backend"), root)
-        if backend == "vramlab":
-            max_vramlab_seconds = 10.0
-            max_vramlab_frames = 241
-            capped_by_seconds = max(1, int(round(max_vramlab_seconds * max(1, int(fps)))))
-            capped_frames = max(1, min(max_vramlab_frames, capped_by_seconds))
-            if int(frames) > int(capped_frames):
-                _emit(f"LTX-VRAMLab cap active: limiting shot length to {max_vramlab_seconds:.1f}s / {capped_frames} frames for this workflow.")
-                frames = int(capped_frames)
         bridge_cfg = _ltx23_bridge_config(root)
         wangp_root = _safe_str(payload.get("wangp_root") or bridge_cfg.get("wangp_root"))
         wgp_py = _safe_str(payload.get("wgp_py") or bridge_cfg.get("wgp_py"))
@@ -10869,6 +11972,11 @@ def run_single_ltx_shot_test(payload: dict) -> dict:
                     audio_path=str(audio_for_args),
                     seed=seed,
                     lora_file=lora_file,
+                    msr_enabled=bool(msr_pack.get("enabled")),
+                    msr_background=_safe_str(msr_pack.get("background")),
+                    msr_reference_paths=[_safe_str(x) for x in list(msr_pack.get("references") or [])],
+                    msr_end_frame=_safe_str(msr_pack.get("end_frame")),
+                    msr_reference_frames=int(msr_pack.get("reference_frames") or 41),
                 )
 
             built = [
@@ -10896,6 +12004,13 @@ def run_single_ltx_shot_test(payload: dict) -> dict:
                 built += ["--lora-json", lora_json]
             if lora_file or lora_json:
                 built += ["--lora-multiplier", str(float(lora_multiplier))]
+            if msr_pack.get("enabled"):
+                built += ["--msr-enabled", "--msr-background", _safe_str(msr_pack.get("background"))]
+                for ref in list(msr_pack.get("references") or [])[:4]:
+                    built += ["--msr-ref", _safe_str(ref)]
+                if _safe_str(msr_pack.get("end_frame")):
+                    built += ["--msr-end-frame", _safe_str(msr_pack.get("end_frame"))]
+                built += ["--msr-reference-frames", str(int(msr_pack.get("reference_frames") or 41))]
             return built
 
         planned_duration_for_retry = _safe_float(timing_plan.get("planned_duration"), 0.0)
@@ -10904,6 +12019,18 @@ def run_single_ltx_shot_test(payload: dict) -> dict:
         attempt_records: List[Dict[str, Any]] = []
         rc = -1
         args = _build_ltx_args(clip_path, frames)
+        if msr_pack.get("enabled"):
+            rendered_args = [str(x) for x in args]
+            cli_name = Path(rendered_args[1]).name.lower() if len(rendered_args) > 1 else ""
+            if "--msr-enabled" not in rendered_args:
+                raise RuntimeError("MSR routing error: backend command was built without --msr-enabled; refusing ordinary I2V fallback.")
+            if cli_name == "ltx_int4_cli.py":
+                missing = [flag for flag in ("--msr-background", "--msr-ref", "--msr-lora") if flag not in rendered_args]
+                if missing:
+                    raise RuntimeError("MSR INT4 routing error: missing " + ", ".join(missing))
+            elif cli_name == "ltx23_vram_lab_cli.py":
+                if not any(flag in rendered_args for flag in ("--msr-ref-1", "--msr-ref-2", "--msr-ref-3", "--msr-ref-4")):
+                    raise RuntimeError("MSR VRAM Lab routing error: no --msr-ref-N arguments were added.")
         final_frames_used = int(frames)
         final_clip_path = Path(clip_path)
         generation_duration_ok = False
@@ -10932,6 +12059,7 @@ def run_single_ltx_shot_test(payload: dict) -> dict:
             "requested_generation_frames": frames,
             "resolution": resolution,
             "ltx_generation_backend": backend,
+            "msr_pack": msr_pack,
             "steps": steps,
             "seed": seed,
             "ltx_lora_file": lora_file,
@@ -11025,27 +12153,46 @@ def run_single_ltx_shot_test(payload: dict) -> dict:
                 lf.write(f"Requested fps: {fps}\n")
                 lf.write(f"Audio guide: {audio_path or 'disabled'}\n\n")
                 lf.flush()
-                proc = subprocess.Popen(
-                    attempt_args,
-                    cwd=str(root),
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    bufsize=1,
-                    universal_newlines=True,
-                    encoding="utf-8",
-                    errors="replace",
-                )
-                assert proc.stdout is not None
-                for line in proc.stdout:
+                warm_session = payload.get("_ltx_int4_warm_session")
+                warm_rc: Optional[int] = None
+                if isinstance(warm_session, _LtxInt4WarmBatchSession):
                     try:
-                        lf.write(line)
+                        warm_rc = warm_session.generate(
+                            attempt_args,
+                            log_handle=lf,
+                            progress_callback=_emit,
+                        )
+                    except Exception as warm_exc:
+                        # A dead worker is restarted by the outer full-run retry.
+                        # Keep the current shot failure visible instead of silently
+                        # launching a second model process alongside a damaged one.
+                        lf.write(f"\n[warm backend error] {type(warm_exc).__name__}: {warm_exc}\n")
                         lf.flush()
-                    except Exception:
-                        pass
-                    txt = str(line or "").strip()
-                    if txt:
-                        _emit(txt[:240])
-                rc = int(proc.wait() or 0)
+                        warm_rc = 1
+                if warm_rc is None:
+                    proc = subprocess.Popen(
+                        attempt_args,
+                        cwd=str(root),
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        bufsize=1,
+                        universal_newlines=True,
+                        encoding="utf-8",
+                        errors="replace",
+                    )
+                    assert proc.stdout is not None
+                    for line in proc.stdout:
+                        try:
+                            lf.write(line)
+                            lf.flush()
+                        except Exception:
+                            pass
+                        txt = str(line or "").strip()
+                        if txt:
+                            _emit(txt[:240])
+                    rc = int(proc.wait() or 0)
+                else:
+                    rc = int(warm_rc)
                 lf.write(f"\nExit code: {rc}\n")
 
             actual_attempt_duration = _probe_media_duration_seconds(root, attempt_clip_path) if attempt_clip_path.is_file() else 0.0
@@ -11096,6 +12243,11 @@ def run_single_ltx_shot_test(payload: dict) -> dict:
             # increases, so add a full planned slot plus the short-shot pad.
             jump_frames = int(math.ceil((planned_duration_for_retry + float(LTX_SHORT_SHOT_EXTRA_PAD_SECONDS)) * float(max(1, fps))))
             next_frames = max(next_frames, current_frames + jump_frames, int(math.ceil(float(LTX_SHORT_SHOT_MIN_REQUEST_SECONDS) * float(max(1, fps)))))
+            if backend == "vramlab" and max_generation_frames > 0:
+                if int(current_frames) >= int(max_generation_frames):
+                    _emit(f"LTX returned {actual_attempt_duration:.2f}s for planned {planned_duration_for_retry:.2f}s, but the LTX-VRAMLab frame cap is already reached ({max_generation_frames} frames). Not requesting more than the allowed maximum.")
+                    break
+                next_frames = min(int(next_frames), int(max_generation_frames))
             _emit(f"LTX returned {actual_attempt_duration:.2f}s for planned {planned_duration_for_retry:.2f}s. Creating a new longer raw clip with more frames and a longer audio guide; no freeze or slow-motion padding.")
             current_frames = int(next_frames)
 
@@ -11272,12 +12424,205 @@ def _write_full_run_text_report(path: Path, report: Dict[str, Any]) -> None:
     path.write_text("\n".join(lines), encoding="utf-8")
 
 
-def run_all_ltx_director_shots(payload: dict) -> dict:
-    """Generate all LTX director shots one-by-one.
 
-    Uses the already-working single-shot path for each shot:
-    start image -> LTX image-to-video with WAV audio guide -> duration correction.
+def _ltx_own_images_request(payload: Dict[str, Any], director_plan: Dict[str, Any]) -> Dict[str, Any]:
+    """Resolve the Music Clip Creator's supplied-image workflow.
+
+    Own images replace text-to-image generation. They are copied into the real
+    dated full-run directory before the video phase starts, using the same
+    LTXxx_start.png names as a normal generated-image run.
     """
+    payload = payload if isinstance(payload, dict) else {}
+    director_plan = director_plan if isinstance(director_plan, dict) else {}
+    settings = payload.get("bridge_generation_settings") if isinstance(payload.get("bridge_generation_settings"), dict) else {}
+    meta = director_plan.get("own_images") if isinstance(director_plan.get("own_images"), dict) else {}
+
+    selected = _safe_bool(
+        payload.get(
+            "own_images_selected",
+            payload.get(
+                "own_images_enabled",
+                settings.get("own_images_selected", settings.get("own_images_enabled", meta.get("enabled", False))),
+            ),
+        ),
+        False,
+    )
+
+    raw_paths: List[Any] = []
+    for source in (payload, settings, meta):
+        if not isinstance(source, dict):
+            continue
+        for key in ("own_image_paths", "source_paths", "images", "paths"):
+            value = source.get(key)
+            if isinstance(value, list) and value:
+                raw_paths = list(value)
+                break
+        if raw_paths:
+            break
+
+    valid_paths: List[str] = []
+    seen = set()
+    for value in raw_paths:
+        text = _safe_str(value).strip().strip('"')
+        if not text:
+            continue
+        try:
+            path = str(Path(text).expanduser().resolve())
+        except Exception:
+            path = text
+        if not os.path.isfile(path):
+            continue
+        norm = os.path.normcase(path)
+        if norm in seen:
+            continue
+        seen.add(norm)
+        valid_paths.append(path)
+
+    return {
+        "selected": bool(selected),
+        "enabled": bool(selected and valid_paths) or bool(_safe_bool(meta.get("enabled"), False)),
+        "paths": valid_paths,
+        "meta": meta,
+    }
+
+
+def _copy_own_image_to_full_run(source: str, target: Path) -> str:
+    source_path = Path(_safe_str(source).strip().strip('"')).expanduser().resolve()
+    if not source_path.is_file():
+        raise FileNotFoundError(f"Supplied start image was not found: {source_path}")
+    target = Path(target).expanduser().resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        from PIL import Image
+        with Image.open(str(source_path)) as image:
+            image.convert("RGB").save(str(target), format="PNG")
+    except Exception:
+        # LTX/Pillow identify image content from the header, so preserving the
+        # original bytes is still preferable to losing the supplied image.
+        shutil.copy2(str(source_path), str(target))
+    if not target.is_file() or target.stat().st_size <= 0:
+        raise RuntimeError(f"Could not create full-run start image: {target}")
+    return str(target)
+
+
+def _prepare_own_images_in_full_run(
+    *,
+    payload: Dict[str, Any],
+    director_plan: Dict[str, Any],
+    shots: List[Dict[str, Any]],
+    plan_path: Path,
+    run_dir: Path,
+) -> Dict[str, str]:
+    config = _ltx_own_images_request(payload, director_plan)
+    if not config.get("enabled"):
+        return {}
+
+    source_paths = list(config.get("paths") or [])
+    meta = config.get("meta") if isinstance(config.get("meta"), dict) else {}
+
+    # Resumes may no longer have the original UI list. Recover the source path
+    # from the plan's previous assignments/shot fields.
+    if not source_paths:
+        for item in meta.get("assignments", []) if isinstance(meta.get("assignments"), list) else []:
+            if not isinstance(item, dict):
+                continue
+            value = _safe_str(item.get("source_path") or item.get("assigned_path"))
+            if value and os.path.isfile(value) and value not in source_paths:
+                source_paths.append(value)
+    if not source_paths:
+        for shot in shots:
+            for key in ("own_image_source_path", "existing_start_image_path", "start_image_path", "current_start_image_path", "image_path"):
+                value = _safe_str(shot.get(key))
+                if value and os.path.isfile(value):
+                    source_paths.append(value)
+                    break
+
+    if not source_paths:
+        raise RuntimeError("Use own images is enabled, but no readable supplied images were found in the payload or director plan.")
+
+    shot_count = len(shots)
+    source_count = len(source_paths)
+    assignment_indices: List[int] = []
+    old_assignments = meta.get("assignments") if isinstance(meta.get("assignments"), list) else []
+    if len(old_assignments) == shot_count:
+        try:
+            candidate = [int(item.get("source_index")) for item in old_assignments if isinstance(item, dict)]
+            if len(candidate) == shot_count and all(0 <= idx < source_count for idx in candidate):
+                assignment_indices = candidate
+        except Exception:
+            assignment_indices = []
+
+    if not assignment_indices:
+        import random
+        seed = _safe_int(meta.get("assignment_seed"), 0) or _safe_int(payload.get("seed"), 0)
+        if seed <= 0:
+            seed = int(time.time_ns() & 0x7FFFFFFF) or 1
+        rng = random.Random(seed)
+        if source_count == shot_count:
+            assignment_indices = list(range(source_count))
+        elif source_count > shot_count:
+            assignment_indices = sorted(rng.sample(range(source_count), shot_count))
+        else:
+            assignment_indices = list(range(source_count))
+            assignment_indices.extend(rng.randrange(source_count) for _ in range(shot_count - source_count))
+    else:
+        seed = _safe_int(meta.get("assignment_seed"), 0)
+
+    prepared: Dict[str, str] = {}
+    assignments: List[Dict[str, Any]] = []
+    for index, shot in enumerate(shots, start=1):
+        sid = _safe_str(shot.get("id") or shot.get("shot_id")) or f"LTX{index:02d}"
+        stem = _safe_stem(sid)
+        source_index = int(assignment_indices[index - 1])
+        source_path = source_paths[source_index]
+        target_path = (run_dir / f"{stem}_start.png").resolve()
+        normal_start = _copy_own_image_to_full_run(source_path, target_path)
+        prepared[sid] = normal_start
+        shot.update({
+            "id": sid,
+            "existing_start_image_path": normal_start,
+            "start_image_path": normal_start,
+            "current_start_image_path": normal_start,
+            "image_path": normal_start,
+            "image_ready": True,
+            "image_mode": "existing",
+            "image_model": "existing",
+            "source_image_model": "own_images",
+            "own_images_enabled": True,
+            "own_image_source_path": source_path,
+            "own_image_source_index": source_index,
+        })
+        assignments.append({
+            "shot_id": sid,
+            "source_index": source_index,
+            "source_path": source_path,
+            "assigned_path": normal_start,
+        })
+
+    director_plan["own_images"] = {
+        "enabled": True,
+        "source_paths": source_paths,
+        "source_count": source_count,
+        "shot_count": shot_count,
+        "assignment_seed": int(seed),
+        "assignments": assignments,
+        "full_run_dir": str(run_dir),
+        "full_run_naming": "ltx_full_run/<timestamp>/LTXxx_start.png",
+        "updated_at": datetime.now().isoformat(timespec="seconds"),
+    }
+    director_plan["own_images_enabled"] = True
+    director_plan["image_mode"] = "existing"
+    director_plan["image_model"] = "existing"
+    _write_json_file(plan_path, director_plan)
+    return prepared
+
+def run_all_ltx_director_shots(payload: dict) -> dict:
+    """Generate a complete LTX director run in two strict phases.
+
+    Phase 1 prepares every required start image (including HiDream reference
+    workflows). Phase 2 converts those prepared images to LTX clips.
+    """
+    warm_ltx_session: Optional[_LtxInt4WarmBatchSession] = None
     try:
         if not isinstance(payload, dict):
             return {"ok": False, "message": "Full LTX payload was not a dictionary."}
@@ -11317,13 +12662,39 @@ def run_all_ltx_director_shots(payload: dict) -> dict:
         if not shots:
             return {"ok": False, "message": "No shots were found in the LTX director plan."}
 
+        msr_enabled = _safe_bool(
+            payload.get("msr_enabled"),
+            _safe_bool(director_plan.get("msr_enabled"), False),
+        )
+        own_images_config = {"enabled": False} if msr_enabled else _ltx_own_images_request(payload, director_plan)
         out_dir_raw = _safe_str(payload.get("output_dir"))
-        run_dir = Path(out_dir_raw).expanduser().resolve() if out_dir_raw else _make_ltx_full_run_dir(plan_path)
+        if own_images_config.get("enabled"):
+            # Initial own-image jobs must use the normal dated full-run folder.
+            # Only accept an explicit output_dir when it is already a child of
+            # ltx_full_run (resume/retry); a job-root path is not a run folder.
+            explicit_dir = Path(out_dir_raw).expanduser().resolve() if out_dir_raw else None
+            if explicit_dir is not None and explicit_dir.parent.name.lower() == "ltx_full_run":
+                run_dir = explicit_dir
+            else:
+                run_dir = _make_ltx_full_run_dir(plan_path)
+        else:
+            run_dir = Path(out_dir_raw).expanduser().resolve() if out_dir_raw else _make_ltx_full_run_dir(plan_path)
         run_dir.mkdir(parents=True, exist_ok=True)
         report_json = run_dir / "ltx_full_run_report.json"
         report_txt = run_dir / "ltx_full_run_report.txt"
 
-        image_mode = _safe_str(payload.get("image_mode"), "flux_klein_9b").lower() or "flux_klein_9b"
+        own_prepared_images: Dict[str, str] = {}
+        if own_images_config.get("enabled"):
+            own_prepared_images = _prepare_own_images_in_full_run(
+                payload=payload,
+                director_plan=director_plan,
+                shots=shots,
+                plan_path=plan_path,
+                run_dir=run_dir,
+            )
+            _emit(f"Own images: prepared {len(own_prepared_images)} normal full-run start image(s) in {run_dir}")
+
+        image_mode = "msr" if msr_enabled else ("existing" if own_prepared_images else (_safe_str(payload.get("image_mode"), "flux_klein_9b").lower() or "flux_klein_9b"))
         if image_mode in {"use existing start image", "existing_start_image"}:
             image_mode = "existing"
         skip_completed = _safe_bool(payload.get("skip_completed"), True)
@@ -11332,7 +12703,7 @@ def run_all_ltx_director_shots(payload: dict) -> dict:
         # This handles occasional backend crashes without aborting the whole music-video run.
         ltx_retry_attempts = max(1, min(10, _safe_int(payload.get("ltx_retry_attempts"), _safe_int(payload.get("retry_attempts"), 3))))
         steps = max(1, _safe_int(payload.get("steps"), 8))
-        resolution = _safe_str(payload.get("resolution"), "1280x720") or "1280x720"
+        resolution = _safe_str(payload.get("resolution") or director_plan.get("resolution") or director_plan.get("ltx_resolution"), "1280x704") or "1280x704"
         review_continue_missing_only = _safe_bool(payload.get("review_continue_missing_only"), False)
         use_review_current_images = _safe_bool(payload.get("use_review_current_images"), False)
         review_state = _read_ltx_review_state(plan_path) if (review_continue_missing_only or use_review_current_images) else {}
@@ -11366,11 +12737,360 @@ def run_all_ltx_director_shots(payload: dict) -> dict:
             except Exception:
                 pass
 
-        _emit(f"Starting full LTX run: {len(shots)} shots")
+        # Full music-clip runs are intentionally split into two strict phases.
+        # This keeps large image models loaded long enough to finish the complete
+        # start-image batch and prevents reference/HiDream workflows from falling
+        # back to image 1 -> video 1 -> image 2 -> video 2 scheduling.
+        prepared_start_images: Dict[str, str] = dict(own_prepared_images)
+        image_phase_failures: Dict[str, str] = {}
+        if msr_enabled and _safe_bool(payload.get("msr_automate_backgrounds"), False):
+            _emit("MSR automation - generating all empty location backgrounds before LTX starts.")
+            from musicclip_planner_bridge import _prepare_automated_msr_assets
+            automated = _prepare_automated_msr_assets(payload, director_plan, shots, run_dir, root, _emit, image_generator=generate_ltx_start_image_for_shot)
+            payload = dict(payload)
+            payload["msr_background_paths"] = list(automated.get("backgrounds") or [])
+            if _safe_bool(payload.get("msr_use_end_frames"), False):
+                payload["msr_end_frame_paths"] = list(automated.get("end_frames") or [])
+            image_phase_failures.update(dict(automated.get("failures") or {}))
+            report["msr_automation"] = automated
+            if not payload["msr_background_paths"]:
+                raise RuntimeError("MSR background automation did not create any usable backgrounds.")
+            # Persist automated MSR assets immediately. Single-shot generation and
+            # the Review tab reload the director plan from disk, so keeping this
+            # only in memory loses the generated backgrounds and their prompts.
+            director_plan["msr_background_paths"] = list(payload.get("msr_background_paths") or [])
+            director_plan["msr_end_frame_paths"] = list(payload.get("msr_end_frame_paths") or [])
+            director_plan["msr_reference_paths"] = list(payload.get("msr_reference_paths") or [])
+            director_plan["msr_reference_packs"] = [list(x) for x in _as_list(payload.get("msr_reference_packs")) if _as_list(x)]
+            director_plan["msr_reference_pool_enabled"] = _safe_bool(payload.get("msr_reference_pool_enabled"), False)
+            director_plan["msr_reference_pool_first_clip_default"] = _safe_bool(payload.get("msr_reference_pool_first_clip_default"), True)
+            director_plan["msr_enabled"] = True
+            bridge_settings = director_plan.setdefault("bridge_generation_settings", {})
+            if isinstance(bridge_settings, dict):
+                bridge_settings.update({
+                    "msr_enabled": True,
+                    "msr_automate_backgrounds": True,
+                    "msr_background_paths": list(payload.get("msr_background_paths") or []),
+                    "msr_end_frame_paths": list(payload.get("msr_end_frame_paths") or []),
+                    "msr_reference_paths": list(payload.get("msr_reference_paths") or []),
+                    "msr_reference_packs": [list(x) for x in _as_list(payload.get("msr_reference_packs")) if _as_list(x)],
+                    "msr_reference_pool_enabled": _safe_bool(payload.get("msr_reference_pool_enabled"), False),
+                    "msr_reference_pool_first_clip_default": _safe_bool(payload.get("msr_reference_pool_first_clip_default"), True),
+                    "msr_use_end_frames": bool(payload.get("msr_use_end_frames")),
+                    "msr_automation_image_model": payload.get("msr_automation_image_model"),
+                })
+            _write_json_file(plan_path, director_plan)
+        if msr_enabled and _safe_bool(payload.get("msr_enhance_prompts"), False):
+            _emit("MSR prompt enhancement - inspecting backgrounds and references before clip creation.")
+            from musicclip_planner_bridge import _enhance_msr_prompts_with_qwen3vl
+            prompt_enhancement = _enhance_msr_prompts_with_qwen3vl(payload, director_plan, shots, run_dir, root, _emit)
+            report["msr_prompt_enhancement"] = prompt_enhancement
+            if int(prompt_enhancement.get("enhanced_count", 0)) <= 0:
+                raise RuntimeError("MSR prompt enhancement was enabled but no shot prompts were enhanced.")
+            # The per-shot runner opens the plan again for every clip. Save the
+            # enhanced fields now so FP16/FP8 and INT4 receive the same Qwen3-VL
+            # prompt that Wan2GP receives, and Review displays the actual prompt.
+            director_plan["msr_prompt_enhancement"] = prompt_enhancement
+            _write_json_file(plan_path, director_plan)
+        image_phase_generated = 0
+        image_phase_reused = 0
+        image_phase_skipped_for_ready_clip = 0
+        report["execution_order"] = "msr_reference_packs_then_ltx_videos" if msr_enabled else "all_start_images_then_all_ltx_videos"
+        hidream_batch_prepared_jobs: List[Dict[str, Any]] = []
+        qwen2511_int4_batch_prepared_jobs: List[Dict[str, Any]] = []
+        report["image_phase"] = {
+            "status": "running",
+            "generated_count": 0,
+            "reused_count": 0,
+            "skipped_for_ready_clip_count": 0,
+            "failed_count": 0,
+            "prepared_start_images": {},
+            "failures": {},
+        }
+        _save_report()
+
+        _emit(f"Phase 1/2 - {'assigning MSR background/reference packs' if msr_enabled else 'preparing all start images'}: {len(shots)} shots")
+        for image_idx, image_shot in enumerate(shots, start=1):
+            image_sid = _safe_str(image_shot.get("id")) or f"LTX{image_idx:02d}"
+            image_stem = _safe_stem(image_sid)
+            try:
+                if callable(payload.get("cancel_check")) and bool(payload.get("cancel_check")()):
+                    report["cancelled"] = True
+                    report["image_phase"]["status"] = "cancelled"
+                    _emit("Cancelled while preparing start images.")
+                    break
+
+                image_review_item = ((review_state.get("shots") or {}).get(image_sid) if isinstance(review_state.get("shots"), dict) else {}) or {}
+                image_review_start = _safe_str(image_review_item.get("current_start_image_path"))
+                image_review_clip = _safe_str(image_review_item.get("current_clip_path"))
+                image_review_clip_ready = bool(image_review_clip and os.path.isfile(image_review_clip))
+                image_force_review_clip = bool(
+                    use_review_current_images
+                    and image_review_start
+                    and os.path.isfile(image_review_start)
+                    and not image_review_clip_ready
+                    and _safe_bool(image_review_item.get("clip_invalidated_by_new_image"), False)
+                )
+                image_trimmed = run_dir / f"{image_stem}_ltx_trimmed.mp4"
+
+                # A ready clip needs no new image. This mirrors the video phase's
+                # skip rules so resuming a run does not waste image generations.
+                if review_continue_missing_only and image_review_clip_ready:
+                    image_phase_skipped_for_ready_clip += 1
+                    continue
+                if skip_completed and (not image_force_review_clip) and _valid_nonempty_file(image_trimmed):
+                    image_phase_skipped_for_ready_clip += 1
+                    continue
+
+                if msr_enabled:
+                    try:
+                        from musicclip_planner_bridge import _resolve_msr_shot_pack
+                        _resolve_msr_shot_pack(payload, director_plan, image_sid, payload.get("seed"))
+                        image_phase_reused += 1
+                        _emit(f"Phase 1/2 MSR pack {image_idx}/{len(shots)}: assigned references for {image_sid}")
+                        continue
+                    except Exception as msr_exc:
+                        raise RuntimeError(f"MSR reference assignment failed: {msr_exc}")
+
+                if image_force_review_clip:
+                    prepared_start_images[image_sid] = image_review_start
+                    image_phase_reused += 1
+                    _emit(f"Phase 1/2 image {image_idx}/{len(shots)}: using reviewed start image for {image_sid}")
+                    continue
+
+                if image_sid in own_prepared_images:
+                    prepared_start_images[image_sid] = own_prepared_images[image_sid]
+                    image_phase_reused += 1
+                    _emit(f"Phase 1/2 image {image_idx}/{len(shots)}: own image ready as {image_stem}_start.png")
+                    continue
+
+                if image_mode == "existing":
+                    existing_image = _shot_existing_start_image_path(image_shot)
+                    if not existing_image or not os.path.isfile(existing_image):
+                        raise RuntimeError("Use existing start image is selected, but this shot has no valid existing start image path assigned.")
+                    prepared_start_images[image_sid] = existing_image
+                    image_phase_reused += 1
+                    _emit(f"Phase 1/2 image {image_idx}/{len(shots)}: registered existing start image for {image_sid}")
+                    continue
+
+                generated_image_path = (run_dir / f"{image_stem}_start.png").resolve()
+                if skip_completed and _valid_nonempty_file(generated_image_path):
+                    prepared_start_images[image_sid] = str(generated_image_path)
+                    image_phase_reused += 1
+                    _emit(f"Phase 1/2 image {image_idx}/{len(shots)}: reusing completed start image for {image_sid}")
+                    continue
+
+                _emit(f"Phase 1/2 image {image_idx}/{len(shots)}: preparing {image_sid} with {image_mode.replace('_', ' ')}")
+                image_payload: Dict[str, Any] = {
+                    "root_dir": str(root),
+                    "ltx_director_plan_path": str(plan_path),
+                    "shot_id": image_sid,
+                    "image_model": image_mode,
+                    "seed": payload.get("seed"),
+                    "resolution": resolution,
+                    "output_dir": str(run_dir),
+                    "start_image_name": f"{image_stem}_start.png",
+                    "start_image_payload_name": f"{image_stem}_start_image_payload.json",
+                    "start_image_log_name": f"{image_stem}_imagegen.log.txt",
+                    "progress_callback": lambda msg, _sid=image_sid: _emit(f"{_sid}: {msg}"),
+                }
+                if "character_reference" in payload:
+                    image_payload["character_reference"] = payload.get("character_reference")
+                prepared = generate_ltx_start_image_for_shot(dict(image_payload, prepare_only=True))
+                if not isinstance(prepared, dict) or not bool(prepared.get("ok")):
+                    raise RuntimeError(_safe_str(prepared.get("message") if isinstance(prepared, dict) else "", "Start image preparation failed.") or "Start image preparation failed.")
+                prepared_model = _safe_str(prepared.get("image_model"), image_mode)
+                if prepared_model == "hidream":
+                    hidream_batch_prepared_jobs.append(prepared)
+                    _emit(f"Phase 1/2 image {image_idx}/{len(shots)}: queued {image_sid} for warm HiDream batch")
+                elif prepared_model == "qwen2511_int4":
+                    qwen2511_int4_batch_prepared_jobs.append(prepared)
+                    _emit(f"Phase 1/2 image {image_idx}/{len(shots)}: queued {image_sid} for warm Qwen2511 INT4 batch")
+                else:
+                    image_result = generate_ltx_start_image_for_shot(image_payload)
+                    if not isinstance(image_result, dict) or not bool(image_result.get("ok")):
+                        raise RuntimeError(_safe_str(image_result.get("message") if isinstance(image_result, dict) else "", "Start image generation failed.") or "Start image generation failed.")
+                    final_image_path = _safe_str(image_result.get("start_image_path"))
+                    if not final_image_path or not os.path.isfile(final_image_path):
+                        raise RuntimeError("Start image generation reported success, but no start image file was found.")
+                    prepared_start_images[image_sid] = final_image_path
+                    image_phase_generated += 1
+            except Exception as image_exc:
+                image_phase_failures[image_sid] = str(image_exc)
+                _emit(f"Start image failed for {image_sid}: {image_exc}")
+
+            report["image_phase"].update({
+                "generated_count": image_phase_generated,
+                "reused_count": image_phase_reused,
+                "skipped_for_ready_clip_count": image_phase_skipped_for_ready_clip,
+                "failed_count": len(image_phase_failures),
+                "prepared_start_images": dict(prepared_start_images),
+                "failures": dict(image_phase_failures),
+            })
+            _save_report()
+
+        if qwen2511_int4_batch_prepared_jobs and not _safe_bool(report.get("cancelled"), False):
+            try:
+                _emit(
+                    f"Phase 1/2 - running warm Qwen2511 INT4 batch for "
+                    f"{len(qwen2511_int4_batch_prepared_jobs)} queued image(s)"
+                )
+                batch_results = _run_qwen2511_int4_batch_start_images(
+                    root,
+                    jobs=qwen2511_int4_batch_prepared_jobs,
+                    progress_callback=lambda msg: _emit(f"Qwen2511 INT4 batch: {msg}"),
+                )
+                result_map = {}
+                if isinstance(batch_results.get("jobs"), list):
+                    for item in batch_results.get("jobs") or []:
+                        if isinstance(item, dict):
+                            result_map[_safe_str(item.get("shot_id"))] = item
+                for prepared in qwen2511_int4_batch_prepared_jobs:
+                    sid = _safe_str(prepared.get("shot_id"))
+                    res = result_map.get(sid) or {}
+                    final_image_path = _safe_str(
+                        res.get("output_image") or prepared.get("start_image_path")
+                    )
+                    if bool(res.get("ok")) and final_image_path and os.path.isfile(final_image_path):
+                        prepared_start_images[sid] = final_image_path
+                        image_phase_generated += 1
+                    else:
+                        image_phase_failures[sid] = _safe_str(
+                            res.get("error")
+                            or batch_results.get("message")
+                            or "Qwen2511 INT4 batch generation failed."
+                        )
+                        _emit(f"Start image failed for {sid}: {image_phase_failures[sid]}")
+                    report["image_phase"].update({
+                        "generated_count": image_phase_generated,
+                        "reused_count": image_phase_reused,
+                        "skipped_for_ready_clip_count": image_phase_skipped_for_ready_clip,
+                        "failed_count": len(image_phase_failures),
+                        "prepared_start_images": dict(prepared_start_images),
+                        "failures": dict(image_phase_failures),
+                    })
+                    _save_report()
+            except Exception as batch_exc:
+                batch_msg = str(batch_exc)
+                for prepared in qwen2511_int4_batch_prepared_jobs:
+                    sid = _safe_str(prepared.get("shot_id"))
+                    if sid not in prepared_start_images and sid not in image_phase_failures:
+                        image_phase_failures[sid] = batch_msg
+                _emit(f"Qwen2511 INT4 warm batch failed: {batch_msg}")
+                report["image_phase"].update({
+                    "generated_count": image_phase_generated,
+                    "reused_count": image_phase_reused,
+                    "skipped_for_ready_clip_count": image_phase_skipped_for_ready_clip,
+                    "failed_count": len(image_phase_failures),
+                    "prepared_start_images": dict(prepared_start_images),
+                    "failures": dict(image_phase_failures),
+                })
+                _save_report()
+
+        if hidream_batch_prepared_jobs and not _safe_bool(report.get("cancelled"), False):
+            try:
+                _emit(f"Phase 1/2 - running warm HiDream batch for {len(hidream_batch_prepared_jobs)} queued image(s)")
+                batch_results = _run_hidream_batch_start_images(
+                    root,
+                    jobs=hidream_batch_prepared_jobs,
+                    progress_callback=lambda msg: _emit(f"HiDream batch: {msg}"),
+                )
+                result_map = {}
+                if isinstance(batch_results.get("jobs"), list):
+                    for item in batch_results.get("jobs") or []:
+                        if isinstance(item, dict):
+                            result_map[_safe_str(item.get("shot_id"))] = item
+                for prepared in hidream_batch_prepared_jobs:
+                    sid = _safe_str(prepared.get("shot_id"))
+                    res = result_map.get(sid) or {}
+                    final_image_path = _safe_str(res.get("output_image") or prepared.get("start_image_path"))
+                    if bool(res.get("ok")) and final_image_path and os.path.isfile(final_image_path):
+                        prepared_start_images[sid] = final_image_path
+                        image_phase_generated += 1
+                    else:
+                        image_phase_failures[sid] = _safe_str(res.get("error") or batch_results.get("message") or "HiDream batch generation failed.")
+                        _emit(f"Start image failed for {sid}: {image_phase_failures[sid]}")
+                    report["image_phase"].update({
+                        "generated_count": image_phase_generated,
+                        "reused_count": image_phase_reused,
+                        "skipped_for_ready_clip_count": image_phase_skipped_for_ready_clip,
+                        "failed_count": len(image_phase_failures),
+                        "prepared_start_images": dict(prepared_start_images),
+                        "failures": dict(image_phase_failures),
+                    })
+                    _save_report()
+            except Exception as batch_exc:
+                batch_msg = str(batch_exc)
+                for prepared in hidream_batch_prepared_jobs:
+                    sid = _safe_str(prepared.get("shot_id"))
+                    if sid not in prepared_start_images and sid not in image_phase_failures:
+                        image_phase_failures[sid] = batch_msg
+                _emit(f"HiDream warm batch failed: {batch_msg}")
+                report["image_phase"].update({
+                    "generated_count": image_phase_generated,
+                    "reused_count": image_phase_reused,
+                    "skipped_for_ready_clip_count": image_phase_skipped_for_ready_clip,
+                    "failed_count": len(image_phase_failures),
+                    "prepared_start_images": dict(prepared_start_images),
+                    "failures": dict(image_phase_failures),
+                })
+                _save_report()
+
+        report["image_phase"].update({
+            "status": "cancelled" if _safe_bool(report.get("cancelled"), False) else "finished",
+            "generated_count": image_phase_generated,
+            "reused_count": image_phase_reused,
+            "skipped_for_ready_clip_count": image_phase_skipped_for_ready_clip,
+            "failed_count": len(image_phase_failures),
+            "prepared_start_images": dict(prepared_start_images),
+            "failures": dict(image_phase_failures),
+        })
+        _save_report()
+
+        if _safe_bool(report.get("cancelled"), False):
+            msg = (
+                f"Full LTX run cancelled during start-image preparation. "
+                f"Images ready: {len(prepared_start_images)} | Image failures: {len(image_phase_failures)} | Output: {run_dir}"
+            )
+            report["message"] = msg
+            report["report_json"] = str(report_json)
+            report["report_txt"] = str(report_txt)
+            _save_report()
+            return report
+
+        if msr_enabled:
+            _emit(f"MSR reference assignment complete - packs ready: {len(shots) - len(image_phase_failures)} | failed: {len(image_phase_failures)}. Generating MSR clips.")
+        else:
+            _emit(
+                f"Phase 1/2 complete - start images ready: {len(prepared_start_images)} | "
+                f"failed: {len(image_phase_failures)}. Phase 2/2 - generating all LTX videos."
+            )
+
+        _emit(f"Starting Phase 2/2 LTX video run: {len(shots)} shots")
+        warm_ltx_session: Optional[_LtxInt4WarmBatchSession] = None
+        if msr_enabled:
+            _emit("MSR mode disables the persistent INT4 warm worker because the official MSR transport requires a LoRA-loaded isolated run.")
+            report["ltx_int4_warm_worker"] = {
+                "scope": "fixed 24GB profile only (detected VRAM >=23GB)",
+                "status": "disabled for MSR jobs (LoRA transport)",
+            }
+        else:
+            # The session starts lazily only when the generated command proves this
+            # is the >=23 GB fixed-profile INT4 route. FP16/FP8 and lower VRAM
+            # commands continue through their original isolated subprocess path.
+            warm_ltx_session = _LtxInt4WarmBatchSession(
+                root,
+                progress_callback=lambda msg: _emit(f"LTX INT4 worker: {msg}"),
+            )
+            report["ltx_int4_warm_worker"] = {
+                "scope": "fixed 24GB profile only (detected VRAM >=23GB)",
+                "status": "lazy; starts on first eligible INT4 clip",
+            }
         for idx, shot in enumerate(shots, start=1):
             sid = _safe_str(shot.get("id")) or f"LTX{idx:02d}"
             stem = _safe_stem(sid)
             item: Dict[str, Any] = {"shot_id": sid, "index": idx, "status": "pending"}
+            prepared_start = _safe_str(prepared_start_images.get(sid))
             review_item = ((review_state.get("shots") or {}).get(sid) if isinstance(review_state.get("shots"), dict) else {}) or {}
             review_start = _safe_str(review_item.get("current_start_image_path"))
             review_clip = _safe_str(review_item.get("current_clip_path"))
@@ -11390,6 +13110,23 @@ def run_all_ltx_director_shots(payload: dict) -> dict:
                     report["shots"].append(item)
                     _save_report()
                     break
+
+                if sid in image_phase_failures:
+                    item.update({
+                        "status": "failed",
+                        "stage": "msr_reference_pack" if msr_enabled else "start_image",
+                        "error": image_phase_failures[sid],
+                        "message": ("Video generation was skipped because the MSR reference pack could not be resolved."
+                                    if msr_enabled else
+                                    "Video generation was skipped because the start image failed in Phase 1/2."),
+                        "audio_path": _safe_str(shot.get("audio_clip_path")),
+                        "can_recreate_later": True,
+                    })
+                    report["failed_count"] = _safe_int(report.get("failed_count"), 0) + 1
+                    report["shots"].append(item)
+                    _emit(f"Skipped video for {sid}: start image failed in Phase 1/2")
+                    _save_report()
+                    continue
 
                 trimmed = run_dir / f"{stem}_ltx_trimmed.mp4"
                 if review_continue_missing_only and review_clip_ready:
@@ -11426,7 +13163,10 @@ def run_all_ltx_director_shots(payload: dict) -> dict:
                 test_payload_name = f"{stem}_payload.json"
                 log_name = f"{stem}_ltx23.log.txt"
                 duration_report_name = f"{stem}_duration_report.json"
-                if force_review_clip_from_image:
+                if msr_enabled:
+                    run_image_mode = "msr"
+                    existing_start = ""
+                elif force_review_clip_from_image:
                     run_image_mode = "existing"
                     existing_start = review_start
                     shot_output_dir = review_dir
@@ -11436,6 +13176,12 @@ def run_all_ltx_director_shots(payload: dict) -> dict:
                     test_payload_name = f"{stem}_review_payload.json"
                     log_name = f"{stem}_review_ltx23.log.txt"
                     duration_report_name = f"{stem}_review_duration_report.json"
+                elif prepared_start:
+                    # Phase 1 already generated or registered this image. Force the
+                    # single-shot runner into clip-only mode so no image model can
+                    # re-enter between LTX video generations.
+                    run_image_mode = "existing"
+                    existing_start = prepared_start
                 elif run_image_mode == "existing":
                     existing_start = _shot_existing_start_image_path(shot)
                     if not existing_start:
@@ -11458,8 +13204,33 @@ def run_all_ltx_director_shots(payload: dict) -> dict:
                     "log_name": log_name,
                     "duration_report_name": duration_report_name,
                     "progress_callback": lambda msg, _sid=sid: _emit(f"{_sid}: {msg}"),
+                    "_ltx_int4_warm_session": warm_ltx_session,
                 }
-                for key in ("ltx_backend", "ltx_generation_backend", "ltx_lora_file", "ltx_lora_json", "ltx_lora_multiplier", "wangp_root", "wgp_py", "character_reference"):
+                if msr_enabled:
+                    from musicclip_planner_bridge import _resolve_msr_shot_pack
+                    msr_pack = _resolve_msr_shot_pack(payload, director_plan, sid, payload.get("seed"))
+                    single_payload.update({
+                        "msr_enabled": True,
+                        "image_mode": "msr",
+                        "existing_start_image_path": "",
+                        "own_images_enabled": False,
+                        "own_images_selected": False,
+                        "own_image_paths": [],
+                        "msr_assigned_background": str(msr_pack.get("background") or ""),
+                        "msr_assigned_end_frame": str(msr_pack.get("end_frame") or ""),
+                        "msr_image_refs": list(msr_pack.get("image_refs") or []),
+                        "msr_reference_frames": int(msr_pack.get("reference_frames") or 41),
+                        "msr_remove_reference_backgrounds": bool(msr_pack.get("remove_backgrounds", False)),
+                    })
+
+                for key in (
+                    "ltx_backend", "ltx_generation_backend", "ltx_lora_file", "ltx_lora_json",
+                    "ltx_lora_multiplier", "wangp_root", "wgp_py", "character_reference", "seed",
+                    "msr_enabled", "msr_version", "msr_background_paths", "msr_reference_paths",
+                    "msr_use_end_frames", "msr_end_frame_paths", "msr_background_mode",
+                    "msr_reference_frames", "msr_remove_reference_backgrounds", "msr_backend",
+                    "msr_automate_backgrounds", "msr_enhance_prompts", "msr_automation_image_model", "msr_transparent_character_paths",
+                ):
                     if key in payload:
                         single_payload[key] = payload.get(key)
 
@@ -11469,10 +13240,11 @@ def run_all_ltx_director_shots(payload: dict) -> dict:
                 for attempt_no in range(1, ltx_retry_attempts + 1):
                     retry_payload = dict(single_payload)
                     if attempt_no > 1:
-                        existing_retry_start = str((shot_output_dir / start_image_name).resolve())
-                        if os.path.isfile(existing_retry_start):
-                            retry_payload["image_mode"] = "existing"
-                            retry_payload["existing_start_image_path"] = existing_retry_start
+                        if not msr_enabled:
+                            existing_retry_start = str((shot_output_dir / start_image_name).resolve())
+                            if os.path.isfile(existing_retry_start):
+                                retry_payload["image_mode"] = "existing"
+                                retry_payload["existing_start_image_path"] = existing_retry_start
                         retry_payload["progress_callback"] = lambda msg, _sid=sid, _attempt=attempt_no: _emit(f"{_sid}: retry {_attempt}/{ltx_retry_attempts}: {msg}")
                         _emit(f"{sid}: retrying failed LTX clip, attempt {attempt_no}/{ltx_retry_attempts}...")
                     result_raw = run_single_ltx_shot_test(retry_payload)
@@ -11489,6 +13261,15 @@ def run_all_ltx_director_shots(payload: dict) -> dict:
                     if ok_attempt:
                         if attempt_no > 1:
                             _emit(f"{sid}: retry succeeded on attempt {attempt_no}/{ltx_retry_attempts}")
+                        break
+                    # run_single_ltx_shot_test() already performs its own longer-frame
+                    # regeneration loop for short raw clips.  If that loop reports
+                    # needs_regeneration, repeating the *entire* shot another 2 times
+                    # just renders the same expensive clip again and still never reaches
+                    # the normal trim/sync stage.  Reserve this outer retry loop for
+                    # actual backend/process failures.
+                    if _safe_str(result.get("status")).lower() == "needs_regeneration":
+                        _emit(f"{sid}: raw clip remained shorter than planned after the internal duration retries; not restarting the entire shot again.")
                         break
                     if attempt_no < ltx_retry_attempts:
                         _emit(f"{sid}: attempt {attempt_no}/{ltx_retry_attempts} failed: {last_error}")
@@ -11590,6 +13371,17 @@ def run_all_ltx_director_shots(payload: dict) -> dict:
                 _save_report()
                 continue
 
+        if warm_ltx_session is not None:
+            report["ltx_int4_warm_worker"] = {
+                "scope": "fixed 24GB profile only (detected VRAM >=23GB)",
+                "jobs_sent": int(warm_ltx_session.jobs_sent),
+                "jobs_completed": int(warm_ltx_session.jobs_completed),
+                "restarts": int(warm_ltx_session.restarts),
+                "used": bool(warm_ltx_session.jobs_sent > 0),
+                "disabled_reason": str(warm_ltx_session.disabled_reason or ""),
+            }
+            warm_ltx_session.close()
+            warm_ltx_session = None
         _save_report()
         if _safe_bool(report.get("cancelled"), False):
             msg = (
@@ -11607,8 +13399,19 @@ def run_all_ltx_director_shots(payload: dict) -> dict:
         report["message"] = msg
         report["report_json"] = str(report_json)
         report["report_txt"] = str(report_txt)
+        if _safe_int(report.get("finished_count"), 0) <= 0 and _safe_int(report.get("failed_count"), 0) > 0:
+            report["ok"] = False
+            report["message"] = (
+                f"Full LTX run produced no video clips. Failed: {report['failed_count']} | "
+                f"Output: {run_dir}"
+            )
         return report
     except Exception as exc:
+        if warm_ltx_session is not None:
+            try:
+                warm_ltx_session.close()
+            except Exception:
+                pass
         return {"ok": False, "message": f"Full LTX run failed: {exc}"}
 
 
@@ -11732,7 +13535,11 @@ def load_ltx_review_state(payload: dict) -> dict:
             sid = _safe_str(shot.get("id")) or f"LTX{idx:02d}"
             paths = _latest_ltx_review_or_fullrun_paths(plan_path, shot, full_run_dir)
             item = ((state.get("shots") or {}).get(sid) if isinstance(state.get("shots"), dict) else {}) or {}
-            prompt = _safe_str(item.get("image_prompt")) or _safe_str(shot.get("director_image_prompt") or shot.get("image_prompt") or shot.get("template_image_prompt"))
+            prompt = (
+                _safe_str(item.get("image_prompt"))
+                or _safe_str(shot.get("msr_background_prompt"))
+                or _safe_str(shot.get("director_image_prompt") or shot.get("image_prompt") or shot.get("template_image_prompt"))
+            )
             seed = item.get("image_seed")
             if seed in (None, ""):
                 seed = ""
@@ -11823,8 +13630,27 @@ def recreate_ltx_review_shot(payload: dict) -> dict:
         seed_raw = payload.get("image_seed")
         clip_prompt_override = _safe_str(payload.get("clip_prompt_override") or payload.get("video_prompt_override") or payload.get("clip_prompt"))
         clip_seed_raw = payload.get("clip_seed")
-        image_model = _safe_str(payload.get("image_model") or payload.get("image_mode"), "flux_klein_9b") or "flux_klein_9b"
-        start_path = _safe_str(item.get("current_start_image_path"))
+        # Lock Review recreation to the per-shot MSR asset pair saved by the
+        # original full run.  Do not let stale global UI lists win merely because
+        # their files still exist.
+        shot_background = _safe_str(
+            item.get("msr_assigned_background")
+            or shot.get("msr_assigned_background")
+            or shot.get("msr_background_path")
+            or shot.get("current_start_image_path")
+            or shot.get("start_image_path")
+        )
+        shot_end_frame = _safe_str(
+            item.get("msr_assigned_end_frame")
+            or shot.get("msr_assigned_end_frame")
+            or shot.get("msr_end_frame_path")
+        )
+        msr_enabled = _safe_bool(
+            shot.get("msr_enabled"),
+            _safe_bool(director_plan.get("msr_enabled"), _safe_bool(payload.get("msr_enabled"), False)),
+        )
+        image_model = "msr" if msr_enabled else (_safe_str(payload.get("image_model") or payload.get("image_mode"), "flux_klein_9b") or "flux_klein_9b")
+        start_path = shot_background if (msr_enabled and shot_background and os.path.isfile(shot_background)) else _safe_str(item.get("current_start_image_path"))
         image_result: Dict[str, Any] = {}
         clip_result: Dict[str, Any] = {}
         if action in {"image", "image_and_clip", "both", "image_then_clip"}:
@@ -11880,6 +13706,15 @@ def recreate_ltx_review_shot(payload: dict) -> dict:
                 return {"ok": False, "message": f"No current start image exists for {shot_id}. Re-create the image first."}
             _emit(f"Re-creating LTX clip for {shot_id}...")
             single_payload = dict(payload)
+            if msr_enabled:
+                single_payload.update({
+                    "msr_enabled": True,
+                    "image_mode": "msr",
+                    "image_model": "msr",
+                    "msr_assigned_background": shot_background if os.path.isfile(shot_background) else start_path,
+                    "msr_assigned_end_frame": shot_end_frame if os.path.isfile(shot_end_frame) else "",
+                    "msr_use_end_frames": bool(shot_end_frame and os.path.isfile(shot_end_frame)),
+                })
             if clip_prompt_override or clip_seed_raw not in (None, ""):
                 item.update({
                     "clip_prompt": clip_prompt_override or item.get("clip_prompt") or _safe_str(shot.get("director_timestamped_video_prompt") or shot.get("director_video_prompt") or shot.get("video_prompt") or shot.get("template_timestamped_video_prompt") or shot.get("template_video_prompt")),
@@ -11890,7 +13725,8 @@ def recreate_ltx_review_shot(payload: dict) -> dict:
             single_payload.update({
                 "ltx_director_plan_path": str(plan_path),
                 "shot_id": shot_id,
-                "image_mode": "existing",
+                "image_mode": "msr" if msr_enabled else "existing",
+                "image_model": "msr" if msr_enabled else "existing",
                 "existing_start_image_path": start_path,
                 "clip_prompt_override": clip_prompt_override,
                 "output_dir": str(review_dir),
@@ -12916,3 +14752,126 @@ def assemble_ltx_music_video(payload: dict) -> dict:
         return report
     except Exception as exc:
         return {"ok": False, "message": f"LTX assembly failed: {exc}"}
+
+
+# --------------------------- queued/headless runner ---------------------------
+def run_ltx_queue_payload(payload_path: str) -> int:
+    """Headless entrypoint for FrameVision Queue jobs.
+
+    The Music Clip Creator UI writes a small JSON payload, then Queue/worker runs
+    this function in a separate Python process through the normal tools_ffmpeg
+    runner.  Keep this stdlib-only so it stays safe to call from worker.py.
+    """
+    try:
+        payload_file = Path(_safe_str(payload_path)).expanduser().resolve()
+        if not payload_file.is_file():
+            print(f"ERROR: LTX queue payload not found: {payload_file}", flush=True)
+            return 2
+        payload = _read_json_file(str(payload_file))
+        if not isinstance(payload, dict):
+            print(f"ERROR: LTX queue payload is not a dictionary: {payload_file}", flush=True)
+            return 2
+    except Exception as exc:
+        print(f"ERROR: failed to read LTX queue payload: {exc}", flush=True)
+        return 2
+
+    queue_report_path = None
+    try:
+        queue_report_raw = _safe_str(payload.get("queue_report_path"))
+        if queue_report_raw:
+            queue_report_path = Path(queue_report_raw).expanduser().resolve()
+    except Exception:
+        queue_report_path = None
+
+    progress_state = {"last_pct": -1}
+
+    def _queue_write_report(data: Dict[str, Any]) -> None:
+        if queue_report_path is None:
+            return
+        try:
+            queue_report_path.parent.mkdir(parents=True, exist_ok=True)
+            _write_json_file(queue_report_path, data)
+        except Exception:
+            pass
+
+    def _emit_progress(message: str) -> None:
+        msg = _safe_str(message)
+        if msg:
+            print(msg, flush=True)
+        # The worker already parses "N / total" and "N%" from stdout, but emit
+        # a coarse percent too so long image-generation/LTX stages visibly move.
+        try:
+            m = re.search(r"(?i)generating\s+shot\s+(\d+)\s*/\s*(\d+)", msg)
+            if not m:
+                m = re.search(r"(?i)(?:finished|skipped|failed)\s+LTX(\d+)\b", msg)
+                # This fallback intentionally stays conservative because not all
+                # custom shot IDs end in a number.
+            if m and m.lastindex and m.lastindex >= 2:
+                cur = max(0, _safe_int(m.group(1), 0) - 1)
+                total = max(1, _safe_int(m.group(2), 1))
+                pct = int(max(0, min(95, (float(cur) / float(total)) * 95.0)))
+                if pct != progress_state.get("last_pct"):
+                    progress_state["last_pct"] = pct
+                    print(f"{pct}%", flush=True)
+        except Exception:
+            pass
+
+    try:
+        payload = dict(payload)
+        payload["progress_callback"] = _emit_progress
+        print("0%", flush=True)
+        print("Music Clip LTX queue job: starting full LTX run", flush=True)
+        result = run_all_ltx_director_shots(payload)
+        result = result if isinstance(result, dict) else {"ok": False, "message": "LTX run returned an invalid result."}
+        _queue_write_report({"stage": "generation", "result": result})
+        if not bool(result.get("ok")):
+            print(_safe_str(result.get("message"), "LTX generation failed."), flush=True)
+            return 1
+
+        assemble_after = _safe_bool(payload.get("assemble_after"), False)
+        if assemble_after:
+            print("96%", flush=True)
+            print("Music Clip LTX queue job: assembling final video", flush=True)
+            assembly_payload = dict(payload)
+            assembly_payload["progress_callback"] = _emit_progress
+            if _safe_str(result.get("output_dir")):
+                assembly_payload["full_run_dir"] = _safe_str(result.get("output_dir"))
+            assembly_result = assemble_ltx_music_video(assembly_payload)
+            assembly_result = assembly_result if isinstance(assembly_result, dict) else {"ok": False, "message": "LTX assembly returned an invalid result."}
+            final_output = _safe_str(assembly_result.get("final_output_path"))
+            queue_final_output = _safe_str(payload.get("queue_final_output"))
+            if bool(assembly_result.get("ok")) and final_output and queue_final_output:
+                try:
+                    src = Path(final_output).expanduser().resolve()
+                    dst = Path(queue_final_output).expanduser().resolve()
+                    if src.is_file():
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        if src.resolve() != dst.resolve():
+                            shutil.copy2(str(src), str(dst))
+                        assembly_result["queue_final_output"] = str(dst)
+                        print(f"Queue final output copied: {dst}", flush=True)
+                except Exception as copy_exc:
+                    assembly_result.setdefault("warnings", [])
+                    try:
+                        assembly_result["warnings"].append(f"Could not copy queue final output: {copy_exc}")
+                    except Exception:
+                        pass
+                    print(f"Warning: could not copy queue final output: {copy_exc}", flush=True)
+            _queue_write_report({"stage": "assembly", "generation_result": result, "assembly_result": assembly_result})
+            if not bool(assembly_result.get("ok")):
+                print(_safe_str(assembly_result.get("message"), "LTX assembly failed."), flush=True)
+                return 1
+            print("100%", flush=True)
+            print(_safe_str(assembly_result.get("message"), "Music Clip LTX queue job finished."), flush=True)
+            return 0
+
+        print("100%", flush=True)
+        print(_safe_str(result.get("message"), "Music Clip LTX queue job finished."), flush=True)
+        return 0
+    except KeyboardInterrupt:
+        print("Music Clip LTX queue job cancelled.", flush=True)
+        return 130
+    except Exception as exc:
+        print(f"ERROR: Music Clip LTX queue job failed: {exc}", flush=True)
+        return 1
+

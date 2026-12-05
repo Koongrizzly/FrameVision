@@ -320,6 +320,12 @@ class Hunyuan15ToolWidget(QWidget):
     def __init__(self, parent=None, standalone: bool = False):
         super().__init__(parent)
 
+        # Settings save lock must exist before any widget setup.
+        # Some setup helpers emit signals / call _schedule_persist while the UI is
+        # still full of defaults. If this flag is missing, the old fallback allowed
+        # those defaults to overwrite hunyuan15_settings.json before _restore() ran.
+        self._settings_save_enabled = False
+
         if standalone:
             self.setWindowTitle(APP_TITLE)
             self.resize(980, 680)
@@ -409,7 +415,7 @@ class Hunyuan15ToolWidget(QWidget):
         self.btn_stop.setToolTip("Stop the currently running process (if any).")
         self.btn_queue.setToolTip(
             "Toggle Queue mode.\n"
-            "ON: clicking \"Generate Video\" will queue the job to the Queue tab.\n\n"
+            "ON: clicking \"Generate Video\" will add the job to the worker queue.\n\n"
             "Tip: Extend (extra segments) requires Direct run, so Queue will be disabled while Extend > 0."
         )
         self.btn_batch.setToolTip(
@@ -664,10 +670,158 @@ class Hunyuan15ToolWidget(QWidget):
             self.vram_lab.setToolTip(
                 "Optional VRAM Lab memory control for Hunyuan startup/generation.\n"
                 "Off keeps the current Hunyuan behavior unchanged.\n"
-                "On uses the current safe/default VRAM Lab path while Hunyuan is being stabilized."
+                "On uses the current Hunyuan-local VRAM Lab path."
             )
         except Exception:
             pass
+
+        self.vram_profile = QComboBox()
+        try:
+            self.vram_profile.addItem("Auto", "auto")
+            self.vram_profile.addItem("16 GB VRAM", "16")
+            self.vram_profile.addItem("24 GB VRAM", "24")
+            self.vram_profile.setCurrentIndex(0)
+            self.vram_profile.setToolTip(
+                "Lower VRAM cards should use 'Auto' and start testing with low frames at low resolution, for example 41 frames at 304p at 20fps."
+            )
+            self.vram_profile.currentIndexChanged.connect(self._on_vram_profile_changed)
+        except Exception:
+            pass
+
+        self.vram_advanced_toggle = QCheckBox("VRAM advanced settings")
+        self.vram_advanced_toggle.setChecked(False)
+        try:
+            self.vram_advanced_toggle.setToolTip("Show manual VRAM Lab tuning controls. Default is OFF; profile defaults are used while this is hidden.")
+            self.vram_advanced_toggle.toggled.connect(self._toggle_vram_advanced_settings)
+        except Exception:
+            pass
+
+        # Hunyuan-local VRAM Lab tuning. These settings are passed only to
+        # helpers/hunyuan15_cli.py; shared VRAM Lab files are not changed.
+        self.vram_text_hot_gb = QDoubleSpinBox()
+        self.vram_text_hot_gb.setDecimals(1)
+        self.vram_text_hot_gb.setRange(0.0, 20.0)
+        self.vram_text_hot_gb.setSingleStep(0.5)
+        self.vram_text_hot_gb.setValue(9.0)
+        self.vram_text_hot_gb.setToolTip("Internal/default startup/text guard. Hidden because changing it has no meaningful effect in the current Hunyuan path.")
+
+        self.vram_step_hot_gb = QDoubleSpinBox()
+        self.vram_step_hot_gb.setDecimals(1)
+        self.vram_step_hot_gb.setRange(0.25, 20.0)
+        self.vram_step_hot_gb.setSingleStep(0.25)
+        self.vram_step_hot_gb.setValue(1.0)
+        self.vram_step_hot_gb.setToolTip("Denoise transformer hot/resident budget in GB. This is the main live VRAM Lab control used by the hooks. Can go very low for edge testing; 0.25 means almost no planned hotset.")
+
+        self.vram_after_hot_gb = QDoubleSpinBox()
+        self.vram_after_hot_gb.setDecimals(1)
+        self.vram_after_hot_gb.setRange(0.0, 20.0)
+        self.vram_after_hot_gb.setSingleStep(0.5)
+        self.vram_after_hot_gb.setValue(0.0)
+        self.vram_after_hot_gb.setToolTip("After-steps/finalize guard budget in GB. 0 = default cleanup. This is for the later VAE/save stage work.")
+
+        self.vram_decode_min_free_gb = QDoubleSpinBox()
+        self.vram_decode_min_free_gb.setDecimals(1)
+        self.vram_decode_min_free_gb.setRange(0.0, 20.0)
+        self.vram_decode_min_free_gb.setSingleStep(0.5)
+        self.vram_decode_min_free_gb.setValue(0.5)
+        self.vram_decode_min_free_gb.setToolTip("Target driver-free VRAM to try to preserve before each hidden VAE decode/postprocess call. default 1 or 2.")
+
+        self.vram_decode_cleanup_passes = QSpinBox()
+        self.vram_decode_cleanup_passes.setRange(0, 6)
+        self.vram_decode_cleanup_passes.setValue(2)
+        self.vram_decode_cleanup_passes.setToolTip("Extra cleanup / empty-cache passes around the hidden VAE decode phase. Default 1 or 2.")
+
+        self.vram_decode_chunk_frames = QSpinBox()
+        self.vram_decode_chunk_frames.setRange(0, 241)
+        self.vram_decode_chunk_frames.setValue(8)
+        self.vram_decode_chunk_frames.setToolTip("Experimental: split hidden VAE decode into smaller frame/time chunks. 0 = disabled. default is 8. Try 8, 16, 24, or 32 if the 100% progress-bar phase spills into shared memory.")
+
+        self.vram_decode_chunk_overlap = QSpinBox()
+        self.vram_decode_chunk_overlap.setRange(0, 16)
+        self.vram_decode_chunk_overlap.setValue(4)
+        self.vram_decode_chunk_overlap.setToolTip("Overlap latent time chunks during VAE decode, then crop the extra context. default is 4")
+
+        self.vram_decode_unload_blocks = QCheckBox("Unload hooked transformer blocks before decode")
+        self.vram_decode_unload_blocks.setChecked(True)
+        self.vram_decode_unload_blocks.setToolTip("Before each hidden VAE decode call, force any transformer blocks still on CUDA back to CPU.")
+
+        self.vram_decode_output_cpu = QCheckBox("Move decode output to CPU immediately")
+        self.vram_decode_output_cpu.setChecked(True)
+        self.vram_decode_output_cpu.setToolTip("Try to move decoded tensors/frames to CPU immediately after each hidden VAE decode call.")
+
+        self.vram_step_profiler = QCheckBox("Profile one denoise step")
+        self.vram_step_profiler.setChecked(False)
+        self.vram_step_profiler.setToolTip("Logs per-block time and VRAM deltas for the first denoise step only. Use this to find the repeating sawtooth/drop point.")
+
+        self.vram_step_profiler_steps = QSpinBox()
+        self.vram_step_profiler_steps.setRange(1, 3)
+        self.vram_step_profiler_steps.setValue(1)
+        self.vram_step_profiler_steps.setToolTip("How many early denoise steps to profile. Keep this at 1 unless you really need more detail.")
+
+        self.vram_step_cleanup_every = QSpinBox()
+        self.vram_step_cleanup_every.setRange(0, 16)
+        self.vram_step_cleanup_every.setValue(4)
+        self.vram_step_cleanup_every.setToolTip("Denoise cleanup frequency. 1 = current safe cleanup every block. 2/4/8 = smoother but riskier. 0 = runtime/emergency default only.")
+
+        self.vram_step_empty_cache = QCheckBox("Empty CUDA cache after unload")
+        self.vram_step_empty_cache.setChecked(True)
+        self.vram_step_empty_cache.setToolTip("Current safe behavior. OFF may reduce sawtooth/thrashing, but can increase shared-memory risk.")
+
+        self.vram_step_release_after_forward = QCheckBox("Release block after forward")
+        self.vram_step_release_after_forward.setChecked(True)
+        self.vram_step_release_after_forward.setToolTip("Current safe behavior. OFF may keep useful blocks resident and reduce reloads, but uses more VRAM.")
+
+        self.vram_step_unload_before_load = QCheckBox("Unload other blocks before load")
+        self.vram_step_unload_before_load.setChecked(True)
+        self.vram_step_unload_before_load.setToolTip("Current safe behavior. OFF may reduce unload/reload thrash, but can raise VRAM peaks.")
+
+        # Hidden fixed/internal controls. Keep the behavior ON, but do not expose
+        # them as user-facing tuning knobs because testing showed they are not useful
+        # day-to-day settings for Hunyuan.
+        for _hidden in (
+            self.vram_decode_unload_blocks,
+            self.vram_decode_output_cpu,
+            self.vram_step_profiler,
+            self.vram_step_profiler_steps,
+            self.vram_step_empty_cache,
+            self.vram_step_release_after_forward,
+            self.vram_step_unload_before_load,
+            self.vram_text_hot_gb,
+        ):
+            try:
+                _hidden.setVisible(False)
+            except Exception:
+                pass
+
+        self.vram_min_free_gb = QDoubleSpinBox()
+        self.vram_min_free_gb.setDecimals(1)
+        self.vram_min_free_gb.setRange(0.0, 16.0)
+        self.vram_min_free_gb.setSingleStep(0.5)
+        self.vram_min_free_gb.setValue(0.5)
+        self.vram_min_free_gb.setToolTip("Target free dedicated VRAM reserve in GB. Higher = safer, lower = more risk/speed.")
+
+        self.vram_residency = QComboBox()
+        self.vram_residency.addItem("Rolling / one block", "rolling")
+        self.vram_residency.addItem("Planned hotset", "planned_hotset")
+        try:
+            self.vram_residency.setCurrentIndex(self.vram_residency.findData("planned_hotset"))
+        except Exception:
+            pass
+        self.vram_residency.setToolTip("Rolling keeps one block resident. Planned hotset keeps a small planned hotset resident for the Hunyuan VRAM Lab default test profile.")
+
+        self.vram_stable_fraction = QDoubleSpinBox()
+        self.vram_stable_fraction.setDecimals(2)
+        self.vram_stable_fraction.setRange(0.0, 2.0)
+        self.vram_stable_fraction.setSingleStep(0.05)
+        self.vram_stable_fraction.setValue(1.15)
+        self.vram_stable_fraction.setToolTip("Optional stable hotset fraction for planned_hotset mode. 0 keeps rolling mode clean.")
+
+        self.vram_stable_budget_gb = QDoubleSpinBox()
+        self.vram_stable_budget_gb.setDecimals(1)
+        self.vram_stable_budget_gb.setRange(0.0, 20.0)
+        self.vram_stable_budget_gb.setSingleStep(0.5)
+        self.vram_stable_budget_gb.setValue(1.0)
+        self.vram_stable_budget_gb.setToolTip("Optional stable hotset GB budget for planned_hotset mode. 0 = disabled.")
 
         # --- Extra advanced toggles (Diffusers hooks) ---
         # Group Offload (experimental)
@@ -787,7 +941,12 @@ class Hunyuan15ToolWidget(QWidget):
         # Offload / performance toggles (top)
         adv_form.addRow(self.offload)
         try:
-            adv_form.addRow(QLabel("VRAM control:"), self.vram_lab)
+            self.lbl_vram_control = QLabel("VRAM control:")
+            self.lbl_vram_profile = QLabel("VRAM profile:")
+            self.lbl_vram_advanced = QLabel("")
+            adv_form.addRow(self.lbl_vram_control, self.vram_lab)
+            adv_form.addRow(self.lbl_vram_profile, self.vram_profile)
+            adv_form.addRow(self.lbl_vram_advanced, self.vram_advanced_toggle)
         except Exception:
             pass
 
@@ -802,7 +961,37 @@ class Hunyuan15ToolWidget(QWidget):
         adv_form.addRow(self.attn_slicing)
         adv_form.addRow(self.vae_slicing)
         adv_form.addRow(self.tiling)
-        adv_body_lay.addLayout(adv_form)
+
+        self.adv_tabs = QTabWidget()
+        general_tab = QWidget()
+        general_lay = QVBoxLayout(general_tab)
+        general_lay.setContentsMargins(4, 4, 4, 4)
+        general_lay.addLayout(adv_form)
+        general_lay.addStretch(1)
+        self.adv_tabs.addTab(general_tab, "General")
+
+        self.vram_lab_tuning_tab = QWidget()
+        vram_form = QFormLayout(self.vram_lab_tuning_tab)
+        vram_form.setContentsMargins(8, 8, 8, 8)
+        vram_form.setVerticalSpacing(8)
+        vram_form.addRow(QLabel("Steps hot GB:"), self.vram_step_hot_gb)
+        vram_form.addRow(QLabel("After/finalize guard GB:"), self.vram_after_hot_gb)
+        vram_form.addRow(QLabel("Decode min-free GB:"), self.vram_decode_min_free_gb)
+        vram_form.addRow(QLabel("Decode cleanup passes:"), self.vram_decode_cleanup_passes)
+        vram_form.addRow(QLabel("Decode chunk frames:"), self.vram_decode_chunk_frames)
+        vram_form.addRow(QLabel("Decode chunk overlap:"), self.vram_decode_chunk_overlap)
+        vram_form.addRow(QLabel("Step cleanup every N blocks:"), self.vram_step_cleanup_every)
+        vram_form.addRow(QLabel("Min driver-free GB:"), self.vram_min_free_gb)
+        vram_form.addRow(QLabel("Residency:"), self.vram_residency)
+        vram_form.addRow(QLabel("Stable hotset fraction:"), self.vram_stable_fraction)
+        vram_form.addRow(QLabel("Stable hotset budget GB:"), self.vram_stable_budget_gb)
+        # VRAM Lab manual tab is hidden by default and shown by the
+        # "VRAM advanced settings" toggle.
+        adv_body_lay.addWidget(self.adv_tabs)
+        try:
+            self._toggle_vram_advanced_settings(False)
+        except Exception:
+            pass
 
         adv_btns = QHBoxLayout()
         adv_btns.addWidget(self.btn_install)
@@ -1072,10 +1261,14 @@ class Hunyuan15ToolWidget(QWidget):
             self.extend.valueChanged.connect(self._on_extend_value_changed)
         except Exception:
             pass
+        try:
+            self.vram_lab.currentIndexChanged.connect(self._on_vram_lab_mode_changed)
+        except Exception:
+            pass
 
         # Autosave (debounced) — saves all settings (including Advanced) even if you don't run a job.
-        # Prevent startup UI signals from overwriting settings on launch.
-        self._settings_save_enabled = False
+        # Save lock was already created at the top of __init__; keep it locked
+        # until _restore() has fully finished and the delayed unlock fires.
 
         self._autosave_timer = QTimer(self)
         try:
@@ -1091,6 +1284,14 @@ class Hunyuan15ToolWidget(QWidget):
 
         # Load saved settings
         QTimer.singleShot(0, self._restore)
+
+        # Fancy banner: shared working QLabel style and per-tab default palette.
+        try:
+            from helpers.fancy_banner import install_fancy_banner
+        except ModuleNotFoundError:
+            from fancy_banner import install_fancy_banner
+        install_fancy_banner(self, 'Create Video with HunyuanVideo 1.5', 'video')
+        
 
     # ---------- settings ----------
     def _restore(self):
@@ -1161,6 +1362,46 @@ class Hunyuan15ToolWidget(QWidget):
                 mode = "safe"
             idx = self.vram_lab.findData(mode)
             self.vram_lab.setCurrentIndex(idx if idx >= 0 else 0)
+        except Exception:
+            pass
+        try:
+            prof = str(s.get("vram_lab_profile", "auto") or "auto").lower().strip()
+            if prof not in ("auto", "16", "24"):
+                prof = "auto"
+            idx = self.vram_profile.findData(prof)
+            self.vram_profile.setCurrentIndex(idx if idx >= 0 else 0)
+            self.vram_advanced_toggle.setChecked(bool(s.get("vram_lab_advanced_settings", False)))
+        except Exception:
+            pass
+        try:
+            self.vram_text_hot_gb.setValue(9.0)
+            self.vram_step_hot_gb.setValue(float(s.get("vram_lab_step_hot_gb", self.vram_step_hot_gb.value())))
+            self.vram_after_hot_gb.setValue(float(s.get("vram_lab_after_hot_gb", self.vram_after_hot_gb.value())))
+            self.vram_decode_min_free_gb.setValue(float(s.get("vram_lab_decode_min_free_gb", self.vram_decode_min_free_gb.value())))
+            self.vram_decode_cleanup_passes.setValue(int(s.get("vram_lab_decode_cleanup_passes", self.vram_decode_cleanup_passes.value())))
+            self.vram_decode_chunk_frames.setValue(int(s.get("vram_lab_decode_chunk_frames", self.vram_decode_chunk_frames.value())))
+            self.vram_decode_chunk_overlap.setValue(int(s.get("vram_lab_decode_chunk_overlap", self.vram_decode_chunk_overlap.value())))
+            self.vram_decode_unload_blocks.setChecked(True)
+            self.vram_decode_output_cpu.setChecked(True)
+            self.vram_step_profiler.setChecked(False)
+            self.vram_step_profiler_steps.setValue(1)
+            self.vram_step_cleanup_every.setValue(int(s.get("vram_lab_step_cleanup_every", self.vram_step_cleanup_every.value())))
+            self.vram_step_empty_cache.setChecked(True)
+            self.vram_step_release_after_forward.setChecked(True)
+            self.vram_step_unload_before_load.setChecked(True)
+            self.vram_min_free_gb.setValue(float(s.get("vram_lab_min_free_gb", self.vram_min_free_gb.value())))
+            self.vram_stable_fraction.setValue(float(s.get("vram_lab_stable_fraction", self.vram_stable_fraction.value())))
+            self.vram_stable_budget_gb.setValue(float(s.get("vram_lab_stable_budget_gb", self.vram_stable_budget_gb.value())))
+            want_res = str(s.get("vram_lab_residency", self.vram_residency.currentData()) or "planned_hotset")
+            idx_res = self.vram_residency.findData(want_res)
+            if idx_res >= 0:
+                self.vram_residency.setCurrentIndex(idx_res)
+            self._toggle_vram_advanced_settings(bool(self.vram_advanced_toggle.isChecked()))
+            self._apply_vram_profile_to_ui(force=not self._vram_advanced_enabled())
+        except Exception:
+            pass
+        try:
+            self._on_vram_lab_mode_changed()
         except Exception:
             pass
         self.attn_slicing.setChecked(bool(s.get("attn_slicing", False)))
@@ -1320,13 +1561,19 @@ class Hunyuan15ToolWidget(QWidget):
     def _enable_settings_save(self) -> None:
         """Enable autosave after startup restore has settled."""
         try:
+            t = getattr(self, "_autosave_timer", None)
+            if t is not None and t.isActive():
+                t.stop()
+        except Exception:
+            pass
+        try:
             self._settings_save_enabled = True
         except Exception:
             pass
 
     def _schedule_persist(self, *args) -> None:
         """Debounced autosave for all UI settings."""
-        if not getattr(self, "_settings_save_enabled", True):
+        if not getattr(self, "_settings_save_enabled", False):
             return
         try:
             t = getattr(self, "_autosave_timer", None)
@@ -1337,6 +1584,109 @@ class Hunyuan15ToolWidget(QWidget):
             pass
         try:
             self._persist()
+        except Exception:
+            pass
+
+    def _detect_vram_total_gb(self) -> float:
+        """Best-effort local GPU VRAM detection for the Hunyuan VRAM profile selector."""
+        try:
+            out = subprocess.check_output(
+                ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=3,
+            )
+            vals = []
+            for line in str(out).splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    vals.append(float(line.split()[0]) / 1024.0)
+                except Exception:
+                    pass
+            if vals:
+                return max(vals)
+        except Exception:
+            pass
+        return 0.0
+
+    def _selected_vram_profile_key(self) -> str:
+        try:
+            key = str(self.vram_profile.currentData() or "auto").lower().strip()
+        except Exception:
+            key = "auto"
+        if key not in ("auto", "16", "24"):
+            key = "auto"
+        if key == "auto":
+            total = self._detect_vram_total_gb()
+            # Auto split requested for Hunyuan VRAM Lab:
+            # below 23.01 GB -> 16 GB profile, above 23 GB -> 24 GB profile.
+            # In practice this keeps 24 GB cards on the 24 profile while 16/20/22 GB
+            # cards stay on the safer 16 profile.
+            return "24" if total > 23.0 else "16"
+        return key
+
+    def _selected_vram_profile_hotset_budget_gb(self) -> float:
+        # Hunyuan VRAM Lab profile defaults.
+        # 16 GB profile: keep the live denoise/hotset budgets very conservative.
+        # 24 GB profile: allow a larger hotset on cards with enough real VRAM.
+        # Users can still tune these manually in the VRAM tab; selecting the profile
+        # again applies these helper defaults again.
+        return 9.0 if self._selected_vram_profile_key() == "24" else 1.0
+
+    def _selected_vram_profile_step_hot_gb(self) -> float:
+        return 9.0 if self._selected_vram_profile_key() == "24" else 1.0
+
+    def _vram_advanced_enabled(self) -> bool:
+        try:
+            return bool(self.vram_advanced_toggle.isChecked())
+        except Exception:
+            return False
+
+    def _apply_vram_profile_to_ui(self, *, force: bool = False) -> None:
+        try:
+            if force or not self._vram_advanced_enabled():
+                self.vram_step_hot_gb.setValue(float(self._selected_vram_profile_step_hot_gb()))
+                self.vram_stable_budget_gb.setValue(float(self._selected_vram_profile_hotset_budget_gb()))
+        except Exception:
+            pass
+
+    def _on_vram_profile_changed(self, *_args) -> None:
+        try:
+            # Re-selecting/changing a profile should always restore only the
+            # planned-hotset budget helper default for that profile.
+            self._apply_vram_profile_to_ui(force=True)
+        except Exception:
+            pass
+        try:
+            self._schedule_persist()
+        except Exception:
+            pass
+
+    def _vram_lab_is_on(self) -> bool:
+        try:
+            mode = str(self.vram_lab.currentData() if getattr(self, "vram_lab", None) is not None else "off").lower().strip()
+        except Exception:
+            mode = "off"
+        return mode not in ("", "off", "none")
+
+    def _toggle_vram_advanced_settings(self, checked: bool) -> None:
+        try:
+            checked = bool(checked) and self._vram_lab_is_on()
+            idx = self.adv_tabs.indexOf(self.vram_lab_tuning_tab)
+            if checked:
+                if idx < 0:
+                    self.adv_tabs.addTab(self.vram_lab_tuning_tab, "VRAM Lab")
+                self.vram_lab_tuning_tab.setVisible(True)
+            else:
+                if idx >= 0:
+                    self.adv_tabs.removeTab(idx)
+                self._apply_vram_profile_to_ui(force=True)
+        except Exception:
+            pass
+        try:
+            self._schedule_persist()
         except Exception:
             pass
 
@@ -1361,7 +1711,7 @@ class Hunyuan15ToolWidget(QWidget):
             pass
 
         # combos
-        for cb_name in ("model", "attn", "resolution", "aspect", "vram_lab"):
+        for cb_name in ("model", "attn", "resolution", "aspect", "vram_lab", "vram_profile", "vram_residency"):
             try:
                 cb = getattr(self, cb_name, None)
                 if cb is not None:
@@ -1370,7 +1720,7 @@ class Hunyuan15ToolWidget(QWidget):
                 pass
 
         # spinboxes
-        for sb_name in ("frames", "steps", "fps", "bitrate_kbps", "seed", "extend", "extend_join_drop_spin", "extend_join_blend_spin"):
+        for sb_name in ("frames", "steps", "fps", "bitrate_kbps", "seed", "extend", "extend_join_drop_spin", "extend_join_blend_spin", "vram_step_hot_gb", "vram_after_hot_gb", "vram_decode_min_free_gb", "vram_decode_cleanup_passes", "vram_decode_chunk_frames", "vram_decode_chunk_overlap", "vram_step_cleanup_every", "vram_min_free_gb", "vram_stable_fraction", "vram_stable_budget_gb"):
             try:
                 sb = getattr(self, sb_name, None)
                 if sb is not None:
@@ -1379,7 +1729,7 @@ class Hunyuan15ToolWidget(QWidget):
                 pass
 
         # checkboxes
-        for chk_name in ("extend_merge", "offload", "group_offload", "first_block_cache", "pab", "attn_slicing", "vae_slicing", "tiling", "chk_video2video"):
+        for chk_name in ("extend_merge", "offload", "group_offload", "first_block_cache", "pab", "attn_slicing", "vae_slicing", "tiling", "chk_video2video", "vram_advanced_toggle"):
             try:
                 chk = getattr(self, chk_name, None)
                 if chk is not None:
@@ -1394,7 +1744,7 @@ class Hunyuan15ToolWidget(QWidget):
             pass
 
     def _persist(self):
-        if not getattr(self, "_settings_save_enabled", True):
+        if not getattr(self, "_settings_save_enabled", False):
             return
         s = dict(
             prompt=self.prompt.toPlainText().strip(),
@@ -1412,6 +1762,24 @@ class Hunyuan15ToolWidget(QWidget):
             extend_join_blend_frames=int(getattr(self, "extend_join_blend_spin", None).value() if getattr(self, "extend_join_blend_spin", None) is not None else int(globals().get("EXTEND_JOIN_BLEND_FRAMES", 0) or 0)),
             offload=bool(self.offload.isChecked()),
             vram_lab_mode=str(self.vram_lab.currentData() if getattr(self, 'vram_lab', None) is not None else "off"),
+            vram_lab_profile=str(self.vram_profile.currentData() if getattr(self, 'vram_profile', None) is not None else "auto"),
+            vram_lab_advanced_settings=bool(getattr(self, 'vram_advanced_toggle', None).isChecked() if getattr(self, 'vram_advanced_toggle', None) is not None else False),
+            vram_lab_step_hot_gb=float(getattr(self, 'vram_step_hot_gb', None).value() if getattr(self, 'vram_step_hot_gb', None) is not None else 9.0),
+            vram_lab_after_hot_gb=float(getattr(self, 'vram_after_hot_gb', None).value() if getattr(self, 'vram_after_hot_gb', None) is not None else 6.0),
+            vram_lab_decode_min_free_gb=float(getattr(self, 'vram_decode_min_free_gb', None).value() if getattr(self, 'vram_decode_min_free_gb', None) is not None else 6.0),
+            vram_lab_decode_cleanup_passes=int(getattr(self, 'vram_decode_cleanup_passes', None).value() if getattr(self, 'vram_decode_cleanup_passes', None) is not None else 1),
+            vram_lab_decode_chunk_frames=int(getattr(self, 'vram_decode_chunk_frames', None).value() if getattr(self, 'vram_decode_chunk_frames', None) is not None else 0),
+            vram_lab_decode_chunk_overlap=int(getattr(self, 'vram_decode_chunk_overlap', None).value() if getattr(self, 'vram_decode_chunk_overlap', None) is not None else 2),
+            vram_lab_decode_unload_blocks=True,
+            vram_lab_decode_output_cpu=True,
+            vram_lab_step_cleanup_every=int(getattr(self, 'vram_step_cleanup_every', None).value() if getattr(self, 'vram_step_cleanup_every', None) is not None else 1),
+            vram_lab_step_empty_cache=True,
+            vram_lab_step_release_after_forward=True,
+            vram_lab_step_unload_before_load=True,
+            vram_lab_min_free_gb=float(getattr(self, 'vram_min_free_gb', None).value() if getattr(self, 'vram_min_free_gb', None) is not None else 6.5),
+            vram_lab_residency=str(getattr(self, 'vram_residency', None).currentData() if getattr(self, 'vram_residency', None) is not None else 'rolling'),
+            vram_lab_stable_fraction=float(getattr(self, 'vram_stable_fraction', None).value() if getattr(self, 'vram_stable_fraction', None) is not None else 0.0),
+            vram_lab_stable_budget_gb=float(getattr(self, 'vram_stable_budget_gb', None).value() if getattr(self, 'vram_stable_budget_gb', None) is not None else 0.0),
             group_offload=bool(getattr(self, 'group_offload', None) and self.group_offload.isChecked()),
             first_block_cache=bool(getattr(self, 'first_block_cache', None) and self.first_block_cache.isChecked()),
             fbc_threshold=float(getattr(self, 'fbc_thresh_spin', None).value() if getattr(self, 'fbc_thresh_spin', None) is not None else 0.05),
@@ -1435,6 +1803,43 @@ class Hunyuan15ToolWidget(QWidget):
         try:
             self.adv_body.setVisible(bool(checked))
             self.adv_toggle.setArrowType(Qt.DownArrow if checked else Qt.RightArrow)
+        except Exception:
+            pass
+
+    def _on_vram_lab_mode_changed(self, *args) -> None:
+        """Show Hunyuan VRAM Lab profile/advanced controls only when VRAM Lab is on."""
+        on = self._vram_lab_is_on()
+
+        # Keep the simple on/off selector visible, but hide the profile selector
+        # and the advanced-tab toggle while VRAM Lab itself is off.
+        for name in ("lbl_vram_profile", "lbl_vram_advanced", "vram_profile", "vram_advanced_toggle"):
+            try:
+                w = getattr(self, name, None)
+                if w is not None:
+                    w.setVisible(bool(on))
+            except Exception:
+                pass
+
+        try:
+            self.vram_lab_tuning_tab.setEnabled(bool(on))
+        except Exception:
+            pass
+
+        # If VRAM Lab is off, make sure the manual VRAM tab is not visible,
+        # even when the saved advanced toggle is ON. When turned back on, the
+        # saved toggle decides whether the tab appears again.
+        try:
+            if not on:
+                idx = self.adv_tabs.indexOf(self.vram_lab_tuning_tab)
+                if idx >= 0:
+                    self.adv_tabs.removeTab(idx)
+            else:
+                self._toggle_vram_advanced_settings(bool(self.vram_advanced_toggle.isChecked()))
+        except Exception:
+            pass
+
+        try:
+            self._schedule_persist()
         except Exception:
             pass
 
@@ -1754,7 +2159,7 @@ class Hunyuan15ToolWidget(QWidget):
         try:
             q_tip = (
                 "Queue mode is automatic.\n\n"
-                "Extend == 0  → Queue ON (jobs go to the Queue tab).\n"
+                "Extend == 0  → Queue ON (jobs are added to the worker queue).\n"
                 "Extend > 0   → Queue OFF (Direct run / extend-chain)."
             )
             self.btn_queue.setToolTip(q_tip)
@@ -1763,7 +2168,7 @@ class Hunyuan15ToolWidget(QWidget):
 
         try:
             run_tip = (
-                "Generate Video will queue the job to the Queue tab.\n"
+                "Generate Video will add the job to the worker queue.\n"
                 "Queue is forced ON when Extend == 0."
             ) if enabled else (
                 "Direct run starts immediately (no Queue).\n"
@@ -4211,7 +4616,7 @@ Pick a Start image, or enable Video→Video and pick a source video.""",
         self._run(str(venv_py), args, root_dir())
 
     def on_queue_generate(self):
-        """Queue a single generation job to the app's Queue tab."""
+        """Queue a single generation job without switching away from the current tab."""
         _t0 = time.perf_counter()
         _marks = []
         def _mark(name: str):
@@ -4344,7 +4749,6 @@ Pick a Start image, or enable Video→Video and pick a source video.""",
                 queued += 1
 
         self._append(f"[queue] queued {queued} job(s) to jobs/pending.")
-        self._goto_queue_tab()
 
     # ---------- I2V batch strategy (Wan2.2-style) ----------
 
@@ -4527,19 +4931,6 @@ Pick a Start image, or enable Video→Video and pick a source video.""",
                 self._append(f"[queue] ERROR (i2v batch): {e}")
 
         self._append(f"[queue] queued {queued} job(s) to jobs/pending.")
-        self._goto_queue_tab()
-
-    def _goto_queue_tab(self):
-        try:
-            win = self.window()
-            tabs = win.findChild(QTabWidget)
-            if tabs:
-                for i in range(tabs.count()):
-                    if tabs.tabText(i).strip().lower() == "queue":
-                        tabs.setCurrentIndex(i)
-                        break
-        except Exception:
-            pass
 
     def _first3_words_slug(self, prompt: str) -> str:
         words = [w for w in re.split(r"\s+", (prompt or "").strip()) if w]
@@ -4581,6 +4972,9 @@ Pick a Start image, or enable Video→Video and pick a source video.""",
             win = self.window()
         except Exception:
             win = None
+
+        if win is not None and hasattr(win, "activate_media_explorer"):
+            return win.activate_media_explorer()
 
         tabs = None
         try:
@@ -4856,6 +5250,37 @@ Pick a Start image, or enable Video→Video and pick a source video.""",
         elif vram_mode != "off":
             vram_mode = "off"
         args += ["--vram-lab", vram_mode]
+        if vram_mode != "off":
+            try:
+                step_hot = float(self.vram_step_hot_gb.value())
+                stable_budget = float(self.vram_stable_budget_gb.value())
+                if not self._vram_advanced_enabled():
+                    step_hot = float(self._selected_vram_profile_step_hot_gb())
+                    stable_budget = float(self._selected_vram_profile_hotset_budget_gb())
+                    try:
+                        self.vram_step_hot_gb.setValue(step_hot)
+                        self.vram_stable_budget_gb.setValue(stable_budget)
+                    except Exception:
+                        pass
+                args += ["--vram-lab-step-hot-gb", str(step_hot)]
+                args += ["--vram-lab-after-hot-gb", str(float(self.vram_after_hot_gb.value()))]
+                args += ["--vram-lab-decode-min-free-gb", str(float(self.vram_decode_min_free_gb.value()))]
+                args += ["--vram-lab-decode-cleanup-passes", str(int(self.vram_decode_cleanup_passes.value()))]
+                args += ["--vram-lab-decode-chunk-frames", str(int(self.vram_decode_chunk_frames.value()))]
+                args += ["--vram-lab-decode-chunk-overlap", str(int(self.vram_decode_chunk_overlap.value()))]
+                args += ["--vram-lab-decode-unload-blocks"]
+                args += ["--vram-lab-decode-output-cpu"]
+                args += ["--vram-lab-step-cleanup-every", str(int(self.vram_step_cleanup_every.value()))]
+                args += ["--vram-lab-step-empty-cache"]
+                args += ["--vram-lab-step-release-after-forward"]
+                args += ["--vram-lab-step-unload-before-load"]
+                args += ["--vram-lab-min-free-gb", str(float(self.vram_min_free_gb.value()))]
+                args += ["--vram-lab-residency", str(self.vram_residency.currentData() or "rolling")]
+                args += ["--vram-lab-stable-fraction", str(float(self.vram_stable_fraction.value()))]
+                args += ["--vram-lab-profile", str(self._selected_vram_profile_key())]
+                args += ["--vram-lab-stable-budget-gb", str(stable_budget)]
+            except Exception:
+                pass
         return args
 
     def _queue_job(self, args: list[str], outfile: Path, label: str = "hunyuan15", quiet: bool = False, sidecar_meta: dict | None = None) -> str | None:
@@ -4937,7 +5362,6 @@ Pick a Start image, or enable Video→Video and pick a source video.""",
             )
             if not quiet:
                 self._append(f"[queue] queued to jobs/pending: {jid}")
-                self._goto_queue_tab()
             return str(jid)
         except Exception as e:
             if not quiet:

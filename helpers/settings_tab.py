@@ -141,6 +141,31 @@ def _project_root() -> str:
     except Exception:
         return os.getcwd()
 
+# ---- Shared restart path ---------------------------------------------------------------
+# The detached helper must outlive the GUI and wait for its process to exit.
+def _restart_framevision(parent: QWidget) -> bool:
+    from helpers.app_lifecycle import request_restart
+    ss = config.setdefault('session_restore', {})
+    previous = ss.get('restart_from_settings', None)
+    try:
+        ss['restart_from_settings'] = True
+        save_config()
+        QSettings('FrameVision', 'FrameVision').sync()
+        if request_restart(parent):
+            return True
+    except Exception as exc:
+        QtWidgets.QMessageBox.warning(parent, 'Restart failed', str(exc))
+    if previous is None:
+        ss.pop('restart_from_settings', None)
+    else:
+        ss['restart_from_settings'] = previous
+    try:
+        save_config()
+    except Exception:
+        pass
+    return False
+
+
 def _extra_temp_cleanup() -> None:
     """Clean temp directories requested by user: output/_temp and work."""
     root = _project_root()
@@ -517,41 +542,8 @@ def _theme_row(page: QWidget) -> QWidget:
             t = box.currentText()
             config["theme"] = t
 
-            # Mark restart intent (optional; some builds restore focus/state based on this)
-            try:
-                ss = config.setdefault("session_restore", {})
-                ss["restart_from_settings"] = True
-            except Exception:
-                pass
+            _restart_framevision(page)
 
-            try:
-                save_config()
-            except Exception:
-                pass
-
-            # Small event pump so UI shows the state before we exit.
-            try:
-                app = QtWidgets.QApplication.instance()
-                if app:
-                    app.processEvents(QtCore.QEventLoop.AllEvents, 50)
-            except Exception:
-                pass
-
-            # Restart the app shell/UI.
-            try:
-                QtCore.QProcess.startDetached(sys.executable, sys.argv)
-            except Exception:
-                try:
-                    QtCore.QProcess.startDetached(sys.executable, sys.argv, os.getcwd())
-                except Exception:
-                    pass
-
-            try:
-                app = QtWidgets.QApplication.instance()
-                if app:
-                    app.quit()
-            except Exception:
-                pass
         except Exception:
             # If restart fails, restore UI state.
             pass
@@ -582,7 +574,8 @@ def _theme_row(page: QWidget) -> QWidget:
     ov_combo.addItems([
         "Random", "Matrix (Green)", "Matrix (Blue)", "Bokeh", "Rain", "Fireworks",
         "FirefliesParallax", "Glitch Shards", "LightningStrike", "StarfieldHyperjump",
-        "Warp in", "CometTrails", "AuroraFlow"
+        "Warp in", "CometTrails", "AuroraFlow", "Neural Grid",
+        "Holographic Scanner", "Hexagon Shield"
     ])
 
     ov_preview = QCheckBox("Preview")
@@ -743,8 +736,8 @@ def _options_group(page: QWidget) -> QGroupBox:
         # -- Clear pycache checkbox ------------------------------------------------------
         cb_clear_pyc = QCheckBox(r"Clear app Python cache at (re)start")
         cb_clear_pyc.setToolTip(
-            "If enabled, FrameVision will try to delete compiled .pyc cache folders "
-            "on startup to avoid stale bytecode."
+            "If enabled, FrameVision will delete compiled .pyc cache folders,"
+            "on startup to avoid stale bytecode. this will slow down start up of the app"
         )
         clear_default = s.value("clear_pyc_on_start", False, type=bool)
         cb_clear_pyc.setChecked(clear_default)
@@ -752,7 +745,7 @@ def _options_group(page: QWidget) -> QGroupBox:
         # -- Auto update checkbox --------------------------------------------------------
         cb_auto_updates = QCheckBox("Auto check for updates")
         cb_auto_updates.setToolTip(
-            "Check GitHub for new FrameVision files 10 seconds after startup. "
+            "Checks GitHub for new FrameVision files after startup. "
             "Needs an internet connection."
         )
         try:
@@ -831,7 +824,7 @@ def _options_group(page: QWidget) -> QGroupBox:
 
         # -- Diagnostic logging checkbox -------------------------------------------------
         cb_diag = QCheckBox("Enable diagnostic logging (restart to apply)")
-        cb_diag.setToolTip("Turn this off to disable FrameVision's background diagnostics logs.")
+        cb_diag.setToolTip("Only for debugging, you can leave this off unless fo bug reports.")
         diag_default = s.value("diag_probe_enabled", False, type=bool)
         cb_diag.setChecked(diag_default)
 
@@ -843,9 +836,26 @@ def _options_group(page: QWidget) -> QGroupBox:
         except Exception:
             pass
 
+        # -- Live resource probe --------------------------------------------------------
+        cb_resource_probe = QCheckBox("Resource usage report (restart to apply)")
+        cb_resource_probe.setToolTip("Debug logging for CPU/RAM/VRAM and app resource suspects.")
+        resource_probe_default = s.value("diagnostics_resource_probe", False, type=bool)
+        cb_resource_probe.setChecked(bool(resource_probe_default))
+
+        internal_stack_default = True
+
+        # mirror value into config so helper/worker code can see the setting too
+        try:
+            from helpers.framevision_app import config as _cfg, save_config as _save
+            _cfg["diagnostics_resource_probe"] = bool(resource_probe_default)
+            _cfg["diagnostics_internal_stack_on_high_cpu"] = bool(internal_stack_default)
+            _save()
+        except Exception:
+            pass
+
         # -- Fancy banner toggles ------------------------------------------------------
         cb_banner = QCheckBox("Banners")
-        cb_banner.setToolTip("Show or hide the fancy banner headers at the top of each tab.")
+        cb_banner.setToolTip("Show or hide fancy banner headers, including tools loaded after startup.")
         banner_default = s.value("banner_enabled", True, type=bool)
         cb_banner.setChecked(banner_default)
 
@@ -887,6 +897,7 @@ def _options_group(page: QWidget) -> QGroupBox:
         _sync_grey_state(cb_keep_settings, bool(keep_default))
         _sync_grey_state(cb_fast_startup, bool(fast_startup_default))
         _sync_grey_state(cb_diag, bool(diag_default))
+        _sync_grey_state(cb_resource_probe, bool(resource_probe_default))
         _sync_grey_state(cb_banner, bool(banner_default))
         _sync_grey_state(cb_banner_color, bool(banner_color_default))
         _sync_grey_state(cb_banner_gradient, bool(banner_grad_default))
@@ -936,13 +947,41 @@ def _options_group(page: QWidget) -> QGroupBox:
 
         def _on_diag_toggle(b: bool):
             s.setValue("diag_probe_enabled", bool(b))
+            s.setValue("diagnostics_enabled", bool(b))
             try:
                 from helpers.framevision_app import config as _cfg, save_config as _save
                 _cfg["diag_probe_enabled"] = bool(b)
+                _cfg["diagnostics_enabled"] = bool(b)
                 _save()
             except Exception:
                 pass
             _sync_grey_state(cb_diag, bool(b))
+
+        def _on_resource_probe_toggle(b: bool):
+            s.setValue("diagnostics_resource_probe", bool(b))
+            s.setValue("diagnostics_internal_stack_on_high_cpu", True)
+            # Resource probe writes through diagnostics.log(), so make sure diagnostics are enabled too.
+            if bool(b):
+                s.setValue("diag_probe_enabled", True)
+                s.setValue("diagnostics_enabled", True)
+                try:
+                    cb_diag.blockSignals(True)
+                    cb_diag.setChecked(True)
+                    cb_diag.blockSignals(False)
+                    _sync_grey_state(cb_diag, True)
+                except Exception:
+                    pass
+            try:
+                from helpers.framevision_app import config as _cfg, save_config as _save
+                _cfg["diagnostics_resource_probe"] = bool(b)
+                _cfg["diagnostics_internal_stack_on_high_cpu"] = True
+                if bool(b):
+                    _cfg["diag_probe_enabled"] = True
+                    _cfg["diagnostics_enabled"] = True
+                _save()
+            except Exception:
+                pass
+            _sync_grey_state(cb_resource_probe, bool(b))
 
         def _on_banner_toggle(b: bool):
             s.setValue("banner_enabled", bool(b))
@@ -1031,6 +1070,7 @@ def _options_group(page: QWidget) -> QGroupBox:
         cb_keep_settings.toggled.connect(lambda b: _on_keep_settings_toggle(b))
         cb_fast_startup.toggled.connect(lambda b: _on_fast_startup_toggle(b))
         cb_diag.toggled.connect(lambda b: _on_diag_toggle(b))
+        cb_resource_probe.toggled.connect(lambda b: _on_resource_probe_toggle(b))
         cb_banner.toggled.connect(lambda b: _on_banner_toggle(b))
         cb_banner_color.toggled.connect(lambda b: _on_banner_color_toggle(b))
         cb_banner_gradient.toggled.connect(lambda b: _on_banner_gradient_toggle(b))
@@ -1043,6 +1083,7 @@ def _options_group(page: QWidget) -> QGroupBox:
         v.addWidget(cb_fast_startup)
         v.addWidget(lab_fast_startup_info)
         v.addWidget(cb_diag)
+        v.addWidget(cb_resource_probe)
 
         row_banner = QWidget(content)
         h_banner = QHBoxLayout(row_banner)
@@ -1057,7 +1098,7 @@ def _options_group(page: QWidget) -> QGroupBox:
         v.addWidget(row_banner)
         # -- Animated buttons ----------------------------------------------------------
         cb_animbtn = QCheckBox("Animated buttons")
-        cb_animbtn.setToolTip("If enabled, 'Generate' and 'View results' buttons will animate on hover.")
+        cb_animbtn.setToolTip("If enabled, some buttons such as 'Generate' and 'View results' will animate on hover.")
         animbtn_default = s.value("animated_buttons_enabled", False, type=bool)
         cb_animbtn.setChecked(animbtn_default)
         _sync_grey_state(cb_animbtn, bool(animbtn_default))
@@ -1558,7 +1599,8 @@ def _buttons_row(page: QWidget) -> QWidget:
     row = QWidget(page)
     h = QHBoxLayout(row); h.setContentsMargins(0,0,0,0); h.setSpacing(8)
 
-    btn_cache = QPushButton("Clear program cache…")
+    btn_cache = QPushButton("Clear Temp files, old logs or cache")
+    btn_cache.setToolTip("Clean app-side caches, old logs and temp files. Model folders, environments, and /models/wan22 are skipped.")
     def do_cache():
         # Non-blocking cleanup: run in a separate process so the UI never freezes.
         try:
@@ -1576,11 +1618,17 @@ def _buttons_row(page: QWidget) -> QWidget:
             tip.setWordWrap(True)
             v.addWidget(tip)
 
-            cb_pyc = QtWidgets.QCheckBox("Python cache (__pycache__ / .pyc)", dlg)
-            cb_logs = QtWidgets.QCheckBox("Logs (older than 24 hours)", dlg)
-            cb_thumbs = QtWidgets.QCheckBox("Thumbnails (last results) — remove items older than 7 days", dlg)
+            cb_pyc = QtWidgets.QCheckBox("Python cache (__pycache__ / .pyc / .pyo)", dlg)
+            cb_logs = QtWidgets.QCheckBox("Old logs (older than 72 hours)", dlg)
+            cb_thumbs = QtWidgets.QCheckBox("Thumbnail/cache folders (skips models and environments)", dlg)
             cb_qt = QtWidgets.QCheckBox("Qt cache (user profile)", dlg)
-            cb_temp = QtWidgets.QCheckBox("Temp folders (output/_temp, work)", dlg)
+            cb_temp = QtWidgets.QCheckBox("Temp folders (output/_temp, work, FrameVision OS temp)", dlg)
+
+            cb_pyc.setToolTip("Deletes app Python bytecode caches. Skips /models, /models/wan22, /environments, .venv/.env, and presets/extra_env.")
+            cb_logs.setToolTip("Deletes old .log files from /logs and /helpers when they are older than 72 hours.")
+            cb_thumbs.setToolTip("Deletes folders named thumbs, thumbnails, cache, tmp, .tmp, etc. inside the app scan, but prunes model and environment folders before walking them. Also clears old files in /temp after 48 hours.")
+            cb_qt.setToolTip("Deletes Qt cache folders from the current Windows user profile, such as AppData/Local/QtProject and AppData/Local/framevision.")
+            cb_temp.setToolTip("Clears FrameVision project temp folders: /output/_temp and /work, plus the FrameVision temp folder in the OS temp location.")
 
             # HuggingFace cache is intentionally hidden by default (it can be huge).
             cb_hf = QtWidgets.QCheckBox("HuggingFace cache (can be large)", dlg)
@@ -1759,24 +1807,93 @@ def _buttons_row(page: QWidget) -> QWidget:
 
     btn_restart = QPushButton("Restart App")
     def do_restart():
-        try:
-            ss = config.setdefault('session_restore', {})
-            ss['restart_from_settings'] = True
-            try: save_config()
-            except Exception: pass
-            app = QtWidgets.QApplication.instance()
-            QtCore.QProcess.startDetached(sys.executable, sys.argv)
-            app.quit()
-        except Exception:
-            pass
+        _restart_framevision(page)
     btn_restart.clicked.connect(do_restart)
 
-    btn_dump = QPushButton("Show QSettings in CMD")
+    btn_dump = QPushButton("Create App Report")
     def do_dump():
         try:
-            from helpers.diagnostics import dump_qsettings
-            dump_qsettings("manual")
-        except Exception: pass
+            dlg = QtWidgets.QDialog(page)
+            dlg.setWindowTitle("Create App Report")
+            dlg.setModal(True)
+
+            v = QtWidgets.QVBoxLayout(dlg)
+            v.setContentsMargins(12, 12, 12, 12)
+            v.setSpacing(10)
+
+            tip = QtWidgets.QLabel("Select what to append to logs/framevision.log", dlg)
+            tip.setWordWrap(True)
+            v.addWidget(tip)
+
+            cb_system = QtWidgets.QCheckBox("System snapshot", dlg)
+            cb_process = QtWidgets.QCheckBox("Active/known running process", dlg)
+            cb_resources = QtWidgets.QCheckBox("Resource usage report", dlg)
+            cb_errors = QtWidgets.QCheckBox("Recent error summary", dlg)
+            cb_modules = QtWidgets.QCheckBox("Deep Python module log", dlg)
+            cb_tail = QtWidgets.QCheckBox("Full recent log tail", dlg)
+
+            cb_system.setToolTip("Adds Python/Qt/package/ffmpeg info and saved settings snapshot.")
+            cb_process.setToolTip("Adds launcher-chain, child processes, and known matching runners.")
+            cb_resources.setToolTip("Adds CPU/RAM/VRAM, top offenders, internal thread stacks, and Qt event activity.")
+            cb_errors.setToolTip("Scans recent logs for real errors and failed commands.")
+            cb_modules.setToolTip("Adds a full sys.modules dump. Useful for import/load debugging, but noisy.")
+            cb_tail.setToolTip("Adds the tail of recent .log files from the logs folder into framevision.log.")
+
+            cb_system.setChecked(True)
+            cb_process.setChecked(True)
+            cb_resources.setChecked(True)
+            cb_errors.setChecked(True)
+            cb_modules.setChecked(False)
+            cb_tail.setChecked(False)
+
+            v.addWidget(cb_system)
+            v.addWidget(cb_process)
+            v.addWidget(cb_resources)
+            v.addWidget(cb_errors)
+            v.addWidget(cb_modules)
+            v.addWidget(cb_tail)
+
+            btns = QtWidgets.QDialogButtonBox(
+                QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel,
+                parent=dlg
+            )
+            btns.accepted.connect(dlg.accept)
+            btns.rejected.connect(dlg.reject)
+            v.addWidget(btns)
+
+            if dlg.exec() != QtWidgets.QDialog.Accepted:
+                return
+
+            from helpers.diagnostics import append_app_report, LOG_FILE
+            path = append_app_report(
+                system_snapshot=bool(cb_system.isChecked()),
+                running_processes=bool(cb_process.isChecked()),
+                resource_snapshot=bool(cb_resources.isChecked()),
+                internal_stack_sampler=bool(cb_resources.isChecked()),
+                qt_event_sampler=bool(cb_resources.isChecked()),
+                recent_error_summary=bool(cb_errors.isChecked()),
+                deep_python_modules=bool(cb_modules.isChecked()),
+                full_recent_log_tail=bool(cb_tail.isChecked()),
+            )
+
+            msg = QtWidgets.QMessageBox(page)
+            msg.setWindowTitle("App report created")
+            msg.setText("Selected report sections were appended to framevision.log.")
+            msg.setInformativeText(str(path or LOG_FILE))
+            open_btn = msg.addButton("Open log folder", QtWidgets.QMessageBox.ActionRole)
+            msg.addButton("OK", QtWidgets.QMessageBox.AcceptRole)
+            msg.exec()
+            if msg.clickedButton() == open_btn:
+                try:
+                    log_dir = os.path.dirname(str(path or LOG_FILE))
+                    QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(log_dir))
+                except Exception:
+                    pass
+        except Exception as e:
+            try:
+                QtWidgets.QMessageBox.warning(page, "App report failed", str(e))
+            except Exception:
+                pass
     btn_dump.clicked.connect(do_dump)
 
     for b in (btn_cache, btn_restart, btn_dump):
@@ -1837,9 +1954,10 @@ def _logo_group(page: QWidget) -> QWidget:
             en = s.value('intro_overlay_enabled', True, type=bool)
             prev_ok = s.value('intro_overlay_preview_enabled', False, type=bool)
             theme = s.value('theme','Auto')
+            mode = s.value('intro_overlay_mode', 'Random', type=str)
             st = getattr(lab, "_fv_overlay_state", None)
             if st is None:
-                st = {"applied": False, "last_en": None, "last_theme": None}
+                st = {"applied": False, "last_en": None, "last_theme": None, "last_mode": None}
                 setattr(lab, "_fv_overlay_state", st)
             if not en or not prev_ok:
                 if stop_overlay and st.get("applied", False):
@@ -1851,9 +1969,9 @@ def _logo_group(page: QWidget) -> QWidget:
                         except Exception:
                             pass
                 st["applied"] = False
-                st["last_en"] = en; st["last_theme"] = theme
+                st["last_en"] = en; st["last_theme"] = theme; st["last_mode"] = mode
                 return
-            changed = (st["last_en"] != en) or (st["last_theme"] != theme) or (not st["applied"])
+            changed = (st["last_en"] != en) or (st["last_theme"] != theme) or (st.get("last_mode") != mode) or (not st["applied"])
             if changed and apply_intro_overlay_from_settings:
                 if stop_overlay:
                     try:
@@ -1864,7 +1982,7 @@ def _logo_group(page: QWidget) -> QWidget:
                         except Exception:
                             pass
                 apply_intro_overlay_from_settings(lab, theme, force_topmost=False)
-                st["applied"] = True; st["last_en"] = en; st["last_theme"] = theme
+                st["applied"] = True; st["last_en"] = en; st["last_theme"] = theme; st["last_mode"] = mode
                 try:
                     t_prev = getattr(lab, "_fv_overlay_kill", None)
                     if t_prev is not None:
@@ -1904,7 +2022,14 @@ def _banner__iter_banners(root: QWidget):
         win = root
     if not isinstance(win, QWidget):
         return
-    for lab in win.findChildren(QLabel):
+    # Registered tool banners also cover detached/fullscreen and cached GUIs.
+    from helpers.fancy_banner import registered_banners
+    labels = list(win.findChildren(QLabel)) + list(registered_banners())
+    seen = set()
+    for lab in labels:
+        if id(lab) in seen:
+            continue
+        seen.add(id(lab))
         try:
             name = lab.objectName() or ""
         except Exception:
@@ -1940,6 +2065,9 @@ def _banner_apply_visibility(root: QWidget, enabled: bool) -> None:
     try:
         for lab in _banner__iter_banners(root):
             try:
+                host = lab.parentWidget() if lab.property("fv_banner_has_host") else None
+                if host is not None:
+                    host.setVisible(bool(enabled))
                 lab.setVisible(bool(enabled))
             except Exception:
                 pass
@@ -2065,6 +2193,8 @@ class _BannerGradientAnimator(QtCore.QObject):
 
         for lab in _banner__iter_banners(root):
             try:
+                if not lab.isVisible():
+                    continue
                 orig = lab.property("fv_banner_orig_style")
                 if orig is None:
                     orig = lab.styleSheet() or ""
@@ -2119,7 +2249,7 @@ def _banner_apply_from_qsettings(root: QWidget) -> bool:
             try:
                 cur = lab.styleSheet() or ""
                 orig = lab.property("fv_banner_orig_style")
-                if orig is None or not str(orig).strip():
+                if orig is None:
                     lab.setProperty("fv_banner_orig_style", cur)
             except Exception:
                 pass
@@ -2152,73 +2282,61 @@ def _banner_apply_from_qsettings(root: QWidget) -> bool:
     return True
 
 
-def _banner_install_startup_sync() -> None:
-    """Apply banner settings shortly after the UI exists.
+class _BannerLifecycleSync(QtCore.QObject):
+    """Refresh banners after navigation, without a global Qt event filter."""
+    def __init__(self, root):
+        super().__init__(root)
+        self._root = root
+        self._running = False
+        self._pending = QTimer(self)
+        self._pending.setSingleShot(True)
+        self._pending.timeout.connect(self._apply)
+        self._followup = QTimer(self)
+        self._followup.setSingleShot(True)
+        self._followup.timeout.connect(self._apply)
+        self._wire_navigation()
+        self.schedule()
 
-    Fixes the case where banner preferences only "stick" after the Settings tab
-    is opened (because the Options group is lazily built).
-    """
-    try:
-        app = QtWidgets.QApplication.instance()
-        if app is None:
+    def _wire_navigation(self):
+        # Only navigation signals inside the main window; never splash events.
+        for cls in (QTabWidget, QComboBox, QtWidgets.QStackedWidget):
+            for widget in self._root.findChildren(cls):
+                if widget.property("_fv_banner_navigation_wired"):
+                    continue
+                widget.currentChanged.connect(self.schedule) if cls is not QComboBox else widget.currentIndexChanged.connect(self.schedule)
+                widget.setProperty("_fv_banner_navigation_wired", True)
+
+    @QtCore.Slot()
+    def schedule(self, *_args):
+        if not self._running:
+            self._pending.start(0)
+            self._followup.start(250)
+
+    @QtCore.Slot()
+    def _apply(self):
+        if self._running or QtCore.QCoreApplication.closingDown():
             return
+        self._running = True
+        try:
+            self._wire_navigation()
+            _banner_apply_from_qsettings(self._root)
+        except RuntimeError:
+            pass
+        finally:
+            self._running = False
 
-        state = {"tries": 0, "done": False}
 
-        def _pick_main_window():
-            try:
-                wins = list(app.topLevelWidgets())
-            except Exception:
-                wins = []
-            for w in wins:
-                if not isinstance(w, QWidget):
-                    continue
-                try:
-                    tabs = w.findChild(QTabWidget, "main_tabs") or getattr(w, "tabs", None)
-                except Exception:
-                    tabs = None
-                if isinstance(tabs, QTabWidget):
-                    return w
-            # fallback: any widget with banners
-            for w in wins:
-                if not isinstance(w, QWidget):
-                    continue
-                try:
-                    for _ in _banner__iter_banners(w):
-                        return w
-                except Exception:
-                    pass
-            return None
-
-        def _tick():
-            if state["done"]:
-                return
-            state["tries"] += 1
-
-            win = _pick_main_window()
-            if win is not None:
-                try:
-                    if _banner_apply_from_qsettings(win):
-                        state["done"] = True
-                        return
-                except Exception:
-                    pass
-
-            # keep trying briefly; banners may be created a few frames later
-            if state["tries"] < 80:
-                QTimer.singleShot(75, _tick)
-
-        # kick once the event loop starts
-        QTimer.singleShot(0, _tick)
-    except Exception:
-        pass
-
+def _banner_install_lifecycle_sync(root):
+    if root is not None and getattr(root, "_fv_banner_lifecycle_sync", None) is None:
+        root._fv_banner_lifecycle_sync = _BannerLifecycleSync(root)
 
 
 # === Emoji Labels (single-file implementation) ===========================================
 # Borderless emoji set & mappers (no boxed symbols). Replaces tab titles with emoji-only
 # and prefixes matching buttons/labels with an emoji. Restores originals when toggled off.
 _EMOJI_MAP = {
+    "llmchat": "💬",
+    "production": "🎬",
     "down": "👇",
     "selected": "👉",
     "wards": "☝",
@@ -2460,6 +2578,7 @@ def install_settings_tab(main_window: QWidget) -> None:
             """Create the Settings tab banner label (fixed-height)."""
             banner = QLabel("Settings", parent)
             banner.setObjectName("settingsBanner")
+            banner.setProperty("fv_banner_has_host", True)
             banner.setAlignment(Qt.AlignCenter)
             banner.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
             banner.setFixedHeight(48)
@@ -2477,6 +2596,8 @@ def install_settings_tab(main_window: QWidget) -> None:
                 " letter-spacing: 0.5px;"
                 "}"
             )
+            from helpers.fancy_banner import set_banner_group
+            set_banner_group(parent, 'settings')
             return banner
 
         # Prevent double-install (can happen if called from multiple places).
@@ -2595,9 +2716,9 @@ def install_settings_tab(main_window: QWidget) -> None:
 
         # (Banner is created above the scroll area so it stays sticky.)
 
+        lay.addWidget(_buttons_row(content))
         lay.addWidget(_theme_row(content))
         lay.addWidget(_options_group(content))
-        lay.addWidget(_buttons_row(content))
         try:
             from PySide6.QtWidgets import QFrame
             hr = QFrame(content)
@@ -2609,12 +2730,24 @@ def install_settings_tab(main_window: QWidget) -> None:
         lay.addWidget(_logo_group(content))
         lay.addStretch(1)
 
+        # Install the System monitor only after the actual Settings layout exists.
+        try:
+            from helpers.sysmon import auto_install_sysmon_settings
+            auto_install_sysmon_settings(content=content)
+        except Exception:
+            import traceback
+            traceback.print_exc()
+
         # Auto-apply emoji labels if previously enabled
         try:
             _apply_emoji_on_start(main_window)
         except Exception:
             pass
 
+
+        # Apply now as well: installer may run after module import/startup scan.
+        _banner_apply_from_qsettings(main_window)
+        _banner_install_lifecycle_sync(main_window)
 
         # Auto-apply font size from saved settings
         try:
@@ -2672,9 +2805,3 @@ def install_settings_tab(main_window: QWidget) -> None:
 
 
 
-# Ensure banner settings (including gradient mode) are applied during startup
-# even before the Settings tab is opened.
-try:
-    _banner_install_startup_sync()
-except Exception:
-    pass

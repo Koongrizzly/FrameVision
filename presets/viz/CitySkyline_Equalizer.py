@@ -125,6 +125,28 @@ def _hsv(h,s,v,a=255):
 def _ease(x): return (1.0 - (1.0-x)*(1.0-x))
 
 # --- Visualizer ---------------------------------------------------------------
+def _kick(self, bands, rms, t):
+    # Detect fresh low-frequency rises, rather than sustained loudness.
+    n = len(bands) if bands else 0
+    low = sum(bands[:max(1,n//8)]) / max(1,n//8) if n else 0.0
+    low = max(0.0, min(1.0, float(low)))
+    prev, baseline, pulse, last, hit_at, count = getattr(self, '_fv_kick_state', (low, low, 0.0, t-1/30, -1e9, 0))
+    dt = t-last
+    if dt < 0 or dt > 0.25:
+        prev, baseline, pulse, hit_at, dt = low, low, 0.0, -1e9, 1/30
+    dt = max(0.0, dt)
+    rise = max(0.0, low-prev)
+    threshold = max(0.012, 0.065*baseline)
+    hit = rise > threshold and t-hit_at >= 0.105
+    pulse *= 0.5 ** (dt/0.055)
+    if hit:
+        pulse = max(pulse, min(1.0, 0.45 + 0.55*rise/max(threshold*3, 0.035)))
+        hit_at, count = t, count+1
+    baseline += (low-baseline)*(1-0.5**(dt/0.45))
+    self._fv_kick_state = (low, baseline, pulse, t, hit_at, count)
+    return pulse, hit, count, dt
+
+
 @register_visualizer
 class CitySkylineEqualizerV2(BaseVisualizer):
     display_name = "City Skyline EQ (24‑band, fast)"
@@ -143,6 +165,7 @@ class CitySkylineEqualizerV2(BaseVisualizer):
         # Compress to 24 bands for drawing + analysis
         cb = _compress_bands(bands or [0.0]*TARGET_BANDS, TARGET_BANDS)
         env, gate, boom, punch = beat_drive(cb, rms or 0.0, t)
+        punch, hit, _, _ = _kick(self, bands, rms, t)
 
         # Layout
         margin = int(w*0.04)
@@ -153,7 +176,7 @@ class CitySkylineEqualizerV2(BaseVisualizer):
         depth = int(col_w*0.35)
 
         # Spawn a few window pops on beat (respect MAX_WIN)
-        if punch > 0.60 and random.random() < 0.9:  # almost every strong beat
+        if hit:  # almost every strong beat
             spawn = min(6, MAX_WIN - len(_win_particles))
             for _ in range(spawn):
                 _win_particles.append({"i": random.randrange(n), "col": None, "row": 0.0, "speed": random.uniform(6.0, 10.0)})
@@ -176,8 +199,8 @@ class CitySkylineEqualizerV2(BaseVisualizer):
             band_v = max(0.0, min(1.0, cb[i]))
 
             # **Very fast** height target (more from band, plus punch)
-            tnorm = min(1.0, 0.06 + 0.94*(0.80*band_v + 0.50*punch + 0.30*env))
-            h_norm = spring_to(f"h{i}", tnorm, t, k=90.0, c=14.0, lo=0.05, hi=1.0)
+            tnorm = min(1.0, 0.05 + 0.68*band_v + 0.25*punch)
+            h_norm = tnorm
             height = base_h + (max_h-base_h)*h_norm
 
             # Colors for this building

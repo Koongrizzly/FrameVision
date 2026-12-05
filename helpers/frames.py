@@ -1,3 +1,13 @@
+
+try:
+    from runtime.tool_preferences import tool_preferences
+except ModuleNotFoundError:
+    # Also support launching this helper directly from its own directory.
+    import sys as _tool_pref_sys
+    from pathlib import Path as _ToolPrefPath
+    _tool_pref_sys.path.insert(0, str(_ToolPrefPath(__file__).resolve().parents[1]))
+    from runtime.tool_preferences import tool_preferences
+
 import os
 import json
 import subprocess
@@ -331,7 +341,7 @@ def _join_frames(owner):
     """Pick a folder with image frames and join them into a video using ffmpeg."""
     # Remember last used folder
     try:
-        settings = QSettings("FrameVision", "FrameVision")
+        settings = tool_preferences('frames')
     except Exception:
         settings = None
     start = ""
@@ -571,7 +581,7 @@ def _on_batch(owner):
         from helpers.batch import BatchSelectDialog
     except Exception:
         QMessageBox.warning(owner, "Batch", "BatchSelectDialog is unavailable."); return
-    settings = QSettings("FrameVision", "FrameVision")
+    settings = tool_preferences('frames')
     start = settings.value("frames/last_dir", "") or ""
     files, conflict = BatchSelectDialog.pick(owner, title="Batch extract frames", exts=BatchSelectDialog.VIDEO_EXTS, start_dir=start)
     if files is None:
@@ -613,7 +623,7 @@ def _on_batch(owner):
 
 def _on_load(owner):
     """Let the user pick a video; remember last dir; then show info (name, size, duration, frames)."""
-    settings = QSettings("FrameVision", "FrameVision")
+    settings = tool_preferences('frames')
     start = settings.value("frames/last_dir", "") or ""
     filt = "Video files (*.mp4 *.mov *.mkv *.avi *.m4v *.webm *.ts *.m2ts *.wmv *.mpg *.mpeg *.3gp *.3g2 *.ogv);;All files (*)"
     path, _ = QFileDialog.getOpenFileName(owner, "Load video", start, filt)
@@ -648,6 +658,7 @@ def _on_load(owner):
 # ---------------- UI installer ----------------
 def install_frames_tool(owner, section_widget):
     """Installs the 'Extract frames' UI into the provided CollapsibleSection."""
+    section_widget.setProperty("_fv_own_settings", True)
     lay_ext = QVBoxLayout()
 
     # Row with the three requested buttons (same line)
@@ -667,7 +678,7 @@ def install_frames_tool(owner, section_widget):
     row_top.addWidget(btn_get); row_top.addWidget(btn_batch); row_top.addWidget(btn_load); row_top.addWidget(btn_open); row_top.addWidget(fmt_combo); row_top.addWidget(step_label); row_top.addWidget(step_spin); row_top.addStretch(1)
     lay_ext.addLayout(row_top)
     # Persist selected format (PNG/JPG) via QSettings
-    settings = QSettings("FrameVision", "FrameVision")
+    settings = tool_preferences('frames')
     saved_fmt = str(settings.value("frames/format", "png")).lower()
     if saved_fmt not in ("png","jpg","jpeg"):
         saved_fmt = "png"

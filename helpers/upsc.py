@@ -37,6 +37,12 @@ GFPGAN_ENV_DIR = GFPGAN_DIR / ".GFPGAN"
 GFPGAN_MODEL_V14 = GFPGAN_DIR / "GFPGANv1.4.pth"
 GFPGAN_MODEL_V13 = GFPGAN_DIR / "GFPGANv1.3.pth"
 
+# SeedVR2 integration
+# The old inline SeedVR2 panel/execution path remains disabled for reference.
+# The visible "Use seedVR2" toggle now opens helpers/seedvr2_gui.py instead.
+LEGACY_SEEDVR2_ENABLED = False
+NEW_SEEDVR2_GUI_ENABLED = True
+
 # SeedVR2 (video upscaler) paths
 SEEDVR2_MODELS_DIR = MODELS_DIR / "SEEDVR2"
 SEEDVR2_CLI = ROOT / "presets" / "extra_env" / "seedvr2_src" / "ComfyUI-SeedVR2_VideoUpscaler" / "inference_cli.py"
@@ -94,18 +100,34 @@ def _seedvr2_runner_path() -> Optional[Path]:
     return None
 
 
-def scan_seedvr2_gguf() -> List[str]:
-    """Return GGUF filenames found under models/SEEDVR2 (recursively)."""
+def scan_seedvr2_models() -> List[str]:
+    """Return supported SeedVR2 DiT model files found under models/SEEDVR2.
+
+    Supports both GGUF quantized weights and native safetensors weights
+    (FP16/BF16/FP8/etc.). VAE safetensors are intentionally excluded.
+    """
     names: List[str] = []
     try:
         if SEEDVR2_MODELS_DIR.exists():
-            for p in sorted(SEEDVR2_MODELS_DIR.rglob("*.gguf")):
-                # The CLI typically expects just the filename (argparse choices)
+            for p in sorted(SEEDVR2_MODELS_DIR.rglob("*")):
+                if not p.is_file():
+                    continue
+                if p.suffix.lower() not in {".gguf", ".safetensors"}:
+                    continue
+                low = p.name.lower()
+                # Do not offer the VAE as a DiT model.
+                if "vae" in low:
+                    continue
                 names.append(p.name)
     except Exception:
         pass
-    # Reasonable defaults if none found yet
+    # Reasonable default if none found yet.
     return names or ["seedvr2_ema_3b-Q4_K_M.gguf"]
+
+
+# Backward-compatible helper name used by older patches/settings code.
+def scan_seedvr2_gguf() -> List[str]:
+    return scan_seedvr2_models()
 
 def _gfpgan_python() -> Optional[Path]:
     try:
@@ -342,6 +364,41 @@ def _parse_fps(src: Path) -> Optional[str]:
         return None
 
 
+def _parse_video_bitrate_kbps(src: Path) -> Optional[int]:
+    """Return the source video stream bitrate in kbps, best effort.
+
+    Prefer the video stream's own bit_rate so audio/container overhead is not
+    accidentally counted. Fall back to format bit_rate only when the stream
+    does not expose one.
+    """
+    try:
+        out = subprocess.check_output(
+            [FFPROBE, "-v", "error",
+             "-select_streams", "v:0",
+             "-show_entries", "stream=bit_rate",
+             "-show_entries", "format=bit_rate",
+             "-of", "json", str(src)],
+            cwd=str(ROOT),
+            universal_newlines=True
+        )
+        j = json.loads(out or "{}")
+        streams = j.get("streams") or []
+        s0 = streams[0] if streams else {}
+        raw = s0.get("bit_rate")
+        if raw not in (None, "", "N/A"):
+            bps = int(float(raw))
+            if bps > 0:
+                return max(1, int(round(bps / 1000.0)))
+        raw = (j.get("format") or {}).get("bit_rate")
+        if raw not in (None, "", "N/A"):
+            bps = int(float(raw))
+            if bps > 0:
+                return max(1, int(round(bps / 1000.0)))
+    except Exception:
+        pass
+    return None
+
+
 class _RunThread(QtCore.QThread):
     progress = Signal(str)
     done = Signal(int, str)
@@ -397,11 +454,29 @@ class UpscPane(QtWidgets.QWidget):
         self._last_outfile: Optional[Path] = None
         self._build_ui()
 
+        # Fancy banner: shared working QLabel style and per-tab default palette.
+        try:
+            from helpers.fancy_banner import install_fancy_banner
+        except ModuleNotFoundError:
+            from fancy_banner import install_fancy_banner
+        install_fancy_banner(self, 'Upscale Images & Video', 'tools')
+        
+
     def set_main(self, main):  # optional hook
         self._main = main
 
     def _build_ui(self):
-        v_main = QtWidgets.QVBoxLayout(self)
+        # Upscale now has two permanent in-app tabs: the existing upscaler and
+        # the new SeedVR2 GUI.  SeedVR2 is embedded here instead of being
+        # launched from the old on/off checkbox as a separate window.
+        root_layout = QtWidgets.QVBoxLayout(self)
+        root_layout.setContentsMargins(0, 0, 0, 0)
+        self.upscale_backend_tabs = QtWidgets.QTabWidget(self)
+        root_layout.addWidget(self.upscale_backend_tabs, 1)
+
+        self.upscale_classic_tab = QtWidgets.QWidget(self.upscale_backend_tabs)
+        v_main = QtWidgets.QVBoxLayout(self.upscale_classic_tab)
+        self.upscale_backend_tabs.addTab(self.upscale_classic_tab, "Upscale")
         
         # ----- Top action bar (fixed; does not scroll) -----
         topbar = QtWidgets.QHBoxLayout()
@@ -484,9 +559,14 @@ class UpscPane(QtWidgets.QWidget):
         
         v.addLayout(row)
 
-        # SeedVR2 (optional upscaler)
+        # SeedVR2 launcher. The old inline SeedVR2 controls below are kept only
+        # as dormant legacy code; this toggle opens the new standalone GUI.
+        # Legacy launcher retained only as an internal compatibility object for
+        # older settings code.  The user-facing SeedVR2 switch is now the tab.
         self.chk_seedvr2 = QtWidgets.QCheckBox("Use seedVR2", self)
-        v.addWidget(self.chk_seedvr2)
+        self.chk_seedvr2.setChecked(False)
+        self.chk_seedvr2.setEnabled(False)
+        self.chk_seedvr2.hide()
 
         scale_lay = QtWidgets.QHBoxLayout()
         scale_lay.addWidget(QtWidgets.QLabel("Scale:", self))
@@ -528,12 +608,17 @@ class UpscPane(QtWidgets.QWidget):
         self.lbl_seedvr2_note.setStyleSheet("color:#b9c3cf;font-size:12px;")
         lay_seed.addWidget(self.lbl_seedvr2_note)
 
-        # GGUF model picker + refresh
+        # SeedVR2 DiT model picker (GGUF + safetensors) + refresh
         row_m = QtWidgets.QHBoxLayout()
-        row_m.addWidget(QtWidgets.QLabel("GGUF model:", self))
+        row_m.addWidget(QtWidgets.QLabel("DiT model:", self))
         self.combo_seedvr2_gguf = QtWidgets.QComboBox(self)
-        for m in scan_seedvr2_gguf():
-            self.combo_seedvr2_gguf.addItem(m)
+        self.combo_seedvr2_gguf.setToolTip(
+            "SeedVR2 DiT weights. Supports .gguf and .safetensors models found under models/SEEDVR2, "
+            "including FP16/BF16 safetensors such as seedvr2_ema_3b_bf16.safetensors."
+        )
+        if LEGACY_SEEDVR2_ENABLED:
+            for m in scan_seedvr2_models():
+                self.combo_seedvr2_gguf.addItem(m)
         row_m.addWidget(self.combo_seedvr2_gguf, 1)
         self.btn_seedvr2_refresh = QtWidgets.QPushButton("Refresh", self)
         self.btn_seedvr2_refresh.setFixedWidth(90)
@@ -555,13 +640,32 @@ class UpscPane(QtWidgets.QWidget):
         self.lbl_seedvr2_2160_warn.setVisible(False)
         lay_seed.addWidget(self.lbl_seedvr2_2160_warn)
 
-        # Temporal overlap
-        self.chk_seedvr2_temporal = QtWidgets.QCheckBox("Temporal overlap", self)
-        self.chk_seedvr2_temporal.setChecked(True)
-        lay_seed.addWidget(self.chk_seedvr2_temporal)
+        # Temporal overlap (numeric; SeedVR2 supports 0-16)
+        row_t = QtWidgets.QHBoxLayout()
+        row_t.addWidget(QtWidgets.QLabel("Temporal overlap:", self))
+        self.spin_seedvr2_temporal = QtWidgets.QSpinBox(self)
+        self.spin_seedvr2_temporal.setRange(0, 16)
+        self.spin_seedvr2_temporal.setValue(3)
+        self.spin_seedvr2_temporal.setToolTip(
+            "How many frames neighboring processing chunks share/blend to hide chunk seams. "
+            "0 disables overlap; 3 matches the high-quality SeedVR2 workflow you tested against."
+        )
+        row_t.addWidget(self.spin_seedvr2_temporal, 1)
+        lay_seed.addLayout(row_t)
+
+        self.chk_seedvr2_uniform_batch = QtWidgets.QCheckBox("Uniform batch size", self)
+        self.chk_seedvr2_uniform_batch.setChecked(True)
+        self.chk_seedvr2_uniform_batch.setToolTip(
+            "Pads the final short batch to the selected Batch size. SeedVR2 recommends this for video "
+            "because a small final batch can create temporal artifacts."
+        )
+        lay_seed.addWidget(self.chk_seedvr2_uniform_batch)
 
         self.chk_seedvr2_prepend = QtWidgets.QCheckBox("Prepend frames", self)
-        self.chk_seedvr2_prepend.setToolTip("Prepends 4 reversed frames at the start to reduce startup artifacts. The helper frames are removed automatically from the final output.")
+        self.chk_seedvr2_prepend.setToolTip(
+            "Prepends 4 reversed helper frames at the start so SeedVR2 has temporal context immediately. "
+            "This mainly affects the beginning of the video; the helper frames are removed from the final output."
+        )
         lay_seed.addWidget(self.chk_seedvr2_prepend)
 
         # Color correction
@@ -571,6 +675,10 @@ class UpscPane(QtWidgets.QWidget):
         for _cc in ("lab", "none"):
             self.combo_seedvr2_color.addItem(_cc)
         self.combo_seedvr2_color.setCurrentText("lab")
+        self.combo_seedvr2_color.setToolTip(
+            "LAB color correction helps keep the upscaled result close to the source colors. "
+            "It affects color matching, not temporal motion/ghosting."
+        )
         row_c.addWidget(self.combo_seedvr2_color, 1)
         lay_seed.addLayout(row_c)
 
@@ -584,14 +692,24 @@ class UpscPane(QtWidgets.QWidget):
 
         adv.addWidget(QtWidgets.QLabel("Batch size:", self), 0, 0)
         self.spin_seedvr2_batch = QtWidgets.QSpinBox(self)
-        self.spin_seedvr2_batch.setRange(1, 16)
+        self.spin_seedvr2_batch.setRange(1, 81)
         self.spin_seedvr2_batch.setValue(1)
+        self.spin_seedvr2_batch.setToolTip(
+            "Number of frames SeedVR2 processes together for temporal reconstruction. "
+            "For video use 4n+1 values: 5, 9, 13, 17, 21, 25, 29, 33, etc. "
+            "Batch 33 matches the high-quality ComfyUI workflow; higher values need more VRAM/RAM. "
+            "Batch 1 is a low-VRAM diagnostic/single-frame mode with little temporal context."
+        )
         adv.addWidget(self.spin_seedvr2_batch, 0, 1)
 
         adv.addWidget(QtWidgets.QLabel("Chunk size:", self), 1, 0)
         self.spin_seedvr2_chunk = QtWidgets.QSpinBox(self)
         self.spin_seedvr2_chunk.setRange(1, 999)
         self.spin_seedvr2_chunk.setValue(20)
+        self.spin_seedvr2_chunk.setToolTip(
+            "Outer streaming chunk size for long videos. Larger chunks can reduce chunk-boundary overhead but use more memory. "
+            "This is separate from Batch size, which controls SeedVR2's temporal frame group."
+        )
         adv.addWidget(self.spin_seedvr2_chunk, 1, 1)
 
         self.chk_seedvr2_blockswap = QtWidgets.QCheckBox("BlockSwap (DiT offload to CPU)", self)
@@ -622,32 +740,51 @@ class UpscPane(QtWidgets.QWidget):
 
         # Offload options (tiled VAE)
         self.chk_seedvr2_vae_enc = QtWidgets.QCheckBox("VAE encode tiled", self)
+        self.chk_seedvr2_vae_enc.setToolTip(
+            "Tiles the input/video-frame encode step to reduce VRAM use. Keep OFF for speed; only enable when VRAM cannot handle the load."
+        )
         self.chk_seedvr2_vae_dec = QtWidgets.QCheckBox("VAE decode tiled", self)
+        self.chk_seedvr2_vae_dec.setChecked(True)
+        self.chk_seedvr2_vae_dec.setToolTip(
+            "Tiles the final decode step to reduce VRAM use on high-resolution output. This is safer for video/image upscaling, but can be slower than no tiling."
+        )
         adv.addWidget(self.chk_seedvr2_vae_enc, 6, 0, 1, 2)
         adv.addWidget(self.chk_seedvr2_vae_dec, 7, 0, 1, 2)
 
         adv.addWidget(QtWidgets.QLabel("Encode tile size:", self), 8, 0)
         self.spin_seedvr2_enc_tile = QtWidgets.QSpinBox(self)
         self.spin_seedvr2_enc_tile.setRange(128, 4096)
-        self.spin_seedvr2_enc_tile.setValue(1024)
+        self.spin_seedvr2_enc_tile.setValue(1536)
+        self.spin_seedvr2_enc_tile.setToolTip(
+            "Larger tiles are usually faster because fewer tiles are processed. Lower this to 1024, 768, or 512 if VRAM cannot handle the load."
+        )
         adv.addWidget(self.spin_seedvr2_enc_tile, 8, 1)
 
         adv.addWidget(QtWidgets.QLabel("Encode overlap:", self), 9, 0)
         self.spin_seedvr2_enc_ov = QtWidgets.QSpinBox(self)
         self.spin_seedvr2_enc_ov.setRange(0, 1024)
         self.spin_seedvr2_enc_ov.setValue(64)
+        self.spin_seedvr2_enc_ov.setToolTip(
+            "Overlap blends tile borders. 64 is fast; use 128 if you see seams/grid lines; 256 only for stubborn visible seams."
+        )
         adv.addWidget(self.spin_seedvr2_enc_ov, 9, 1)
 
         adv.addWidget(QtWidgets.QLabel("Decode tile size:", self), 10, 0)
         self.spin_seedvr2_dec_tile = QtWidgets.QSpinBox(self)
         self.spin_seedvr2_dec_tile.setRange(128, 4096)
-        self.spin_seedvr2_dec_tile.setValue(1024)
+        self.spin_seedvr2_dec_tile.setValue(1536)
+        self.spin_seedvr2_dec_tile.setToolTip(
+            "Default fast tile size. Larger is faster until VRAM gets tight. Lower this to 1024, 768, or 512 if VRAM cannot handle the load."
+        )
         adv.addWidget(self.spin_seedvr2_dec_tile, 10, 1)
 
         adv.addWidget(QtWidgets.QLabel("Decode overlap:", self), 11, 0)
         self.spin_seedvr2_dec_ov = QtWidgets.QSpinBox(self)
         self.spin_seedvr2_dec_ov.setRange(0, 1024)
         self.spin_seedvr2_dec_ov.setValue(64)
+        self.spin_seedvr2_dec_ov.setToolTip(
+            "Overlap blends tile borders. 64 is the fast default; use 128 if you see seams/grid lines; 256 only as an anti-seam fallback."
+        )
         adv.addWidget(self.spin_seedvr2_dec_ov, 11, 1)
 
         lay_seed.addWidget(self.grp_seedvr2_adv)
@@ -777,23 +914,40 @@ class UpscPane(QtWidgets.QWidget):
         lay_enc.addWidget(self.rad_crf, 1, 0); lay_enc.addWidget(self.spin_crf, 1, 1)
         self.rad_bitrate = QtWidgets.QRadioButton("Bitrate (kbps)", self)
         self.spin_bitrate = QtWidgets.QSpinBox(self); self.spin_bitrate.setRange(100, 200000); self.spin_bitrate.setValue(8000)
-        lay_enc.addWidget(self.rad_bitrate, 2, 0); lay_enc.addWidget(self.spin_bitrate, 2, 1)
+        self.chk_keep_source_bitrate = QtWidgets.QCheckBox("Keep source bitrate", self)
+        self.chk_keep_source_bitrate.setChecked(False)
+        self.chk_keep_source_bitrate.setToolTip("Use the input video's own video bitrate for the final encode. Overrides CRF/Bitrate rate control while enabled.")
+        _rate_row = QtWidgets.QWidget(self)
+        _rate_row_lay = QtWidgets.QHBoxLayout(_rate_row)
+        _rate_row_lay.setContentsMargins(0, 0, 0, 0)
+        _rate_row_lay.setSpacing(10)
+        _rate_row_lay.addWidget(self.spin_bitrate)
+        _rate_row_lay.addWidget(self.chk_keep_source_bitrate)
+        _rate_row_lay.addStretch(1)
+        lay_enc.addWidget(self.rad_bitrate, 2, 0); lay_enc.addWidget(_rate_row, 2, 1)
 
         # Grey out the non-selected rate control
         try:
             def _update_rate_controls():
-                use_crf = bool(self.rad_crf.isChecked())
+                keep_source = bool(self.chk_keep_source_bitrate.isChecked())
+                use_crf = bool(self.rad_crf.isChecked()) and not keep_source
+                try:
+                    self.rad_crf.setEnabled(not keep_source)
+                    self.rad_bitrate.setEnabled(not keep_source)
+                except Exception:
+                    pass
                 try:
                     self.spin_crf.setEnabled(use_crf)
                 except Exception:
                     pass
                 try:
-                    self.spin_bitrate.setEnabled(bool(self.rad_bitrate.isChecked()))
+                    self.spin_bitrate.setEnabled(bool(self.rad_bitrate.isChecked()) and not keep_source)
                 except Exception:
                     pass
             try:
                 self.rad_crf.toggled.connect(_update_rate_controls)
                 self.rad_bitrate.toggled.connect(_update_rate_controls)
+                self.chk_keep_source_bitrate.toggled.connect(_update_rate_controls)
             except Exception:
                 pass
             _update_rate_controls()
@@ -1108,6 +1262,49 @@ class UpscPane(QtWidgets.QWidget):
         except Exception:
             pass
 
+        # ----- Embedded SeedVR2 tab -----
+        try:
+            try:
+                from helpers.seedvr2_gui import SeedVR2Window
+            except Exception:
+                from seedvr2_gui import SeedVR2Window
+
+            self.seedvr2_tab = SeedVR2Window()
+            self.seedvr2_tab.setParent(self.upscale_backend_tabs)
+            self.seedvr2_tab.setWindowFlags(Qt.Widget)
+            self.seedvr2_tab.setSizePolicy(
+                QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Expanding
+            )
+            self.upscale_backend_tabs.addTab(self.seedvr2_tab, "SeedVR2")
+
+            def _sync_input_when_seedvr2_selected(index):
+                try:
+                    if self.upscale_backend_tabs.widget(index) is not self.seedvr2_tab:
+                        return
+                    src = (self.edit_input.text() or "").strip()
+                    # Do not overwrite a file the user explicitly chose in the
+                    # SeedVR2 tab; just make switching tabs convenient.
+                    if src and hasattr(self.seedvr2_tab, "input_edit"):
+                        if not (self.seedvr2_tab.input_edit.text() or "").strip():
+                            self.seedvr2_tab.input_edit.setText(src)
+                except Exception:
+                    pass
+
+            self.upscale_backend_tabs.currentChanged.connect(_sync_input_when_seedvr2_selected)
+        except Exception as e:
+            # Keep the normal upscaler usable even if the optional SeedVR2 GUI
+            # cannot import on a particular installation.
+            self.seedvr2_tab = None
+            unavailable = QtWidgets.QWidget(self.upscale_backend_tabs)
+            unavailable_layout = QtWidgets.QVBoxLayout(unavailable)
+            msg = QtWidgets.QLabel(
+                "SeedVR2 could not be loaded.\n\n" + str(e), unavailable
+            )
+            msg.setWordWrap(True)
+            unavailable_layout.addWidget(msg)
+            unavailable_layout.addStretch(1)
+            self.upscale_backend_tabs.addTab(unavailable, "SeedVR2")
+
 # UI helpers
     def _set_section_state(self, box, open_: bool):
         """Reliably set a CollapsibleSection open/closed, even if setChecked() is ignored.
@@ -1175,6 +1372,7 @@ class UpscPane(QtWidgets.QWidget):
             ("spin_crf", "valueChanged"),
             ("rad_bitrate", "toggled"),
             ("spin_bitrate", "valueChanged"),
+            ("chk_keep_source_bitrate", "toggled"),
             ("combo_preset", "currentTextChanged"),
             ("spin_keyint", "valueChanged"),
             ("radio_a_copy", "toggled"),
@@ -1193,7 +1391,8 @@ class UpscPane(QtWidgets.QWidget):
             ("chk_seedvr2", "toggled"),
             ("combo_seedvr2_gguf", "currentTextChanged"),
             ("combo_seedvr2_res", "currentTextChanged"),
-            ("chk_seedvr2_temporal", "toggled"),
+            ("spin_seedvr2_temporal", "valueChanged"),
+            ("chk_seedvr2_uniform_batch", "toggled"),
             ("chk_seedvr2_prepend", "toggled"),
             ("combo_seedvr2_color", "currentTextChanged"),
             ("spin_seedvr2_batch", "valueChanged"),
@@ -1231,6 +1430,8 @@ class UpscPane(QtWidgets.QWidget):
 # UI helpers
 
     def _auto_save_if_enabled(self, *args, **kwargs):
+        if getattr(self, "_fv_settings_initializing", False):
+            return
         try:
             self._save_settings()
         except Exception:
@@ -1266,6 +1467,7 @@ class UpscPane(QtWidgets.QWidget):
             d["crf"] = int(self.spin_crf.value())
             d["use_bitrate"] = bool(self.rad_bitrate.isChecked())
             d["bitrate"] = int(self.spin_bitrate.value())
+            d["keep_source_bitrate"] = bool(self.chk_keep_source_bitrate.isChecked())
         except Exception: pass
         try: d["preset"] = self.combo_preset.currentText()
         except Exception: pass
@@ -1301,13 +1503,18 @@ class UpscPane(QtWidgets.QWidget):
         try: d["sharpen"] = int(self.sld_sharpen.value())
         except Exception: pass
                 # SeedVR2
-        try: d["seedvr2_enabled"] = bool(self.chk_seedvr2.isChecked())
+        # Version the SeedVR2 settings block so old/disabled GUI layouts cannot
+        # leak stale numeric values into newer controls.
+        d["seedvr2_settings_version"] = 2
+        try: d["seedvr2_enabled"] = False  # launcher state is transient; never auto-open SeedVR2 at startup
         except Exception: pass
         try: d["seedvr2_gguf"] = self.combo_seedvr2_gguf.currentText()
         except Exception: pass
         try: d["seedvr2_res"] = self.combo_seedvr2_res.currentText()
         except Exception: pass
-        try: d["seedvr2_temporal"] = bool(self.chk_seedvr2_temporal.isChecked())
+        try: d["seedvr2_temporal_overlap"] = int(self.spin_seedvr2_temporal.value())
+        except Exception: pass
+        try: d["seedvr2_uniform_batch"] = bool(self.chk_seedvr2_uniform_batch.isChecked())
         except Exception: pass
         try: d["seedvr2_prepend"] = bool(self.chk_seedvr2_prepend.isChecked())
         except Exception: pass
@@ -1403,8 +1610,16 @@ class UpscPane(QtWidgets.QWidget):
             pass
 
         # SeedVR2
+        # Settings schema v2.  Older FrameVision builds used a different/disabled
+        # SeedVR2 UI and reused some of these keys with incompatible ranges.
+        # Do not import those stale advanced values into the current panel.
         try:
-            self.chk_seedvr2.setChecked(bool(d.get("seedvr2_enabled", False)))
+            _sv2 = int(d.get("seedvr2_settings_version", 0) or 0) >= 2
+        except Exception:
+            _sv2 = False
+
+        try:
+            self.chk_seedvr2.setChecked(False)  # new SeedVR2 GUI is opened only by an explicit user toggle
         except Exception:
             pass
         try:
@@ -1421,53 +1636,83 @@ class UpscPane(QtWidgets.QWidget):
                 if i >= 0: self.combo_seedvr2_res.setCurrentIndex(i)
         except Exception:
             pass
-        try:
-            self.chk_seedvr2_temporal.setChecked(bool(d.get("seedvr2_temporal", True)))
-        except Exception:
-            pass
-        try:
-            self.chk_seedvr2_prepend.setChecked(bool(d.get("seedvr2_prepend", False)))
-        except Exception:
-            pass
-        try:
-            cc = d.get("seedvr2_color")
-            if cc:
-                i = self.combo_seedvr2_color.findText(cc)
-                if i >= 0: self.combo_seedvr2_color.setCurrentIndex(i)
-        except Exception:
-            pass
-        try:
-            self.spin_seedvr2_batch.setValue(int(d.get("seedvr2_batch", 1)))
-            self.spin_seedvr2_chunk.setValue(int(d.get("seedvr2_chunk", 20)))
-            self.chk_seedvr2_blockswap.setChecked(bool(d.get("seedvr2_blockswap", False)))
-            self.spin_seedvr2_blocks.setValue(int(d.get("seedvr2_blocks", 16)))
-            self.spin_seedvr2_blocks.setEnabled(bool(self.chk_seedvr2_blockswap.isChecked()))
-            am = str(d.get("seedvr2_attn") or "").strip()
-            if am:
-                _am_map = {
-                    "xformers": "sdpa",
-                    "flash": "flash_attn",
-                    "flash_attn_2": "flash_attn",
-                    "sageattention": "sage",
-                    "sageattn": "sage",
-                    "sageattn_2": "sage",
-                    "off": "none",
-                    "disabled": "none",
-                }
-                am = _am_map.get(am.lower(), am)
-                i = self.combo_seedvr2_attn.findText(am)
-                if i >= 0:
-                    self.combo_seedvr2_attn.setCurrentIndex(i)
-                else:
-                    self.combo_seedvr2_attn.setCurrentText("auto")
-            self.chk_seedvr2_vae_enc.setChecked(bool(d.get("seedvr2_vae_enc", False)))
-            self.chk_seedvr2_vae_dec.setChecked(bool(d.get("seedvr2_vae_dec", False)))
-            self.spin_seedvr2_enc_tile.setValue(int(d.get("seedvr2_enc_tile", 1024)))
-            self.spin_seedvr2_enc_ov.setValue(int(d.get("seedvr2_enc_ov", 64)))
-            self.spin_seedvr2_dec_tile.setValue(int(d.get("seedvr2_dec_tile", 1024)))
-            self.spin_seedvr2_dec_ov.setValue(int(d.get("seedvr2_dec_ov", 64)))
-        except Exception:
-            pass
+
+        if _sv2:
+            try:
+                _ov = int(d.get("seedvr2_temporal_overlap", 3))
+                self.spin_seedvr2_temporal.setValue(max(0, min(16, _ov)))
+            except Exception:
+                pass
+            try:
+                self.chk_seedvr2_uniform_batch.setChecked(bool(d.get("seedvr2_uniform_batch", True)))
+            except Exception:
+                pass
+            try:
+                self.chk_seedvr2_prepend.setChecked(bool(d.get("seedvr2_prepend", False)))
+            except Exception:
+                pass
+            try:
+                cc = d.get("seedvr2_color")
+                if cc:
+                    i = self.combo_seedvr2_color.findText(cc)
+                    if i >= 0: self.combo_seedvr2_color.setCurrentIndex(i)
+            except Exception:
+                pass
+            try:
+                self.spin_seedvr2_batch.setValue(max(1, min(81, int(d.get("seedvr2_batch", 1)))))
+                self.spin_seedvr2_chunk.setValue(max(1, min(999, int(d.get("seedvr2_chunk", 20)))))
+                self.chk_seedvr2_blockswap.setChecked(bool(d.get("seedvr2_blockswap", False)))
+                self.spin_seedvr2_blocks.setValue(max(1, min(36, int(d.get("seedvr2_blocks", 16)))))
+                self.spin_seedvr2_blocks.setEnabled(bool(self.chk_seedvr2_blockswap.isChecked()))
+                am = str(d.get("seedvr2_attn") or "").strip()
+                if am:
+                    _am_map = {
+                        "xformers": "sdpa", "flash": "flash_attn",
+                        "flash_attn_2": "flash_attn", "sageattention": "sage",
+                        "sageattn": "sage", "sageattn_2": "sage",
+                        "off": "none", "disabled": "none",
+                    }
+                    am = _am_map.get(am.lower(), am)
+                    i = self.combo_seedvr2_attn.findText(am)
+                    self.combo_seedvr2_attn.setCurrentIndex(i if i >= 0 else self.combo_seedvr2_attn.findText("auto"))
+                self.chk_seedvr2_vae_enc.setChecked(bool(d.get("seedvr2_vae_enc", False)))
+                self.chk_seedvr2_vae_dec.setChecked(bool(d.get("seedvr2_vae_dec", True)))
+                enc_tile = max(128, min(4096, int(d.get("seedvr2_enc_tile", 1536))))
+                enc_ov = max(0, min(1024, int(d.get("seedvr2_enc_ov", 64))))
+                dec_tile = max(128, min(4096, int(d.get("seedvr2_dec_tile", 1536))))
+                dec_ov = max(0, min(1024, int(d.get("seedvr2_dec_ov", 64))))
+                # Overlap must not exceed its tile size.  Clamp malformed saved values.
+                enc_ov = min(enc_ov, max(0, enc_tile - 1))
+                dec_ov = min(dec_ov, max(0, dec_tile - 1))
+                self.spin_seedvr2_enc_tile.setValue(enc_tile)
+                self.spin_seedvr2_enc_ov.setValue(enc_ov)
+                self.spin_seedvr2_dec_tile.setValue(dec_tile)
+                self.spin_seedvr2_dec_ov.setValue(dec_ov)
+            except Exception:
+                pass
+        else:
+            # One-time migration from the old/disabled SeedVR2 GUI: keep only
+            # harmless high-level choices and reset advanced values to the current
+            # implementation's known-good defaults.  The next save writes v2.
+            try:
+                self.spin_seedvr2_temporal.setValue(3)
+                self.chk_seedvr2_uniform_batch.setChecked(True)
+                self.chk_seedvr2_prepend.setChecked(False)
+                self.combo_seedvr2_color.setCurrentText("lab")
+                self.chk_seedvr2_blockswap.setChecked(False)
+                self.spin_seedvr2_blocks.setValue(16)
+                self.spin_seedvr2_blocks.setEnabled(False)
+                self.combo_seedvr2_attn.setCurrentText("auto")
+                self.chk_seedvr2_vae_enc.setChecked(False)
+                self.spin_seedvr2_enc_tile.setValue(1536)
+                self.spin_seedvr2_enc_ov.setValue(64)
+                self.spin_seedvr2_dec_tile.setValue(1536)
+                self.spin_seedvr2_dec_ov.setValue(64)
+                # Resolution preset supplies batch/chunk/decode-tiling defaults.
+                self._apply_seedvr2_resolution_preset()
+            except Exception:
+                pass
+
         try:
             self._update_seedvr2_mode(self.chk_seedvr2.isChecked())
         except Exception:
@@ -1492,6 +1737,7 @@ class UpscPane(QtWidgets.QWidget):
                 self.rad_bitrate.setChecked(True)
             self.spin_crf.setValue(int(d.get("crf", 18)))
             self.spin_bitrate.setValue(int(d.get("bitrate", 8000)))
+            self.chk_keep_source_bitrate.setChecked(bool(d.get("keep_source_bitrate", False)))
         except Exception:
             pass
         try:
@@ -1555,11 +1801,34 @@ class UpscPane(QtWidgets.QWidget):
             pass
 
     def _save_settings(self):
+        # Do not persist partially built widgets during embedded-tab startup.
+        if getattr(self, "_fv_settings_initializing", False):
+            return
         try:
-            d = self._gather_settings()
             p = self._settings_path()
             p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(json.dumps(d, indent=2), encoding="utf-8")
+            # Preserve settings owned by extension panes, and fields omitted from
+            # a partial snapshot, rather than truncating the JSON to current UI.
+            previous = {}
+            if p.exists():
+                previous = json.loads(p.read_text(encoding="utf-8"))
+                if not isinstance(previous, dict):
+                    raise ValueError("Refusing to replace non-object settings JSON")
+            d = dict(previous)
+            d.update(self._gather_settings())
+            # Never let this pane silently recreate an existing corrupt JSON.
+            tmp = p.with_name(p.name + ".tmp")
+            try:
+                with tmp.open("w", encoding="utf-8") as fh:
+                    json.dump(d, fh, indent=2, ensure_ascii=False)
+                    fh.write("\n")
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp, p)
+            finally:
+                if tmp.exists():
+                    try: tmp.unlink()
+                    except OSError: pass
             try:
                 self._append_log(f"[settings] Saved to: {p}")
             except Exception:
@@ -1742,7 +2011,7 @@ class UpscPane(QtWidgets.QWidget):
         except Exception:
             cur = ""
         try:
-            items = scan_seedvr2_gguf()
+            items = scan_seedvr2_models()
             self.combo_seedvr2_gguf.blockSignals(True)
             self.combo_seedvr2_gguf.clear()
             for it in items:
@@ -1760,8 +2029,8 @@ class UpscPane(QtWidgets.QWidget):
 
     def _update_seedvr2_warnings(self):
         # Apply resolution-based presets for SeedVR2 advanced settings.
-        # 720p: faster/lighter defaults.
-        # 1080p+ (1080/1440/2160 etc): enable tiled VAE decode + heavier defaults.
+        # 720p: temporal-quality default (batch 5).
+        # 1080p+ (1080/1440/2160 etc): VRAM-safe default (batch 1) with tiled VAE decode.
         try:
             self._apply_seedvr2_resolution_preset()
         except Exception:
@@ -1781,9 +2050,9 @@ class UpscPane(QtWidgets.QWidget):
         """Auto-tune SeedVR2 advanced settings based on target resolution.
 
         Rules:
-        - 720p: VAE decode tiled OFF, batch=4, chunk=40
-        - 1080p or higher: VAE decode tiled ON, batch=8, chunk=80,
-          decode tile size=1024, decode overlap=64
+        - 720p: VAE decode tiled OFF, batch=5, chunk=50
+        - 1080p or higher: VAE decode tiled ON, batch=1, chunk=20,
+          decode tile size=1536, decode overlap=64
         """
         try:
             res_txt = (self.combo_seedvr2_res.currentText() or "").strip()
@@ -1816,43 +2085,101 @@ class UpscPane(QtWidgets.QWidget):
 
         if res >= 1080:
             _set(self.chk_seedvr2_vae_dec, self.chk_seedvr2_vae_dec.setChecked, True)
-            _set(self.spin_seedvr2_batch, self.spin_seedvr2_batch.setValue, 2)
+            _set(self.spin_seedvr2_batch, self.spin_seedvr2_batch.setValue, 1)
             _set(self.spin_seedvr2_chunk, self.spin_seedvr2_chunk.setValue, 20)
-            _set(self.spin_seedvr2_dec_tile, self.spin_seedvr2_dec_tile.setValue, 1024)
-            _set(self.spin_seedvr2_dec_ov, self.spin_seedvr2_dec_ov.setValue, 128)
+            _set(self.spin_seedvr2_dec_tile, self.spin_seedvr2_dec_tile.setValue, 1536)
+            _set(self.spin_seedvr2_dec_ov, self.spin_seedvr2_dec_ov.setValue, 64)
         elif res == 720:
             _set(self.chk_seedvr2_vae_dec, self.chk_seedvr2_vae_dec.setChecked, False)
-            _set(self.spin_seedvr2_batch, self.spin_seedvr2_batch.setValue, 4)
+            _set(self.spin_seedvr2_batch, self.spin_seedvr2_batch.setValue, 5)
             _set(self.spin_seedvr2_chunk, self.spin_seedvr2_chunk.setValue, 50)
 
-    def _update_seedvr2_mode(self, on: bool | None = None):
+    def _seedvr2_window_closed(self, *args):
+        """Keep the launcher toggle in sync when the new SeedVR2 window closes."""
+        self._seedvr2_window = None
         try:
-            enabled = bool(self.chk_seedvr2.isChecked()) if on is None else bool(on)
-        except Exception:
-            enabled = False
-        # Show SeedVR2 panel and hide normal controls when enabled
-        try:
-            self.box_seedvr2.setVisible(enabled)
-            self.box_seedvr2.setEnabled(enabled)
-        except Exception:
-            pass
-        for w in (getattr(self, "_w_scale", None), getattr(self, "box_models", None), getattr(self, "box_encoder", None), getattr(self, "box_advanced", None)):
-            try:
-                if w is None:
-                    continue
-                w.setVisible(not enabled)
-                w.setEnabled(not enabled)
-            except Exception:
-                pass
-        # Keep warnings in sync
-        try:
-            self._update_seedvr2_warnings()
+            self.chk_seedvr2.blockSignals(True)
+            self.chk_seedvr2.setChecked(False)
+            self.chk_seedvr2.blockSignals(False)
         except Exception:
             pass
 
+    def _open_new_seedvr2_gui(self):
+        """Open/re-focus helpers/seedvr2_gui.py without exposing the legacy panel."""
+        try:
+            win = getattr(self, "_seedvr2_window", None)
+            if win is not None:
+                try:
+                    if win.isVisible():
+                        win.showNormal()
+                        win.raise_()
+                        win.activateWindow()
+                        return win
+                except Exception:
+                    self._seedvr2_window = None
+
+            try:
+                from helpers.seedvr2_gui import SeedVR2Window
+            except Exception:
+                # Fallback for layouts where helpers itself is on sys.path.
+                from seedvr2_gui import SeedVR2Window
+
+            win = SeedVR2Window()
+            win.setAttribute(Qt.WA_DeleteOnClose, True)
+
+            # Convenience: carry the currently selected Upscale-tab input into
+            # the new SeedVR2 GUI when one is already selected.
+            try:
+                current_input = (self.edit_input.text() or "").strip()
+                if current_input and hasattr(win, "input_edit"):
+                    win.input_edit.setText(current_input)
+            except Exception:
+                pass
+
+            self._seedvr2_window = win
+            try:
+                win.destroyed.connect(self._seedvr2_window_closed)
+            except Exception:
+                pass
+            win.show()
+            win.raise_()
+            win.activateWindow()
+            return win
+        except Exception as e:
+            self._seedvr2_window = None
+            try:
+                self.chk_seedvr2.blockSignals(True)
+                self.chk_seedvr2.setChecked(False)
+                self.chk_seedvr2.blockSignals(False)
+            except Exception:
+                pass
+            QtWidgets.QMessageBox.critical(
+                self,
+                "SeedVR2",
+                "Could not open the new SeedVR2 GUI.\n\n" + str(e),
+            )
+            return None
+
+    def _update_seedvr2_mode(self, on: bool | None = None):
+        """Legacy compatibility hook. SeedVR2 now lives in its own in-app tab."""
+        try:
+            self.box_seedvr2.setVisible(False)
+            self.box_seedvr2.setEnabled(False)
+        except Exception:
+            pass
+        return
+
     def _sync_scale_from_spin(self, v: float):
+        # Scale is intentionally limited to half-step values only:
+        # 1.0, 1.5, 2.0, 2.5, ...
+        # QDoubleSpinBox.setSingleStep() does not stop typed values such as
+        # 1.25, so snap here as well as in the slider handler.
+        snapped = max(1.0, min(8.0, round(float(v) * 2.0) / 2.0))
+        self.spin_scale.blockSignals(True)
+        self.spin_scale.setValue(snapped)
+        self.spin_scale.blockSignals(False)
         self.slider_scale.blockSignals(True)
-        self.slider_scale.setValue(int(round(v * 10)))
+        self.slider_scale.setValue(int(round(snapped * 10)))
         self.slider_scale.blockSignals(False)
         try:
             self._update_batch_limit()
@@ -1860,8 +2187,14 @@ class UpscPane(QtWidgets.QWidget):
             pass
 
     def _sync_scale_from_slider(self, v: int):
+        # QSlider's singleStep controls keyboard/wheel movement, but dragging
+        # can still land between steps. Force the slider onto 0.5x increments.
+        snapped_slider = max(10, min(80, int(round(float(v) / 5.0) * 5)))
+        self.slider_scale.blockSignals(True)
+        self.slider_scale.setValue(snapped_slider)
+        self.slider_scale.blockSignals(False)
         self.spin_scale.blockSignals(True)
-        self.spin_scale.setValue(v / 10.0)
+        self.spin_scale.setValue(snapped_slider / 10.0)
         self.spin_scale.blockSignals(False)
         try:
             self._update_batch_limit()
@@ -2242,7 +2575,9 @@ class UpscPane(QtWidgets.QWidget):
     
             # SeedVR2 path (overrides all other engines when enabled)
             try:
-                if getattr(self, "chk_seedvr2", None) is not None and self.chk_seedvr2.isChecked():
+                if (LEGACY_SEEDVR2_ENABLED and
+                        getattr(self, "chk_seedvr2", None) is not None and
+                        self.chk_seedvr2.isChecked()):
                     # Basic validation
                     if not SEEDVR2_ENV_PY.exists():
                         QtWidgets.QMessageBox.critical(self, "SeedVR2 missing", f"SeedVR2 environment python was not found:\n{SEEDVR2_ENV_PY}")
@@ -2254,27 +2589,31 @@ class UpscPane(QtWidgets.QWidget):
                         QtWidgets.QMessageBox.critical(self, "SeedVR2 missing", f"SeedVR2 model folder was not found:\n{SEEDVR2_MODELS_DIR}")
                         return
 
-                    gguf_name = (self.combo_seedvr2_gguf.currentText() or "").strip()
-                    if not gguf_name:
-                        QtWidgets.QMessageBox.warning(self, "SeedVR2", "Please select a GGUF model.")
+                    model_name = (self.combo_seedvr2_gguf.currentText() or "").strip()
+                    if not model_name:
+                        QtWidgets.QMessageBox.warning(self, "SeedVR2", "Please select a SeedVR2 DiT model.")
                         return
-                    gguf_path = None
+                    model_path = None
                     try:
-                        for p in SEEDVR2_MODELS_DIR.rglob("*.gguf"):
-                            if p.name == gguf_name:
-                                gguf_path = p
+                        for p in SEEDVR2_MODELS_DIR.rglob("*"):
+                            if (p.is_file() and p.name == model_name and
+                                    p.suffix.lower() in {".gguf", ".safetensors"} and
+                                    "vae" not in p.name.lower()):
+                                model_path = p
                                 break
                     except Exception:
-                        gguf_path = None
-                    if gguf_path is None or not gguf_path.exists():
-                        QtWidgets.QMessageBox.critical(self, "SeedVR2 missing", f"Selected GGUF model was not found in models/SEEDVR2:\n{gguf_name}")
+                        model_path = None
+                    if model_path is None or not model_path.exists():
+                        QtWidgets.QMessageBox.critical(
+                            self, "SeedVR2 missing",
+                            f"Selected SeedVR2 model was not found in models/SEEDVR2:\n{model_name}"
+                        )
                         return
 
-                    # Use the actual parent folder of the selected GGUF.
-                    # The UI scans recursively, so a nested model can be found
-                    # here, but the CLI will fail if we always pass the top-level
-                    # models/SEEDVR2 folder instead of the file's real location.
-                    seedvr2_model_dir = gguf_path.parent
+                    # Use the actual parent folder of the selected model. The CLI discovers
+                    # both GGUF and safetensors files from --model_dir. This also allows
+                    # custom BF16 files such as seedvr2_ema_3b_bf16.safetensors.
+                    seedvr2_model_dir = model_path.parent
 
                     res = int((self.combo_seedvr2_res.currentText() or "1440").strip() or 1440)
                     if is_video and res >= 2160:
@@ -2319,7 +2658,7 @@ class UpscPane(QtWidgets.QWidget):
 
                     self._last_outfile = outfile
 
-                    temporal = 1 if bool(self.chk_seedvr2_temporal.isChecked()) else 0
+                    temporal = int(self.spin_seedvr2_temporal.value())
                     prepend_frames = 4 if bool(getattr(self, "chk_seedvr2_prepend", None) and self.chk_seedvr2_prepend.isChecked()) else 0
                     cc = (self.combo_seedvr2_color.currentText() or "").strip() or "lab"
                     attn = (self.combo_seedvr2_attn.currentText() or "auto").strip() or "auto"
@@ -2329,7 +2668,7 @@ class UpscPane(QtWidgets.QWidget):
                            "--output_format", out_fmt,
                            "--video_backend", "ffmpeg",
                            "--model_dir", str(seedvr2_model_dir),
-                           "--dit_model", gguf_path.name,
+                           "--dit_model", model_path.name,
                            "--resolution", str(res),
                            "--batch_size", str(int(self.spin_seedvr2_batch.value())),
                            "--chunk_size", str(int(self.spin_seedvr2_chunk.value())),
@@ -2338,6 +2677,12 @@ class UpscPane(QtWidgets.QWidget):
                            "--color_correction", str(cc),
                            "--attention_mode", str(attn),
                            ]
+
+                    try:
+                        if self.chk_seedvr2_uniform_batch.isChecked():
+                            seed_forward.append("--uniform_batch_size")
+                    except Exception:
+                        pass
 
                     try:
                         if self.chk_seedvr2_blockswap.isChecked():
@@ -2389,7 +2734,7 @@ class UpscPane(QtWidgets.QWidget):
                     self._append_log(f"CLI: {SEEDVR2_CLI}")
                     self._append_log(f"Runner: {runner if runner else '(missing — using CLI directly)'}")
                     self._append_log(f"Model dir: {seedvr2_model_dir}")
-                    self._append_log(f"GGUF: {gguf_path.name}")
+                    self._append_log(f"DiT model: {model_path.name}")
                     self._append_log(f"Upscale to: {res}")
                     self._append_log(f"Temporal overlap: {temporal}")
                     self._append_log(f"Color correction: {cc}")
@@ -2399,9 +2744,25 @@ class UpscPane(QtWidgets.QWidget):
 
                     self._run_cmd([cmd], open_on_success=True, cwd=SEEDVR2_CLI.parent, env=env)
                     return
-            except Exception:
-                # If SeedVR2 block fails unexpectedly, fall back to normal engines
-                pass
+            except Exception as e:
+                # SeedVR2 is an explicit override. If its setup/build fails, NEVER
+                # fall through to whichever normal upscaler happened to be selected
+                # before SeedVR2 was enabled. Doing so can silently launch HYPIR,
+                # Real-ESRGAN, etc. with the wrong command.
+                try:
+                    self._append_log(f"SeedVR2 setup error: {e!r}")
+                except Exception:
+                    pass
+                try:
+                    QtWidgets.QMessageBox.critical(
+                        self,
+                        "SeedVR2 error",
+                        "SeedVR2 could not start, so the job was stopped instead of falling back "
+                        "to the normal upscaler.\n\n" + repr(e),
+                    )
+                except Exception:
+                    pass
+                return
 
             engine_label = self.combo_engine.currentText()
             do_gfpgan = ("gfpgan" in (engine_label or "").lower())
@@ -2466,7 +2827,18 @@ class UpscPane(QtWidgets.QWidget):
                 vcodec = self.combo_vcodec.currentText()
                 cmd_encode += ["-c:v", vcodec, "-pix_fmt", "yuv420p"]
                 cmd_encode += ["-vsync", "cfr"]
-                if self.rad_crf.isChecked():
+                if getattr(self, "chk_keep_source_bitrate", None) is not None and self.chk_keep_source_bitrate.isChecked():
+                    source_kbps = _parse_video_bitrate_kbps(src)
+                    if source_kbps:
+                        cmd_encode += ["-b:v", f"{source_kbps}k"]
+                        self._append_log(f"Video bitrate: keep source ({source_kbps} kbps)")
+                    elif self.rad_crf.isChecked():
+                        cmd_encode += ["-crf", str(self.spin_crf.value())]
+                        self._append_log("Video bitrate: source bitrate unavailable; falling back to CRF")
+                    else:
+                        cmd_encode += ["-b:v", f"{self.spin_bitrate.value()}k"]
+                        self._append_log("Video bitrate: source bitrate unavailable; falling back to configured bitrate")
+                elif self.rad_crf.isChecked():
                     cmd_encode += ["-crf", str(self.spin_crf.value())]
                 else:
                     cmd_encode += ["-b:v", f"{self.spin_bitrate.value()}k"]
@@ -2940,44 +3312,83 @@ def _fv_call_enqueue(self, enq, where_label, cmds, open_on_success, **_kwargs):
 
 
     
-    # SeedVR2: when enabled, never use the 4-arg enqueue signature (it would lose the custom CLI cmd).
-    # Always enqueue a job dict that contains the exact command + cwd/env.
+    # SeedVR2 queueing is owned by the new embedded helpers/seedvr2_gui.py tab.
+    # The old hidden chk_seedvr2 path must not enqueue anything here; otherwise a
+    # SeedVR2 job could accidentally be converted into the generic Upscale queue path.
+
+
+    # HYPIR must preserve its exact command. The generic 4-argument upscale
+    # signature would silently turn it into a normal Real-ESRGAN-style job.
     try:
-        if getattr(self, "chk_seedvr2", None) is not None and getattr(self, "chk_seedvr2").isChecked():
-            if cmds:
-                c0 = cmds[0]
-                txt0 = " ".join(map(str, c0)).lower()
-                if "seedvr2" in txt0 or "inference_cli.py" in txt0:
-                    job = {
-                        "name": "Upscale (seedVR2)",
-                        "category": "upscale",
-                        "engine": "seedvr2",
-                        "cmd": c0,
-                        "cwd": str((_kwargs.get("cwd") or globals().get("ROOT", "."))),
-                        "open_on_success": bool(open_on_success),
-                        "output": str(getattr(self, "_last_outfile", "")),
-                    }
-                    # pass env through if the queue/worker supports it
-                    try:
-                        if _kwargs.get("env"):
-                            job["env"] = _kwargs.get("env")
-                    except Exception:
-                        pass
-                    try:
-                        enq(job)
-                        try:
-                            self._append_log(f"Queued SeedVR2 via {where_label}.")
-                        except Exception:
-                            pass
-                        return True
-                    except Exception as e:
-                        try:
-                            self._append_log(f"Queue error (SeedVR2) via {where_label}: {e}")
-                        except Exception:
-                            pass
-                        return False
+        eng_label = str(getattr(getattr(self, "combo_engine", None), "currentText", lambda: "")() or "").lower()
     except Exception:
-        pass
+        eng_label = ""
+    try:
+        hypir_cmd = any("hypir_runner.py" in " ".join(map(str, c)).lower() for c in (cmds or []) if isinstance(c, (list, tuple)))
+    except Exception:
+        hypir_cmd = False
+    if "hypir" in eng_label or hypir_cmd:
+        try:
+            import json as _json
+            import sys as _sys
+            from pathlib import Path as _Path
+            root = _Path(globals().get("ROOT", ".")).resolve()
+            out_file = str(getattr(self, "_last_outfile", "") or "")
+            out_path = _Path(out_file) if out_file else None
+            hjob = {
+                "name": "Upscale (HYPIR Video)" if len(cmds) > 1 else "Upscale (HYPIR)",
+                "label": "Upscale (HYPIR Video)" if len(cmds) > 1 else "Upscale (HYPIR)",
+                "category": "upscale",
+                "engine": "hypir",
+                "input": str(input_path or ""),
+                "out_dir": str(out_path.parent if out_path else out_dir or ""),
+                "output": out_file,
+                "outfile": out_file,
+                "cwd": str(_kwargs.get("cwd") or root),
+                "open_on_success": bool(open_on_success),
+            }
+            if _kwargs.get("env"):
+                hjob["env"] = _kwargs.get("env")
+
+            if len(cmds) > 1:
+                cleanup_dirs = _kwargs.get("cleanup_dirs") or []
+                work = _Path(cleanup_dirs[0]).resolve() if cleanup_dirs else None
+                if work is None:
+                    raise RuntimeError("HYPIR queued video is missing its temporary work directory")
+                work.mkdir(parents=True, exist_ok=True)
+                payload = work / "_hypir_queue_chain.json"
+                payload_data = {
+                    "cmds": [[str(x) for x in c] for c in cmds],
+                    "cwd": hjob["cwd"],
+                    "cleanup_dir": str(work),
+                    # worker passes the stored env to the wrapper; keep this here
+                    # as a second safety path for direct wrapper execution.
+                    "env": _kwargs.get("env") or {},
+                }
+                payload.write_text(_json.dumps(payload_data, ensure_ascii=False, indent=2), encoding="utf-8")
+                chain_runner = root / "helpers" / "hypir_queue_chain.py"
+                if not chain_runner.exists():
+                    raise FileNotFoundError(f"HYPIR queue chain runner missing: {chain_runner}")
+                # Use HYPIR's own Python when available (cmds[1] is the HYPIR
+                # stage in extract->HYPIR->encode), otherwise current Python.
+                py = str(cmds[1][0]) if len(cmds) > 1 and isinstance(cmds[1], (list, tuple)) and cmds[1] else _sys.executable
+                hjob["cmd"] = [py, "-X", "utf8", str(chain_runner), "--payload", str(payload)]
+                hjob["cleanup_dir"] = str(work)
+            else:
+                hjob["cmd"] = [str(x) for x in cmds[0]]
+
+            enq(hjob)
+            try:
+                self._append_log(f"Queued {'HYPIR video as one job' if len(cmds) > 1 else 'HYPIR image'} via {where_label}.")
+            except Exception:
+                pass
+            return True
+        except Exception as e:
+            try:
+                self._append_log(f"Queue error (HYPIR) via {where_label}: {e}")
+            except Exception:
+                pass
+            return False
 
 
 # If signature wants plain args, call with those
@@ -3030,7 +3441,7 @@ try:
         def _patched_run_cmd(self, cmds, open_on_success: bool = False, cleanup_dirs=None, **_kwargs):
             enq, where = _fv_find_enqueue(self)
             if callable(enq) and cmds:
-                if _fv_call_enqueue(self, enq, where, cmds, open_on_success, **_kwargs):
+                if _fv_call_enqueue(self, enq, where, cmds, open_on_success, cleanup_dirs=cleanup_dirs, **_kwargs):
                     return
             # Fallback to original implementation
             if callable(_orig_run_cmd):
@@ -3620,6 +4031,8 @@ try:
                 "Bitrate mode targets an average video bitrate (kbps). Use when you need a fixed size/bitrate. Disables CRF.")
             tip(getattr(self, "spin_bitrate", None),
                 "Target video bitrate in kbps (e.g., 8000 = 8 Mbps). Rough guide: 1080p 6–12 Mbps; 4K 12–35 Mbps (content dependent).")
+            tip(getattr(self, "chk_keep_source_bitrate", None),
+                "Use the source video's own video bitrate for the final encode. This overrides CRF and the manual bitrate value while enabled.")
             tip(getattr(self, "combo_preset", None),
                 "Encoder speed/quality trade‑off. Slower presets compress better (smaller files for same quality).")
             tip(getattr(self, "spin_keyint", None),
@@ -3997,3 +4410,789 @@ except Exception:
     pass
 # --- END FRAMEVISION_HIDE_ENCODER_STYLE_IN_REALESRGAN ---
 
+
+
+# --- FRAMEVISION_HYPIR_AI_RESTORE_PATCH (2026-08-22) ---
+# Adds HYPIR as a first-class image restoration/upscale engine.
+# HYPIR runs in its own Python environment through helpers/hypir_runner.py,
+# so its Torch/Diffusers stack never imports into the main FrameVision process.
+try:
+    HYPIR_ENV_PY = ROOT / "environments" / ".hypir" / ("python.exe" if os.name == "nt" else "bin/python")
+    HYPIR_REPO_DIR = ROOT / "models" / "hypir" / "HYPIR"
+    HYPIR_MODEL_DIR = ROOT / "models" / "hypir"
+    HYPIR_WEIGHT = HYPIR_MODEL_DIR / "HYPIR_sd2.pth"
+    HYPIR_RUNNER = ROOT / "helpers" / "hypir_runner.py"
+    HYPIR_INSTALLER = ROOT / "presets" / "extra_env" / "install_hypir.bat"
+except Exception:
+    _fv_hypir_root = Path(__file__).resolve().parents[1]
+    HYPIR_ENV_PY = _fv_hypir_root / "environments" / ".hypir" / ("python.exe" if os.name == "nt" else "bin/python")
+    HYPIR_REPO_DIR = _fv_hypir_root / "models" / "hypir" / "HYPIR"
+    HYPIR_MODEL_DIR = _fv_hypir_root / "models" / "hypir"
+    HYPIR_WEIGHT = HYPIR_MODEL_DIR / "HYPIR_sd2.pth"
+    HYPIR_RUNNER = _fv_hypir_root / "helpers" / "hypir_runner.py"
+    HYPIR_INSTALLER = _fv_hypir_root / "presets" / "extra_env" / "install_hypir.bat"
+
+
+def _fv_hypir_find_local_sd2() -> Path | None:
+    """Find a local Diffusers-format Stable Diffusion 2.1 base model."""
+    candidates = [
+        HYPIR_MODEL_DIR / "stable-diffusion-2-1-base",
+        HYPIR_MODEL_DIR / "sd2-community" / "stable-diffusion-2-1-base",
+        HYPIR_MODEL_DIR / "stabilityai" / "stable-diffusion-2-1-base",
+        HYPIR_MODEL_DIR / "sd2_diffusers",
+    ]
+    try:
+        env_path = (os.environ.get("FRAMEVISION_HYPIR_BASE_MODEL") or "").strip()
+        if env_path:
+            candidates.insert(0, Path(env_path))
+    except Exception:
+        pass
+    for cand in candidates:
+        try:
+            if cand.exists() and cand.is_dir():
+                # A Diffusers pipeline normally has model_index.json. Accept a
+                # component directory too so custom local layouts can work.
+                if (cand / "model_index.json").exists() or (cand / "unet").exists():
+                    return cand
+        except Exception:
+            pass
+    return candidates[0]
+
+
+def _fv_hypir_missing_components():
+    """Return only components installed by the HYPIR dependency installer.
+
+    FrameVision's hypir_runner.py is part of the application patch, not part of
+    the optional HYPIR runtime installer.  Keeping it out of this list prevents
+    a successful runtime install from being reported as incomplete merely
+    because an app/helper file is missing or resolved through another layout.
+    """
+    missing = []
+    if not HYPIR_ENV_PY.exists():
+        missing.append(("Python environment", HYPIR_ENV_PY))
+
+    # Match the installer's own repository marker rather than only checking the
+    # parent folder.  The downloaded repo contains package HYPIR/enhancer/sd2.py.
+    repo_marker = HYPIR_REPO_DIR / "HYPIR" / "enhancer" / "sd2.py"
+    if not repo_marker.exists():
+        missing.append(("HYPIR repository", HYPIR_REPO_DIR))
+
+    try:
+        weight_ok = HYPIR_WEIGHT.exists() and HYPIR_WEIGHT.stat().st_size > 100_000_000
+    except Exception:
+        weight_ok = False
+    if not weight_ok:
+        missing.append(("HYPIR weights", HYPIR_WEIGHT))
+
+    base_model = _fv_hypir_find_local_sd2()
+    try:
+        # Use the same minimum completion test as install_hypir.py.
+        base_ok = (
+            base_model.exists()
+            and base_model.is_dir()
+            and (base_model / "model_index.json").exists()
+            and (base_model / "unet").exists()
+        )
+    except Exception:
+        base_ok = False
+    if not base_ok:
+        missing.append(("Stable Diffusion 2.1 base model", HYPIR_MODEL_DIR / "stable-diffusion-2-1-base"))
+    return missing, base_model
+
+
+def _fv_hypir_integration_missing():
+    """Return FrameVision-side files, which are not installed by Install HYPIR."""
+    missing = []
+    if not HYPIR_RUNNER.exists():
+        missing.append(("FrameVision HYPIR runner", HYPIR_RUNNER))
+    return missing
+
+
+def _fv_hypir_runtime_ready():
+    missing, _base = _fv_hypir_missing_components()
+    return not missing
+
+
+def _fv_hypir_clean_prompt(value, *forbidden_paths):
+    """Keep FrameVision path widgets from ever becoming HYPIR text conditioning.
+
+    A previous HYPIR integration build could persist the output directory in the
+    prompt field.  Treat exact matches to known input/output/work paths as an
+    empty prompt while leaving normal user text untouched.
+    """
+    try:
+        raw = str(value or "").strip()
+    except Exception:
+        return ""
+    if not raw:
+        return ""
+
+    def _norm(v):
+        try:
+            return os.path.normcase(os.path.normpath(os.path.abspath(str(v or "").strip())))
+        except Exception:
+            return ""
+
+    raw_norm = _norm(raw)
+    for item in forbidden_paths:
+        if item is None:
+            continue
+        if raw_norm and raw_norm == _norm(item):
+            return ""
+    return raw
+
+# Keep HYPIR visible in the engine selector even before its optional runtime is
+# installed. The HYPIR run path gives a precise missing-component message.
+try:
+    _fv_hypir_prev_detect_engines = detect_engines  # type: ignore
+    def detect_engines():  # type: ignore
+        try:
+            out = list(_fv_hypir_prev_detect_engines())
+        except Exception:
+            out = []
+        if not any("hypir" in (label or "").lower() for label, _exe in out):
+            out.append(("HYPIR AI Restore", str(HYPIR_ENV_PY)))
+        return out
+except Exception:
+    pass
+
+
+try:
+    _PaneH = UpscPane  # type: ignore  # noqa: F821
+    if not hasattr(_PaneH, "_fv_hypir_patch_20260822"):
+        _PaneH._fv_hypir_patch_20260822 = True
+
+        _fv_hypir_orig_gather = _PaneH._gather_settings
+        def _fv_hypir_gather_settings(self):
+            d = _fv_hypir_orig_gather(self)
+            try:
+                d["engine_name"] = self.combo_engine.currentText()
+            except Exception:
+                pass
+            try:
+                if "hypir" in (self.combo_engine.currentText() or "").lower():
+                    self._hypir_last_scale = int(round(float(self.spin_scale.value())))
+                d["hypir_scale"] = int(getattr(self, "_hypir_last_scale", 4))
+            except Exception:
+                d["hypir_scale"] = 4
+            try: d["hypir_prompt"] = self.edit_hypir_prompt.text()
+            except Exception: pass
+            try: d["hypir_seed"] = int(self.spin_hypir_seed.value())
+            except Exception: pass
+            try: d["hypir_patch_size"] = int(self.spin_hypir_patch.value())
+            except Exception: pass
+            try: d["hypir_overlap"] = int(self.spin_hypir_overlap.value())
+            except Exception: pass
+            try: d["hypir_video_experimental"] = bool(self.chk_hypir_video.isChecked())
+            except Exception: pass
+            try: d["hypir_video_batch_size"] = int(self.spin_hypir_batch.value())
+            except Exception: pass
+            return d
+        _PaneH._gather_settings = _fv_hypir_gather_settings
+
+        _fv_hypir_orig_run_one = _PaneH._run_one
+        def _fv_hypir_run_one(self, src: Path):
+            try:
+                eng = (self.combo_engine.currentText() or "").lower()
+            except Exception:
+                eng = ""
+            # SeedVR2 remains an explicit override, exactly as before.
+            try:
+                if getattr(self, "chk_seedvr2", None) is not None and self.chk_seedvr2.isChecked():
+                    return _fv_hypir_orig_run_one(self, src)
+            except Exception:
+                pass
+            if "hypir" not in eng:
+                return _fv_hypir_orig_run_one(self, src)
+
+            try:
+                self._last_infile = src
+            except Exception:
+                pass
+            try:
+                if hasattr(self, "edit_input"):
+                    self.edit_input.setText(str(src))
+            except Exception:
+                pass
+
+            ext = src.suffix.lower()
+            is_video = ext in _VIDEO_EXTS
+            is_image = ext in _IMAGE_EXTS
+            if is_video:
+                allow_video = False
+                try:
+                    allow_video = bool(self.chk_hypir_video.isChecked())
+                except Exception:
+                    allow_video = False
+                if not allow_video:
+                    QtWidgets.QMessageBox.information(
+                        self,
+                        "HYPIR - experimental video",
+                        "HYPIR video upscale is disabled by default.\n\n"
+                        "Enable the checkbox \"Enable experimental HYPIR video upscale\" on the HYPIR page to allow video processing.\n\n"
+                        "Warning: because HYPIR restores each frame generatively, video can show temporal flicker or shimmer between frames.",
+                    )
+                    self._append_log("HYPIR selected for video - blocked because experimental video toggle is OFF.")
+                    return
+            elif not is_image:
+                QtWidgets.QMessageBox.warning(self, "HYPIR", "Please select a supported image or video file.")
+                return
+
+            missing_pairs, base_model = _fv_hypir_missing_components()
+            if missing_pairs:
+                missing = [f"{label}:\n  {path}" for label, path in missing_pairs]
+                box = QtWidgets.QMessageBox(self)
+                box.setWindowTitle("HYPIR runtime missing")
+                box.setIcon(QtWidgets.QMessageBox.Information)
+                box.setText(
+                    "HYPIR is available in the engine list, but its optional runtime is not installed yet.\n\n"
+                    + "\n\n".join(missing)
+                )
+                install_btn = None
+                if HYPIR_INSTALLER.exists():
+                    install_btn = box.addButton("Install HYPIR", QtWidgets.QMessageBox.AcceptRole)
+                box.addButton(QtWidgets.QMessageBox.Close)
+                box.exec()
+                for item in missing:
+                    self._append_log("HYPIR missing: " + item.replace("\n", " "))
+                if install_btn is not None and box.clickedButton() is install_btn:
+                    try:
+                        self._fv_hypir_start_installer()
+                    except Exception as exc:
+                        QtWidgets.QMessageBox.critical(self, "HYPIR installer", f"Could not start HYPIR installer:\n{exc}")
+                return
+
+            scale = max(1, min(8, int(round(float(self.spin_scale.value())))))
+            self._hypir_last_scale = scale
+            outd = Path(self.edit_outdir.text().strip()) if self.edit_outdir.text().strip() else (OUT_VIDEOS if is_video else OUT_SHOTS)
+            outfile = self._build_outfile(src, outd, scale)
+            self._last_outfile = outfile
+
+            prompt = ""
+            seed = -1
+            patch_size = 512
+            overlap = 256
+            video_batch_size = 1
+            try:
+                raw_prompt = self.edit_hypir_prompt.text().strip()
+                prompt = _fv_hypir_clean_prompt(raw_prompt, outd, outfile, src)
+                if raw_prompt and not prompt:
+                    self._append_log(f"HYPIR prompt guard: ignored path-like stale prompt: {raw_prompt}")
+                    try:
+                        self.edit_hypir_prompt.blockSignals(True)
+                        self.edit_hypir_prompt.clear()
+                        self.edit_hypir_prompt.blockSignals(False)
+                    except Exception:
+                        pass
+            except Exception:
+                prompt = ""
+            try: seed = int(self.spin_hypir_seed.value())
+            except Exception: pass
+            try: patch_size = int(self.spin_hypir_patch.value())
+            except Exception: pass
+            try: overlap = int(self.spin_hypir_overlap.value())
+            except Exception: pass
+            try: video_batch_size = max(1, min(8, int(self.spin_hypir_batch.value())))
+            except Exception: pass
+            patch_size = max(512, min(1024, patch_size))
+            overlap = max(0, min(patch_size - 128, overlap))
+            stride = max(128, patch_size - overlap)
+
+            env = os.environ.copy()
+            env.setdefault("PYTHONUTF8", "1")
+            env.setdefault("PYTHONIOENCODING", "utf-8")
+            # Never let an offline FrameVision run silently fetch a different SD2 model.
+            env.setdefault("HF_HUB_OFFLINE", "1")
+            env.setdefault("TRANSFORMERS_OFFLINE", "1")
+
+            if is_video:
+                fps = _parse_fps(src) or "30"
+                work = outd / f"{src.stem}_hypir_x{scale}_work"
+                in_dir = work / "in"
+                out_dir = work / "out"
+                in_dir.mkdir(parents=True, exist_ok=True)
+                out_dir.mkdir(parents=True, exist_ok=True)
+                seq_in = in_dir / "f_%08d.png"
+                seq_out = out_dir / "f_%08d.png"
+
+                pre = self._build_pre_filters()
+                cmd_extract = [FFMPEG, "-hide_banner", "-loglevel", "warning", "-y", "-i", str(src), "-map", "0:v:0"]
+                if pre:
+                    cmd_extract += ["-vf", pre]
+                cmd_extract += ["-fps_mode", "vfr", str(seq_in)]
+
+                cmd_upscale = [
+                    str(HYPIR_ENV_PY), "-X", "utf8", str(HYPIR_RUNNER),
+                    "--repo", str(HYPIR_REPO_DIR),
+                    "--base-model", str(base_model),
+                    "--weight", str(HYPIR_WEIGHT),
+                    "--input", str(in_dir),
+                    "--output", str(out_dir),
+                    "--scale", str(scale),
+                    "--prompt", prompt,
+                    "--seed", str(seed),
+                    "--patch-size", str(patch_size),
+                    "--stride", str(stride),
+                    "--batch-size", str(video_batch_size),
+                    "--device", "cuda",
+                ]
+
+                post = self._build_post_filters()
+                cmd_encode = [FFMPEG, "-hide_banner", "-loglevel", "warning", "-y", "-framerate", fps, "-i", str(seq_out), "-i", str(src), "-map", "0:v:0"]
+                if self.radio_a_mute.isChecked():
+                    pass
+                else:
+                    cmd_encode += ["-map", "1:a?"]
+                vcodec = self.combo_vcodec.currentText()
+                cmd_encode += ["-c:v", vcodec, "-pix_fmt", "yuv420p"]
+                cmd_encode += ["-vsync", "cfr"]
+                if getattr(self, "chk_keep_source_bitrate", None) is not None and self.chk_keep_source_bitrate.isChecked():
+                    source_kbps = _parse_video_bitrate_kbps(src)
+                    if source_kbps:
+                        cmd_encode += ["-b:v", f"{source_kbps}k"]
+                        self._append_log(f"Video bitrate: keep source ({source_kbps} kbps)")
+                    elif self.rad_crf.isChecked():
+                        cmd_encode += ["-crf", str(self.spin_crf.value())]
+                        self._append_log("Video bitrate: source bitrate unavailable; falling back to CRF")
+                    else:
+                        cmd_encode += ["-b:v", f"{self.spin_bitrate.value()}k"]
+                        self._append_log("Video bitrate: source bitrate unavailable; falling back to configured bitrate")
+                elif self.rad_crf.isChecked():
+                    cmd_encode += ["-crf", str(self.spin_crf.value())]
+                else:
+                    cmd_encode += ["-b:v", f"{self.spin_bitrate.value()}k"]
+                preset = self.combo_preset.currentText()
+                if preset:
+                    cmd_encode += ["-preset", preset]
+                if int(self.spin_keyint.value() or 0) > 0:
+                    cmd_encode += ["-g", str(int(self.spin_keyint.value()))]
+                if post:
+                    cmd_encode += ["-vf", post]
+                if self.radio_a_mute.isChecked():
+                    cmd_encode += ["-an"]
+                elif self.radio_a_copy.isChecked():
+                    cmd_encode += ["-c:a", "copy"]
+                else:
+                    cmd_encode += ["-c:a", self.combo_acodec.currentText(), "-b:a", f"{self.combo_abitrate.currentText()}k"]
+                cmd_encode += ["-r", fps, "-shortest", str(outfile)]
+
+                self._append_log("Engine: HYPIR AI Restore (experimental video)")
+                self._append_log(f"Python: {HYPIR_ENV_PY}")
+                self._append_log(f"HYPIR repo: {HYPIR_REPO_DIR}")
+                self._append_log(f"Weights: {HYPIR_WEIGHT}")
+                self._append_log(f"SD2 base: {base_model}")
+                self._append_log(f"Scale: x{scale}")
+                self._append_log(f"Seed: {seed}")
+                self._append_log(f"Tile: {patch_size}, overlap: {overlap}, stride: {stride}")
+                self._append_log(f"Video batch size: {video_batch_size}")
+                self._append_log(f"Prompt: {prompt if prompt else '(empty)'}")
+                self._append_log("Prompt source: HYPIR prompt field (path guard active)")
+                self._append_log(f"FPS: {fps}")
+                self._append_log(f"Work dir: {work}")
+                self._append_log(f"Input: {src}")
+                self._append_log(f"Output: {outfile}")
+                self._append_log("Warning: HYPIR video mode is experimental and may flicker between frames.")
+                self._run_cmd([cmd_extract, cmd_upscale, cmd_encode], open_on_success=True, cleanup_dirs=[work], cwd=HYPIR_REPO_DIR, env=env)
+            else:
+                cmd = [
+                    str(HYPIR_ENV_PY), "-X", "utf8", str(HYPIR_RUNNER),
+                    "--repo", str(HYPIR_REPO_DIR),
+                    "--base-model", str(base_model),
+                    "--weight", str(HYPIR_WEIGHT),
+                    "--input", str(src),
+                    "--output", str(outfile),
+                    "--scale", str(scale),
+                    "--prompt", prompt,
+                    "--seed", str(seed),
+                    "--patch-size", str(patch_size),
+                    "--stride", str(stride),
+                    "--device", "cuda",
+                ]
+                self._append_log("Engine: HYPIR AI Restore")
+                self._append_log(f"Python: {HYPIR_ENV_PY}")
+                self._append_log(f"HYPIR repo: {HYPIR_REPO_DIR}")
+                self._append_log(f"Weights: {HYPIR_WEIGHT}")
+                self._append_log(f"SD2 base: {base_model}")
+                self._append_log(f"Scale: x{scale}")
+                self._append_log(f"Seed: {seed}")
+                self._append_log(f"Tile: {patch_size}, overlap: {overlap}, stride: {stride}")
+                self._append_log(f"Prompt: {prompt if prompt else '(empty)'}")
+                self._append_log("Prompt source: HYPIR prompt field (path guard active)")
+                self._append_log(f"Input: {src}")
+                self._append_log(f"Output: {outfile}")
+                self._run_cmd([cmd], open_on_success=True, cwd=HYPIR_REPO_DIR, env=env)
+        _PaneH._run_one = _fv_hypir_run_one
+
+        _fv_hypir_orig_init = _PaneH.__init__
+        def _fv_hypir_init(self, *a, **k):
+            # A nested pane is not ready to persist until *all* extension widgets
+            # have been created, restored and their callbacks have settled.
+            self._fv_settings_initializing = True
+            _fv_hypir_orig_init(self, *a, **k)
+
+            # HYPIR controls page. It is added after all legacy model pages so
+            # old page indices remain untouched.
+            pg = QtWidgets.QWidget(self)
+            grid = QtWidgets.QGridLayout(pg)
+            grid.setContentsMargins(4, 4, 4, 4)
+            grid.setHorizontalSpacing(10)
+            grid.setVerticalSpacing(6)
+
+            self.lbl_hypir_note = QtWidgets.QLabel(
+                "Single-pass generative restoration/upscale. Prompt is optional. Video support is available through an experimental toggle.", self
+            )
+            self.lbl_hypir_note.setWordWrap(True)
+            self.lbl_hypir_note.setStyleSheet("color:#9fb3c8;font-size:12px;")
+            grid.addWidget(self.lbl_hypir_note, 0, 0, 1, 4)
+
+            grid.addWidget(QtWidgets.QLabel("Prompt:", self), 1, 0)
+            self.edit_hypir_prompt = QtWidgets.QLineEdit(self)
+            self.edit_hypir_prompt.setPlaceholderText("Optional - leave empty for source-led restoration")
+            grid.addWidget(self.edit_hypir_prompt, 1, 1, 1, 3)
+
+            grid.addWidget(QtWidgets.QLabel("Seed:", self), 2, 0)
+            self.spin_hypir_seed = QtWidgets.QSpinBox(self)
+            self.spin_hypir_seed.setRange(-1, 2147483647)
+            self.spin_hypir_seed.setValue(-1)
+            self.spin_hypir_seed.setToolTip("-1 = random seed")
+            grid.addWidget(self.spin_hypir_seed, 2, 1)
+
+            grid.addWidget(QtWidgets.QLabel("Tile size:", self), 2, 2)
+            self.spin_hypir_patch = QtWidgets.QSpinBox(self)
+            self.spin_hypir_patch.setRange(512, 1024)
+            self.spin_hypir_patch.setSingleStep(128)
+            self.spin_hypir_patch.setValue(512)
+            self.spin_hypir_patch.setToolTip("HYPIR patch size. Official default: 512.")
+            grid.addWidget(self.spin_hypir_patch, 2, 3)
+
+            grid.addWidget(QtWidgets.QLabel("Tile overlap:", self), 3, 0)
+            self.spin_hypir_overlap = QtWidgets.QSpinBox(self)
+            self.spin_hypir_overlap.setRange(0, 896)
+            self.spin_hypir_overlap.setSingleStep(128)
+            self.spin_hypir_overlap.setValue(256)
+            self.spin_hypir_overlap.setToolTip("Overlap between HYPIR tiles. 256 with a 512 tile matches the official stride=256 default.")
+            grid.addWidget(self.spin_hypir_overlap, 3, 1)
+
+            self.lbl_hypir_stride = QtWidgets.QLabel("Effective stride: 256", self)
+            self.lbl_hypir_stride.setStyleSheet("color:#9fb3c8;font-size:12px;")
+            grid.addWidget(self.lbl_hypir_stride, 3, 2, 1, 2)
+
+            grid.addWidget(QtWidgets.QLabel("Video batch size:", self), 4, 0)
+            self.spin_hypir_batch = QtWidgets.QSpinBox(self)
+            self.spin_hypir_batch.setRange(1, 8)
+            self.spin_hypir_batch.setValue(1)
+            self.spin_hypir_batch.setToolTip(
+                "Number of video frames processed together in one HYPIR forward pass. "
+                "1 is the safest default. Try 2, 3 or 4 while watching peak VRAM."
+            )
+            grid.addWidget(self.spin_hypir_batch, 4, 1)
+            self.lbl_hypir_batch_note = QtWidgets.QLabel("Higher = more VRAM; may improve throughput", self)
+            self.lbl_hypir_batch_note.setStyleSheet("color:#9fb3c8;font-size:12px;")
+            grid.addWidget(self.lbl_hypir_batch_note, 4, 2, 1, 2)
+
+            self.chk_hypir_video = QtWidgets.QCheckBox("Enable experimental HYPIR video upscale", self)
+            self.chk_hypir_video.setChecked(False)
+            self.chk_hypir_video.setToolTip("When enabled, videos are processed through HYPIR in configurable frame batches. This can cause temporal flicker or shimmer.")
+            grid.addWidget(self.chk_hypir_video, 5, 0, 1, 4)
+
+            self.lbl_hypir_video_note = QtWidgets.QLabel("Experimental: each frame is restored independently even when batched, so video may flicker/shimmer between frames.", self)
+            self.lbl_hypir_video_note.setWordWrap(True)
+            self.lbl_hypir_video_note.setStyleSheet("color:#ffcc66;font-size:12px;")
+            grid.addWidget(self.lbl_hypir_video_note, 6, 0, 1, 4)
+
+            self.lbl_hypir_runtime = QtWidgets.QLabel("", self)
+            self.lbl_hypir_runtime.setWordWrap(True)
+            self.lbl_hypir_runtime.setStyleSheet("color:#ffcc66;font-size:12px;")
+            grid.addWidget(self.lbl_hypir_runtime, 7, 0, 1, 3)
+            self.btn_hypir_install = QtWidgets.QPushButton("Install HYPIR", self)
+            self.btn_hypir_install.setToolTip("Install HYPIR into FrameVision/environments/.hypir and download its local models.")
+            grid.addWidget(self.btn_hypir_install, 7, 3)
+            grid.setColumnStretch(3, 1)
+
+            self._hypir_page_index = self.stk_models.addWidget(pg)
+            self._hypir_last_scale = 4
+            self._hypir_was_active = False
+            self._hypir_scale_before = float(self.spin_scale.value())
+
+            def _hypir_refresh_runtime_ui(*_args):
+                try:
+                    runtime_missing, _base = _fv_hypir_missing_components()
+                    integration_missing = _fv_hypir_integration_missing()
+                    runtime_ready = not runtime_missing
+
+                    # The install button is strictly for optional runtime/model
+                    # dependencies.  FrameVision helper files are supplied by
+                    # the app patch and must never make this button reappear.
+                    self.btn_hypir_install.setVisible(not runtime_ready)
+
+                    if runtime_missing:
+                        details = "\n".join(f"• {label}: {path}" for label, path in runtime_missing)
+                        self.lbl_hypir_runtime.setText("HYPIR runtime not complete:\n" + details)
+                        self.lbl_hypir_runtime.setVisible(True)
+                    elif integration_missing:
+                        details = "\n".join(f"• {label}: {path}" for label, path in integration_missing)
+                        self.lbl_hypir_runtime.setText(
+                            "HYPIR runtime is installed, but a FrameVision integration file is missing:\n" + details
+                        )
+                        self.lbl_hypir_runtime.setVisible(True)
+                    else:
+                        self.lbl_hypir_runtime.setText("")
+                        self.lbl_hypir_runtime.setVisible(False)
+                    return runtime_ready
+                except Exception as exc:
+                    self.btn_hypir_install.setVisible(True)
+                    self.lbl_hypir_runtime.setVisible(True)
+                    self.lbl_hypir_runtime.setText(f"HYPIR runtime check failed: {exc}")
+                    return False
+
+            def _hypir_start_installer(*_args):
+                if not HYPIR_INSTALLER.exists():
+                    QtWidgets.QMessageBox.warning(self, "HYPIR installer missing", f"Installer not found:\n{HYPIR_INSTALLER}")
+                    return
+                try:
+                    flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
+                    self._hypir_install_process = subprocess.Popen(
+                        ["cmd.exe", "/c", str(HYPIR_INSTALLER)],
+                        cwd=str(HYPIR_INSTALLER.parent),
+                        creationflags=flags,
+                    )
+                    self._append_log(f"Started HYPIR installer: {HYPIR_INSTALLER}")
+                    self.btn_hypir_install.setEnabled(False)
+                    self.btn_hypir_install.setText("Installing HYPIR...")
+                    if not hasattr(self, "_hypir_install_timer"):
+                        self._hypir_install_timer = QtCore.QTimer(self)
+                        self._hypir_install_timer.setInterval(2500)
+                        def _poll_hypir_install():
+                            # First allow the normal runtime check to complete the UI
+                            # as soon as every required component is present.
+                            if _hypir_refresh_runtime_ui():
+                                self._hypir_install_timer.stop()
+                                self.btn_hypir_install.setEnabled(True)
+                                self.btn_hypir_install.setText("Install HYPIR")
+                                self._append_log("HYPIR runtime detected: installation is complete.")
+                                return
+
+                            # Also watch the actual installer process.  Previously the
+                            # button could remain stuck on 'Installing HYPIR...' forever
+                            # when the process had already exited but a runtime check
+                            # still failed (for example because the repo path changed).
+                            proc = getattr(self, "_hypir_install_process", None)
+                            if proc is not None:
+                                code = proc.poll()
+                                if code is not None:
+                                    self._hypir_install_timer.stop()
+                                    self.btn_hypir_install.setEnabled(True)
+                                    self.btn_hypir_install.setText("Install HYPIR")
+                                    _hypir_refresh_runtime_ui()
+                                    if code == 0:
+                                        self._append_log("HYPIR installer finished; runtime is still incomplete. See the HYPIR status above.")
+                                    else:
+                                        self._append_log(f"HYPIR installer exited with code {code}. See installer console/status for details.")
+                        self._hypir_install_timer.timeout.connect(_poll_hypir_install)
+                    self._hypir_install_timer.start()
+                except Exception:
+                    self.btn_hypir_install.setEnabled(True)
+                    self.btn_hypir_install.setText("Install HYPIR")
+                    raise
+
+            self._fv_hypir_refresh_runtime_ui = _hypir_refresh_runtime_ui
+            self._fv_hypir_start_installer = _hypir_start_installer
+            try: self.btn_hypir_install.clicked.connect(_hypir_start_installer)
+            except Exception: pass
+
+            def _hypir_sync_tile_controls(*_args):
+                try:
+                    patch = int(self.spin_hypir_patch.value())
+                    max_overlap = max(0, patch - 128)
+                    self.spin_hypir_overlap.setMaximum(max_overlap)
+                    overlap = min(int(self.spin_hypir_overlap.value()), max_overlap)
+                    stride = max(128, patch - overlap)
+                    self.lbl_hypir_stride.setText(f"Effective stride: {stride}")
+                except Exception:
+                    pass
+
+            def _hypir_apply_engine_ui(*_args):
+                try:
+                    active = "hypir" in (self.combo_engine.currentText() or "").lower()
+                except Exception:
+                    active = False
+                if active:
+                    if not getattr(self, "_hypir_was_active", False):
+                        try:
+                            self._hypir_scale_before = float(self.spin_scale.value())
+                        except Exception:
+                            pass
+                    self._hypir_was_active = True
+                    try: self.stk_models.setCurrentIndex(self._hypir_page_index)
+                    except Exception: pass
+                    # A later legacy patch hides scale for every engine except
+                    # Waifu2x. HYPIR explicitly owns a free 1x-8x scale, so
+                    # restore the control regardless of the previous engine.
+                    try:
+                        self.spin_scale.blockSignals(True)
+                        self.spin_scale.setDecimals(0)
+                        self.spin_scale.setRange(1.0, 8.0)
+                        self.spin_scale.setSingleStep(1.0)
+                        self.spin_scale.setValue(float(max(1, min(8, int(getattr(self, "_hypir_last_scale", 4))))))
+                        self.spin_scale.blockSignals(False)
+                    except Exception:
+                        pass
+                    try:
+                        self.slider_scale.blockSignals(True)
+                        self.slider_scale.setRange(10, 80)
+                        self.slider_scale.setSingleStep(10)
+                        self.slider_scale.setPageStep(10)
+                        self.slider_scale.setValue(int(round(float(self.spin_scale.value()))) * 10)
+                        self.slider_scale.blockSignals(False)
+                    except Exception:
+                        pass
+                    try: self._w_scale.setVisible(True)
+                    except Exception: pass
+                    try: self.spin_scale.setVisible(True)
+                    except Exception: pass
+                    try: self.slider_scale.setVisible(True)
+                    except Exception: pass
+                    try:
+                        lbl = getattr(self, "_fv_lbl_scale", None)
+                        if lbl is None:
+                            for lab in self.findChildren(QtWidgets.QLabel):
+                                if (lab.text() or "").strip().lower() == "scale:":
+                                    lbl = lab
+                                    self._fv_lbl_scale = lab
+                                    break
+                        if lbl is not None: lbl.setVisible(True)
+                    except Exception:
+                        pass
+                    try:
+                        if hasattr(self, "lbl_model_hint"):
+                            self.lbl_model_hint.setText("HYPIR restores detail with SD2.1 score priors; strong restoration can synthesize plausible texture.")
+                        if hasattr(self, "lbl_model_badge"):
+                            self.lbl_model_badge.setText("AI Restore")
+                    except Exception:
+                        pass
+                else:
+                    if getattr(self, "_hypir_was_active", False):
+                        try:
+                            self._hypir_last_scale = int(round(float(self.spin_scale.value())))
+                        except Exception:
+                            pass
+                        self._hypir_was_active = False
+                        try:
+                            self.spin_scale.blockSignals(True)
+                            self.spin_scale.setDecimals(1)
+                            self.spin_scale.setRange(1.0, 8.0)
+                            self.spin_scale.setSingleStep(0.5)
+                            self.spin_scale.setValue(float(getattr(self, "_hypir_scale_before", 2.0)))
+                            self.spin_scale.blockSignals(False)
+                            self.slider_scale.blockSignals(True)
+                            self.slider_scale.setSingleStep(5)
+                            self.slider_scale.setPageStep(5)
+                            self.slider_scale.setValue(int(round(self.spin_scale.value() * 10)))
+                            self.slider_scale.blockSignals(False)
+                        except Exception:
+                            pass
+                    # Reapply the existing engine's own fixed/free scale rules
+                    # after restoring the pre-HYPIR generic value.
+                    try:
+                        if "_fv_apply_scale_ui" in globals():
+                            globals()["_fv_apply_scale_ui"](self)
+                    except Exception:
+                        pass
+
+            self._hypir_apply_engine_ui = _hypir_apply_engine_ui
+            self._hypir_sync_tile_controls = _hypir_sync_tile_controls
+
+            try: self.combo_engine.currentTextChanged.connect(_hypir_apply_engine_ui)
+            except Exception: pass
+            try: self.spin_hypir_patch.valueChanged.connect(_hypir_sync_tile_controls)
+            except Exception: pass
+            try: self.spin_hypir_overlap.valueChanged.connect(_hypir_sync_tile_controls)
+            except Exception: pass
+
+            # Load HYPIR-specific values and the safer engine-name key after the
+            # page exists. Legacy engine_index remains supported by the old loader.
+            try:
+                sp = self._settings_path()
+                if sp.exists():
+                    with open(sp, "r", encoding="utf-8") as fh:
+                        saved = json.load(fh)
+                    self._hypir_last_scale = max(1, min(8, int(saved.get("hypir_scale", 4))))
+                    try:
+                        saved_prompt = str(saved.get("hypir_prompt", "") or "").strip()
+                        saved_outdir = str(saved.get("outdir", "") or "").strip()
+                        current_outdir = self.edit_outdir.text().strip() if hasattr(self, "edit_outdir") else ""
+                        clean_saved_prompt = _fv_hypir_clean_prompt(saved_prompt, saved_outdir, current_outdir)
+                        self.edit_hypir_prompt.setText(clean_saved_prompt)
+                        if saved_prompt and not clean_saved_prompt:
+                            self._append_log(f"HYPIR settings guard: cleared stale output-path prompt: {saved_prompt}")
+                    except Exception:
+                        pass
+                    try: self.spin_hypir_seed.setValue(int(saved.get("hypir_seed", -1)))
+                    except Exception: pass
+                    try: self.spin_hypir_patch.setValue(int(saved.get("hypir_patch_size", 512)))
+                    except Exception: pass
+                    try: self.spin_hypir_overlap.setValue(int(saved.get("hypir_overlap", 256)))
+                    except Exception: pass
+                    try: self.chk_hypir_video.setChecked(bool(saved.get("hypir_video_experimental", False)))
+                    except Exception: pass
+                    try: self.spin_hypir_batch.setValue(max(1, min(8, int(saved.get("hypir_video_batch_size", 1)))))
+                    except Exception: pass
+                    engine_name = str(saved.get("engine_name", "") or "").strip()
+                    if engine_name:
+                        idx = self.combo_engine.findText(engine_name)
+                        if idx >= 0:
+                            self.combo_engine.setCurrentIndex(idx)
+            except Exception:
+                pass
+
+            _hypir_sync_tile_controls()
+            _hypir_apply_engine_ui()
+            _hypir_refresh_runtime_ui()
+
+            # Persist HYPIR values through the same presets/setsave/upsc_settings.json.
+            for obj, signal_name in (
+                (self.edit_hypir_prompt, "textChanged"),
+                (self.spin_hypir_seed, "valueChanged"),
+                (self.spin_hypir_patch, "valueChanged"),
+                (self.spin_hypir_overlap, "valueChanged"),
+                (self.chk_hypir_video, "toggled"),
+                (self.spin_hypir_batch, "valueChanged"),
+            ):
+                try:
+                    getattr(obj, signal_name).connect(self._auto_save_if_enabled)
+                except Exception:
+                    pass
+
+
+            # Prevent accidental mouse-wheel changes across value controls unless
+            # the user has explicitly focused the control.
+            try:
+                class _FVWheelFocusGuard(QtCore.QObject):
+                    def eventFilter(_guard_self, obj, event):
+                        try:
+                            if event.type() == QtCore.QEvent.Wheel and not obj.hasFocus():
+                                event.ignore()
+                                return True
+                        except Exception:
+                            pass
+                        return False
+                self._fv_wheel_focus_guard = _FVWheelFocusGuard(self)
+                guarded = []
+                guarded.extend(self.findChildren(QtWidgets.QComboBox))
+                guarded.extend(self.findChildren(QtWidgets.QAbstractSpinBox))
+                guarded.extend(self.findChildren(QtWidgets.QSlider))
+                for w in guarded:
+                    try: w.installEventFilter(self._fv_wheel_focus_guard)
+                    except Exception: pass
+            except Exception:
+                pass
+
+            self._fv_settings_initializing = False
+
+        _PaneH.__init__ = _fv_hypir_init
+except Exception as _fv_hypir_patch_error:
+    try:
+        print("[HYPIR FrameVision patch] non-fatal:", _fv_hypir_patch_error)
+    except Exception:
+        pass
+# --- END FRAMEVISION_HYPIR_AI_RESTORE_PATCH ---

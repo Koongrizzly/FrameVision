@@ -501,7 +501,12 @@ class _VRAMLabReportBuffer:
 
 
 def _vram_lab_report_path(root: Path) -> Path:
-    return root / "tools" / "vram_lab" / "hunyuan_vram_lab_integration_report.txt"
+    # Timestamp every Hunyuan VRAM Lab report so long tests do not overwrite each other.
+    try:
+        stamp = __import__("datetime").datetime.now().strftime("%Y%m%d_%H%M%S")
+    except Exception:
+        stamp = str(int(time.time()))
+    return root / "tools" / "vram_lab" / f"hunyuan_vram_lab_integration_report_{stamp}.txt"
 
 
 def _fmt_cuda_bytes(n: int | None) -> str:
@@ -702,6 +707,78 @@ def _vram_lab_make_finalize_guard(ctx: dict | None, torch, label: str = "hunyuan
     return None
 
 
+
+def _hunyuan_vram_env_float(name: str, default: float, min_value: float | None = None, max_value: float | None = None) -> float:
+    """Read a Hunyuan-only VRAM Lab float from env without touching shared VRAM Lab defaults."""
+    try:
+        value = float(os.environ.get(name, str(default)) or str(default))
+    except Exception:
+        value = float(default)
+    if min_value is not None:
+        value = max(float(min_value), value)
+    if max_value is not None:
+        value = min(float(max_value), value)
+    return float(value)
+
+
+def _hunyuan_vram_env_str(name: str, default: str, allowed: set[str] | None = None) -> str:
+    """Read a Hunyuan-only VRAM Lab string from env and normalize it."""
+    value = str(os.environ.get(name, default) or default).strip().lower()
+    if allowed and value not in allowed:
+        value = str(default).strip().lower()
+    return value
+
+def _hunyuan_vram_ctx_float(ctx: dict | None, key: str, env_name: str, default: float, min_value: float | None = None, max_value: float | None = None) -> float:
+    """Read Hunyuan-local VRAM Lab value from CLI/UI ctx first, then env fallback."""
+    try:
+        if isinstance(ctx, dict) and ctx.get(key) is not None:
+            v = float(ctx.get(key))
+            if min_value is not None:
+                v = max(float(min_value), v)
+            if max_value is not None:
+                v = min(float(max_value), v)
+            return v
+    except Exception:
+        pass
+    return _hunyuan_vram_env_float(env_name, default, min_value, max_value)
+
+
+def _hunyuan_vram_ctx_str(ctx: dict | None, key: str, env_name: str, default: str, allowed: set[str] | None = None) -> str:
+    try:
+        if isinstance(ctx, dict) and ctx.get(key) is not None:
+            value = str(ctx.get(key) or default).strip().lower()
+            if allowed and value not in allowed:
+                return str(default).strip().lower()
+            return value
+    except Exception:
+        pass
+    return _hunyuan_vram_env_str(env_name, default, allowed)
+
+def _hunyuan_vram_ctx_bool(ctx: dict | None, key: str, env_name: str, default: bool) -> bool:
+    def _parse(v):
+        if isinstance(v, bool):
+            return v
+        s = str(v or '').strip().lower()
+        if s in ('1', 'true', 'yes', 'on'):
+            return True
+        if s in ('0', 'false', 'no', 'off'):
+            return False
+        return None
+    try:
+        if isinstance(ctx, dict) and key in ctx:
+            parsed = _parse(ctx.get(key))
+            if parsed is not None:
+                return bool(parsed)
+        env = os.environ.get(env_name, None)
+        if env is not None:
+            parsed = _parse(env)
+            if parsed is not None:
+                return bool(parsed)
+    except Exception:
+        pass
+    return bool(default)
+
+
 def _vram_lab_force_cpu_object(obj):
     """Best-effort CPU move for tensors/lists/tuples/dicts without changing PIL/numpy frames."""
     try:
@@ -716,6 +793,15 @@ def _vram_lab_force_cpu_object(obj):
             return tuple(_vram_lab_force_cpu_object(x) for x in obj)
         if isinstance(obj, dict):
             return {k: _vram_lab_force_cpu_object(v) for k, v in obj.items()}
+        # Diffusers decode can return small output objects/dataclasses with a
+        # tensor stored on .sample instead of returning a raw tuple. Preserve the
+        # object when possible and only move the tensor field to CPU.
+        if hasattr(obj, "sample"):
+            try:
+                obj.sample = _vram_lab_force_cpu_object(getattr(obj, "sample"))
+                return obj
+            except Exception:
+                pass
     except Exception:
         pass
     return obj
@@ -963,6 +1049,528 @@ def _vram_lab_predenoise_component_purge(pipe, torch, ctx: dict | None, trigger:
         ctx["vram_predenoise_purge_error"] = f"{type(e).__name__}: {e}"
 
 
+
+def _hunyuan_vram_move_components_to_cpu(pipe, component_names: tuple[str, ...], torch, ctx: dict | None, label: str) -> tuple[int, int]:
+    """Move selected Hunyuan pipeline components to CPU and record compact telemetry."""
+    moved: list[str] = []
+    skipped: list[str] = []
+    for name in component_names:
+        try:
+            comp = getattr(pipe, name, None)
+        except Exception:
+            comp = None
+        if comp is None:
+            continue
+        try:
+            before = _vram_lab_component_device_summary(comp, limit=48)
+            comp.to("cpu")
+            moved.append(f"{name} ({before} -> cpu)")
+        except Exception as exc:
+            skipped.append(f"{name}: {type(exc).__name__}: {exc}")
+    try:
+        gc.collect()
+    except Exception:
+        pass
+    try:
+        if torch is not None and torch.cuda.is_available():
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+            torch.cuda.synchronize()
+    except Exception:
+        pass
+    if isinstance(ctx, dict):
+        ctx[f"{label}_components_moved"] = "; ".join(moved) if moved else "none"
+        ctx[f"{label}_components_skipped"] = "; ".join(skipped) if skipped else "none"
+        ctx[f"cuda_after_{label}"] = _cuda_mem_line(torch)
+        _vram_lab_note_low_driver_free(ctx, torch, f"after {label}")
+    return (len(moved), len(skipped))
+
+
+def _hunyuan_vram_cleanup_cuda_passes(torch, passes: int = 1) -> None:
+    try:
+        passes = max(0, min(int(passes), 8))
+    except Exception:
+        passes = 1
+    for _ in range(passes):
+        try:
+            gc.collect()
+        except Exception:
+            pass
+        try:
+            if torch is not None and torch.cuda.is_available():
+                torch.cuda.synchronize()
+                torch.cuda.empty_cache()
+                torch.cuda.synchronize()
+        except Exception:
+            pass
+
+
+def _hunyuan_vram_force_transformer_blocks_cpu(pipe, torch, ctx: dict | None, label: str = "hunyuan_decode_block_purge") -> tuple[int, int]:
+    moved: list[str] = []
+    skipped: list[str] = []
+    try:
+        transformer = getattr(pipe, "transformer", None)
+    except Exception:
+        transformer = None
+    blocks = getattr(transformer, "transformer_blocks", None) if transformer is not None else None
+    if blocks is None:
+        if isinstance(ctx, dict):
+            ctx[f"{label}_moved"] = "none"
+            ctx[f"{label}_skipped"] = "transformer_blocks not found"
+        return (0, 1)
+    try:
+        seq = list(blocks)
+    except Exception:
+        seq = []
+    for idx, block in enumerate(seq):
+        try:
+            counts = _vram_lab_module_device_summary(block, limit=96)
+            if counts and any(str(k).startswith("cuda") for k in counts.keys()):
+                block.to("cpu")
+                moved.append(f"transformer_blocks.{idx} ({', '.join(f'{k}:{v}' for k, v in sorted(counts.items()))} -> cpu)")
+        except Exception as exc:
+            skipped.append(f"transformer_blocks.{idx}: {type(exc).__name__}: {exc}")
+    _hunyuan_vram_cleanup_cuda_passes(torch, 1)
+    if isinstance(ctx, dict):
+        ctx[f"{label}_moved"] = "; ".join(moved) if moved else "none"
+        ctx[f"{label}_skipped"] = "; ".join(skipped) if skipped else "none"
+        ctx[f"{label}_count"] = str(len(moved))
+        ctx[f"cuda_after_{label}"] = _cuda_mem_line(torch)
+        _vram_lab_note_low_driver_free(ctx, torch, f"after {label}")
+    return (len(moved), len(skipped))
+
+
+
+def _hunyuan_vram_tensor_shape(obj) -> str:
+    try:
+        shp = tuple(getattr(obj, "shape", ()))
+        return str(shp) if shp else "n/a"
+    except Exception:
+        return "n/a"
+
+
+def _hunyuan_vram_decode_chunk_dim(tensor, chunk_frames: int) -> int | None:
+    """Best-effort Hunyuan VAE latent time dimension detector.
+
+    Most video VAEs use B,C,T,H,W, so dim=2 is the first choice. This is kept
+    Hunyuan-local and optional because chunking decode is experimental.
+    """
+    try:
+        shape = tuple(tensor.shape)
+    except Exception:
+        return None
+    if len(shape) >= 5:
+        # Hunyuan 1.5 VAE latents are B,C,T,H,W in the observed Diffusers build.
+        # IMPORTANT: never fallback to dim=1 here, because dim=1 is channels (32).
+        # The failed chunk test split channels into 16 and the VAE expected 32.
+        if int(shape[2]) > int(chunk_frames):
+            return 2
+    return None
+
+
+def _hunyuan_vram_first_tensor(obj):
+    try:
+        import torch
+        if isinstance(obj, torch.Tensor):
+            return obj
+        if isinstance(obj, (tuple, list)) and obj:
+            return _hunyuan_vram_first_tensor(obj[0])
+        if isinstance(obj, dict):
+            for key in ("sample", "latents", "frames", "video"):
+                if key in obj:
+                    t = _hunyuan_vram_first_tensor(obj.get(key))
+                    if t is not None:
+                        return t
+        sample = getattr(obj, "sample", None)
+        if sample is not None:
+            return _hunyuan_vram_first_tensor(sample)
+    except Exception:
+        return None
+    return None
+
+
+def _hunyuan_vram_slice_decode_result(obj, dim: int, start: int, end: int):
+    """Slice a decoded VAE chunk result along the same temporal dimension."""
+    try:
+        import torch
+        if obj is None:
+            return obj
+        if isinstance(obj, torch.Tensor):
+            if obj.ndim > int(dim):
+                n = int(obj.shape[int(dim)])
+                s = max(0, min(int(start), n))
+                e = max(s + 1, min(int(end), n))
+                return obj.narrow(int(dim), s, e - s).contiguous()
+            return obj
+        if isinstance(obj, tuple):
+            return tuple(_hunyuan_vram_slice_decode_result(x, dim, start, end) for x in obj)
+        if isinstance(obj, list):
+            return [_hunyuan_vram_slice_decode_result(x, dim, start, end) for x in obj]
+        if isinstance(obj, dict):
+            out = dict(obj)
+            for k, v in list(out.items()):
+                out[k] = _hunyuan_vram_slice_decode_result(v, dim, start, end)
+            return out
+        sample = getattr(obj, "sample", None)
+        if isinstance(sample, torch.Tensor):
+            sliced = _hunyuan_vram_slice_decode_result(sample, dim, start, end)
+            try:
+                return obj.__class__(sample=sliced)
+            except Exception:
+                try:
+                    obj.sample = sliced
+                    return obj
+                except Exception:
+                    return sliced
+    except Exception:
+        pass
+    return obj
+
+
+def _hunyuan_vram_decode_result_len(obj, dim: int) -> int | None:
+    try:
+        t = _hunyuan_vram_first_tensor(obj)
+        if t is not None and t.ndim > int(dim):
+            return int(t.shape[int(dim)])
+    except Exception:
+        pass
+    return None
+
+
+def _hunyuan_vram_concat_decode_chunks(chunks, dim: int):
+    """Concatenate VAE decode chunk results while preserving common Diffusers outputs."""
+    if not chunks:
+        return None
+    try:
+        import torch
+        first = chunks[0]
+        if isinstance(first, torch.Tensor):
+            return torch.cat(list(chunks), dim=dim)
+        if isinstance(first, tuple):
+            vals = []
+            for i, item in enumerate(first):
+                if isinstance(item, torch.Tensor):
+                    vals.append(torch.cat([c[i] for c in chunks], dim=dim))
+                else:
+                    vals.append(item)
+            return tuple(vals)
+        if isinstance(first, list):
+            vals = []
+            for i, item in enumerate(first):
+                if isinstance(item, torch.Tensor):
+                    vals.append(torch.cat([c[i] for c in chunks], dim=dim))
+                else:
+                    vals.append(item)
+            return vals
+        if isinstance(first, dict):
+            out = dict(first)
+            for key, item in list(first.items()):
+                if isinstance(item, torch.Tensor):
+                    out[key] = torch.cat([c[key] for c in chunks], dim=dim)
+            return out
+        sample = getattr(first, "sample", None)
+        if isinstance(sample, torch.Tensor):
+            cat_sample = torch.cat([getattr(c, "sample") for c in chunks], dim=dim)
+            try:
+                return first.__class__(sample=cat_sample)
+            except Exception:
+                try:
+                    first.sample = cat_sample
+                    return first
+                except Exception:
+                    return cat_sample
+    except Exception:
+        pass
+    return chunks[0]
+
+def _hunyuan_vram_early_predecode_purge(pipe, torch, ctx: dict | None, trigger: str = "last transformer block") -> None:
+    """Run the decode cleanup a little earlier, at the last transformer block.
+
+    The decode guard works, but report 20260616_130438 showed the pipeline could
+    already be near the shared-memory edge before the VAE decode wrapper starts.
+    This Hunyuan-local guard runs after the final transformer block of the final
+    denoise step, while still inside pipe(...), and before Diffusers enters the
+    hidden VAE decode/postprocess section.
+    """
+    if not isinstance(ctx, dict):
+        return
+    if ctx.get("hunyuan_early_predecode_purge_done"):
+        return
+    ctx["hunyuan_early_predecode_purge_done"] = "YES"
+    ctx["hunyuan_early_predecode_purge_trigger"] = str(trigger)
+    started = time.perf_counter()
+    try:
+        _vram_lab_refresh_forward_hook_status(ctx)
+    except Exception:
+        pass
+    try:
+        ctx["cuda_before_hunyuan_early_predecode_purge"] = _cuda_mem_line(torch)
+        _vram_lab_note_low_driver_free(ctx, torch, "before early pre-decode purge")
+    except Exception:
+        pass
+
+    try:
+        rt = ctx.get("_vram_runtime")
+        if rt is not None and hasattr(rt, "detach_vram_hooks"):
+            rt.detach_vram_hooks()
+            ctx["hunyuan_early_predecode_detached_runtime"] = "YES"
+            ctx["_vram_runtime"] = None
+    except Exception as exc:
+        ctx["hunyuan_early_predecode_detached_runtime"] = f"FAILED: {type(exc).__name__}: {exc}"
+
+    try:
+        moved_blocks, skipped_blocks = _hunyuan_vram_force_transformer_blocks_cpu(
+            pipe, torch, ctx, "hunyuan_early_predecode_block_purge"
+        )
+        ctx["hunyuan_early_predecode_block_purge_result"] = f"moved={moved_blocks}, skipped={skipped_blocks}"
+    except Exception as exc:
+        ctx["hunyuan_early_predecode_block_purge_error"] = f"{type(exc).__name__}: {exc}"
+
+    try:
+        moved, skipped = _hunyuan_vram_move_components_to_cpu(
+            pipe,
+            ("transformer", "text_encoder", "text_encoder_2", "image_encoder", "vision_encoder"),
+            torch,
+            ctx,
+            "hunyuan_early_predecode_purge",
+        )
+        ctx["hunyuan_early_predecode_purge_result"] = f"moved={moved}, skipped={skipped}"
+    except Exception as exc:
+        ctx["hunyuan_early_predecode_purge_error"] = f"{type(exc).__name__}: {exc}"
+
+    try:
+        passes = int(max(1, min(8, _hunyuan_vram_ctx_float(
+            ctx,
+            "hunyuan_ui_vram_decode_cleanup_passes",
+            "HUNYUAN_VRAM_LAB_DECODE_CLEANUP_PASSES",
+            1.0,
+            0.0,
+            8.0,
+        ))))
+    except Exception:
+        passes = 1
+    try:
+        _hunyuan_vram_cleanup_cuda_passes(torch, passes)
+    except Exception:
+        pass
+    try:
+        ctx["cuda_after_hunyuan_early_predecode_purge"] = _cuda_mem_line(torch)
+        _vram_lab_note_low_driver_free(ctx, torch, "after early pre-decode purge")
+    except Exception:
+        pass
+    ctx["hunyuan_early_predecode_purge_duration"] = f"{(time.perf_counter() - started):.3f}s"
+    try:
+        print("[vram-lab] early pre-decode purge: final denoise block reached; cleared non-VAE residency", flush=True)
+    except Exception:
+        pass
+
+
+def _hunyuan_vram_install_decode_guard(pipe, torch, ctx: dict | None, args=None) -> None:
+    """Install a Hunyuan-local pre-decode guard.
+
+    The Hunyuan Diffusers pipeline spends several minutes after the denoise progress
+    bar reaches 100%, before pipe(...) returns. The normal finalize guard is too late
+    for that phase. This wrapper catches VAE decode from inside the pipeline call,
+    releases transformer/text/image residency first, and records the hidden memory
+    stage without touching shared VRAM Lab files.
+    """
+    if not isinstance(ctx, dict):
+        return
+    try:
+        vae = getattr(pipe, "vae", None)
+        if vae is None:
+            ctx["hunyuan_decode_guard_installed"] = "NO: pipe.vae not found"
+            return
+        candidates = []
+        # Prefer the public decode() wrapper. Wrapping both decode and _decode causes
+        # nested chunking: decode chunks the time dimension, then wrapped _decode sees
+        # the smaller chunk and may try to chunk the wrong dimension. Only wrap _decode
+        # as a fallback when decode() is unavailable.
+        for method_name in ("decode",):
+            try:
+                fn = getattr(vae, method_name, None)
+            except Exception:
+                fn = None
+            if fn is not None and callable(fn) and not getattr(fn, "_fv_hunyuan_decode_guard_wrapped", False):
+                candidates.append((method_name, fn))
+        if not candidates:
+            for method_name in ("_decode",):
+                try:
+                    fn = getattr(vae, method_name, None)
+                except Exception:
+                    fn = None
+                if fn is not None and callable(fn) and not getattr(fn, "_fv_hunyuan_decode_guard_wrapped", False):
+                    candidates.append((method_name, fn))
+        if not candidates:
+            ctx["hunyuan_decode_guard_installed"] = "NO: no VAE decode method found"
+            return
+
+        def make_wrapped(method_name: str, original):
+            def _wrapped_decode(*d_args, **d_kwargs):
+                started = time.perf_counter()
+                try:
+                    ctx["hunyuan_decode_guard_calls"] = int(ctx.get("hunyuan_decode_guard_calls", 0) or 0) + 1
+                except Exception:
+                    ctx["hunyuan_decode_guard_calls"] = 1
+                call_no = ctx.get("hunyuan_decode_guard_calls", 1)
+                ctx["hunyuan_decode_guard_active_method"] = str(method_name)
+                ctx["cuda_before_hunyuan_vae_decode"] = _cuda_mem_line(torch)
+                _vram_lab_note_low_driver_free(ctx, torch, f"before VAE decode call {call_no}")
+
+                decode_min_free_gb = _hunyuan_vram_ctx_float(ctx, "hunyuan_ui_vram_decode_min_free_gb", "HUNYUAN_VRAM_LAB_DECODE_MIN_FREE_GB", 6.0, 0.0, 20.0)
+                decode_cleanup_passes = int(max(0, min(8, _hunyuan_vram_ctx_float(ctx, "hunyuan_ui_vram_decode_cleanup_passes", "HUNYUAN_VRAM_LAB_DECODE_CLEANUP_PASSES", 1.0, 0.0, 8.0))))
+                decode_chunk_frames = int(max(0, min(241, _hunyuan_vram_ctx_float(ctx, "hunyuan_ui_vram_decode_chunk_frames", "HUNYUAN_VRAM_LAB_DECODE_CHUNK_FRAMES", 0.0, 0.0, 241.0))))
+                decode_chunk_overlap = int(max(0, min(64, _hunyuan_vram_ctx_float(ctx, "hunyuan_ui_vram_decode_chunk_overlap", "HUNYUAN_VRAM_LAB_DECODE_CHUNK_OVERLAP", 0.0, 0.0, 64.0))))
+                if decode_chunk_frames > 0:
+                    decode_chunk_overlap = min(decode_chunk_overlap, max(0, decode_chunk_frames - 1))
+                decode_unload_blocks = _hunyuan_vram_ctx_bool(ctx, "hunyuan_ui_vram_decode_unload_blocks", "HUNYUAN_VRAM_LAB_DECODE_UNLOAD_BLOCKS", True)
+                decode_output_cpu = _hunyuan_vram_ctx_bool(ctx, "hunyuan_ui_vram_decode_output_cpu", "HUNYUAN_VRAM_LAB_DECODE_OUTPUT_CPU", True)
+                ctx["hunyuan_decode_guard_min_free_gb"] = f"{decode_min_free_gb:.1f} GB"
+                ctx["hunyuan_decode_guard_cleanup_passes"] = str(decode_cleanup_passes)
+                ctx["hunyuan_decode_guard_chunk_frames"] = str(decode_chunk_frames)
+                ctx["hunyuan_decode_guard_chunk_overlap"] = str(decode_chunk_overlap)
+                ctx["hunyuan_decode_guard_unload_blocks"] = "YES" if decode_unload_blocks else "NO"
+                ctx["hunyuan_decode_guard_output_cpu_enabled"] = "YES" if decode_output_cpu else "NO"
+
+                # Freeze/update counters, then detach the transformer hook runtime before
+                # VAE decode/postprocess. The denoise blocks are finished by the time VAE
+                # decode starts, so keeping runtime references only increases churn.
+                try:
+                    _vram_lab_refresh_forward_hook_status(ctx)
+                    rt = ctx.get("_vram_runtime")
+                    if rt is not None and hasattr(rt, "detach_vram_hooks"):
+                        rt.detach_vram_hooks()
+                        ctx["hunyuan_decode_guard_detached_runtime"] = "YES"
+                        ctx["_vram_runtime"] = None
+                except Exception as exc:
+                    ctx["hunyuan_decode_guard_detached_runtime"] = f"FAILED: {type(exc).__name__}: {exc}"
+
+                if decode_unload_blocks:
+                    try:
+                        moved_blocks, skipped_blocks = _hunyuan_vram_force_transformer_blocks_cpu(pipe, torch, ctx, f"hunyuan_decode_block_purge_{call_no}")
+                        print(f"[vram-lab] pre-decode block purge: moved {moved_blocks} hooked block(s) to CPU", flush=True)
+                    except Exception as exc:
+                        ctx[f"hunyuan_decode_block_purge_error_{call_no}"] = f"{type(exc).__name__}: {exc}"
+
+                # Important: do NOT move the VAE here. It is the component about to run.
+                # Move everything else that should not be needed during decode/postprocess.
+                try:
+                    moved, skipped = _hunyuan_vram_move_components_to_cpu(
+                        pipe,
+                        ("transformer", "text_encoder", "text_encoder_2", "image_encoder", "vision_encoder"),
+                        torch,
+                        ctx,
+                        "hunyuan_pre_decode_purge",
+                    )
+                    print(f"[vram-lab] pre-decode guard: moved {moved} non-VAE component(s) to CPU", flush=True)
+                except Exception as exc:
+                    ctx["hunyuan_pre_decode_purge_error"] = f"{type(exc).__name__}: {exc}"
+
+                _hunyuan_vram_cleanup_cuda_passes(torch, decode_cleanup_passes)
+                ctx["cuda_at_hunyuan_vae_decode_start"] = _cuda_mem_line(torch)
+                _vram_lab_note_low_driver_free(ctx, torch, f"VAE decode start {call_no}")
+                try:
+                    free = _vram_lab_driver_free_bytes(torch)
+                    target = int(float(decode_min_free_gb) * (1024 ** 3))
+                    if free is not None and target > 0 and int(free) < target:
+                        ctx.setdefault("hunyuan_decode_guard_notes", []).append(
+                            f"decode call {call_no}: driver_free {_fmt_cuda_bytes(int(free))} below decode target {decode_min_free_gb:.1f} GB before VAE decode"
+                        )
+                except Exception:
+                    pass
+                input_tensor = _hunyuan_vram_first_tensor(d_args[0] if d_args else None)
+                ctx[f"hunyuan_decode_call_{call_no}_input_shape"] = _hunyuan_vram_tensor_shape(input_tensor)
+                chunk_dim = _hunyuan_vram_decode_chunk_dim(input_tensor, decode_chunk_frames) if decode_chunk_frames > 0 and input_tensor is not None else None
+                ctx[f"hunyuan_decode_call_{call_no}_chunk_dim"] = "n/a" if chunk_dim is None else str(chunk_dim)
+                try:
+                    if chunk_dim is not None:
+                        total = int(tuple(input_tensor.shape)[int(chunk_dim)])
+                        chunks = []
+                        chunk_count = 0
+                        for start_i in range(0, total, max(1, int(decode_chunk_frames))):
+                            end_i = min(total, start_i + int(decode_chunk_frames))
+                            ext_start = max(0, start_i - int(decode_chunk_overlap))
+                            ext_end = min(total, end_i + int(decode_chunk_overlap))
+                            chunk_count += 1
+                            part_args = list(d_args)
+                            part_args[0] = input_tensor.narrow(int(chunk_dim), int(ext_start), int(ext_end - ext_start))
+                            _hunyuan_vram_cleanup_cuda_passes(torch, decode_cleanup_passes)
+                            ctx[f"hunyuan_decode_call_{call_no}_chunk_{chunk_count}_range"] = f"core={start_i}:{end_i}/{total}, ext={ext_start}:{ext_end}, overlap={decode_chunk_overlap}"
+                            ctx[f"hunyuan_decode_call_{call_no}_chunk_{chunk_count}_before"] = _cuda_mem_line(torch)
+                            part_result = original(*tuple(part_args), **d_kwargs)
+                            ctx[f"hunyuan_decode_call_{call_no}_chunk_{chunk_count}_after_raw"] = _cuda_mem_line(torch)
+
+                            if int(decode_chunk_overlap) > 0:
+                                out_len = _hunyuan_vram_decode_result_len(part_result, int(chunk_dim))
+                                ext_len = max(1, int(ext_end - ext_start))
+                                if out_len is not None and out_len > 1:
+                                    crop_start = int(round(((int(start_i) - int(ext_start)) / float(ext_len)) * float(out_len)))
+                                    crop_end = int(round(((int(end_i) - int(ext_start)) / float(ext_len)) * float(out_len)))
+                                    crop_start = max(0, min(crop_start, out_len - 1))
+                                    crop_end = max(crop_start + 1, min(crop_end, out_len))
+                                    ctx[f"hunyuan_decode_call_{call_no}_chunk_{chunk_count}_crop"] = f"{crop_start}:{crop_end}/{out_len}"
+                                    part_result = _hunyuan_vram_slice_decode_result(part_result, int(chunk_dim), crop_start, crop_end)
+                                else:
+                                    ctx[f"hunyuan_decode_call_{call_no}_chunk_{chunk_count}_crop"] = "n/a: output length unavailable"
+
+                            if decode_output_cpu:
+                                part_result = _vram_lab_force_cpu_object(part_result)
+                            chunks.append(part_result)
+                            _hunyuan_vram_cleanup_cuda_passes(torch, decode_cleanup_passes)
+                            ctx[f"hunyuan_decode_call_{call_no}_chunk_{chunk_count}_after_cleanup"] = _cuda_mem_line(torch)
+                        result = _hunyuan_vram_concat_decode_chunks(chunks, int(chunk_dim))
+                        if int(decode_chunk_overlap) > 0:
+                            ctx[f"hunyuan_decode_call_{call_no}_chunked"] = f"YES: {chunk_count} overlapped chunk(s), dim={chunk_dim}, frames={decode_chunk_frames}, overlap={decode_chunk_overlap}"
+                        else:
+                            ctx[f"hunyuan_decode_call_{call_no}_chunked"] = f"YES: {chunk_count} hard chunk(s), dim={chunk_dim}, frames={decode_chunk_frames}"
+                    else:
+                        result = original(*d_args, **d_kwargs)
+                        ctx[f"hunyuan_decode_call_{call_no}_chunked"] = "NO"
+                except Exception as exc:
+                    ctx["hunyuan_decode_guard_exception"] = f"{type(exc).__name__}: {exc}"
+                    ctx["cuda_after_hunyuan_vae_decode_exception"] = _cuda_mem_line(torch)
+                    raise
+
+                ctx["cuda_after_hunyuan_vae_decode_raw"] = _cuda_mem_line(torch)
+                _vram_lab_note_low_driver_free(ctx, torch, f"after VAE decode raw {call_no}")
+
+                # Move decoded tensors to CPU before Diffusers postprocess when possible.
+                # PIL/numpy frames pass through untouched. If the pipeline expects a CUDA
+                # tensor later, the failure report will point to this boundary clearly.
+                if decode_output_cpu:
+                    try:
+                        result = _vram_lab_force_cpu_object(result)
+                        ctx["hunyuan_decode_output_to_cpu"] = "YES"
+                    except Exception as exc:
+                        ctx["hunyuan_decode_output_to_cpu"] = f"FAILED: {type(exc).__name__}: {exc}"
+                else:
+                    ctx["hunyuan_decode_output_to_cpu"] = "NO: disabled by setting"
+
+                try:
+                    # After decode, the VAE can leave CUDA too; postprocess/export should
+                    # work from CPU tensors/arrays/frames and this attacks the 100%-bar spike.
+                    _hunyuan_vram_move_components_to_cpu(pipe, ("vae",), torch, ctx, "hunyuan_post_decode_vae_purge")
+                except Exception as exc:
+                    ctx["hunyuan_post_decode_vae_purge_error"] = f"{type(exc).__name__}: {exc}"
+                _hunyuan_vram_cleanup_cuda_passes(torch, decode_cleanup_passes)
+                ctx["cuda_after_hunyuan_decode_guard_cleanup"] = _cuda_mem_line(torch)
+                ctx["hunyuan_decode_guard_last_duration"] = f"{(time.perf_counter() - started):.3f}s"
+                _vram_lab_note_low_driver_free(ctx, torch, f"after VAE decode guard cleanup {call_no}")
+                return result
+            setattr(_wrapped_decode, "_fv_hunyuan_decode_guard_wrapped", True)
+            return _wrapped_decode
+
+        wrapped_names = []
+        for method_name, original in candidates:
+            try:
+                setattr(vae, method_name, make_wrapped(method_name, original))
+                wrapped_names.append(method_name)
+            except Exception as exc:
+                ctx.setdefault("hunyuan_decode_guard_wrap_errors", []).append(f"{method_name}: {type(exc).__name__}: {exc}")
+        ctx["hunyuan_decode_guard_installed"] = "YES: " + ", ".join(wrapped_names) if wrapped_names else "NO: wrapping failed"
+    except Exception as exc:
+        ctx["hunyuan_decode_guard_installed"] = f"FAILED: {type(exc).__name__}: {exc}"
+
 def _vram_lab_apply_hunyuan_step_policy(policy: dict, ctx: dict | None, torch) -> dict:
     """Tighten VRAM Lab residency for Hunyuan denoise steps.
 
@@ -972,8 +1580,36 @@ def _vram_lab_apply_hunyuan_step_policy(policy: dict, ctx: dict | None, torch) -
     if not isinstance(policy, dict):
         return policy
     gib = 1024 ** 3
-    strict_hot = int(float(os.environ.get("HUNYUAN_VRAM_LAB_HOT_GB", "16.0") or "16.0") * gib)
-    min_free = int(float(os.environ.get("HUNYUAN_VRAM_LAB_MIN_FREE_GB", "6.0") or "6.0") * gib)
+    # Hunyuan has much larger live activation/workspace pressure than the LTX-style
+    # generic profile. Report 22 proved that 16 GB resident/hot with a nominal
+    # 6 GB free target still dropped to ~1.5 GB driver-free. Keep this strictly
+    # Hunyuan-local: do not change shared VRAM Lab defaults for other models.
+    text_hot_gb = _hunyuan_vram_ctx_float(ctx, "hunyuan_ui_vram_text_hot_gb", "HUNYUAN_VRAM_LAB_TEXT_HOT_GB", 9.0, 0.0, 20.0)
+    strict_hot_gb = _hunyuan_vram_ctx_float(ctx, "hunyuan_ui_vram_step_hot_gb", "HUNYUAN_VRAM_LAB_HOT_GB", 1.0, 0.25, 20.0)
+    after_hot_gb = _hunyuan_vram_ctx_float(ctx, "hunyuan_ui_vram_after_hot_gb", "HUNYUAN_VRAM_LAB_AFTER_HOT_GB", 0.0, 0.0, 20.0)
+    min_free_gb = _hunyuan_vram_ctx_float(ctx, "hunyuan_ui_vram_min_free_gb", "HUNYUAN_VRAM_LAB_MIN_FREE_GB", 0.5, 0.5, 16.0)
+    step_cleanup_every = int(max(0, min(64, _hunyuan_vram_ctx_float(ctx, "hunyuan_ui_vram_step_cleanup_every", "HUNYUAN_VRAM_LAB_STEP_CLEANUP_EVERY", 4.0, 0.0, 64.0))))
+    step_empty_cache = _hunyuan_vram_ctx_bool(ctx, "hunyuan_ui_vram_step_empty_cache", "HUNYUAN_VRAM_LAB_STEP_EMPTY_CACHE", True)
+    step_release_after_forward = _hunyuan_vram_ctx_bool(ctx, "hunyuan_ui_vram_step_release_after_forward", "HUNYUAN_VRAM_LAB_STEP_RELEASE_AFTER_FORWARD", True)
+    step_unload_before_load = _hunyuan_vram_ctx_bool(ctx, "hunyuan_ui_vram_step_unload_before_load", "HUNYUAN_VRAM_LAB_STEP_UNLOAD_BEFORE_LOAD", True)
+    # Hunyuan stage-1 stability default: rolling/single-block residency.
+    # The previous planned-hotset path passed the memory boundary, but did it by
+    # fighting: hundreds of forced unloads/emergency cleanups. Rolling mode avoids
+    # keeping a stable prefix resident while Diffusers/Accelerate is also moving
+    # modules, so we can test whether step memory becomes smoother instead of
+    # only lowering the budget another tiny amount.
+    residency_strategy = _hunyuan_vram_ctx_str(
+        ctx,
+        "hunyuan_ui_vram_residency",
+        "HUNYUAN_VRAM_LAB_RESIDENCY",
+        "planned_hotset",
+        {"rolling", "planned_hotset"},
+    )
+    stable_fraction = _hunyuan_vram_ctx_float(ctx, "hunyuan_ui_vram_stable_fraction", "HUNYUAN_VRAM_LAB_STABLE_FRACTION", 1.15, 0.0, 2.0)
+    stable_budget_gb = _hunyuan_vram_ctx_float(ctx, "hunyuan_ui_vram_stable_budget_gb", "HUNYUAN_VRAM_LAB_STABLE_BUDGET_GB", 1.0, 0.0, 20.0)
+    strict_hot = int(strict_hot_gb * gib)
+    min_free = int(min_free_gb * gib)
+    stable_budget = int(stable_budget_gb * gib)
     for key in (
         "hot_block_budget_bytes", "hot_blocks_budget_bytes", "hot_budget_bytes",
         "block_hot_budget_bytes", "resident_budget_bytes", "max_resident_bytes",
@@ -981,17 +1617,42 @@ def _vram_lab_apply_hunyuan_step_policy(policy: dict, ctx: dict | None, torch) -
     ):
         policy[key] = strict_hot
     for key in (
-        "min_driver_free_bytes", "driver_free_floor_bytes", "emergency_trim_driver_free_bytes",
-        "shared_spill_guard_free_bytes", "trim_when_driver_free_below_bytes",
+        "min_driver_free_bytes", "driver_free_floor_bytes", "emergency_driver_free_floor_bytes",
+        "emergency_trim_driver_free_bytes", "shared_spill_guard_free_bytes",
+        "trim_when_driver_free_below_bytes", "free_floor_bytes", "min_free_bytes",
     ):
         policy[key] = min_free
-    policy["cleanup_every_n_blocks"] = 1
-    policy["hunyuan_step_policy"] = "reference_safe_16gb_min_free_6gb"
+    # Force a conservative Hunyuan-local residency mode. The shared safe profile
+    # intentionally keeps blocks resident for speed, but Hunyuan's 480p+ jobs need
+    # stronger shared-memory protection before speed tuning.
+    policy["release_after_forward"] = bool(step_release_after_forward)
+    policy["unload_other_blocks_before_load"] = bool(step_unload_before_load)
+    policy["synchronize_after_unload"] = True
+    policy["empty_cache_after_unload"] = bool(step_empty_cache)
+    policy["empty_cache_every"] = int(step_cleanup_every)
+    policy["cleanup_every_n_blocks"] = int(step_cleanup_every)
+    policy["residency_strategy"] = residency_strategy
+    policy["stable_hotset_fraction"] = stable_fraction
+    policy["stable_hotset_budget_bytes"] = stable_budget
+    policy["hunyuan_step_policy"] = "pressure_safe_rolling_stage1"
     if isinstance(ctx, dict):
-        ctx["hunyuan_step_policy"] = "reference safe budget: 16.0 GB planned weight/cache; keep about 6.0 GB driver-free workspace"
+        ctx["hunyuan_text_stage_hot_budget"] = f"{text_hot_gb:.1f} GB"
+        ctx["hunyuan_after_stage_hot_budget"] = f"{after_hot_gb:.1f} GB"
+        ctx["hunyuan_step_policy"] = f"pressure-safe budget: {strict_hot_gb:.1f} GB planned weight/cache; keep about {min_free_gb:.1f} GB driver-free workspace"
         ctx["hunyuan_step_policy_hot_budget"] = _fmt_cuda_bytes(strict_hot)
         ctx["hunyuan_step_policy_min_driver_free"] = _fmt_cuda_bytes(min_free)
-        ctx.setdefault("notes", []).append("Hunyuan VRAM Lab follows the reference 24GB-safe profile: 16GB planned weight/cache budget with 6-8GB workspace reserve; transformer hooks remain enabled.")
+        ctx["hunyuan_step_cleanup_every"] = str(step_cleanup_every)
+        ctx["hunyuan_step_empty_cache"] = "YES" if step_empty_cache else "NO"
+        ctx["hunyuan_step_release_after_forward"] = "YES" if step_release_after_forward else "NO"
+        ctx["hunyuan_step_unload_before_load"] = "YES" if step_unload_before_load else "NO"
+        ctx["hunyuan_step_residency_strategy"] = residency_strategy
+        ctx["hunyuan_step_stable_hotset_fraction"] = f"{stable_fraction:.2f}"
+        ctx["hunyuan_step_stable_hotset_budget"] = _fmt_cuda_bytes(stable_budget)
+        ctx.setdefault("notes", []).append(
+            f"Hunyuan VRAM Lab uses a Hunyuan-local stage-1 stability profile: "
+            f"{strict_hot_gb:.1f}GB hot budget, {min_free_gb:.1f}GB driver-free floor, "
+            f"residency={residency_strategy}, release-after-forward enabled; shared VRAM Lab helper left untouched."
+        )
     return policy
 
 
@@ -1000,14 +1661,51 @@ def _vram_lab_force_runtime_hunyuan_budget(runtime, ctx: dict | None) -> None:
     into object attributes instead of reading the policy dict on each call.
 
     This is intentionally narrow: it only lowers resident/hot budgets for
-    Hunyuan VRAM Lab runs and does not disable hooks.
+    Hunyuan VRAM Lab runs and does not disable hooks. The runtime value must
+    match the Hunyuan step policy; otherwise the report can say 9 GB while
+    the live runtime still trims at 13 GB.
     """
     if runtime is None or not isinstance(ctx, dict):
         return
     try:
         gib = 1024 ** 3
-        hot = int(float(os.environ.get("HUNYUAN_VRAM_LAB_HOT_GB", "16.0") or "16.0") * gib)
-        min_free = int(float(os.environ.get("HUNYUAN_VRAM_LAB_MIN_FREE_GB", "6.0") or "6.0") * gib)
+
+        def _ctx_gb_from_bytes(key: str, fallback_gb: float) -> float:
+            try:
+                raw = ctx.get(key)
+                if isinstance(raw, str):
+                    m = re.search(r"([0-9]+(?:\.[0-9]+)?)", raw.replace(",", "."))
+                    if m:
+                        return float(m.group(1))
+                if raw is not None:
+                    return float(raw) / float(gib)
+            except Exception:
+                pass
+            return float(fallback_gb)
+
+        # Keep one source of truth. _vram_lab_apply_hunyuan_step_policy writes
+        # ctx['hunyuan_step_policy_hot_budget']; the live runtime override now
+        # follows that unless an explicit environment override is provided.
+        default_hot_gb = _ctx_gb_from_bytes("hunyuan_step_policy_hot_budget", 9.0)
+        default_min_gb = _ctx_gb_from_bytes("hunyuan_step_policy_min_driver_free", 6.5)
+        hot_gb = _hunyuan_vram_ctx_float(ctx, "hunyuan_ui_vram_step_hot_gb", "HUNYUAN_VRAM_LAB_HOT_GB", default_hot_gb, 0.25, 20.0)
+        min_free_gb = _hunyuan_vram_ctx_float(ctx, "hunyuan_ui_vram_min_free_gb", "HUNYUAN_VRAM_LAB_MIN_FREE_GB", default_min_gb, 1.0, 16.0)
+        residency_strategy = _hunyuan_vram_ctx_str(
+            ctx,
+            "hunyuan_ui_vram_residency",
+            "HUNYUAN_VRAM_LAB_RESIDENCY",
+            str(ctx.get("hunyuan_step_residency_strategy", "rolling") or "rolling"),
+            {"rolling", "planned_hotset"},
+        )
+        stable_fraction = _hunyuan_vram_ctx_float(ctx, "hunyuan_ui_vram_stable_fraction", "HUNYUAN_VRAM_LAB_STABLE_FRACTION", 1.15, 0.0, 2.0)
+        stable_budget_gb = _hunyuan_vram_ctx_float(ctx, "hunyuan_ui_vram_stable_budget_gb", "HUNYUAN_VRAM_LAB_STABLE_BUDGET_GB", 1.0, 0.0, 20.0)
+        step_cleanup_every = int(max(0, min(64, _hunyuan_vram_ctx_float(ctx, "hunyuan_ui_vram_step_cleanup_every", "HUNYUAN_VRAM_LAB_STEP_CLEANUP_EVERY", 4.0, 0.0, 64.0))))
+        step_empty_cache = _hunyuan_vram_ctx_bool(ctx, "hunyuan_ui_vram_step_empty_cache", "HUNYUAN_VRAM_LAB_STEP_EMPTY_CACHE", True)
+        step_release_after_forward = _hunyuan_vram_ctx_bool(ctx, "hunyuan_ui_vram_step_release_after_forward", "HUNYUAN_VRAM_LAB_STEP_RELEASE_AFTER_FORWARD", True)
+        step_unload_before_load = _hunyuan_vram_ctx_bool(ctx, "hunyuan_ui_vram_step_unload_before_load", "HUNYUAN_VRAM_LAB_STEP_UNLOAD_BEFORE_LOAD", True)
+        hot = int(hot_gb * gib)
+        min_free = int(min_free_gb * gib)
+        stable_budget = int(stable_budget_gb * gib)
         hot_names = (
             "hot_block_budget_bytes", "hot_blocks_budget_bytes", "hot_budget_bytes",
             "block_hot_budget_bytes", "resident_budget_bytes", "max_resident_bytes",
@@ -1015,9 +1713,27 @@ def _vram_lab_force_runtime_hunyuan_budget(runtime, ctx: dict | None) -> None:
             "hot_blocks_budget", "resident_budget", "max_cuda_resident",
         )
         min_names = (
-            "min_driver_free_bytes", "driver_free_floor_bytes", "emergency_trim_driver_free_bytes",
-            "shared_spill_guard_free_bytes", "trim_when_driver_free_below_bytes",
+            "min_driver_free_bytes", "driver_free_floor_bytes", "emergency_driver_free_floor_bytes",
+            "emergency_trim_driver_free_bytes", "shared_spill_guard_free_bytes",
+            "trim_when_driver_free_below_bytes", "free_floor_bytes", "min_free_bytes",
         )
+        bool_overrides = {
+            "release_after_forward": bool(step_release_after_forward),
+            "unload_other_blocks_before_load": bool(step_unload_before_load),
+            "synchronize_after_unload": True,
+            "empty_cache_after_unload": bool(step_empty_cache),
+        }
+        int_overrides = {
+            "empty_cache_every": int(step_cleanup_every),
+            "cleanup_every_n_blocks": int(step_cleanup_every),
+            "stable_hotset_budget_bytes": stable_budget,
+        }
+        float_overrides = {
+            "stable_hotset_fraction": stable_fraction,
+        }
+        str_overrides = {
+            "residency_strategy": residency_strategy,
+        }
         touched = []
         for obj in (runtime, getattr(runtime, "policy", None), getattr(runtime, "config", None)):
             if obj is None:
@@ -1027,6 +1743,14 @@ def _vram_lab_force_runtime_hunyuan_budget(runtime, ctx: dict | None) -> None:
                     obj[name] = hot
                 for name in min_names:
                     obj[name] = min_free
+                for name, value in bool_overrides.items():
+                    obj[name] = value
+                for name, value in int_overrides.items():
+                    obj[name] = value
+                for name, value in float_overrides.items():
+                    obj[name] = value
+                for name, value in str_overrides.items():
+                    obj[name] = value
                 touched.append("dict")
             else:
                 for name in hot_names:
@@ -1038,11 +1762,340 @@ def _vram_lab_force_runtime_hunyuan_budget(runtime, ctx: dict | None) -> None:
                 for name in min_names:
                     try:
                         setattr(obj, name, min_free)
+                        touched.append(name)
                     except Exception:
                         pass
-        ctx["hunyuan_runtime_budget_override"] = f"hot={_fmt_cuda_bytes(hot)}, min_free={_fmt_cuda_bytes(min_free)}, touched={len(touched)}"
+                for name, value in bool_overrides.items():
+                    try:
+                        setattr(obj, name, value)
+                        touched.append(name)
+                    except Exception:
+                        pass
+                for name, value in int_overrides.items():
+                    try:
+                        setattr(obj, name, value)
+                        touched.append(name)
+                    except Exception:
+                        pass
+                for name, value in float_overrides.items():
+                    try:
+                        setattr(obj, name, value)
+                        touched.append(name)
+                    except Exception:
+                        pass
+                for name, value in str_overrides.items():
+                    try:
+                        setattr(obj, name, value)
+                        touched.append(name)
+                    except Exception:
+                        pass
+        try:
+            if residency_strategy == "rolling":
+                setattr(runtime, "_stable_hotset_names", set())
+                setattr(runtime, "_stable_hotset_order", [])
+                setattr(runtime, "_stable_hotset_bytes", 0)
+            elif hasattr(runtime, "_plan_stable_hotset"):
+                runtime._plan_stable_hotset()
+        except Exception as _plan_e:
+            ctx.setdefault("vram_shared_spill_risk_notes", []).append(f"Hunyuan residency replan warning: {type(_plan_e).__name__}: {_plan_e}")
+        ctx["hunyuan_runtime_budget_override"] = (
+            f"hot={_fmt_cuda_bytes(hot)}, min_free={_fmt_cuda_bytes(min_free)}, "
+            f"residency={residency_strategy}, stable_fraction={stable_fraction:.2f}, "
+            f"stable_budget={_fmt_cuda_bytes(stable_budget)}, release_after_forward={step_release_after_forward}, "
+            f"empty_cache_after_unload={step_empty_cache}, cleanup_every={step_cleanup_every}, "
+            f"unload_before_load={step_unload_before_load}, touched={len(touched)}"
+        )
     except Exception as e:
         ctx["hunyuan_runtime_budget_override"] = f"FAILED: {type(e).__name__}: {e}"
+
+
+def _hunyuan_vram_live_snapshot(ctx: dict | None, torch_module, label: str, *, print_line: bool = False) -> None:
+    """Refresh report counters and optionally print a compact live stage line."""
+    if not isinstance(ctx, dict):
+        return
+    try:
+        _vram_lab_refresh_forward_hook_status(ctx)
+    except Exception:
+        pass
+    try:
+        _vram_lab_note_low_driver_free(ctx, torch_module, label)
+    except Exception:
+        pass
+    try:
+        snap = _cuda_mem_line(torch_module)
+        key = "hunyuan_live_" + re.sub(r"[^a-zA-Z0-9]+", "_", str(label)).strip("_").lower()
+        ctx[key] = snap
+    except Exception:
+        snap = "n/a"
+    if print_line:
+        try:
+            print(
+                f"[vram-lab] {label}: {snap}; "
+                f"hooks pre/post={ctx.get('vram_pre_forward_calls','0')}/{ctx.get('vram_post_forward_calls','0')}, "
+                f"loads={ctx.get('vram_block_load_count','0')}, unloads={ctx.get('vram_block_unload_count','0')}, "
+                f"forced={ctx.get('vram_forced_unload_count','0')}, emergency={ctx.get('vram_emergency_cleanup_count','0')}",
+                flush=True,
+            )
+        except Exception:
+            pass
+
+
+def _hunyuan_vram_profiler_enabled(ctx: dict | None) -> bool:
+    if not isinstance(ctx, dict):
+        return False
+    return _hunyuan_vram_ctx_bool(ctx, "hunyuan_ui_vram_step_profiler", "HUNYUAN_VRAM_LAB_STEP_PROFILER", False)
+
+
+def _hunyuan_vram_profiler_steps(ctx: dict | None) -> int:
+    try:
+        return max(1, min(3, int(float(ctx.get("hunyuan_ui_vram_step_profiler_steps", 1) if isinstance(ctx, dict) else 1))))
+    except Exception:
+        return 1
+
+
+def _hunyuan_vram_profiler_counters(ctx: dict | None) -> dict:
+    if not isinstance(ctx, dict):
+        return {}
+    out = {}
+    for k in ("vram_block_load_count", "vram_block_unload_count", "vram_forced_unload_count", "vram_emergency_cleanup_count", "vram_cache_cleanup_count"):
+        try:
+            out[k] = int(ctx.get(k, 0) or 0)
+        except Exception:
+            out[k] = 0
+    return out
+
+
+def _hunyuan_vram_profiler_counter_delta(before: dict, ctx: dict | None) -> str:
+    if not isinstance(ctx, dict):
+        return "n/a"
+    parts = []
+    for key, label in (
+        ("vram_block_load_count", "load"),
+        ("vram_block_unload_count", "unload"),
+        ("vram_forced_unload_count", "forced"),
+        ("vram_emergency_cleanup_count", "emergency"),
+        ("vram_cache_cleanup_count", "cache"),
+    ):
+        try:
+            now = int(ctx.get(key, 0) or 0)
+            old = int(before.get(key, 0) or 0)
+            delta = now - old
+            if delta:
+                parts.append(f"{label}+{delta}")
+        except Exception:
+            pass
+    return ", ".join(parts) if parts else "no hook counter delta"
+
+
+def _hunyuan_vram_profiler_record(ctx: dict | None, torch_module, block_name: str, step_index: int, block_index: int, before_cuda: str, after_cuda: str, elapsed_ms: float, before_counts: dict) -> None:
+    if not isinstance(ctx, dict):
+        return
+    rows = ctx.setdefault("hunyuan_step_profiler_rows", [])
+    if not isinstance(rows, list) or len(rows) >= 220:
+        return
+    try:
+        _vram_lab_refresh_forward_hook_status(ctx)
+    except Exception:
+        pass
+    try:
+        free = _vram_lab_driver_free_bytes(torch_module)
+        free_txt = _fmt_cuda_bytes(int(free)) if free is not None else "n/a"
+    except Exception:
+        free_txt = "n/a"
+    rows.append({
+        "step": int(step_index),
+        "block": int(block_index),
+        "name": str(block_name),
+        "ms": float(elapsed_ms),
+        "before": str(before_cuda),
+        "after": str(after_cuda),
+        "driver_free": str(free_txt),
+        "delta": _hunyuan_vram_profiler_counter_delta(before_counts, ctx),
+    })
+
+
+def _hunyuan_vram_make_step_end_callback(pipe, ctx: dict | None, torch_module, previous_callback=None):
+    """Create a Hunyuan-local step telemetry callback and preserve any existing callback."""
+    if not isinstance(ctx, dict):
+        return previous_callback
+
+    def _callback(p, step, timestep, callback_kwargs):
+        if previous_callback is not None:
+            try:
+                callback_kwargs = previous_callback(p, step, timestep, callback_kwargs)
+            except Exception as exc:
+                ctx.setdefault("vram_shared_spill_risk_notes", []).append(
+                    f"previous step callback warning at step {step}: {type(exc).__name__}: {exc}"
+                )
+        try:
+            idx = int(step) + 1
+        except Exception:
+            idx = 0
+        _hunyuan_vram_live_snapshot(ctx, torch_module, f"after denoise step {idx}", print_line=True)
+        # Keep the report useful during long tests without waiting for final export.
+        try:
+            _write_vram_lab_integration_report(ctx, result="WARN")
+        except Exception:
+            pass
+        return callback_kwargs
+
+    return _callback
+
+def _hunyuan_vram_install_nontransformer_release_guards(pipe, ctx: dict | None, torch_module=None) -> None:
+    """Release text/image/VAE components immediately after their forward calls.
+
+    This tries to control the first pre-denoise spike before parent transformer.forward
+    by releasing non-transformer components as soon as they finish their own forward.
+    The transformer itself is not moved here.
+    """
+    if not isinstance(ctx, dict):
+        return
+    try:
+        component_names = ("text_encoder", "text_encoder_2", "image_encoder", "vae")
+        wrapped = []
+        for comp_name in component_names:
+            comp = getattr(pipe, comp_name, None)
+            if comp is None:
+                continue
+            if getattr(comp, "_fv_hunyuan_release_guard_wrapped", False):
+                wrapped.append(f"{comp_name}:already")
+                continue
+            orig_forward = getattr(comp, "forward", None)
+            if orig_forward is None or not callable(orig_forward):
+                wrapped.append(f"{comp_name}:no-forward")
+                continue
+
+            def make_forward(_orig, _name):
+                def _wrapped_forward(*args, **kwargs):
+                    try:
+                        n = int(ctx.get(f"hunyuan_release_guard_{_name}_calls", 0) or 0) + 1
+                    except Exception:
+                        n = 1
+                    ctx[f"hunyuan_release_guard_{_name}_calls"] = n
+                    if n <= 3:
+                        try:
+                            ctx[f"hunyuan_release_guard_{_name}_{n}_before"] = _cuda_mem_line(torch_module)
+                        except Exception:
+                            pass
+                    result = _orig(*args, **kwargs)
+                    if n <= 3:
+                        try:
+                            ctx[f"hunyuan_release_guard_{_name}_{n}_after_raw"] = _cuda_mem_line(torch_module)
+                        except Exception:
+                            pass
+                    try:
+                        moved, skipped = _hunyuan_vram_move_components_to_cpu(pipe, (_name,), torch_module, ctx, f"hunyuan_release_guard_{_name}_{n}")
+                        ctx[f"hunyuan_release_guard_{_name}_{n}_result"] = f"moved={moved}, skipped={skipped}"
+                    except Exception as move_exc:
+                        ctx[f"hunyuan_release_guard_{_name}_{n}_result"] = f"FAILED: {type(move_exc).__name__}: {move_exc}"
+                    try:
+                        _hunyuan_vram_cleanup_cuda_passes(torch_module, 1)
+                    except Exception:
+                        pass
+                    if n <= 3:
+                        try:
+                            ctx[f"hunyuan_release_guard_{_name}_{n}_after_cleanup"] = _cuda_mem_line(torch_module)
+                        except Exception:
+                            pass
+                    return result
+                return _wrapped_forward
+
+            try:
+                setattr(comp, "forward", make_forward(orig_forward, comp_name))
+                setattr(comp, "_fv_hunyuan_release_guard_wrapped", True)
+                wrapped.append(comp_name)
+            except Exception as wrap_exc:
+                wrapped.append(f"{comp_name}:FAILED:{type(wrap_exc).__name__}")
+        ctx["hunyuan_nontransformer_release_guard"] = "YES: " + ", ".join(wrapped) if wrapped else "NO: no components wrapped"
+        try:
+            print(f"[vram-lab] non-transformer release guards: {ctx['hunyuan_nontransformer_release_guard']}", flush=True)
+        except Exception:
+            pass
+    except Exception as exc:
+        ctx["hunyuan_nontransformer_release_guard"] = f"FAILED: {type(exc).__name__}: {exc}"
+
+
+def _hunyuan_vram_install_parent_transformer_guard(pipe, ctx: dict | None, torch_module=None) -> None:
+    """Wrap the parent transformer.forward boundary.
+
+    Hunyuan/Accelerate can create the first denoise VRAM spikes after the
+    progress bar reaches 0/N but before transformer block 0 enters the existing
+    block hooks. This guard records that parent boundary and runs the safe
+    non-transformer purge/cache cleanup as early as we can without moving the
+    transformer itself mid-forward.
+    """
+    if not isinstance(ctx, dict):
+        return
+    try:
+        transformer = getattr(pipe, "transformer", None)
+        if transformer is None:
+            ctx["hunyuan_parent_guard_status"] = "NO: transformer not found"
+            return
+        orig_forward = getattr(transformer, "forward", None)
+        if orig_forward is None or not callable(orig_forward):
+            ctx["hunyuan_parent_guard_status"] = "NO: transformer.forward not found"
+            return
+        if getattr(transformer, "_fv_hunyuan_parent_guard_wrapped", False):
+            ctx["hunyuan_parent_guard_status"] = "YES: already wrapped"
+            return
+
+        def _wrapped_parent_forward(*args, **kwargs):
+            try:
+                call_no = int(ctx.get("hunyuan_parent_forward_calls", 0) or 0) + 1
+            except Exception:
+                call_no = 1
+            ctx["hunyuan_parent_forward_calls"] = call_no
+            ctx["hunyuan_parent_guard_active"] = "YES"
+            try:
+                ctx[f"hunyuan_parent_call_{call_no}_before"] = _cuda_mem_line(torch_module)
+                if call_no == 1:
+                    ctx["cuda_before_parent_transformer_forward_first"] = ctx[f"hunyuan_parent_call_{call_no}_before"]
+                _vram_lab_note_low_driver_free(ctx, torch_module, f"before parent transformer forward {call_no}")
+            except Exception:
+                pass
+
+            try:
+                _vram_lab_predenoise_component_purge(pipe, torch_module, ctx, trigger=f"parent_transformer.forward.{call_no}")
+            except Exception as purge_exc:
+                ctx["hunyuan_parent_pre_forward_purge_error"] = f"{type(purge_exc).__name__}: {purge_exc}"
+            try:
+                _hunyuan_vram_cleanup_cuda_passes(torch_module, 1)
+                ctx[f"hunyuan_parent_call_{call_no}_after_guard_cleanup"] = _cuda_mem_line(torch_module)
+                if call_no == 1:
+                    ctx["cuda_after_parent_transformer_pre_forward_guard_first"] = ctx[f"hunyuan_parent_call_{call_no}_after_guard_cleanup"]
+            except Exception:
+                pass
+
+            try:
+                result = orig_forward(*args, **kwargs)
+            except Exception as exc:
+                ctx["hunyuan_parent_forward_exception"] = f"{type(exc).__name__}: {exc}"
+                try:
+                    ctx[f"hunyuan_parent_call_{call_no}_exception_cuda"] = _cuda_mem_line(torch_module)
+                except Exception:
+                    pass
+                raise
+
+            try:
+                ctx[f"hunyuan_parent_call_{call_no}_after"] = _cuda_mem_line(torch_module)
+                if call_no == 1:
+                    ctx["cuda_after_parent_transformer_forward_first"] = ctx[f"hunyuan_parent_call_{call_no}_after"]
+                _vram_lab_note_low_driver_free(ctx, torch_module, f"after parent transformer forward {call_no}")
+            except Exception:
+                pass
+            return result
+
+        setattr(_wrapped_parent_forward, "_fv_hunyuan_parent_guard_wrapped", True)
+        setattr(transformer, "forward", _wrapped_parent_forward)
+        setattr(transformer, "_fv_hunyuan_parent_guard_wrapped", True)
+        ctx["hunyuan_parent_guard_status"] = "YES: transformer.forward wrapped"
+        try:
+            print("[vram-lab] parent transformer pre-forward guard installed", flush=True)
+        except Exception:
+            pass
+    except Exception as exc:
+        ctx["hunyuan_parent_guard_status"] = f"FAILED: {type(exc).__name__}: {exc}"
+
 
 def _vram_lab_install_device_mismatch_diagnostics(pipe, ctx: dict | None, torch_module=None) -> None:
     """Wrap only Hunyuan transformer blocks with tiny failure diagnostics.
@@ -1064,6 +2117,11 @@ def _vram_lab_install_device_mismatch_diagnostics(pipe, ctx: dict | None, torch_
             full_name = "transformer" if not name else f"transformer.{name}"
             if re.match(r"^transformer\.transformer_blocks\.\d+$", full_name) is not None:
                 selected.append((full_name, module))
+        if selected:
+            try:
+                ctx["hunyuan_last_transformer_block_name"] = str(selected[-1][0])
+            except Exception:
+                pass
         if not selected:
             # Some Diffusers/Hunyuan versions expose a different block naming tree.
             # Fall back to leaf-ish modules so we still learn where the mismatch happens.
@@ -1109,12 +2167,72 @@ def _vram_lab_install_device_mismatch_diagnostics(pipe, ctx: dict | None, torch_
                         _vram_lab_note_low_driver_free(ctx, torch_module, f"enter {_name}")
                     except Exception:
                         pass
+                    profile_this_block = False
+                    profile_before_cuda = "n/a"
+                    profile_before_counts = {}
+                    profile_started = 0.0
+                    profile_step_index = 0
+                    profile_block_index = -1
+                    try:
+                        if _hunyuan_vram_profiler_enabled(ctx):
+                            m_prof = re.search(r"transformer_blocks\.(\d+)", str(_name))
+                            profile_block_index = int(m_prof.group(1)) if m_prof else -1
+                            total_blocks = int(ctx.get("vram_hooked_block_count_int", 54) or 54)
+                            entered = int(ctx.get("vram_diag_entered_blocks", 0) or 0)
+                            profile_step_index = int((max(1, entered) - 1) // max(1, total_blocks)) + 1
+                            profile_this_block = profile_step_index <= _hunyuan_vram_profiler_steps(ctx)
+                            if profile_this_block:
+                                profile_before_cuda = _cuda_mem_line(torch_module)
+                                profile_before_counts = _hunyuan_vram_profiler_counters(ctx)
+                                profile_started = time.perf_counter()
+                    except Exception:
+                        profile_this_block = False
                     try:
                         _vram_lab_align_current_block_to_inputs(_module, args, kwargs, ctx, _name)
                     except Exception:
                         pass
                     try:
-                        return _orig(*args, **kwargs)
+                        result = _orig(*args, **kwargs)
+                        if profile_this_block:
+                            try:
+                                _hunyuan_vram_profiler_record(
+                                    ctx,
+                                    torch_module,
+                                    _name,
+                                    profile_step_index,
+                                    profile_block_index,
+                                    profile_before_cuda,
+                                    _cuda_mem_line(torch_module),
+                                    (time.perf_counter() - profile_started) * 1000.0,
+                                    profile_before_counts,
+                                )
+                            except Exception as prof_exc:
+                                ctx["hunyuan_step_profiler_error"] = f"{type(prof_exc).__name__}: {prof_exc}"
+                        try:
+                            last_name = str(ctx.get("hunyuan_last_transformer_block_name", ""))
+                            if last_name and _name == last_name:
+                                try:
+                                    n_last = int(ctx.get("hunyuan_last_block_forward_calls", 0) or 0) + 1
+                                except Exception:
+                                    n_last = 1
+                                ctx["hunyuan_last_block_forward_calls"] = n_last
+                                try:
+                                    target_steps = int(ctx.get("hunyuan_requested_steps", 0) or 0)
+                                except Exception:
+                                    target_steps = 0
+                                if target_steps > 0 and n_last >= target_steps and not ctx.get("hunyuan_early_predecode_purge_done"):
+                                    # Do not move transformer/components here. This location is still inside
+                                    # the final transformer block wrapper and Diffusers can still use CUDA
+                                    # tensors after the block returns. The earlier v1 purge caused CPU/CUDA
+                                    # mismatches here. Keep this as a marker only; the real cleanup remains
+                                    # at the VAE decode wrapper, where it is safe.
+                                    ctx["hunyuan_early_predecode_purge_done"] = "NO: disabled; marker only"
+                                    ctx["hunyuan_early_predecode_purge_trigger"] = f"{_name} call {n_last}/{target_steps}"
+                                    ctx["hunyuan_early_predecode_marker_cuda"] = _cuda_mem_line(torch_module)
+                                    _vram_lab_note_low_driver_free(ctx, torch_module, "early pre-decode marker")
+                        except Exception as early_exc:
+                            ctx["hunyuan_early_predecode_purge_error"] = f"{type(early_exc).__name__}: {early_exc}"
+                        return result
                     except Exception as e:
                         msg = str(e)
                         ctx["vram_diag_exception_block"] = _name
@@ -1179,6 +2297,8 @@ def _attach_vram_lab_forward_hooks(pipe, torch, ctx: dict | None) -> None:
         # clear Hunyuan override marker in the report so we can verify whether the
         # stricter step policy was applied to the live runtime object.
         _vram_lab_force_runtime_hunyuan_budget(runtime, ctx)
+        _hunyuan_vram_install_nontransformer_release_guards(pipe, ctx, torch)
+        _hunyuan_vram_install_parent_transformer_guard(pipe, ctx, torch)
         _vram_lab_install_device_mismatch_diagnostics(pipe, ctx, torch)
         if int(ctx.get("vram_hooked_block_count_int", 0) or 0) > 0:
             ctx["vram_forward_hooks_attached"] = "YES"
@@ -1240,6 +2360,24 @@ def _write_vram_lab_integration_report(ctx: dict, result: str = "WARN", error: s
     lines.append(f"Hunyuan step hot budget: {ctx.get('hunyuan_step_policy_hot_budget', 'n/a')}")
     lines.append(f"Hunyuan step min driver-free: {ctx.get('hunyuan_step_policy_min_driver_free', 'n/a')}")
     lines.append(f"Hunyuan runtime budget override: {ctx.get('hunyuan_runtime_budget_override', 'n/a')}")
+    lines.append(f"Hunyuan UI startup/text guard: {ctx.get('hunyuan_text_stage_hot_budget', ctx.get('hunyuan_ui_vram_text_hot_gb', 'n/a'))}")
+    lines.append(f"Hunyuan UI after/finalize guard: {ctx.get('hunyuan_after_stage_hot_budget', ctx.get('hunyuan_ui_vram_after_hot_gb', 'n/a'))}")
+    lines.append(f"Hunyuan decode min-free guard: {ctx.get('hunyuan_decode_guard_min_free_gb', ctx.get('hunyuan_ui_vram_decode_min_free_gb', 'n/a'))}")
+    lines.append(f"Hunyuan decode cleanup passes: {ctx.get('hunyuan_decode_guard_cleanup_passes', ctx.get('hunyuan_ui_vram_decode_cleanup_passes', 'n/a'))}")
+    lines.append(f"Hunyuan decode chunk frames: {ctx.get('hunyuan_decode_guard_chunk_frames', ctx.get('hunyuan_ui_vram_decode_chunk_frames', 'n/a'))}")
+    lines.append(f"Hunyuan decode chunk overlap: {ctx.get('hunyuan_decode_guard_chunk_overlap', ctx.get('hunyuan_ui_vram_decode_chunk_overlap', 'n/a'))}")
+    lines.append("Hunyuan decode chunk dimension rule: B,C,T,H,W -> chunk dim 2 only")
+    lines.append(f"Hunyuan decode unload blocks: {ctx.get('hunyuan_decode_guard_unload_blocks', ctx.get('hunyuan_ui_vram_decode_unload_blocks', 'n/a'))}")
+    lines.append(f"Hunyuan decode output to CPU setting: {ctx.get('hunyuan_decode_guard_output_cpu_enabled', ctx.get('hunyuan_ui_vram_decode_output_cpu', 'n/a'))}")
+    lines.append(f"Hunyuan step profiler: {ctx.get('hunyuan_ui_vram_step_profiler', False)}")
+    lines.append(f"Hunyuan step profiler steps: {ctx.get('hunyuan_ui_vram_step_profiler_steps', 'n/a')}")
+    lines.append(f"Hunyuan step cleanup every N blocks: {ctx.get('hunyuan_step_cleanup_every', ctx.get('hunyuan_ui_vram_step_cleanup_every', 'n/a'))}")
+    lines.append(f"Hunyuan step empty cache after unload: {ctx.get('hunyuan_step_empty_cache', ctx.get('hunyuan_ui_vram_step_empty_cache', 'n/a'))}")
+    lines.append(f"Hunyuan step release after forward: {ctx.get('hunyuan_step_release_after_forward', ctx.get('hunyuan_ui_vram_step_release_after_forward', 'n/a'))}")
+    lines.append(f"Hunyuan step unload before load: {ctx.get('hunyuan_step_unload_before_load', ctx.get('hunyuan_ui_vram_step_unload_before_load', 'n/a'))}")
+    lines.append(f"Hunyuan residency strategy: {ctx.get('hunyuan_step_residency_strategy', 'n/a')}")
+    lines.append(f"Hunyuan stable hotset fraction: {ctx.get('hunyuan_step_stable_hotset_fraction', 'n/a')}")
+    lines.append(f"Hunyuan stable hotset budget: {ctx.get('hunyuan_step_stable_hotset_budget', 'n/a')}")
     lines.append(f"allocator config requested: {ctx.get('allocator_config_requested', 'n/a')}")
     lines.append(f"allocator config effective/too-late status: {ctx.get('allocator_config_status', 'n/a')}")
     lines.append(f"full pipe.to(\"cuda\") avoided: {ctx.get('pipe_to_cuda_avoided', 'n/a')}")
@@ -1256,8 +2394,31 @@ def _write_vram_lab_integration_report(ctx: dict, result: str = "WARN", error: s
     lines.append(f"VAE slicing applied: {ctx.get('vae_slicing_applied', 'n/a')}")
     lines.append(f"VAE tiling forced/enabled: {ctx.get('vae_tiling_forced', 'n/a')}")
     lines.append(f"VAE tiling applied: {ctx.get('vae_tiling_applied', 'n/a')}")
+    lines.append(f"Hunyuan pre-decode guard installed: {ctx.get('hunyuan_decode_guard_installed', 'n/a')}")
+    lines.append(f"Hunyuan pre-decode guard calls: {ctx.get('hunyuan_decode_guard_calls', '0')}")
+    lines.append(f"Hunyuan decode output to CPU: {ctx.get('hunyuan_decode_output_to_cpu', 'n/a')}")
+    lines.append(f"Hunyuan decode guard duration: {ctx.get('hunyuan_decode_guard_last_duration', 'n/a')}")
+    lines.append(f"Hunyuan early pre-decode purge: {ctx.get('hunyuan_early_predecode_purge_done', 'NO')}")
+    lines.append(f"Hunyuan early pre-decode trigger: {ctx.get('hunyuan_early_predecode_purge_trigger', 'n/a')}")
+    lines.append(f"Hunyuan early pre-decode marker CUDA: {ctx.get('hunyuan_early_predecode_marker_cuda', 'n/a')}")
+    lines.append(f"Hunyuan early pre-decode duration: {ctx.get('hunyuan_early_predecode_purge_duration', 'n/a')}")
     lines.append(f"model/group/sequential offload used: {ctx.get('offload_mode_used', 'n/a')}")
     lines.append(f"generation setting adjustment: {ctx.get('generation_setting_adjustment', 'none')}")
+    lines.append(f"Hunyuan step telemetry callback: {ctx.get('hunyuan_step_telemetry_callback', 'n/a')}")
+    lines.append(f"Hunyuan non-transformer release guard: {ctx.get('hunyuan_nontransformer_release_guard', 'n/a')}")
+    lines.append(f"Hunyuan parent transformer guard: {ctx.get('hunyuan_parent_guard_status', 'n/a')}")
+    lines.append(f"Hunyuan parent transformer forward calls: {ctx.get('hunyuan_parent_forward_calls', 'n/a')}")
+    lines.append(f"CUDA before parent transformer forward first: {ctx.get('cuda_before_parent_transformer_forward_first', 'n/a')}")
+    lines.append(f"CUDA after parent pre-forward guard first: {ctx.get('cuda_after_parent_transformer_pre_forward_guard_first', 'n/a')}")
+    lines.append(f"CUDA after parent transformer forward first: {ctx.get('cuda_after_parent_transformer_forward_first', 'n/a')}")
+    for _cg_name in ("text_encoder", "text_encoder_2", "image_encoder", "vae"):
+        _cg_calls = ctx.get(f"hunyuan_release_guard_{_cg_name}_calls", "n/a")
+        lines.append(f"release guard {_cg_name} calls: {_cg_calls}")
+        if str(_cg_calls) not in ("n/a", "0"):
+            lines.append(f"  first before: {ctx.get(f'hunyuan_release_guard_{_cg_name}_1_before', 'n/a')}")
+            lines.append(f"  first after raw: {ctx.get(f'hunyuan_release_guard_{_cg_name}_1_after_raw', 'n/a')}")
+            lines.append(f"  first after cleanup: {ctx.get(f'hunyuan_release_guard_{_cg_name}_1_after_cleanup', 'n/a')}")
+            lines.append(f"  first result: {ctx.get(f'hunyuan_release_guard_{_cg_name}_1_result', 'n/a')}")
     lines.append(f"VRAM Lab forward hooks attached: {ctx.get('vram_forward_hooks_attached', 'n/a')}")
     lines.append(f"hooked component names: {ctx.get('vram_hooked_component_names', 'n/a')}")
     lines.append(f"hooked block count: {ctx.get('vram_hooked_block_count', 'n/a')}")
@@ -1322,11 +2483,56 @@ def _write_vram_lab_integration_report(ctx: dict, result: str = "WARN", error: s
     lines.append(f"pre-denoise purge skipped: {ctx.get('vram_predenoise_purge_skipped', 'n/a')}")
     if ctx.get('vram_predenoise_purge_error'):
         lines.append(f"pre-denoise purge error: {ctx.get('vram_predenoise_purge_error')}")
+    lines.append("early pre-decode purge status: disabled after CPU/CUDA mismatch; decode wrapper guard remains active")
+    lines.append(f"CUDA before early pre-decode purge: {ctx.get('cuda_before_hunyuan_early_predecode_purge', 'n/a')}")
+    lines.append(f"CUDA after early pre-decode purge: {ctx.get('cuda_after_hunyuan_early_predecode_purge', 'n/a')}")
+    lines.append(f"early pre-decode block purge: {ctx.get('hunyuan_early_predecode_block_purge_result', 'n/a')}")
+    lines.append(f"early pre-decode purge moved: {ctx.get('hunyuan_early_predecode_purge_components_moved', 'n/a')}")
+    lines.append(f"early pre-decode purge skipped: {ctx.get('hunyuan_early_predecode_purge_components_skipped', 'n/a')}")
+    lines.append(f"CUDA before hidden VAE decode: {ctx.get('cuda_before_hunyuan_vae_decode', 'n/a')}")
+    lines.append(f"CUDA after pre-decode purge: {ctx.get('cuda_after_hunyuan_pre_decode_purge', 'n/a')}")
+    lines.append(f"pre-decode purge moved: {ctx.get('hunyuan_pre_decode_purge_components_moved', 'n/a')}")
+    lines.append(f"pre-decode purge skipped: {ctx.get('hunyuan_pre_decode_purge_components_skipped', 'n/a')}")
+    lines.append(f"decode block purge 1 moved: {ctx.get('hunyuan_decode_block_purge_1_moved', 'n/a')}")
+    lines.append(f"decode block purge 1 skipped: {ctx.get('hunyuan_decode_block_purge_1_skipped', 'n/a')}")
+    lines.append(f"decode block purge 2 moved: {ctx.get('hunyuan_decode_block_purge_2_moved', 'n/a')}")
+    lines.append(f"decode block purge 2 skipped: {ctx.get('hunyuan_decode_block_purge_2_skipped', 'n/a')}")
+    lines.append(f"CUDA at VAE decode start: {ctx.get('cuda_at_hunyuan_vae_decode_start', 'n/a')}")
+    lines.append(f"CUDA after VAE decode raw: {ctx.get('cuda_after_hunyuan_vae_decode_raw', 'n/a')}")
+    lines.append(f"decode call 1 input shape: {ctx.get('hunyuan_decode_call_1_input_shape', 'n/a')}")
+    lines.append(f"decode call 1 chunked: {ctx.get('hunyuan_decode_call_1_chunked', 'n/a')}")
+    lines.append(f"decode call 2 input shape: {ctx.get('hunyuan_decode_call_2_input_shape', 'n/a')}")
+    lines.append(f"decode call 2 chunked: {ctx.get('hunyuan_decode_call_2_chunked', 'n/a')}")
+    lines.append(f"CUDA after post-decode VAE purge: {ctx.get('cuda_after_hunyuan_post_decode_vae_purge', 'n/a')}")
+    lines.append(f"CUDA after decode guard cleanup: {ctx.get('cuda_after_hunyuan_decode_guard_cleanup', 'n/a')}")
+    if ctx.get('hunyuan_decode_guard_exception'):
+        lines.append(f"Hunyuan decode guard exception: {ctx.get('hunyuan_decode_guard_exception')}")
     lines.append(f"lowest driver-free VRAM: {ctx.get('vram_lowest_driver_free', 'n/a')} at {ctx.get('vram_lowest_driver_free_stage', 'n/a')}")
     if ctx.get('vram_shared_spill_risk_notes'):
         lines.append("shared-memory spill risk notes:")
         for item in list(ctx.get('vram_shared_spill_risk_notes') or [])[:16]:
             lines.append(f"  - {item}")
+    prof_rows = ctx.get("hunyuan_step_profiler_rows")
+    if isinstance(prof_rows, list) and prof_rows:
+        lines.append("Hunyuan step profiler rows:")
+        for row in prof_rows[:160]:
+            try:
+                lines.append(
+                    "  - "
+                    f"step {row.get('step')} block {int(row.get('block', -1)):>2} "
+                    f"{row.get('name')} | {float(row.get('ms', 0.0)):.1f} ms | "
+                    f"driver_free={row.get('driver_free')} | {row.get('delta')} | "
+                    f"before=[{row.get('before')}] after=[{row.get('after')}]"
+                )
+            except Exception:
+                lines.append(f"  - {row}")
+    if ctx.get("hunyuan_step_profiler_error"):
+        lines.append(f"Hunyuan step profiler error: {ctx.get('hunyuan_step_profiler_error')}")
+    live_keys = sorted(k for k in ctx.keys() if str(k).startswith("hunyuan_live_"))
+    if live_keys:
+        lines.append("Hunyuan live step telemetry:")
+        for k in live_keys[-16:]:
+            lines.append(f"  - {k.replace('hunyuan_live_', '').replace('_', ' ')}: {ctx.get(k)}")
     lines.append(f"finalize guard enabled: {ctx.get('finalize_guard_enabled', 'NO')}")
     lines.append(f"finalize hooks detached: {ctx.get('finalize_hooks_detached', ctx.get('vram_hooks_detached', 'n/a'))}")
     lines.append(f"finalize components to CPU: {ctx.get('finalize_components_to_cpu', 'n/a')}")
@@ -1447,6 +2653,49 @@ def _finalize_vram_lab_integration(result: str, generation_status: str, error: s
     _vram_lab_detach_forward_hooks(ctx)
 
 
+def _detect_total_vram_gb_cli() -> float:
+    """Best-effort GPU VRAM detection for Hunyuan CLI profile defaults."""
+    try:
+        import subprocess as _subprocess
+        out = _subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+            stderr=_subprocess.DEVNULL,
+            text=True,
+            timeout=3,
+        )
+        vals = []
+        for line in str(out).splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                vals.append(float(line.split()[0]) / 1024.0)
+            except Exception:
+                pass
+        if vals:
+            return max(vals)
+    except Exception:
+        pass
+    return 0.0
+
+
+def _resolve_vram_lab_profile_cli(profile: str | None) -> str:
+    key = str(profile or "auto").lower().strip()
+    if key not in {"auto", "16", "24"}:
+        key = "auto"
+    if key == "auto":
+        # Below 23.01 GB -> 16 GB profile; above 23 GB -> 24 GB profile.
+        return "24" if _detect_total_vram_gb_cli() > 23.0 else "16"
+    return key
+
+
+def _profile_hotset_budget_gb_cli(profile: str | None) -> float:
+    return 9.0 if _resolve_vram_lab_profile_cli(profile) == "24" else 1.0
+
+def _profile_step_hot_gb_cli(profile: str | None) -> float:
+    return 9.0 if _resolve_vram_lab_profile_cli(profile) == "24" else 1.0
+
+
 def _activate_vram_lab_memory_control(root: Path, torch, args, model_key: str, model_id: str, local_dir: Path) -> dict | None:
     """Activate the Hunyuan→VRAM Lab integration gate.
 
@@ -1482,6 +2731,35 @@ def _activate_vram_lab_memory_control(root: Path, torch, args, model_key: str, m
         "activation_status": "not started",
         "allocator_config_requested": "expandable_segments:True",
         "allocator_config_status": str(getattr(args, "_vram_lab_allocator_env_status", os.environ.get("PYTORCH_CUDA_ALLOC_CONF", "not set"))),
+        "hunyuan_ui_vram_text_hot_gb": float(getattr(args, "vram_lab_text_hot_gb", 9.0) or 9.0),
+        "hunyuan_ui_vram_step_hot_gb": float(
+            _profile_step_hot_gb_cli(getattr(args, "vram_lab_profile", "auto"))
+            if getattr(args, "vram_lab_step_hot_gb", None) is None
+            else getattr(args, "vram_lab_step_hot_gb")
+        ),
+        "hunyuan_ui_vram_after_hot_gb": float(getattr(args, "vram_lab_after_hot_gb", 0.0)),
+        "hunyuan_ui_vram_decode_min_free_gb": float(getattr(args, "vram_lab_decode_min_free_gb", 0.5) or 0.5),
+        "hunyuan_ui_vram_decode_cleanup_passes": int(getattr(args, "vram_lab_decode_cleanup_passes", 2) or 2),
+        "hunyuan_ui_vram_decode_chunk_frames": int(getattr(args, "vram_lab_decode_chunk_frames", 8) or 8),
+        "hunyuan_ui_vram_decode_chunk_overlap": int(getattr(args, "vram_lab_decode_chunk_overlap", 4) or 4),
+        "hunyuan_ui_vram_decode_unload_blocks": bool(getattr(args, "vram_lab_decode_unload_blocks", True)),
+        "hunyuan_ui_vram_decode_output_cpu": bool(getattr(args, "vram_lab_decode_output_cpu", True)),
+        "hunyuan_ui_vram_min_free_gb": float(getattr(args, "vram_lab_min_free_gb", 0.5) or 0.5),
+        "hunyuan_requested_steps": int(getattr(args, "steps", 0) or 0),
+        "hunyuan_ui_vram_step_profiler": bool(getattr(args, "vram_lab_step_profiler", False)),
+        "hunyuan_ui_vram_step_profiler_steps": int(getattr(args, "vram_lab_step_profiler_steps", 1) or 1),
+        "hunyuan_ui_vram_step_cleanup_every": int(getattr(args, "vram_lab_step_cleanup_every", 4) or 0),
+        "hunyuan_ui_vram_step_empty_cache": bool(getattr(args, "vram_lab_step_empty_cache", True)),
+        "hunyuan_ui_vram_step_release_after_forward": bool(getattr(args, "vram_lab_step_release_after_forward", True)),
+        "hunyuan_ui_vram_step_unload_before_load": bool(getattr(args, "vram_lab_step_unload_before_load", True)),
+        "hunyuan_ui_vram_residency": str(getattr(args, "vram_lab_residency", "planned_hotset") or "planned_hotset"),
+        "hunyuan_ui_vram_stable_fraction": float(getattr(args, "vram_lab_stable_fraction", 1.15) or 1.15),
+        "hunyuan_ui_vram_stable_budget_gb": float(
+            _profile_hotset_budget_gb_cli(getattr(args, "vram_lab_profile", "auto"))
+            if getattr(args, "vram_lab_stable_budget_gb", None) is None
+            else getattr(args, "vram_lab_stable_budget_gb")
+        ),
+        "hunyuan_ui_vram_profile": _resolve_vram_lab_profile_cli(getattr(args, "vram_lab_profile", "auto")),
         "per_process_cap_status": "pending",
         "pipe_to_cuda_avoided": "pending",
         "cpu_offload_path_used": "pending",
@@ -1496,24 +2774,130 @@ def _activate_vram_lab_memory_control(root: Path, torch, args, model_key: str, m
     }
 
     try:
-        import vram_controlled_loader_demo as vlab  # type: ignore
+        import vram_forward_hooks as vlab  # type: ignore
 
         profile = "24GB_SAFE" if mode == "safe" else "24GB_BALANCED"
         reporter = _VRAMLabReportBuffer()
-        budget_args = SimpleNamespace(profile=profile, budget_gb=None, workspace_reserve_gb=None)
-        budget = vlab.build_budget(budget_args, torch, reporter)
 
-        # Scan and plan the real Hunyuan safetensors store. This is metadata/header
-        # planning only, not another streaming stress test and not video generation.
-        store = vlab.SafetensorsCPUWeightStore(torch, Path(local_dir))
-        tensors = store.list_tensors()
-        adapter = vlab.GenericSafetensorsFolderAdapter(
-            "hunyuan_720_i2v_distilled" if str(model_key) == "720p_i2v_distilled" else str(model_key)
+        # Keep this activation step compatible with both VRAM Lab generations:
+        # - older helper files exposed build_budget/SafetensorsCPUWeightStore/HotColdPlanner
+        # - newer shared vram_forward_hooks.py only exposes the runtime hook/profile API
+        # Hunyuan should not require changes to the shared helper just to build its report.
+        has_legacy_planner_api = all(
+            hasattr(vlab, name)
+            for name in (
+                "build_budget",
+                "SafetensorsCPUWeightStore",
+                "GenericSafetensorsFolderAdapter",
+                "HotColdPlanner",
+            )
         )
-        adapter_info = adapter.build_info(store, tensors)
-        plan = vlab.HotColdPlanner(budget, reporter).build(tensors)
 
-        total = int(getattr(budget, "total_vram_bytes", 0) or 0)
+        gpu_name = "unknown GPU"
+        total = 0
+        budget_profile = profile
+        budget_profile_note = "Hunyuan-local compatibility budget"
+        budget_bytes = 0
+        workspace_reserve_bytes = 0
+        safetensors_files: list[str] = []
+        safetensors_count = 0
+        estimated_size_bytes = 0
+        full_cuda_load_refused = True
+        group_summary = "components=0, tensors=n/a, original_groups=0, packed_groups=0, largest_group=0 B"
+        adapter_status = "PASS: Hunyuan-local safetensors metadata scan"
+
+        if has_legacy_planner_api:
+            budget_args = SimpleNamespace(profile=profile, budget_gb=None, workspace_reserve_gb=None)
+            budget = vlab.build_budget(budget_args, torch, reporter)
+
+            # Scan and plan the real Hunyuan safetensors store. This is metadata/header
+            # planning only, not another streaming stress test and not video generation.
+            store = vlab.SafetensorsCPUWeightStore(torch, Path(local_dir))
+            tensors = store.list_tensors()
+            adapter = vlab.GenericSafetensorsFolderAdapter(
+                "hunyuan_720_i2v_distilled" if str(model_key) == "720p_i2v_distilled" else str(model_key)
+            )
+            adapter_info = adapter.build_info(store, tensors)
+            plan = vlab.HotColdPlanner(budget, reporter).build(tensors)
+
+            gpu_name = str(getattr(budget, "gpu_name", gpu_name))
+            total = int(getattr(budget, "total_vram_bytes", 0) or 0)
+            budget_profile = str(getattr(budget, "profile", profile))
+            budget_profile_note = str(getattr(budget, "profile_note", "legacy planner API"))
+            budget_bytes = int(getattr(budget, "budget_bytes", 0) or 0)
+            workspace_reserve_bytes = int(getattr(budget, "workspace_reserve_bytes", 0) or 0)
+            safetensors_count = int(getattr(adapter_info, "safetensors_file_count", 0) or 0)
+            safetensors_files = list(getattr(adapter_info, "safetensors_files", []) or [])
+            estimated_size_bytes = int(getattr(plan, "full_logical_bytes", 0) or 0)
+            full_cuda_load_refused = bool(getattr(plan, "full_cuda_load_refused", True))
+            group_summary = (
+                f"components={getattr(adapter_info, 'component_count', 0)}, tensors={len(tensors)}, "
+                f"original_groups={getattr(plan, 'original_cold_group_count', 0)}, "
+                f"packed_groups={getattr(plan, 'packed_cold_group_count', 0)}, "
+                f"largest_group={_fmt_cuda_bytes(int(getattr(plan, 'largest_group_bytes', 0) or 0))}"
+            )
+            adapter_status = "PASS: model adapter contract built from real safetensors folder"
+        else:
+            try:
+                props = torch.cuda.get_device_properties(0)
+                gpu_name = str(getattr(props, "name", gpu_name))
+                total = int(getattr(props, "total_memory", 0) or 0)
+            except Exception:
+                try:
+                    _free, _total = torch.cuda.mem_get_info()
+                    total = int(_total or 0)
+                except Exception:
+                    total = 0
+
+            try:
+                policy = vlab.apply_vram_lab_profile_defaults({"mode": mode}, mode)
+            except Exception:
+                policy = {"mode": mode}
+
+            budget_profile = f"{profile}_COMPAT"
+            budget_profile_note = str(policy.get("profile_note") or "new vram_forward_hooks runtime API; legacy planner API not present")
+            budget_bytes = int(
+                policy.get("hot_block_budget_bytes")
+                or policy.get("hot_blocks_budget_bytes")
+                or policy.get("resident_budget_bytes")
+                or policy.get("max_cuda_resident_bytes")
+                or 0
+            )
+            workspace_reserve_bytes = int(
+                policy.get("emergency_driver_free_floor_bytes")
+                or policy.get("driver_free_floor_bytes")
+                or 0
+            )
+            if budget_bytes <= 0 and total > 0:
+                budget_bytes, workspace_reserve_bytes, _compat_note = _generation_safe_vram_policy(mode, total)
+                budget_profile_note = f"{budget_profile_note}; {_compat_note}"
+
+            file_rows: list[tuple[str, int]] = []
+            try:
+                for fp in sorted(Path(local_dir).rglob("*.safetensors")):
+                    try:
+                        rel = str(fp.relative_to(local_dir)).replace("\\", "/")
+                    except Exception:
+                        rel = str(fp.name)
+                    try:
+                        size = int(fp.stat().st_size)
+                    except Exception:
+                        size = 0
+                    file_rows.append((rel, size))
+            except Exception as scan_exc:
+                ctx.setdefault("notes", []).append(f"Hunyuan-local safetensors scan failed: {type(scan_exc).__name__}: {scan_exc}")
+
+            safetensors_files = [name for name, _size in file_rows]
+            safetensors_count = len(file_rows)
+            estimated_size_bytes = sum(size for _name, size in file_rows)
+            largest_size = max((size for _name, size in file_rows), default=0)
+            group_summary = (
+                f"components=n/a, tensors=n/a, original_groups=n/a, packed_groups=n/a, "
+                f"safetensors_files={safetensors_count}, largest_file={_fmt_cuda_bytes(largest_size)}"
+            )
+            adapter_status = "PASS: Hunyuan-local compatibility scan; shared VRAM hook helper left untouched"
+            ctx.setdefault("notes", []).append("Legacy VRAM Lab planner API not found; using Hunyuan-local compatibility scan before attaching the newer forward hooks.")
+
         gen_budget, gen_reserve, gen_note = _generation_safe_vram_policy(mode, total)
         if total > 0:
             fraction = max(0.05, min(1.0, int(gen_budget) / float(total)))
@@ -1536,28 +2920,24 @@ def _activate_vram_lab_memory_control(root: Path, torch, args, model_key: str, m
 
         ctx.update(
             {
-                "gpu_name": str(budget.gpu_name),
-                "total_vram": vlab.fmt_bytes(budget.total_vram_bytes),
-                "profile": f"{budget.profile} ({budget.profile_note})",
-                "budget": vlab.fmt_bytes(budget.budget_bytes),
-                "workspace_reserve": vlab.fmt_bytes(budget.workspace_reserve_bytes),
-                "generation_budget": vlab.fmt_bytes(gen_budget),
-                "generation_reserve": vlab.fmt_bytes(gen_reserve),
+                "gpu_name": str(gpu_name),
+                "total_vram": _fmt_cuda_bytes(total),
+                "profile": f"{budget_profile} ({budget_profile_note})",
+                "budget": _fmt_cuda_bytes(budget_bytes),
+                "workspace_reserve": _fmt_cuda_bytes(workspace_reserve_bytes),
+                "generation_budget": _fmt_cuda_bytes(gen_budget),
+                "generation_reserve": _fmt_cuda_bytes(gen_reserve),
                 "generation_policy_note": gen_note,
                 "allocator_config_status": os.environ.get("PYTORCH_CUDA_ALLOC_CONF", "not set"),
-                "safetensors_count": str(adapter_info.safetensors_file_count),
-                "safetensors_count_int": int(adapter_info.safetensors_file_count),
-                "safetensors_files": list(adapter_info.safetensors_files),
-                "estimated_size": vlab.fmt_bytes(plan.full_logical_bytes),
-                "full_refused": "YES" if plan.full_cuda_load_refused else "NO",
-                "adapter_status": "PASS: model adapter contract built from real safetensors folder",
+                "safetensors_count": str(safetensors_count),
+                "safetensors_count_int": int(safetensors_count),
+                "safetensors_files": list(safetensors_files),
+                "estimated_size": _fmt_cuda_bytes(estimated_size_bytes),
+                "full_refused": "YES" if full_cuda_load_refused else "NO",
+                "adapter_status": adapter_status,
                 "activation_status": "PASS: VRAM Lab budget/profile selected before Diffusers pipeline load",
-                "group_summary": (
-                    f"components={adapter_info.component_count}, tensors={len(tensors)}, "
-                    f"original_groups={plan.original_cold_group_count}, packed_groups={plan.packed_cold_group_count}, "
-                    f"largest_group={vlab.fmt_bytes(plan.largest_group_bytes)}"
-                ),
-                "next_step": "Hunyuan will continue generation. If it succeeds, the next patch should replace specific loading points with controlled block requests.",
+                "group_summary": group_summary,
+                "next_step": "Hunyuan will continue generation with the available forward-hook runtime. If it succeeds, tune Hunyuan-specific hook budgets from the report/logs.",
             }
         )
         _VRAM_LAB_CONTEXT = ctx
@@ -2167,6 +3547,15 @@ def cmd_generate(args):
             kwargs["callback"] = pab_simple_cb
             kwargs["callback_steps"] = 1
 
+    if isinstance(vram_lab_ctx, dict) and _supports_kw(pipe.__call__, "callback_on_step_end"):
+        prev_cb = kwargs.get("callback_on_step_end")
+        kwargs["callback_on_step_end"] = _hunyuan_vram_make_step_end_callback(pipe, vram_lab_ctx, torch, prev_cb)
+        if _supports_kw(pipe.__call__, "callback_on_step_end_tensor_inputs"):
+            kwargs.setdefault("callback_on_step_end_tensor_inputs", [])
+        vram_lab_ctx["hunyuan_step_telemetry_callback"] = "YES: callback_on_step_end"
+    elif isinstance(vram_lab_ctx, dict):
+        vram_lab_ctx["hunyuan_step_telemetry_callback"] = "NO: pipeline has no callback_on_step_end kwarg"
+
 
     # I2V: provide start image
     if model_is_i2v:
@@ -2196,7 +3585,8 @@ def cmd_generate(args):
         # not a reason to fall back to normal CUDA behavior.
         try:
             _free = _vram_lab_driver_free_bytes(torch)
-            _floor = int(float(os.environ.get("HUNYUAN_VRAM_LAB_MIN_FREE_GB", "6.0") or "6.0") * (1024 ** 3))
+            _floor_gb = float(getattr(args, "vram_lab_min_free_gb", 0.5) or 0.5)
+            _floor = int(_floor_gb * (1024 ** 3))
             vram_lab_ctx["hunyuan_reference_workspace_floor"] = _fmt_cuda_bytes(_floor)
             if _free is not None and int(_free) < _floor:
                 vram_lab_ctx["failure_stage"] = "before denoise: workspace reserve already below Hunyuan reference safe floor"
@@ -2207,6 +3597,8 @@ def cmd_generate(args):
             raise
         except Exception as _e:
             vram_lab_ctx.setdefault("vram_shared_spill_risk_notes", []).append(f"reference pre-denoise guard warning: {type(_e).__name__}: {_e}")
+        _hunyuan_vram_live_snapshot(vram_lab_ctx, torch, "before pipeline call", print_line=True)
+        _hunyuan_vram_install_decode_guard(pipe, torch, vram_lab_ctx, args)
         _write_vram_lab_integration_report(vram_lab_ctx, result="WARN")
     try:
         video = pipe(**kwargs).frames[0]
@@ -2353,6 +3745,26 @@ def main():
     g.add_argument("--target-size", type=int, default=0, help="(Auto aspect / I2V) Override pipeline target_size bucket (single number). 0=use default")
     g.add_argument("--offload", action="store_true", help="Enable model CPU offloading (lower VRAM)")
     g.add_argument("--vram-lab", default="off", choices=["off", "on", "safe", "balanced", "aggressive"], help="Use VRAM Lab memory control: off|on (on maps to safe/default internally; legacy safe/balanced/aggressive also map to safe)")
+    g.add_argument("--vram-lab-profile", default="auto", choices=["auto", "16", "24"], help="Auto chooses 16 GB profile below 23.01 GB VRAM and 24 GB profile above 23 GB VRAM. If step-hot/stable-budget are omitted, profile 16 uses 1.0 GB and profile 24 uses 9.0 GB.")
+    g.add_argument("--vram-lab-text-hot-gb", type=float, default=9.0, help="Hunyuan-local startup/text/image stage guard budget in GB")
+    g.add_argument("--vram-lab-step-hot-gb", type=float, default=None, help="Hunyuan-local denoise transformer hot/resident budget in GB. If omitted, profile 16 uses 1.0 GB and profile 24 uses 9.0 GB.")
+    g.add_argument("--vram-lab-after-hot-gb", type=float, default=0.0, help="Hunyuan-local after-steps/finalize guard budget in GB")
+    g.add_argument("--vram-lab-decode-min-free-gb", type=float, default=0.5, help="Hunyuan-local minimum driver-free VRAM target to try to preserve before each hidden VAE decode/postprocess call")
+    g.add_argument("--vram-lab-decode-cleanup-passes", type=int, default=2, help="Extra cleanup / empty-cache passes to run around the hidden VAE decode phase")
+    g.add_argument("--vram-lab-decode-chunk-frames", type=int, default=8, help="Experimental hidden VAE decode chunk size along time/frame dimension. 0=disabled/default; try 8/16/24/32 if decode spills into shared memory.")
+    g.add_argument("--vram-lab-decode-chunk-overlap", type=int, default=4, help="Latent-time overlap for chunked VAE decode. 0=hard chunks; try 2 to reduce chunk-boundary glitches.")
+    g.add_argument("--vram-lab-decode-unload-blocks", action=argparse.BooleanOptionalAction, default=True, help="Force any transformer blocks still on CUDA back to CPU before each hidden VAE decode call")
+    g.add_argument("--vram-lab-decode-output-cpu", action=argparse.BooleanOptionalAction, default=True, help="Move decoded tensors/frames to CPU immediately after each hidden VAE decode call when possible")
+    g.add_argument("--vram-lab-min-free-gb", type=float, default=0.5, help="Hunyuan-local minimum driver-free VRAM target in GB")
+    g.add_argument("--vram-lab-residency", default="planned_hotset", choices=["rolling", "planned_hotset"], help="Hunyuan-local denoise residency strategy")
+    g.add_argument("--vram-lab-stable-fraction", type=float, default=1.15, help="Hunyuan-local stable hotset fraction for planned_hotset mode")
+    g.add_argument("--vram-lab-stable-budget-gb", type=float, default=None, help="Hunyuan-local stable hotset budget in GB for planned_hotset mode. If omitted, profile 16 uses 1.0 GB and profile 24 uses 9.0 GB.")
+    g.add_argument("--vram-lab-step-profiler", action="store_true", help="Profile per-block time/VRAM for the first denoise step")
+    g.add_argument("--vram-lab-step-profiler-steps", type=int, default=1, help="How many early denoise steps to profile, normally 1")
+    g.add_argument("--vram-lab-step-cleanup-every", type=int, default=4, help="Denoise cleanup/cache frequency in blocks. 1=current safe every block; 2/4/8=smoother but riskier; 0=runtime/emergency default only.")
+    g.add_argument("--vram-lab-step-empty-cache", action=argparse.BooleanOptionalAction, default=True, help="Empty CUDA cache after block unload during denoise")
+    g.add_argument("--vram-lab-step-release-after-forward", action=argparse.BooleanOptionalAction, default=True, help="Release block after forward during denoise")
+    g.add_argument("--vram-lab-step-unload-before-load", action=argparse.BooleanOptionalAction, default=True, help="Unload other blocks before loading the next denoise block")
     g.add_argument("--group-offload", action="store_true", help="Enable Group Offload (experimental; lower VRAM, may slow)")
     g.add_argument("--first-block-cache", action="store_true", help="Enable FirstBlockCache (experimental speedup)")
     g.add_argument("--first-block-cache-threshold", type=float, default=0.05, help="FirstBlockCache threshold (0.000-0.500). Only used when --first-block-cache is set.")

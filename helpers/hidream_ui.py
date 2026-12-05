@@ -1,6 +1,88 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+
+# --- FrameVision media-explorer results opener ------------------------------
+def _fv_open_results_in_media_explorer(widget, folder, preset="images") -> bool:
+    """Open/scan a results folder in FrameVision Media Explorer when embedded.
+
+    Falls back to the operating-system file explorer when the main FrameVision
+    helper is not available (for standalone tool runs).
+    """
+    try:
+        from pathlib import Path as _Path
+        _folder = _Path(folder).expanduser()
+        try:
+            _folder.mkdir(parents=True, exist_ok=True)
+        except Exception:
+            pass
+        _folder_s = str(_folder)
+    except Exception:
+        return False
+
+    def _try_main(_mw) -> bool:
+        try:
+            if _mw is not None and hasattr(_mw, "open_media_explorer_folder"):
+                try:
+                    _mw.open_media_explorer_folder(_folder_s, preset=preset, include_subfolders=False)
+                    return True
+                except TypeError:
+                    kwargs = {"include_subfolders": False}
+                    if preset == "images":
+                        kwargs.update({"want_images": True, "want_videos": False, "want_audio": False})
+                    elif preset == "videos":
+                        kwargs.update({"want_images": False, "want_videos": True, "want_audio": False})
+                    elif preset == "audio":
+                        kwargs.update({"want_images": False, "want_videos": False, "want_audio": True})
+                    _mw.open_media_explorer_folder(_folder_s, **kwargs)
+                    return True
+        except Exception:
+            pass
+        return False
+
+    try:
+        _w = widget
+        while _w is not None:
+            if _try_main(_w):
+                return True
+            try:
+                _w = _w.parent()
+            except Exception:
+                break
+    except Exception:
+        pass
+
+    try:
+        from PySide6.QtWidgets import QApplication as _QApplication
+        _app = _QApplication.instance()
+        if _app is not None:
+            for _w in _app.topLevelWidgets():
+                if _try_main(_w):
+                    return True
+    except Exception:
+        pass
+
+    try:
+        from PySide6.QtGui import QDesktopServices as _QDesktopServices
+        from PySide6.QtCore import QUrl as _QUrl
+        _QDesktopServices.openUrl(_QUrl.fromLocalFile(_folder_s))
+        return True
+    except Exception:
+        pass
+
+    try:
+        import os as _os, sys as _sys, subprocess as _subprocess
+        if _os.name == "nt":
+            _os.startfile(_folder_s)  # type: ignore[attr-defined]
+        elif _sys.platform == "darwin":
+            _subprocess.Popen(["open", _folder_s])
+        else:
+            _subprocess.Popen(["xdg-open", _folder_s])
+        return True
+    except Exception:
+        return False
+# ---------------------------------------------------------------------------
+
 import os
 import re
 import sys
@@ -516,6 +598,14 @@ class HiDreamUI(QMainWindow):
         if not self.using_framevision_queue():
             self.start_next_queue_job()
 
+        # Fancy banner: shared working QLabel style and per-tab default palette.
+        try:
+            from helpers.fancy_banner import install_fancy_banner
+        except ModuleNotFoundError:
+            from fancy_banner import install_fancy_banner
+        install_fancy_banner(self, 'Create and Edit Images with HiDream', 'images')
+        
+
     def _build_ui(self) -> None:
         root = QWidget()
         main = QVBoxLayout(root)
@@ -534,8 +624,9 @@ class HiDreamUI(QMainWindow):
         header.addWidget(self.model_combo)
         self.model_status = QLabel("")
         header.addWidget(self.model_status, 1)
-        self.open_output_btn = QPushButton("Open output folder")
-        self.open_output_btn.clicked.connect(self.open_output_folder)
+        self.open_output_btn = QPushButton("View results")
+        self.open_output_btn.setToolTip("Open the HiDream output folder in FrameVision Media Explorer.")
+        self.open_output_btn.clicked.connect(self.view_results)
         header.addWidget(self.open_output_btn)
         main.addLayout(header)
 
@@ -586,6 +677,10 @@ class HiDreamUI(QMainWindow):
         self.status_label = QLabel("Ready")
         layout.addWidget(self.status_label)
         layout.addStretch()
+        self.view_results_btn = QPushButton("View results")
+        self.view_results_btn.setToolTip("Open the HiDream output folder in FrameVision Media Explorer.")
+        self.view_results_btn.clicked.connect(self.view_results)
+        layout.addWidget(self.view_results_btn)
         self.stop_btn = QPushButton("Stop current")
         self.stop_btn.setEnabled(False)
         self.stop_btn.clicked.connect(self.stop_generation)
@@ -726,25 +821,23 @@ class HiDreamUI(QMainWindow):
         box = QGroupBox("Offloading / memory options")
         layout = QVBoxLayout(box)
         note = QLabel(
-            "Experimental. Leave this off for normal CUDA-only loading. "
-            "When enabled, the UI will pass device_map=auto only if the runner supports it."
+            "Keeps HiDream closer to 12 GB VRAM by using a capped GPU budget and CPU RAM offloading. "
+            "Leave this off for the fastest normal CUDA-only loading on higher-VRAM cards."
         )
         note.setWordWrap(True)
         note.setStyleSheet("color: #9ca3af;")
         layout.addWidget(note)
 
-        self.auto_offload_check = QCheckBox("Try automatic CPU offload")
+        self.auto_offload_check = QCheckBox("Low VRAM")
         self.auto_offload_check.setChecked(False)
+        self.auto_offload_check.setToolTip("for use with 12 gigabyte vram cards")
         layout.addWidget(self.auto_offload_check)
 
-        folder_row = QHBoxLayout()
+        # Keep the offload folder setting internally for backward compatibility and
+        # emergency fallback, but do not surface it in the normal UI. Low-VRAM mode
+        # is designed to prefer CPU RAM offload, not disk-heavy offload.
         self.offload_folder_edit = QLineEdit(str(DEFAULT_OFFLOAD_FOLDER))
-        browse = QPushButton("Browse")
-        browse.clicked.connect(self.browse_offload_folder)
-        folder_row.addWidget(self.offload_folder_edit, 1)
-        folder_row.addWidget(browse)
-        layout.addWidget(QLabel("Offload folder"))
-        layout.addLayout(folder_row)
+        self.offload_folder_edit.setVisible(False)
 
         return box
 
@@ -1408,8 +1501,11 @@ class HiDreamUI(QMainWindow):
         }
 
     def current_offload_settings(self) -> dict:
+        low_vram = self.auto_offload_check.isChecked()
         return {
-            "try_auto_cpu_offload": self.auto_offload_check.isChecked(),
+            "low_vram": low_vram,
+            # Keep the legacy key so older queue/settings readers keep working.
+            "try_auto_cpu_offload": low_vram,
             "offload_folder": self.offload_folder_edit.text().strip() or str(DEFAULT_OFFLOAD_FOLDER),
         }
 
@@ -1811,8 +1907,8 @@ class HiDreamUI(QMainWindow):
 
             offload = data.get("offload_settings", {}) if isinstance(data.get("offload_settings"), dict) else {}
             # Backward-compatible import from the previous placeholder offload UI.
-            try_auto = bool(offload.get("try_auto_cpu_offload", offload.get("offload_model_to_cpu", False)))
-            self.auto_offload_check.setChecked(try_auto)
+            low_vram = bool(offload.get("low_vram", offload.get("try_auto_cpu_offload", offload.get("offload_model_to_cpu", False))))
+            self.auto_offload_check.setChecked(low_vram)
             self.offload_folder_edit.setText(str(offload.get("offload_folder", DEFAULT_OFFLOAD_FOLDER)))
 
             self._active_model_key = self.current_model_key()
@@ -1961,16 +2057,22 @@ class HiDreamUI(QMainWindow):
             "--resolution_mode", "framevision",
         ]
         offload = settings.get("offload_settings", {}) if isinstance(settings.get("offload_settings"), dict) else {}
-        try_auto_offload = bool(offload.get("try_auto_cpu_offload", False))
-        if self.cli_supports_option("--device_map"):
-            if try_auto_offload:
-                offload_folder = Path(str(offload.get("offload_folder") or DEFAULT_OFFLOAD_FOLDER)).expanduser()
+        low_vram = bool(offload.get("low_vram", offload.get("try_auto_cpu_offload", False)))
+        offload_folder = Path(str(offload.get("offload_folder") or DEFAULT_OFFLOAD_FOLDER)).expanduser()
+        if low_vram:
+            offload_folder.mkdir(parents=True, exist_ok=True)
+        if self.cli_supports_option("--low_vram") and low_vram:
+            args.append("--low_vram")
+            if self.cli_supports_option("--offload_folder"):
+                args.extend(["--offload_folder", str(offload_folder)])
+        elif self.cli_supports_option("--device_map"):
+            if low_vram:
                 offload_folder.mkdir(parents=True, exist_ok=True)
                 args.extend(["--device_map", "auto", "--offload_folder", str(offload_folder)])
             else:
                 args.extend(["--device_map", "cuda"])
-        elif try_auto_offload:
-            self.log("Auto offload selected, but this runner does not support --device_map yet; running CUDA-only.")
+        elif low_vram:
+            self.log("Low VRAM selected, but this runner does not support it yet; running CUDA-only.")
 
         negative_prompt = str(settings.get("negative_prompt", "")).strip()
         if self.is_full_variant(str(job.get("model_key") or "base")) and negative_prompt:
@@ -2392,6 +2494,10 @@ class HiDreamUI(QMainWindow):
             self._stopping_current_job = True
             self.log("Stopping current queue job...")
             self.process.kill()
+
+    def view_results(self) -> None:
+        folder = Path(self.output_dir_edit.text()).expanduser()
+        _fv_open_results_in_media_explorer(self, folder, preset="images")
 
     def open_output_folder(self) -> None:
         folder = Path(self.output_dir_edit.text()).expanduser()

@@ -47,7 +47,7 @@ def _remove_hide_entry_hidden(*entry_ids: str) -> bool:
             from helpers import remove_hide as _rh  # type: ignore
         except Exception:
             import remove_hide as _rh  # type: ignore
-        state = _rh.load_state(_rh.get_state_path())
+        state = {"hidden_ids": _rh.runtime_hidden_ids()}
         hidden = set(str(x) for x in (state.get("hidden_ids") or []))
         return any(str(entry_id) in hidden for entry_id in entry_ids)
     except Exception:
@@ -92,6 +92,24 @@ def _hidream_hidden_by_remove_hide() -> bool:
         "hidream_edit_dev_fp8",
         "hidream_edit_both_fp8",
         "hidream_edit_all",
+    )
+
+
+def _qwen2511_gguf_hidden_by_remove_hide() -> bool:
+    """Return True when only the embedded GGUF backend selector is hidden."""
+    return _remove_hide_entry_hidden(
+        "qwen_edit_2511_gguf",
+        "qwen2511_gguf",
+        "qwen2511_sd_cpp",
+    )
+
+
+def _qwen2511_int4_hidden_by_remove_hide() -> bool:
+    """Return True when the embedded Nunchaku INT4 backend is hidden."""
+    return _remove_hide_entry_hidden(
+        "qwen_edit_2511_int4",
+        "qwen2511_int4",
+        "qwen2511_nunchaku_int4",
     )
 
 
@@ -143,6 +161,43 @@ def _fv_startup_lazy_load_tools_enabled() -> bool:
     except Exception:
         return False
 
+
+
+def _load_mage_edit_ui_class():
+    global _LAST_MAGE_EDIT_IMPORT_ERROR
+    _LAST_MAGE_EDIT_IMPORT_ERROR = ""
+    try:
+        from helpers.mage_edit import MageEditUI  # type: ignore
+        return MageEditUI
+    except Exception as exc:
+        _LAST_MAGE_EDIT_IMPORT_ERROR = repr(exc)
+        try:
+            from mage_edit import MageEditUI  # type: ignore
+            return MageEditUI
+        except Exception as exc2:
+            _LAST_MAGE_EDIT_IMPORT_ERROR = repr(exc2)
+            return None
+
+
+_LAST_QWEN_IMAGE_21_IMPORT_ERROR = ""
+
+def _load_qwen_image_21_ui_class():
+    """Load the standalone Qwen Image 2.1 widget for embedding as an outer tab."""
+    global _LAST_QWEN_IMAGE_21_IMPORT_ERROR
+    _LAST_QWEN_IMAGE_21_IMPORT_ERROR = ""
+    errors = []
+    try:
+        from helpers.qwen_image_2_1_sd_cpp_gui import QwenImage21Widget  # type: ignore
+        return QwenImage21Widget
+    except Exception as exc:
+        errors.append("helpers.qwen_image_2_1_sd_cpp_gui: " + "".join(traceback.format_exception_only(type(exc), exc)).strip())
+    try:
+        from qwen_image_2_1_sd_cpp_gui import QwenImage21Widget  # type: ignore
+        return QwenImage21Widget
+    except Exception as exc:
+        errors.append("qwen_image_2_1_sd_cpp_gui: " + "".join(traceback.format_exception_only(type(exc), exc)).strip())
+    _LAST_QWEN_IMAGE_21_IMPORT_ERROR = "\n".join(errors)
+    return None
 
 
 class ClickableLabel(QtWidgets.QLabel):
@@ -242,6 +297,33 @@ MODELS_ROOT = os.path.join(APP_ROOT, "models", "qwen2511gguf")
 UNET_DIR = os.path.join(MODELS_ROOT, "unet")
 TEXTENC_DIR = os.path.join(MODELS_ROOT, "text_encoders")
 VAE_DIR = os.path.join(MODELS_ROOT, "vae")
+SHARED_MODELS_DIR = os.path.join(APP_ROOT, "models", "shared")
+SHARED_TEXT_ENCODERS = {
+    "Qwen2.5-VL-7B-Instruct-UD-Q4_K_XL.gguf",
+    "Qwen2.5-VL-7B-Instruct-mmproj-BF16.gguf",
+}
+
+def _shared_model_path(filename: str) -> str:
+    return os.path.join(SHARED_MODELS_DIR, filename)
+
+def _resolve_shared_model_path(path: str) -> str:
+    path = str(path or "")
+    if path and os.path.isfile(path):
+        return path
+    name = os.path.basename(path)
+    if name in SHARED_TEXT_ENCODERS:
+        shared = _shared_model_path(name)
+        if os.path.isfile(shared):
+            return shared
+    return path
+
+def _shared_text_encoder_files() -> List[str]:
+    out: List[str] = []
+    for name in sorted(SHARED_TEXT_ENCODERS):
+        p = _shared_model_path(name)
+        if os.path.isfile(p):
+            out.append(p)
+    return out
 
 # LoRA
 # Default folder for Qwen2511 LoRAs (user can override in UI).
@@ -329,6 +411,17 @@ def _list_files(folder: str, exts: Tuple[str, ...]) -> List[str]:
         if os.path.isfile(p) and fn.lower().endswith(exts):
             out.append(p)
     out.sort(key=lambda x: os.path.basename(x).lower())
+    return out
+
+def _unique_paths(paths: List[str]) -> List[str]:
+    seen = set()
+    out: List[str] = []
+    for p in paths:
+        key = os.path.normcase(os.path.abspath(p))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(p)
     return out
 
 
@@ -599,7 +692,7 @@ def detect_sdcli_caps(sdcli_path: str) -> SdCliCaps:
 
 def default_model_paths() -> Dict[str, Optional[str]]:
     unets = _list_files(UNET_DIR, (".gguf",))
-    llms = _list_files(TEXTENC_DIR, (".gguf",))
+    llms = _unique_paths(_shared_text_encoder_files() + _list_files(TEXTENC_DIR, (".gguf",)))
     vaes = _list_files(VAE_DIR, (".safetensors", ".gguf", ".bin"))
 
     unet_pref = None
@@ -877,8 +970,8 @@ def generate_one_from_job(job: Dict[str, Any], out_dir: str) -> Dict[str, Any]:
         prompt=prompt,
         negative=negative,
         unet_path=str(settings.get("unet_path") or ""),
-        llm_path=str(settings.get("llm_path") or ""),
-        mmproj_path=str(settings.get("mmproj_path") or ""),
+        llm_path=_resolve_shared_model_path(str(settings.get("llm_path") or "")),
+        mmproj_path=_resolve_shared_model_path(str(settings.get("mmproj_path") or "")),
         vae_path=str(settings.get("vae_path") or ""),
         steps=int(settings.get("steps") or 25),
         cfg=float(settings.get("cfg") or 2.35),
@@ -922,8 +1015,9 @@ def generate_one_from_job(job: Dict[str, Any], out_dir: str) -> Dict[str, Any]:
 
 
 class Qwen2511Pane(QtWidgets.QWidget):
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, managed_gguf=False):
         super().__init__(parent)
+        self._managed_gguf = bool(managed_gguf)
         self.setObjectName("Qwen2511Pane")
         # Tools-tab "Remember settings" uses a generic widget snapshot/restore.
         # This pane already has its own JSON persistence; opt out to prevent cross-tool value bleed.
@@ -946,6 +1040,15 @@ class Qwen2511Pane(QtWidgets.QWidget):
 
         self.hidream_pane = None
         self.fire_red_pane = None
+
+        # The Qwen Edit outer tab contains two switchable backends. GGUF is
+        # constructed normally; INT4 is imported only when the user selects it.
+        self.qwen_int_widget = None
+        self._qwen_int_module = None
+        self._qwen_int_placeholder = None
+        self._qwen_backend = "gguf"
+        self._qwen_int_loading = False
+
         self._lazy_tab_loaded = set()
         self._lazy_tab_loading = False
         # Lazy optional tabs start as lightweight placeholders, but once a tab
@@ -967,7 +1070,8 @@ class Qwen2511Pane(QtWidgets.QWidget):
 
         self._build_ui()
         try:
-            self._install_hidden_tools_refresh_timer()
+            if not self._managed_gguf:
+                self._install_hidden_tools_refresh_timer()
         except Exception:
             pass
         self._load_defaults()
@@ -980,9 +1084,10 @@ class Qwen2511Pane(QtWidgets.QWidget):
         self._ui_loading = False
         self._install_autosave_hooks()
         try:
-            QtCore.QTimer.singleShot(0, self._arm_lazy_tab_loading)
-            QtCore.QTimer.singleShot(250, self._lazy_current_tab_watchdog)
-            QtCore.QTimer.singleShot(1000, self._lazy_current_tab_watchdog)
+            if not self._managed_gguf:
+                QtCore.QTimer.singleShot(0, self._arm_lazy_tab_loading)
+                QtCore.QTimer.singleShot(250, self._lazy_current_tab_watchdog)
+                QtCore.QTimer.singleShot(1000, self._lazy_current_tab_watchdog)
         except Exception:
             self._lazy_startup_suppressed = False
 
@@ -1010,10 +1115,22 @@ class Qwen2511Pane(QtWidgets.QWidget):
             "3) 'scene' image don't work well with faces on it's own, but it can be used to add a ref image twice to anchor it better in the edit,\n"            
         )
 
+        # Fancy banner: shared working QLabel style and per-tab default palette.
+        try:
+            from helpers.fancy_banner import install_fancy_banner
+        except ModuleNotFoundError:
+            from fancy_banner import install_fancy_banner
+        install_fancy_banner(self, 'Qwen Edit 2511', 'images')
+        
+
     def closeEvent(self, event):
-        # Flush any pending autosave to ensure settings persist.
+        # Flush both backend UIs and stop the persistent INT4 worker cleanly.
         try:
             self._save_settings(silent=True)
+        except Exception:
+            pass
+        try:
+            self._shutdown_qwen_int_backend(remove_widget=False)
         except Exception:
             pass
         return super().closeEvent(event)
@@ -1023,8 +1140,14 @@ class Qwen2511Pane(QtWidgets.QWidget):
             result = super().showEvent(event)
         except Exception:
             result = None
+        if self._managed_gguf:
+            return result
         try:
             self._schedule_deferred_lazy_tab_autoload()
+        except Exception:
+            pass
+        try:
+            self._refresh_qwen_backend_visibility()
         except Exception:
             pass
         return result
@@ -1147,80 +1270,8 @@ class Qwen2511Pane(QtWidgets.QWidget):
                 pass
 
     def _tag_job_auto_compare(self, jid: str) -> None:
-        """Best-effort: write the auto-compare flag into the queued job json (pending dir)."""
-        try:
-            if not jid:
-                return
-            win = None
-            try:
-                win = self.window()
-            except Exception:
-                win = None
-
-            pending_dir = None
-            try:
-                jd = getattr(win, "JOBS_DIRS", None)
-                if isinstance(jd, dict):
-                    pending_dir = jd.get("pending", None)
-            except Exception:
-                pending_dir = None
-
-            if pending_dir is None:
-                try:
-                    pending_dir = Path(APP_ROOT) / "jobs" / "pending"
-                except Exception:
-                    pending_dir = None
-            if pending_dir is None:
-                return
-
-            try:
-                pending_dir = Path(str(pending_dir))
-            except Exception:
-                return
-
-            # Auto-compare left side: prefer Ref image 1 (ignore the scene image),
-            # then fall back to the scene/init image if Ref1 is not set.
-            left = ""
-            try:
-                if getattr(self, "ed_ref1", None) is not None:
-                    left = str(self.ed_ref1.text()).strip()
-            except Exception:
-                left = ""
-            if not left:
-                try:
-                    left = str(self.ed_initimg.text()).strip()
-                except Exception:
-                    left = ""
-
-            # Try the most common naming patterns.
-            cand = []
-            try:
-                cand.append(pending_dir / f"{jid}.json")
-            except Exception:
-                pass
-            try:
-                for p in pending_dir.glob(f"*{jid}*.json"):
-                    cand.append(p)
-            except Exception:
-                pass
-
-            for p in cand:
-                try:
-                    if not p or not p.exists():
-                        continue
-                    txt = p.read_text(encoding="utf-8")
-                    job = json.loads(txt) if txt else {}
-                    if not isinstance(job, dict):
-                        continue
-                    job["auto_compare"] = True
-                    if left:
-                        job.setdefault("auto_compare_left", left)
-                    p.write_text(json.dumps(job, indent=2), encoding="utf-8")
-                    return
-                except Exception:
-                    continue
-        except Exception:
-            return
+        'Compatibility no-op: never tag queue jobs for Auto Compare.'
+        return
 
     def _open_results_folder(self):
         """Open Qwen2511 output folder in the app Media Explorer (no OS Explorer button)."""
@@ -1419,6 +1470,7 @@ class Qwen2511Pane(QtWidgets.QWidget):
         )
         bw.addWidget(self.banner)
         outer.addWidget(banner_wrap, 0)
+        self.banner.setProperty("fv_banner_has_host", True)
 
         # Tabs (Qwen Edit + Flux Klein + HiDream Image Edit + FireRed 1.1)
         self.tabs = QtWidgets.QTabWidget(self)
@@ -1432,7 +1484,9 @@ class Qwen2511Pane(QtWidgets.QWidget):
             pass
         outer.addWidget(self.tabs, 1)
 
-        # --- Qwen Edit page (existing UI) ---
+        # --- Qwen GGUF page (existing UI) ---
+        # This page is placed inside a backend stack below an always-visible
+        # GGUF / INT4 selector. The outer editor tabs remain unchanged.
         qwen_page = QtWidgets.QWidget(self)
         q_outer = QtWidgets.QVBoxLayout(qwen_page)
         q_outer.setContentsMargins(0, 0, 0, 0)
@@ -2133,7 +2187,84 @@ class Qwen2511Pane(QtWidgets.QWidget):
         bar.addLayout(top_row)
         bar.addLayout(bottom_row)
 
-        self.tabs.addTab(qwen_page, "Qwen Edit")
+        # Always-visible backend selector for the Qwen Edit tab. It lives
+        # outside both backend pages, so the user can switch back from INT4 at
+        # any time without leaving the Qwen Edit outer tab.
+        self.qwen_host_page = QtWidgets.QWidget(self)
+        qwen_host_layout = QtWidgets.QVBoxLayout(self.qwen_host_page)
+        qwen_host_layout.setContentsMargins(0, 0, 0, 0)
+        qwen_host_layout.setSpacing(0)
+
+        self.qwen_backend_bar = QtWidgets.QFrame(self.qwen_host_page)
+        self.qwen_backend_bar.setObjectName("qwenBackendBar")
+        backend_layout = QtWidgets.QHBoxLayout(self.qwen_backend_bar)
+        backend_layout.setContentsMargins(12, 8, 12, 8)
+        backend_layout.setSpacing(8)
+
+        backend_label = QtWidgets.QLabel("Qwen backend")
+        backend_label.setToolTip(
+            "Switches only the Qwen Edit engine. Flux Klein, HiDream and FireRed "
+            "remain available as separate outer tabs."
+        )
+        backend_layout.addWidget(backend_label)
+
+        self.btn_backend_gguf = QtWidgets.QPushButton("GGUF")
+        self.btn_backend_gguf.setCheckable(True)
+        self.btn_backend_gguf.setToolTip(
+            "Uses the existing stable-diffusion.cpp GGUF editor. This is the "
+            "broadest compatibility choice, including RTX 50XX cards."
+        )
+        self.btn_backend_int4 = QtWidgets.QPushButton("INT4 · Nunchaku")
+        self.btn_backend_int4.setCheckable(True)
+        self.btn_backend_int4.setToolTip(
+            "Uses the low-step Nunchaku INT4 editor. Intended mainly for RTX "
+            "30XX and RTX 40XX cards; RTX 50XX cards should use GGUF."
+        )
+
+        self.qwen_backend_group = QtWidgets.QButtonGroup(self)
+        self.qwen_backend_group.setExclusive(True)
+        self.qwen_backend_group.addButton(self.btn_backend_gguf, 0)
+        self.qwen_backend_group.addButton(self.btn_backend_int4, 1)
+        self.btn_backend_gguf.setChecked(True)
+        self.btn_backend_gguf.clicked.connect(
+            lambda checked=False: self._select_qwen_backend("gguf", persist=True)
+        )
+        self.btn_backend_int4.clicked.connect(
+            lambda checked=False: self._select_qwen_backend("int4", persist=True)
+        )
+
+        backend_layout.addWidget(self.btn_backend_gguf)
+        backend_layout.addWidget(self.btn_backend_int4)
+        backend_layout.addStretch(1)
+
+        self.qwen_backend_status = QtWidgets.QLabel("")
+        self.qwen_backend_status.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
+        backend_layout.addWidget(self.qwen_backend_status)
+
+        qwen_host_layout.addWidget(self.qwen_backend_bar, 0)
+
+        self.qwen_backend_stack = QtWidgets.QStackedWidget(self.qwen_host_page)
+        self.qwen_backend_stack.addWidget(qwen_page)
+        self._qwen_int_placeholder = self._make_qwen_int_status_page()
+        self.qwen_backend_stack.addWidget(self._qwen_int_placeholder)
+        qwen_host_layout.addWidget(self.qwen_backend_stack, 1)
+
+        self.tabs.addTab(self.qwen_host_page, "Qwen Edit")
+        if self._managed_gguf:
+            self.qwen_backend_bar.hide()
+            self.tabs.tabBar().hide()
+            return
+        self._refresh_qwen_backend_visibility()
+
+        # Qwen Image 2.1 is a separate create/edit backend. Keep it lazy so the
+        # existing Qwen Edit 2511 startup path stays as fast and stable as before.
+        self.tabs.addTab(
+            self._make_lazy_placeholder(
+                "Qwen Image 2.1",
+                "Qwen Image 2.1 is not loaded yet. It will import when this tab is opened.",
+            ),
+            "Qwen Image 2.1",
+        )
 
         # --- Optional tool pages ---
         # Flux Klein and FireRed can stay lazy. HiDream must be eager-loaded:
@@ -2161,6 +2292,19 @@ class Qwen2511Pane(QtWidgets.QWidget):
                     ),
                     "HiDream Image Edit",
                 )
+        try:
+            _mage_edit_page = self._build_mage_edit_tab()
+            self.tabs.addTab(_mage_edit_page, "Mage Edit")
+            self._lazy_tab_loaded.add("Mage Edit")
+        except Exception as exc:
+            detail = "".join(traceback.format_exception_only(type(exc), exc)).strip()
+            self.tabs.addTab(
+                self._make_tool_error_page(
+                    "Mage Edit",
+                    "Mage Edit failed to load during startup.\n\nReason:\n" + detail,
+                ),
+                "Mage Edit",
+            )
         if not _firered_hidden_by_remove_hide():
             self.tabs.addTab(
                 self._make_lazy_placeholder(
@@ -2173,16 +2317,334 @@ class Qwen2511Pane(QtWidgets.QWidget):
         # Ensure banner text matches the default selected tab.
         self._on_tab_changed(self.tabs.currentIndex())
 
-    def _hidden_optional_tabs_state(self) -> tuple[bool, bool, bool]:
-        """Return current hidden state for Flux, HiDream, FireRed."""
+    # -------------------------- Qwen backend switching --------------------------
+
+    def _qwen_int_paths(self) -> dict:
+        root = Path(APP_ROOT)
+        env_python = root / "environments" / ".qwen2511_int" / (
+            "Scripts/python.exe" if os.name == "nt" else "bin/python"
+        )
+        model_dir = root / "models" / "qwen2511_int"
+        return {
+            "helper": root / "helpers" / "qwen2511_int.py",
+            "env_python": env_python,
+            "model_dir": model_dir,
+            "base_index": model_dir / "base" / "Qwen-Image-Edit-2511" / "model_index.json",
+            "int4_dir": model_dir / "int4",
+        }
+
+    def _qwen_int_install_state(self) -> tuple[bool, str]:
+        paths = self._qwen_int_paths()
+        missing = []
+        if not paths["helper"].is_file():
+            missing.append("helper")
+        if not paths["env_python"].is_file():
+            missing.append("environment")
+        if not paths["base_index"].is_file():
+            missing.append("shared Qwen assets")
+        checkpoint_dir = paths["int4_dir"]
+        checkpoints = list(checkpoint_dir.glob("*.safetensors")) if checkpoint_dir.is_dir() else []
+        if not checkpoints:
+            missing.append("INT4 checkpoint")
+        if missing:
+            return False, "Missing: " + ", ".join(missing)
+        return True, f"{len(checkpoints)} INT4 model{'s' if len(checkpoints) != 1 else ''} installed"
+
+    def _make_qwen_int_status_page(self, detail: str = "") -> QtWidgets.QWidget:
+        page = QtWidgets.QWidget(self)
+        page.setObjectName("qwenIntStatusPage")
+        lay = QtWidgets.QVBoxLayout(page)
+        lay.setContentsMargins(24, 24, 24, 24)
+        lay.setSpacing(12)
+
+        title = QtWidgets.QLabel("Qwen Edit 2511 · INT4 Nunchaku")
+        font = title.font()
+        font.setPointSize(max(12, font.pointSize() + 2))
+        font.setBold(True)
+        title.setFont(font)
+        lay.addWidget(title)
+
+        message = QtWidgets.QLabel()
+        message.setObjectName("qwenIntStatusMessage")
+        message.setWordWrap(True)
+        message.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
+        if detail:
+            message.setText(detail)
+        else:
+            message.setText(
+                "The INT4 backend is not ready yet. Install a Qwen2511 INT4 "
+                "profile through Optional Installs, then click Refresh."
+            )
+        lay.addWidget(message)
+
+        hardware = QtWidgets.QLabel(
+            "INT4 is mainly for RTX 30XX and RTX 40XX cards. "
+            "RTX 50XX cards should use the GGUF backend."
+        )
+        hardware.setWordWrap(True)
+        lay.addWidget(hardware)
+
+        buttons = QtWidgets.QHBoxLayout()
+        refresh = QtWidgets.QPushButton("Refresh INT4 installation")
+        refresh.setToolTip(
+            "Rescans the dedicated environment, shared Qwen assets and downloaded "
+            "INT4 checkpoints without restarting FrameVision."
+        )
+        refresh.clicked.connect(self._refresh_qwen_int_after_install)
+        buttons.addWidget(refresh)
+        buttons.addStretch(1)
+        lay.addLayout(buttons)
+        lay.addStretch(1)
+        return page
+
+    def _replace_qwen_int_stack_page(self, widget: QtWidgets.QWidget) -> None:
+        if not hasattr(self, "qwen_backend_stack") or self.qwen_backend_stack is None:
+            return
+        old = self.qwen_backend_stack.widget(1) if self.qwen_backend_stack.count() > 1 else None
+        if self.qwen_backend_stack.count() > 1:
+            self.qwen_backend_stack.removeWidget(old)
+        self.qwen_backend_stack.insertWidget(1, widget)
+        self._qwen_int_placeholder = widget if widget is not self.qwen_int_widget else None
+        if old is not None and old is not widget:
+            try:
+                old.deleteLater()
+            except Exception:
+                pass
+
+    def _load_qwen_int_widget(self) -> bool:
+        if self.qwen_int_widget is not None:
+            return True
+        if self._qwen_int_loading:
+            return False
+
+        installed, detail = self._qwen_int_install_state()
+        if not installed:
+            self._replace_qwen_int_stack_page(self._make_qwen_int_status_page(detail))
+            return False
+
+        self._qwen_int_loading = True
+        try:
+            try:
+                from helpers import qwen2511_int as int4_module  # type: ignore
+            except Exception:
+                import qwen2511_int as int4_module  # type: ignore
+
+            factory = getattr(int4_module, "create_widget", None)
+            if not callable(factory):
+                cls = getattr(int4_module, "Qwen2511IntWidget", None)
+                if cls is None:
+                    raise RuntimeError("qwen2511_int.py has no create_widget factory")
+                widget = cls(parent=self.qwen_backend_stack, root=Path(APP_ROOT))
+            else:
+                widget = factory(parent=self.qwen_backend_stack, root=Path(APP_ROOT))
+
+            try:
+                widget.setProperty("_fv_skip_restore", True)
+                widget.setProperty("_fv_skip_snapshot", True)
+            except Exception:
+                pass
+
+            self._qwen_int_module = int4_module
+            self.qwen_int_widget = widget
+            self._replace_qwen_int_stack_page(widget)
+            return True
+        except Exception as exc:
+            detail = "".join(traceback.format_exception_only(type(exc), exc)).strip()
+            self.qwen_int_widget = None
+            self._qwen_int_module = None
+            self._replace_qwen_int_stack_page(
+                self._make_qwen_int_status_page(
+                    "The INT4 UI could not be loaded.\n\nReason:\n" + detail
+                )
+            )
+            return False
+        finally:
+            self._qwen_int_loading = False
+
+    def _shutdown_qwen_int_backend(self, remove_widget: bool = False) -> None:
+        widget = getattr(self, "qwen_int_widget", None)
+        if widget is not None:
+            try:
+                save = getattr(widget, "save_settings", None)
+                if callable(save):
+                    save()
+            except Exception:
+                pass
+            try:
+                stop = getattr(widget, "stop_backend", None)
+                if callable(stop):
+                    stop()
+            except Exception:
+                pass
+
+        if remove_widget and widget is not None:
+            self.qwen_int_widget = None
+            self._qwen_int_module = None
+            self._replace_qwen_int_stack_page(self._make_qwen_int_status_page())
+            try:
+                widget.deleteLater()
+            except Exception:
+                pass
+
+    def _refresh_qwen_int_after_install(self) -> None:
+        self._refresh_qwen_int_backend_visibility()
+        if self._qwen_backend == "int4":
+            if self._load_qwen_int_widget():
+                self.qwen_backend_stack.setCurrentIndex(1)
+        self._update_qwen_banner()
+
+    def _refresh_qwen_backend_visibility(
+        self,
+        gguf_hidden: Optional[bool] = None,
+        int4_hidden: Optional[bool] = None,
+    ) -> None:
+        """Refresh backend selectors without removing the outer Qwen editor tab."""
+        if self._managed_gguf:
+            return
+        if gguf_hidden is None:
+            gguf_hidden = bool(_qwen2511_gguf_hidden_by_remove_hide())
+        if int4_hidden is None:
+            int4_hidden = bool(_qwen2511_int4_hidden_by_remove_hide())
+
+        if hasattr(self, "btn_backend_gguf") and self.btn_backend_gguf is not None:
+            self.btn_backend_gguf.setVisible(not gguf_hidden)
+            self.btn_backend_gguf.setEnabled(not gguf_hidden)
+
+        self._refresh_qwen_int_backend_visibility(int4_hidden)
+
+        # Never remove qwen_host_page: it owns the other image editor tabs.
+        if gguf_hidden and self._qwen_backend == "gguf":
+            if not int4_hidden:
+                self._select_qwen_backend("int4", persist=True)
+            else:
+                # Both backends are hidden. Keep the container alive so the
+                # sibling Flux/HiDream/FireRed tabs remain reachable.
+                self.qwen_backend_status.setText("Qwen GGUF and INT4 are hidden")
+        elif int4_hidden and self._qwen_backend == "int4":
+            if not gguf_hidden:
+                self._select_qwen_backend("gguf", persist=True)
+
+        if not gguf_hidden and not int4_hidden:
+            try:
+                self.qwen_backend_bar.setVisible(True)
+            except Exception:
+                pass
+
+    def _refresh_qwen_int_backend_visibility(self, hidden: Optional[bool] = None) -> None:
+        if hidden is None:
+            hidden = bool(_qwen2511_int4_hidden_by_remove_hide())
+
+        if hasattr(self, "btn_backend_int4") and self.btn_backend_int4 is not None:
+            self.btn_backend_int4.setVisible(not hidden)
+            self.btn_backend_int4.setEnabled(not hidden)
+
+        installed, detail = self._qwen_int_install_state()
+        if hasattr(self, "qwen_backend_status") and self.qwen_backend_status is not None:
+            if hidden:
+                self.qwen_backend_status.setText("INT4 hidden")
+            elif installed:
+                self.qwen_backend_status.setText(detail)
+            else:
+                self.qwen_backend_status.setText("INT4 not installed")
+
+        if hidden:
+            if self._qwen_backend == "int4":
+                self._select_qwen_backend("gguf", persist=True)
+            self._shutdown_qwen_int_backend(remove_widget=True)
+        elif self._qwen_backend == "int4" and self.qwen_int_widget is None:
+            # Do not import eagerly unless INT4 is the selected backend.
+            if installed:
+                self._load_qwen_int_widget()
+
+    def _select_qwen_backend(self, backend: str, persist: bool = True) -> None:
+        if self._managed_gguf:
+            self.qwen_backend_stack.setCurrentIndex(0)
+            self._qwen_backend = "gguf"
+            return
+        selected = str(backend or "gguf").strip().lower()
+        if selected not in {"gguf", "int4"}:
+            selected = "gguf"
+
+        gguf_hidden = bool(_qwen2511_gguf_hidden_by_remove_hide())
+        int4_hidden = bool(_qwen2511_int4_hidden_by_remove_hide())
+
+        if selected == "int4" and int4_hidden:
+            selected = "gguf" if not gguf_hidden else "int4"
+        elif selected == "gguf" and gguf_hidden:
+            selected = "int4" if not int4_hidden else "gguf"
+
+        if selected == "int4":
+            loaded = self._load_qwen_int_widget()
+            self.qwen_backend_stack.setCurrentIndex(1)
+            if hasattr(self, "btn_backend_int4"):
+                self.btn_backend_int4.setChecked(True)
+            if not loaded:
+                pass
+        else:
+            self.qwen_backend_stack.setCurrentIndex(0)
+            if hasattr(self, "btn_backend_gguf"):
+                self.btn_backend_gguf.setChecked(True)
+
+        self._qwen_backend = selected
+        if persist:
+            try:
+                self._settings["qwen_backend"] = selected
+                _write_json(SETSAVE_PATH, self._settings)
+            except Exception:
+                pass
+        self._update_qwen_banner()
+
+    def _update_qwen_banner(self) -> None:
+        try:
+            if not hasattr(self, "tabs") or self.tabs is None:
+                return
+            idx = self.tabs.currentIndex()
+            title = str(self.tabs.tabText(idx)).strip() if idx >= 0 else ""
+            if title != "Qwen Edit":
+                return
+            if self._qwen_backend == "int4":
+                self.banner.setText("Qwen Edit 2511 · INT4 Nunchaku")
+            else:
+                self.banner.setText("Qwen Edit 2511 · GGUF")
+        except Exception:
+            pass
+
+    def prepare_optional_entry_removal(self, entry_id: str) -> None:
+        """Prepare only the selected Qwen backend without deleting the shared pane."""
+        entry_id = str(entry_id)
+        if entry_id in {
+            "qwen_edit_2511_gguf",
+            "qwen2511_gguf",
+            "qwen2511_sd_cpp",
+        }:
+            if not _qwen2511_int4_hidden_by_remove_hide():
+                self._select_qwen_backend("int4", persist=True)
+            self._refresh_qwen_backend_visibility()
+            return
+
+        if entry_id not in {
+            "qwen_edit_2511_int4",
+            "qwen2511_int4",
+            "qwen2511_nunchaku_int4",
+        }:
+            return
+        if not _qwen2511_gguf_hidden_by_remove_hide():
+            self._select_qwen_backend("gguf", persist=True)
+        self._shutdown_qwen_int_backend(remove_widget=True)
+        self._refresh_qwen_backend_visibility()
+
+    def _hidden_optional_tabs_state(self) -> tuple[bool, bool, bool, bool, bool]:
+        """Return hidden state for Flux, HiDream, FireRed, Qwen GGUF and INT4."""
         try:
             return (
                 bool(_flux_klein_hidden_by_remove_hide()),
                 bool(_hidream_hidden_by_remove_hide()),
                 bool(_firered_hidden_by_remove_hide()),
+                bool(_qwen2511_gguf_hidden_by_remove_hide()),
+                bool(_qwen2511_int4_hidden_by_remove_hide()),
             )
         except Exception:
-            return (False, False, False)
+            return (False, False, False, False, False)
 
     def _find_tab_index_by_title(self, title: str) -> int:
         try:
@@ -2222,7 +2684,7 @@ class Qwen2511Pane(QtWidgets.QWidget):
         try:
             if self._find_tab_index_by_title(title) >= 0:
                 return
-            order = ["Qwen Edit", "Flux Klein", "HiDream Image Edit", "Firered 1.1"]
+            order = ["Qwen Edit", "Qwen Image 2.1", "Flux Klein", "HiDream Image Edit", "Mage Edit", "Firered 1.1"]
             wanted_pos = order.index(title) if title in order else len(order)
             insert_at = self.tabs.count()
             for i in range(self.tabs.count()):
@@ -2238,11 +2700,14 @@ class Qwen2511Pane(QtWidgets.QWidget):
                 pass
 
     def refresh_hidden_tools(self) -> None:
-        """Refresh Flux/HiDream/FireRed tab visibility without restarting."""
+        """Refresh optional outer tabs and the Qwen INT4 selector live."""
+        if self._managed_gguf:
+            return
         try:
             if not hasattr(self, "tabs") or self.tabs is None:
                 return
-            flux_hidden, hidream_hidden, firered_hidden = self._hidden_optional_tabs_state()
+            flux_hidden, hidream_hidden, firered_hidden, gguf_hidden, int4_hidden = self._hidden_optional_tabs_state()
+            self._refresh_qwen_backend_visibility(gguf_hidden, int4_hidden)
 
             # Remove hidden tabs first, so stale lazy placeholders cannot show errors.
             if flux_hidden:
@@ -2296,26 +2761,11 @@ class Qwen2511Pane(QtWidgets.QWidget):
             pass
 
     def _install_hidden_tools_refresh_timer(self) -> None:
-        """Poll remove/hide JSON so tab hide/unhide updates live."""
-        try:
-            self._last_hidden_optional_tabs_state = self._hidden_optional_tabs_state()
-        except Exception:
-            self._last_hidden_optional_tabs_state = None
-        try:
-            self._hidden_tools_timer = QtCore.QTimer(self)
-            self._hidden_tools_timer.setInterval(800)
-            self._hidden_tools_timer.timeout.connect(self._check_hidden_tools_refresh)
-            self._hidden_tools_timer.start()
-        except Exception:
-            pass
+        """Compatibility hook: visibility changes require a restart."""
+        return
 
     def _check_hidden_tools_refresh(self) -> None:
-        try:
-            state = self._hidden_optional_tabs_state()
-            if state != getattr(self, "_last_hidden_optional_tabs_state", None):
-                self.refresh_hidden_tools()
-        except Exception:
-            pass
+        return
 
     def _arm_lazy_tab_loading(self) -> None:
         """Compatibility hook for older startup lazy-tab scheduling."""
@@ -2348,7 +2798,7 @@ class Qwen2511Pane(QtWidgets.QWidget):
                 if hasattr(self, "tabs") and self.tabs is not None:
                     idx = int(self.tabs.currentIndex())
                     title = str(self.tabs.tabText(idx)).strip() if 0 <= idx < self.tabs.count() else ""
-                    if title in {"Flux Klein", "Firered 1.1"} and title not in getattr(self, "_lazy_tab_loaded", set()):
+                    if title in {"Qwen Image 2.1", "Flux Klein", "Firered 1.1"} and title not in getattr(self, "_lazy_tab_loaded", set()):
                         self._set_lazy_placeholder_message(
                             idx,
                             title,
@@ -2379,7 +2829,7 @@ class Qwen2511Pane(QtWidgets.QWidget):
                 return
             idx = int(self.tabs.currentIndex())
             title = str(self.tabs.tabText(idx)).strip() if 0 <= idx < self.tabs.count() else ""
-            if title not in {"Flux Klein", "Firered 1.1"}:
+            if title not in {"Qwen Image 2.1", "Flux Klein", "Firered 1.1"}:
                 self._lazy_deferred_auto_load_done = True
                 return
             if title in getattr(self, "_lazy_tab_loaded", set()):
@@ -2543,6 +2993,26 @@ class Qwen2511Pane(QtWidgets.QWidget):
         except Exception:
             pass
 
+    def _build_qwen_image_21_tab(self) -> QtWidgets.QWidget:
+        cls = _load_qwen_image_21_ui_class()
+        if cls is None:
+            self.qwen_image_21_pane = None
+            detail = globals().get("_LAST_QWEN_IMAGE_21_IMPORT_ERROR", "") or "No Python exception was reported."
+            return self._make_tool_error_page(
+                "Qwen Image 2.1",
+                "qwen_image_2_1_sd_cpp_gui.py could not be imported.\n\nReason:\n" + str(detail),
+            )
+        try:
+            self.qwen_image_21_pane = cls(self)
+            try:
+                self.qwen_image_21_pane.setWindowTitle("")
+            except Exception:
+                pass
+            return self.qwen_image_21_pane
+        except Exception as exc:
+            self.qwen_image_21_pane = None
+            return self._make_tool_error_page("Qwen Image 2.1", str(exc))
+
     def _build_flux_tab(self) -> QtWidgets.QWidget:
         if _flux_klein_hidden_by_remove_hide():
             # Safety guard: the tab should not be added when both Flux Klein
@@ -2591,6 +3061,26 @@ class Qwen2511Pane(QtWidgets.QWidget):
             self.hidream_pane = None
             return self._make_tool_error_page("HiDream Image Edit", str(exc))
 
+    def _build_mage_edit_tab(self) -> QtWidgets.QWidget:
+        cls = _load_mage_edit_ui_class()
+        if cls is None:
+            self.mage_edit_pane = None
+            detail = globals().get("_LAST_MAGE_EDIT_IMPORT_ERROR", "") or "No Python exception was reported."
+            return self._make_tool_error_page(
+                "Mage Edit",
+                "mage_edit.py could not be imported.\n\nReason:\n" + str(detail),
+            )
+        try:
+            self.mage_edit_pane = cls(self, root=APP_ROOT)
+            try:
+                self.mage_edit_pane.setWindowTitle("")
+            except Exception:
+                pass
+            return self.mage_edit_pane
+        except Exception as exc:
+            self.mage_edit_pane = None
+            return self._make_tool_error_page("Mage Edit", str(exc))
+
     def _build_firered_tab(self) -> QtWidgets.QWidget:
         if _firered_hidden_by_remove_hide():
             # Safety guard: this should normally never be reached because the
@@ -2622,6 +3112,7 @@ class Qwen2511Pane(QtWidgets.QWidget):
                 return
             title = str(self.tabs.tabText(idx)).strip()
             builders = {
+                "Qwen Image 2.1": self._build_qwen_image_21_tab,
                 "Flux Klein": self._build_flux_tab,
                 "Firered 1.1": self._build_firered_tab,
             }
@@ -2663,7 +3154,7 @@ class Qwen2511Pane(QtWidgets.QWidget):
             if idx < 0 or idx >= self.tabs.count():
                 return
             title = str(self.tabs.tabText(idx)).strip()
-            if title not in {"Flux Klein", "Firered 1.1"}:
+            if title not in {"Qwen Image 2.1", "Flux Klein", "Firered 1.1"}:
                 return
             if title in getattr(self, "_lazy_tab_loaded", set()):
                 return
@@ -2692,7 +3183,7 @@ class Qwen2511Pane(QtWidgets.QWidget):
                 tab_text = ""
 
             if (
-                tab_text in {"Flux Klein", "Firered 1.1"}
+                tab_text in {"Qwen Image 2.1", "Flux Klein", "Firered 1.1"}
                 and tab_text not in getattr(self, "_lazy_tab_loaded", set())
                 and False
             ):
@@ -2702,11 +3193,15 @@ class Qwen2511Pane(QtWidgets.QWidget):
                     f"{tab_text} was selected last time.\nFrameVision will import it shortly...",
                 )
 
+            if tab_text in {"Qwen Edit", "Qwen Edit 2511"}:
+                self._update_qwen_banner()
+                return
+
             banner_map = {
-                "Qwen Edit": "Qwen Edit 2511 (gguf loader)",
-                "Qwen Edit 2511": "Qwen Edit 2511 (gguf loader)",
+                "Qwen Image 2.1": "Qwen Image 2.1 (stable-diffusion.cpp)",
                 "Flux Klein": "FLUX Klein 2 Create + Edit (4B & 9B gguf loader)",
                 "HiDream Image Edit": "HiDream Image Edit (BF16 Base / Dev)",
+                "Mage Edit": "Mage Flow Edit",
                 "Firered 1.1": "Firered 1.1 edit (gguf loader)",
             }
             self.banner.setText(banner_map.get(tab_text, tab_text or "Qwen Edit 2511"))
@@ -3409,7 +3904,7 @@ class Qwen2511Pane(QtWidgets.QWidget):
             for p in _list_files(UNET_DIR, (".gguf",)):
                 self.cb_unet.addItem(os.path.basename(p), p)
 
-            llms = _list_files(TEXTENC_DIR, (".gguf",))
+            llms = _unique_paths(_shared_text_encoder_files() + _list_files(TEXTENC_DIR, (".gguf",)))
             for p in llms:
                 bn = os.path.basename(p).lower()
                 if "mmproj" in bn:
@@ -3427,8 +3922,10 @@ class Qwen2511Pane(QtWidgets.QWidget):
             def restore(cb: QtWidgets.QComboBox, wanted):
                 if not wanted:
                     return
+                wanted_resolved = _resolve_shared_model_path(str(wanted))
                 for i in range(cb.count()):
-                    if cb.itemData(i) == wanted:
+                    data = str(cb.itemData(i) or "")
+                    if data == wanted or data == wanted_resolved:
                         cb.setCurrentIndex(i)
                         return
 
@@ -3448,6 +3945,7 @@ class Qwen2511Pane(QtWidgets.QWidget):
     def _load_defaults(self):
         self._reload_model_lists()
         d = default_model_paths()
+        self._settings.setdefault("qwen_backend", "gguf")
         self._settings.setdefault("sdcli_path", DEFAULT_SDCLI)
         self._settings.setdefault("models_box_open", True)
         self._settings.setdefault("paths_box_open", True)
@@ -3708,8 +4206,10 @@ class Qwen2511Pane(QtWidgets.QWidget):
         def set_combo_to_path(cb: QtWidgets.QComboBox, path: str):
             if not path:
                 return
+            resolved = _resolve_shared_model_path(str(path))
             for i in range(cb.count()):
-                if cb.itemData(i) == path:
+                data = str(cb.itemData(i) or "")
+                if data == path or data == resolved:
                     cb.setCurrentIndex(i)
                     return
 
@@ -3717,6 +4217,13 @@ class Qwen2511Pane(QtWidgets.QWidget):
         set_combo_to_path(self.cb_llm, s.get("llm_path", ""))
         set_combo_to_path(self.cb_mmproj, s.get("mmproj_path", ""))
         set_combo_to_path(self.cb_vae, s.get("vae_path", ""))
+
+        # Restore the selected Qwen backend only after both stack pages and all
+        # GGUF controls exist. Missing or hidden INT4 safely falls back to GGUF.
+        try:
+            self._select_qwen_backend(str(s.get("qwen_backend", "gguf")), persist=False)
+        except Exception:
+            self._select_qwen_backend("gguf", persist=False)
 
     def _autosave_pause(self):
         try:
@@ -3810,6 +4317,7 @@ class Qwen2511Pane(QtWidgets.QWidget):
         if int(getattr(self, "_autosave_suspended", 0)) > 0:
             return
         s = {
+            "qwen_backend": str(getattr(self, "_qwen_backend", "gguf") or "gguf"),
             "sdcli_path": self.ed_sdcli.text().strip(),
             "models_box_open": bool(getattr(self, "g_models", None).isChecked() if getattr(self, "g_models", None) is not None else True),
             "lora_box_open": bool(getattr(self, "g_lora", None).isChecked() if getattr(self, "g_lora", None) is not None else True),
@@ -3842,8 +4350,8 @@ class Qwen2511Pane(QtWidgets.QWidget):
             "prompt": self.ed_prompt.toPlainText().strip(),
             "negative_prompt": self.ed_neg.text().strip(),
             "unet_path": self.cb_unet.currentData(),
-            "llm_path": self.cb_llm.currentData(),
-            "mmproj_path": self.cb_mmproj.currentData(),
+            "llm_path": _resolve_shared_model_path(str(self.cb_llm.currentData() or "")),
+            "mmproj_path": _resolve_shared_model_path(str(self.cb_mmproj.currentData() or "")),
             "vae_path": self.cb_vae.currentData(),
             "steps": int(self.sp_steps.value()),
             "cfg": float(self.sp_cfg.value()),
@@ -3900,6 +4408,7 @@ class Qwen2511Pane(QtWidgets.QWidget):
         try:
             if hasattr(self, "chk_auto_compare") and self.chk_auto_compare is not None:
                 self.chk_auto_compare.setVisible(not useq)
+                self.chk_auto_compare.setEnabled(not useq)
         except Exception:
             pass
         try:
@@ -4147,7 +4656,9 @@ class Qwen2511Pane(QtWidgets.QWidget):
 
                 # Optional: auto compare before/after (uses Compare tool, skips pickers).
                 try:
-                    if hasattr(self, "chk_auto_compare") and self.chk_auto_compare.isChecked():
+                    if (hasattr(self, "chk_auto_compare") and self.chk_auto_compare.isChecked()
+                            and not (getattr(self, "chk_use_queue", None)
+                                     and self.chk_use_queue.isChecked())):
                         left = ""
                         try:
                             # Prefer Ref image 1 as the "before" side (ignore scene image).
@@ -4310,6 +4821,11 @@ class Qwen2511Pane(QtWidgets.QWidget):
                             if init_q and not os.path.isfile(init_q):
                                 raise Exception('Scene image file not found: ' + init_q)
 
+                        try:
+                            # Persist resolved shared encoder paths before queue_adapter reads widget/settings.
+                            self._save_settings(silent=True)
+                        except Exception:
+                            pass
                         jid = _enq(self)
                     finally:
                         if _restore_use_scene is not None:
@@ -4327,23 +4843,7 @@ class Qwen2511Pane(QtWidgets.QWidget):
                         self._toast(f"Job queued to jobs/pending: {jid}")
                     except Exception:
                         pass
-                    # Tag queued job with auto-compare preference (best-effort; used by job-finished hook).
-                    try:
-                        if hasattr(self, "chk_auto_compare") and self.chk_auto_compare.isChecked():
-                            self._tag_job_auto_compare(jid)
-                    except Exception:
-                        pass
-                    # Switch to Queue tab (best-effort)
-                    try:
-                        win = self.window()
-                        tabs = win.findChild(QtWidgets.QTabWidget)
-                        if tabs:
-                            for i in range(tabs.count()):
-                                if tabs.tabText(i).strip().lower() == "queue":
-                                    tabs.setCurrentIndex(i)
-                                    break
-                    except Exception:
-                        pass
+                    # Auto Compare is direct-run only; never tag queued jobs.
                 except Exception as e:
                     try:
                         self._toast(f"Queue error: {e}", msec=3500)
@@ -4412,8 +4912,8 @@ class Qwen2511Pane(QtWidgets.QWidget):
             ref_imgs = []
 
         unet = self.cb_unet.currentData()
-        llm = self.cb_llm.currentData()
-        mmproj = self.cb_mmproj.currentData()
+        llm = _resolve_shared_model_path(str(self.cb_llm.currentData() or ""))
+        mmproj = _resolve_shared_model_path(str(self.cb_mmproj.currentData() or ""))
         vae = self.cb_vae.currentData()
 
         missing = [name for name, p in [("UNet", unet), ("Text encoder", llm), ("mmproj", mmproj), ("VAE", vae)] if not p or not os.path.isfile(p)]
@@ -4748,6 +5248,11 @@ def _on_use_mask_toggled(self, checked: bool, persist: bool = True):
                             if init_q and not os.path.isfile(init_q):
                                 raise Exception('Scene image file not found: ' + init_q)
 
+                        try:
+                            # Persist resolved shared encoder paths before queue_adapter reads widget/settings.
+                            self._save_settings(silent=True)
+                        except Exception:
+                            pass
                         jid = _enq(self)
                     finally:
                         if _restore_use_scene is not None:
@@ -4763,17 +5268,6 @@ def _on_use_mask_toggled(self, checked: bool, persist: bool = True):
                                 pass
                     try:
                         self._toast(f"Job queued to jobs/pending: {jid}")
-                    except Exception:
-                        pass
-                    # Switch to Queue tab (best-effort)
-                    try:
-                        win = self.window()
-                        tabs = win.findChild(QtWidgets.QTabWidget)
-                        if tabs:
-                            for i in range(tabs.count()):
-                                if tabs.tabText(i).strip().lower() == "queue":
-                                    tabs.setCurrentIndex(i)
-                                    break
                     except Exception:
                         pass
                 except Exception as e:
@@ -4844,8 +5338,8 @@ def _on_use_mask_toggled(self, checked: bool, persist: bool = True):
             ref_imgs = []
 
         unet = self.cb_unet.currentData()
-        llm = self.cb_llm.currentData()
-        mmproj = self.cb_mmproj.currentData()
+        llm = _resolve_shared_model_path(str(self.cb_llm.currentData() or ""))
+        mmproj = _resolve_shared_model_path(str(self.cb_mmproj.currentData() or ""))
         vae = self.cb_vae.currentData()
 
         missing = [name for name, p in [("UNet", unet), ("Text encoder", llm), ("mmproj", mmproj), ("VAE", vae)] if not p or not os.path.isfile(p)]

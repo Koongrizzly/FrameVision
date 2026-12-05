@@ -1,6 +1,16 @@
 # helpers/describer_impl.py
 from __future__ import annotations
 
+try:
+    from runtime.tool_preferences import tool_preferences
+except ModuleNotFoundError:
+    # Also support launching this helper directly from its own directory.
+    import sys as _tool_pref_sys
+    from pathlib import Path as _ToolPrefPath
+    _tool_pref_sys.path.insert(0, str(_ToolPrefPath(__file__).resolve().parents[1]))
+    from runtime.tool_preferences import tool_preferences
+
+
 import os, json, zipfile, traceback
 from pathlib import Path
 from typing import Optional, Dict, Any
@@ -30,7 +40,7 @@ APP_ORG = "FrameVision"
 APP_NAME = "Describe"
 
 def _settings() -> QSettings:
-    return QSettings(APP_ORG, APP_NAME)
+    return tool_preferences('describer')
 
 def human(path: Path) -> str:
     return str(path.resolve())
@@ -121,6 +131,7 @@ ENGINE_CATALOG: Dict[str, Dict[str, Any]] = {
 class DescriberWidget(QWidget):
     def __init__(self) -> None:
         super().__init__()
+        self.setProperty("_fv_own_settings", True)
         self.setAcceptDrops(True)
 
         s = _settings()
@@ -356,10 +367,10 @@ class DescriberWidget(QWidget):
         hcpu.addWidget(QLabel("CPU threads:"))
         self.spin_cpu = QSpinBox()
         mx = max(1, os.cpu_count() or 8)
-        s_threads = QSettings("FrameVision","FrameVision")
+        s_threads = tool_preferences('describer')
         cap = int(s_threads.value("describe_cpu_threads", max(1, mx//2)))
         self.spin_cpu.setRange(1, mx); self.spin_cpu.setValue(min(mx, max(1, cap)))
-        self.spin_cpu.valueChanged.connect(lambda v: QSettings("FrameVision","FrameVision").setValue("describe_cpu_threads", int(v)))
+        self.spin_cpu.valueChanged.connect(lambda v: tool_preferences('describer').setValue("describe_cpu_threads", int(v)))
         hcpu.addWidget(self.spin_cpu)
         self.chk_warm = QCheckBox("Warm model on load"); self.chk_warm.setChecked(_settings().value("warm_on_load", True, bool)); hcpu.addSpacing(12); hcpu.addWidget(self.chk_warm)
         self.chk_keep = QCheckBox("Keep in memory"); self.chk_keep.setChecked(_settings().value("keep_in_memory", True, bool)); hcpu.addSpacing(12); hcpu.addWidget(self.chk_keep)
@@ -539,6 +550,14 @@ class DescriberWidget(QWidget):
         # Initialize labels + autoload models
         self._refresh_engine_labels()
         self._ensure_ready_async()
+
+        # Fancy banner: shared working QLabel style and per-tab default palette.
+        try:
+            from helpers.fancy_banner import install_fancy_banner
+        except ModuleNotFoundError:
+            from fancy_banner import install_fancy_banner
+        install_fancy_banner(self, 'Describe with Qwen3 VL', 'tools')
+        
 
     # Autosize support: recompute when output viewport resizes (wrap-aware)
     def eventFilter(self, obj, ev):
@@ -1211,10 +1230,10 @@ else:
         combo = getattr(self, "combo_preset", None)
         if not isinstance(combo, QComboBox):
             combo = QComboBox(); combo.addItems(_PRESETS)
-            s = QSettings("FrameVision","FrameVision")
+            s = tool_preferences('describer')
             saved = s.value("describe_preset", _PRESETS[0], str) or _PRESETS[0]
             if saved in _PRESETS: combo.setCurrentText(saved)
-            combo.currentTextChanged.connect(lambda v: QSettings("FrameVision","FrameVision").setValue("describe_preset", v))
+            combo.currentTextChanged.connect(lambda v: tool_preferences('describer').setValue("describe_preset", v))
             self.combo_preset = combo
         row = QWidget(self); hl = QHBoxLayout(row); hl.setContentsMargins(0,0,0,0)
         hl.addWidget(QLabel("Preset:")); combo.setParent(row); hl.addWidget(combo)

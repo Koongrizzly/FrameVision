@@ -77,7 +77,7 @@ def beat_drive(bands, rms, t):
     global _env,_gate,_punch,_pt,_beat_count
     e=_midhi(bands); f=_flux(bands); lo=_low(bands)
     tgt=(0.58*e+1.30*f+0.18*rms+0.22*lo*TUNE_BOOM); tgt=tgt/(1+0.7*tgt)
-    _env=(0.72*_env+0.28*tgt) if tgt>_env else (0.92*_env+0.08*tgt)
+    _env=(0.15*_env+0.85*tgt) if tgt>_env else (0.60*_env+0.40*tgt)
     hi,lo_thr=0.30,0.18
     g=1.0 if f>hi else (0.0 if f<lo_thr else _gate)
     if g>0.6 and _gate<=0.6: _beat_count+=1
@@ -138,6 +138,28 @@ def _maybe_blink(t, bc, flux_val):
         _blink_release=t+BLINK_HOLD
         _blink_last_t=t
 
+def _kick(self, bands, rms, t):
+    # Detect fresh low-frequency rises, rather than sustained loudness.
+    n = len(bands) if bands else 0
+    low = sum(bands[:max(1,n//8)]) / max(1,n//8) if n else 0.0
+    low = max(0.0, min(1.0, float(low)))
+    prev, baseline, pulse, last, hit_at, count = getattr(self, '_fv_kick_state', (low, low, 0.0, t-1/30, -1e9, 0))
+    dt = t-last
+    if dt < 0 or dt > 0.25:
+        prev, baseline, pulse, hit_at, dt = low, low, 0.0, -1e9, 1/30
+    dt = max(0.0, dt)
+    rise = max(0.0, low-prev)
+    threshold = max(0.012, 0.065*baseline)
+    hit = rise > threshold and t-hit_at >= 0.105
+    pulse *= 0.5 ** (dt/0.055)
+    if hit:
+        pulse = max(pulse, min(1.0, 0.45 + 0.55*rise/max(threshold*3, 0.035)))
+        hit_at, count = t, count+1
+    baseline += (low-baseline)*(1-0.5**(dt/0.45))
+    self._fv_kick_state = (low, baseline, pulse, t, hit_at, count)
+    return pulse, hit, count, dt
+
+
 @register_visualizer
 class DogFace(BaseVisualizer):
     display_name = "Dog Face"
@@ -149,17 +171,18 @@ class DogFace(BaseVisualizer):
         if w<=0 or h<=0: return
 
         env,gate,boom,punch,bc,dt,flux_val = beat_drive(bands,rms,t)
+        punch, hit, bc, _ = _kick(self, bands, rms, t)
         paused, prev_sil = activity(bands,rms,t,env,gate,boom,flux_val,dt)
         if (not prev_sil) and _silence_mode:
             _frozen_env,_frozen_punch,_frozen_boom = env,punch,boom
 
         env_use = _frozen_env if _silence_mode else env
-        punch_use = _frozen_punch if _silence_mode else punch
-        boom_use = _frozen_boom if _silence_mode else boom
+        punch_use = punch
+        boom_use = boom
 
         p.fillRect(r, QBrush(QColor(10,10,8)))
         cx, cy = r.center().x(), r.center().y()
-        amp = spring_to("amp", 1.0 + 0.55*env_use + 1.1*punch_use + 0.8*boom_use, t, k=24, c=8, lo=0.7, hi=3.6)
+        amp = 0.83 + 0.15*env_use + 0.42*punch_use + 0.08*boom_use
         R = min(w,h)*0.30*amp
 
         # faux head tilt via asymmetric vertical offsets
@@ -181,7 +204,7 @@ class DogFace(BaseVisualizer):
         # eyes + blink + gaze
         if not _silence_mode: _maybe_blink(t, bc, flux_val)
         target = 0.08 if t < _blink_release else 1.0
-        blink = spring_to("blink", target, t, k=50.0, c=12.0, lo=0.05, hi=1.0)
+        blink = target
 
         eye_w = R*0.34; eye_h_open = R*0.22
         # slight eye-smile when mouth is smile (ms==3) — reduce top height

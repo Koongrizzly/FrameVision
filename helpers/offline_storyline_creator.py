@@ -1,35 +1,197 @@
 from __future__ import annotations
 
 import json
+import math
 import os
-import queue
 import re
 import socket
 import subprocess
-import threading
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass, asdict
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-try:
-    import tkinter as tk
-    from tkinter import filedialog, messagebox, ttk
-    from tkinter.scrolledtext import ScrolledText
-except Exception as exc:  # pragma: no cover
-    raise SystemExit(f"Tkinter is required to run this app: {exc}")
-
-APP_NAME = "Offline Storyline Creator"
 APP_DIR = Path.home() / ".offline_storyline_creator"
-SETTINGS_PATH = APP_DIR / "settings.json"
-DEFAULT_OUTPUT_DIR = APP_DIR / "exports"
 
 
-# -----------------------------
-# Data model
-# -----------------------------
+def _strip_llm_protocol_artifacts(text: str) -> str:
+    s = str(text or "")
+    if not s:
+        return ""
+    s = re.sub(r"(?is)<think\b[^>]*>.*?</think>", "", s)
+    s = re.sub(r"(?i)<\|/?(?:begin_of_text|end_of_text|eot_id|im_start|im_end|start_header_id|end_header_id|channel|message|assistant|user|system|final|analysis|thought|reasoning)[^>]*\|?>", "", s)
+    s = re.sub(r"(?im)^\s*(?:final|answer|response)\s*[:：]\s*", "", s)
+    return s.replace("\r\n", "\n").replace("\r", "\n").strip()
+
+
+def _clean_line(value: Any) -> str:
+    s = _strip_llm_protocol_artifacts(str(value or ""))
+    s = re.sub(r"\s+", " ", s).strip()
+    return s.strip("`*_ \t\r\n")
+
+
+def _parse_json(text: str) -> Any:
+    raw = _strip_llm_protocol_artifacts(text).strip()
+    raw = re.sub(r"^```(?:json)?\s*", "", raw, flags=re.I)
+    raw = re.sub(r"\s*```$", "", raw)
+    dec = json.JSONDecoder()
+    for i, ch in enumerate(raw):
+        if ch not in "[{":
+            continue
+        try:
+            obj, _ = dec.raw_decode(raw[i:])
+            return obj
+        except Exception:
+            continue
+    raise RuntimeError("Model response did not contain parseable JSON.\n\nRaw output:\n" + raw[:6000])
+
+
+def _sig(text: str) -> set[str]:
+    stop = {"the","a","an","and","or","to","of","in","on","at","with","as","for","from","into","his","her","their","he","she","they","it","is","are","was","were","then","while","this","that","shot","scene","camera"}
+    return {w for w in re.findall(r"[a-z0-9]+", str(text or "").lower()) if len(w) > 2 and w not in stop}
+
+
+def _name_key(value: Any) -> str:
+    s = _clean_line(value).lower()
+    s = re.sub(r"[^a-z0-9]+", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _subject_present(text: str, names: List[str], role_tags: List[str]) -> bool:
+    hay = _name_key(text)
+    if not hay:
+        return False
+    for token in list(names or []) + list(role_tags or []):
+        tk = _name_key(token)
+        if tk and tk in hay:
+            return True
+    return False
+
+
+def _compose_identity_line(item: Dict[str, Any], kind: str = "character") -> str:
+    name = _clean_line(item.get("display_name") or item.get("name") or item.get("id") or kind.title())
+    tags = [_clean_line(x) for x in (item.get("role_tags") or []) if _clean_line(x)]
+    identity = _clean_line(item.get("identity_anchor") or item.get("visual_identity") or item.get("continuity_role") or "")
+    wardrobe = _clean_line(item.get("wardrobe_anchor") or item.get("wardrobe") or "")
+    parts: List[str] = []
+    if tags:
+        parts.append(f"role/look: {', '.join(tags)}")
+    if identity:
+        parts.append(identity)
+    if wardrobe:
+        parts.append(f"wardrobe/material: {wardrobe}")
+    detail = "; ".join([p for p in parts if p])
+    if detail:
+        return f"{name}: {detail}"
+    return name
+
+
+def _ensure_unique_identity_lines(lines: List[str]) -> List[str]:
+    out: List[str] = []
+    seen: set[str] = set()
+    for line in lines or []:
+        s = _clean_line(line)
+        if not s:
+            continue
+        key = _name_key(s)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(s)
+    return out
+
+
+def _identity_prefix_for_shot(characters: List[Dict[str, Any]], objects: List[Dict[str, Any]]) -> str:
+    parts: List[str] = []
+    for c in characters or []:
+        line = _compose_identity_line(c, "character")
+        if line:
+            parts.append(line)
+    for o in objects or []:
+        line = _compose_identity_line(o, "object")
+        if line:
+            parts.append(line)
+    if not parts:
+        return ""
+    return "Maintain continuity for visible recurring subjects: " + " | ".join(parts)
+
+
+def _inline_identity_details(item: Dict[str, Any]) -> str:
+    identity = _clean_line(item.get("identity_anchor") or item.get("visual_identity") or item.get("continuity_role") or "")
+    wardrobe = _clean_line(item.get("wardrobe_anchor") or item.get("wardrobe") or "")
+    parts: List[str] = []
+    if identity:
+        parts.append(identity)
+    if wardrobe:
+        parts.append(wardrobe)
+    if not parts:
+        tags = [_clean_line(x) for x in (item.get("role_tags") or []) if _clean_line(x)]
+        if tags:
+            parts.append(", ".join(tags))
+    return "; ".join([p for p in parts if p])
+
+
+def _item_aliases(item: Dict[str, Any]) -> List[str]:
+    raw = [item.get("display_name"), item.get("name"), item.get("id")] + list(item.get("role_tags") or [])
+    out: List[str] = []
+    seen: set[str] = set()
+    for value in raw:
+        alias = _clean_line(value)
+        key = _name_key(alias)
+        if not alias or not key or key in seen:
+            continue
+        seen.add(key)
+        out.append(alias)
+    out.sort(key=lambda x: (-len(_name_key(x)), x.lower()))
+    return out
+
+
+def _inject_identity_once(prompt: str, item: Dict[str, Any]) -> Tuple[str, bool]:
+    s = _clean_line(prompt)
+    details = _inline_identity_details(item)
+    if not s or not details:
+        return s, False
+    details_key = _name_key(details)
+    if details_key and details_key in _name_key(s):
+        return s, False
+    aliases = _item_aliases(item)
+    chosen = None
+    for alias in aliases:
+        pattern = re.compile(rf"(?<!\w)({re.escape(alias)})(?!\w)", re.IGNORECASE)
+        m = pattern.search(s)
+        if not m:
+            continue
+        if chosen is None or m.start() < chosen[0].start() or (m.start() == chosen[0].start() and len(alias) > len(chosen[1])):
+            chosen = (m, alias)
+    if chosen is None:
+        return s, False
+    m, _alias = chosen
+    expanded = f"{m.group(1)} ({details})"
+    return s[:m.start()] + expanded + s[m.end():], True
+
+
+def _inject_bound_identities(prompt: str, characters: List[Dict[str, Any]], objects: List[Dict[str, Any]]) -> str:
+    s = _clean_line(prompt)
+    if not s:
+        return s
+    missing_prefixes: List[str] = []
+    for item in list(characters or []) + list(objects or []):
+        s, changed = _inject_identity_once(s, item)
+        if changed:
+            continue
+        details = _inline_identity_details(item)
+        name = _clean_line(item.get("display_name") or item.get("name") or item.get("id") or "")
+        if details and name:
+            token = f"{name} ({details})"
+            if _name_key(token) not in _name_key(s):
+                missing_prefixes.append(token)
+    if missing_prefixes:
+        s = ". ".join(missing_prefixes) + ". " + s
+    return s
+
+
 @dataclass
 class StoryProject:
     title: str
@@ -41,19 +203,14 @@ class StoryProject:
     text_to_image_prompts: List[str]
     image_to_video_prompts: List[str]
     metadata: Dict[str, Any]
+    story_bible: List[str] = field(default_factory=list)
+    narrative_beats: List[str] = field(default_factory=list)
+    shot_plan: List[Dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
 
 
-# -----------------------------
-# Local llama-server client
-# Based on the same overall flow as the uploaded planner reference:
-# - resolve runner/model
-# - start local llama-server
-# - wait for /health
-# - call /v1/chat/completions
-# -----------------------------
 class LocalLlamaClient:
     def __init__(self, runner_path: str, model_path: str, ctx_size: int = 8192, top_p: float = 0.9):
         self.runner_path = self._resolve_server_executable(runner_path)
@@ -70,8 +227,7 @@ class LocalLlamaClient:
         raw = os.path.abspath(str(path or "").strip())
         if not raw:
             return ""
-        base = os.path.basename(raw).lower()
-        if "server" in base:
+        if "server" in os.path.basename(raw).lower():
             return raw
         folder = os.path.dirname(raw)
         for name in ("llama-server.exe", "llama-server", "server.exe", "server"):
@@ -104,14 +260,9 @@ class LocalLlamaClient:
             return int(exc.code), data
 
     @staticmethod
-    def _http_post_json(url: str, payload: Dict[str, Any], timeout: float = 300.0) -> Tuple[int, Dict[str, Any]]:
+    def _http_post_json(url: str, payload: Dict[str, Any], timeout: float = 360.0) -> Tuple[int, Dict[str, Any]]:
         body = json.dumps(payload).encode("utf-8")
-        req = urllib.request.Request(
-            url,
-            data=body,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
+        req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 raw = resp.read().decode("utf-8", errors="replace")
@@ -130,7 +281,7 @@ class LocalLlamaClient:
             return ""
         content = message.get("content", "")
         if isinstance(content, list):
-            parts: List[str] = []
+            parts = []
             for item in content:
                 if isinstance(item, dict):
                     txt = item.get("text", item.get("content", ""))
@@ -138,7 +289,7 @@ class LocalLlamaClient:
                         parts.append(str(txt))
                 elif isinstance(item, str):
                     parts.append(item)
-            return "\n".join(p for p in parts if p.strip()).strip()
+            return "\n".join(parts).strip()
         if isinstance(content, dict):
             return str(content.get("text", content.get("content", "")) or "").strip()
         return str(content or "").strip()
@@ -151,61 +302,28 @@ class LocalLlamaClient:
             raise RuntimeError(f"GGUF model not found: {self.model_path or '[empty]'}")
         if self.proc and self.proc.poll() is None:
             return
-
         self.port = self._pick_free_port()
         self.base_url = f"http://127.0.0.1:{self.port}"
-
-        args = [
-            self.runner_path,
-            "-m", self.model_path,
-            "--host", "127.0.0.1",
-            "--port", str(self.port),
-            "-c", str(self.ctx_size),
-            "--reasoning-budget", "0",
-        ]
-
-        creationflags = 0
-        if os.name == "nt":
-            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-
-        with open(self.log_path, "w", encoding="utf-8", errors="replace") as fh:
-            fh.write("[offline_storyline_creator]\n")
-            fh.write(f"runner={self.runner_path}\n")
-            fh.write(f"model={self.model_path}\n")
-            fh.write(f"args={json.dumps(args, ensure_ascii=False)}\n\n")
-
-        log_handle = open(self.log_path, "a", encoding="utf-8", errors="replace")
+        args = [self.runner_path, "-m", self.model_path, "--host", "127.0.0.1", "--port", str(self.port), "-c", str(self.ctx_size), "--reasoning-budget", "0"]
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+        self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_handle = open(self.log_path, "w", encoding="utf-8", errors="replace")
         try:
-            self.proc = subprocess.Popen(
-                args,
-                stdout=log_handle,
-                stderr=subprocess.STDOUT,
-                cwd=os.path.dirname(self.runner_path),
-                creationflags=creationflags,
-            )
+            self.proc = subprocess.Popen(args, stdout=log_handle, stderr=subprocess.STDOUT, cwd=os.path.dirname(self.runner_path), creationflags=creationflags)
         finally:
             log_handle.close()
-
-        start = time.time()
-        last_status = "Starting local llama-server..."
-        while time.time() - start <= 240:
+        started = time.time()
+        while time.time() - started <= 240:
             if self.proc.poll() is not None:
-                raise RuntimeError(
-                    f"llama-server exited before becoming ready. Check {self.log_path}."
-                )
+                raise RuntimeError(f"llama-server exited before becoming ready. Check {self.log_path}.")
             try:
-                code, payload = self._http_get_json(f"{self.base_url}/health", timeout=4.0)
+                code, _ = self._http_get_json(f"{self.base_url}/health", timeout=4.0)
                 if code == 200:
                     return
-                if code == 503:
-                    last_status = str(((payload or {}).get("error") or {}).get("message") or "Loading model...")
-                else:
-                    last_status = f"Waiting for server... ({code})"
             except Exception:
                 pass
             time.sleep(1.0)
-
-        raise RuntimeError(f"Timed out waiting for llama-server. Last status: {last_status}")
+        raise RuntimeError("Timed out waiting for llama-server.")
 
     def stop(self) -> None:
         if self.proc is None:
@@ -222,38 +340,54 @@ class LocalLlamaClient:
         finally:
             self.proc = None
 
-    def generate(self, system_prompt: str, user_prompt: str, *, temperature: float = 0.6, max_tokens: int = 4096) -> str:
+    def generate(self, system_prompt: str, user_prompt: str, *, temperature: float = 0.55, max_tokens: int = 4096, json_mode: bool = False) -> str:
         if not self.base_url or not self.proc or self.proc.poll() is not None:
             self.start()
-
+        direct_system = str(system_prompt or "")
+        direct_user = str(user_prompt or "")
+        if json_mode:
+            direct_system = (
+                "DIRECT STRUCTURED OUTPUT MODE. Do not reveal reasoning or analysis. "
+                "Do not emit <think> tags. Start the response with { and return only the requested JSON object. "
+                + direct_system
+            )
+            # Qwen3-family chat templates understand /no_think; models that do not simply see it as an extra instruction.
+            direct_user = direct_user.rstrip() + "\n\n/no_think"
         payload = {
             "model": "local-model",
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
+            "messages": [{"role": "system", "content": direct_system}, {"role": "user", "content": direct_user}],
             "stream": False,
             "max_tokens": int(max_tokens),
             "temperature": float(temperature),
             "top_p": float(self.top_p),
             "reasoning_format": "none",
         }
+        if json_mode:
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
+            payload["response_format"] = {"type": "json_object"}
         code, data = self._http_post_json(f"{self.base_url}/v1/chat/completions", payload)
+        if code >= 400 and json_mode:
+            # Compatibility fallback for older llama.cpp servers that do not accept one of the optional JSON/thinking fields.
+            payload.pop("chat_template_kwargs", None)
+            payload.pop("response_format", None)
+            code, data = self._http_post_json(f"{self.base_url}/v1/chat/completions", payload)
         if code >= 400:
             msg = ((data or {}).get("error") or {}).get("message") or f"HTTP {code}"
             raise RuntimeError(str(msg))
         choices = (data or {}).get("choices") or []
         if not choices:
             raise RuntimeError("No choices returned by llama-server.")
-        message = choices[0].get("message") or {}
-        text = self._extract_message_text(message)
-        return text.strip()
+        return _strip_llm_protocol_artifacts(self._extract_message_text(choices[0].get("message") or {})).strip()
 
 
-# -----------------------------
-# Story pipeline
-# -----------------------------
 class StorylineGenerator:
+    """Agent-style Planner story engine.
+
+    This intentionally does NOT inherit the old offline-storyline pipeline.  It
+    mirrors the Telegram Agent architecture: locked whole-story blueprint ->
+    chunked chronological beats -> separate shot-direction pass -> prompt output.
+    """
+
     def __init__(self, client: LocalLlamaClient, log_callback: Optional[Callable[[str], None]] = None):
         self.client = client
         self.log_callback = log_callback
@@ -265,1776 +399,885 @@ class StorylineGenerator:
             except Exception:
                 pass
 
-    @staticmethod
-    def _format_lines_for_log(title: str, lines: List[str]) -> str:
-        if not lines:
-            return f"{title}: [empty]"
-        body = "\n".join(f"[{idx+1:02d}] {line}" for idx, line in enumerate(lines))
-        return f"{title}:\n{body}"
+    def _json_call(self, system: str, user: str, label: str, *, max_tokens: int = 5000, retries: int = 3) -> Any:
+        last = None
+        feedback = ""
+        for attempt in range(1, retries + 1):
+            try:
+                text = self.client.generate(system, user + feedback, temperature=0.30 if attempt == 1 else 0.18, max_tokens=max_tokens, json_mode=True)
+                return _parse_json(text)
+            except Exception as exc:
+                last = exc
+                self._log(f"[story] {label} attempt {attempt}/{retries} failed: {exc}")
+                feedback = "\n\nYour previous response was invalid. Return ONLY the requested JSON shape with every required item present."
+        raise RuntimeError(f"{label} failed after {retries} attempts: {last}")
 
     @staticmethod
-    def _extract_numbered_lines(text: str, expected_count: int) -> List[str]:
-        raw_text = str(text or "").replace("\r", "").strip()
-        if not raw_text:
-            raise RuntimeError(f"Model returned 0 usable items, expected {expected_count}.\n\nRaw output:\n{text}")
-
-        lines = [ln.strip() for ln in raw_text.split("\n") if ln.strip()]
-        prompts: List[str] = []
-        line_rx = re.compile(r"^\s*(?:\[?\(?)(\d{1,3})(?:\]?\)?)\s*[:.\-\]]?\s*(.+)$")
-
-        for line in lines:
-            m = line_rx.match(line)
-            if m:
-                prompts.append(m.group(2).strip())
-
-        if len(prompts) >= expected_count:
-            return prompts[:expected_count]
-
-        block_rx = re.compile(
-            r"(?:^|[\n\t ])(?:\[?\(?)(\d{1,3})(?:\]?\)?)\s*[:.\-\]]?\s*(.+?)(?=(?:[\n\t ]+(?:\[?\(?\d{1,3}(?:\]?\)?))\s*[:.\-\]]?)|$)",
-            re.DOTALL,
-        )
-        block_matches = [m.group(2).strip() for m in block_rx.finditer(raw_text) if m.group(2).strip()]
-        if len(block_matches) >= expected_count:
-            return block_matches[:expected_count]
-
-        paragraphs = [p.strip() for p in re.split(r"\n\s*\n", raw_text) if p.strip()]
-        if len(paragraphs) >= expected_count:
-            return paragraphs[:expected_count]
-
-        if len(lines) >= expected_count:
-            cleaned = [line_rx.sub(r"\2", ln).strip() for ln in lines]
-            return cleaned[:expected_count]
-
-        usable_count = max(len(prompts), len(block_matches), len(paragraphs), len(lines))
-        raise RuntimeError(
-            f"Model returned {usable_count} usable items, expected {expected_count}.\n\nRaw output:\n{text}"
-        )
-
-    @staticmethod
-    def _clean_style_hint(style_hint: str) -> str:
-        raw = re.sub(r"\s+", " ", str(style_hint or "").strip())
-        if not raw:
-            return ""
-        low = raw.lower()
-        if "pixar" in low and "style" not in low:
-            if any(tok in low for tok in ("animated", "animation", "3d", "rendered", "render")):
-                return "Pixar animated style"
-            return "Pixar style"
-        return raw
-
-    @staticmethod
-    def _normalize_prompt_text(text: str) -> str:
-        s = re.sub(r"\s+", " ", str(text or "").strip())
-        s = re.sub(r"\s+([,.;:!?])", r"\1", s)
-        s = re.sub(r"([,.;:!?]){2,}", lambda m: m.group(1), s)
-        return s.strip(" ,")
-
-    @staticmethod
-    def _style_equivalent_already_present(base_text: str, style_hint: str) -> bool:
-        base_low = str(base_text or "").lower()
-        style_low = str(style_hint or "").lower().strip()
-        if not base_low or not style_low:
-            return False
-        if style_low in base_low:
-            return True
-
-        # Smarter dedupe for common Pixar variants so we do not append
-        # ", pixar style" to lines that already say things like
-        # "Pixar-style illustration" or "Pixar animation style".
-        if "pixar" in style_low:
-            pixar_markers = (
-                "pixar style",
-                "pixar-style",
-                "pixar animated style",
-                "pixar animation style",
-                "pixar animated",
-                "pixar animation",
-                "pixar-style animation",
-                "pixar-style animated",
-                "pixar-style illustration",
-                "in pixar style",
-                "rendered in pixar",
-            )
-            if any(marker in base_low for marker in pixar_markers):
-                return True
-        return False
-
-    @staticmethod
-    def _apply_style_to_prompt(prompt: str, style_hint: str) -> str:
-        base = StorylineGenerator._normalize_prompt_text(prompt)
-        style = StorylineGenerator._normalize_prompt_text(style_hint)
-        if not base or not style:
-            return base
-        if StorylineGenerator._style_equivalent_already_present(base, style):
-            return base
-        return f"{base}, {style}"
-
-    def _apply_style_to_prompt_list(self, prompts: List[str], style_hint: str) -> List[str]:
-        style = self._clean_style_hint(style_hint)
-        normalized = [self._normalize_prompt_text(p) for p in prompts]
-        if not style:
-            return normalized
-        return [self._apply_style_to_prompt(p, style) for p in normalized]
-
-    @staticmethod
-    def _extract_character_bible_lines(text: str) -> List[str]:
-        lines = [ln.strip() for ln in text.replace("\r", "").split("\n") if ln.strip()]
-        cleaned: List[str] = []
-        rx = re.compile(r"^\s*(?:[-*•]|\[?\(?\d{1,3}\]?\)?[.:\-]?)\s*(.+)$")
-        seen: set[str] = set()
-        for line in lines:
-            body = line
-            m = rx.match(line)
-            if m:
-                body = m.group(1).strip()
-            body = re.sub(r"\s+", " ", body).strip(" ,")
-            if not body or "(" not in body or ")" not in body:
-                continue
-            key = body.lower()
-            if key in seen:
-                continue
-            seen.add(key)
-            cleaned.append(body)
-        return cleaned
-
-    @staticmethod
-    def _split_character_bible_entry(entry: str) -> Tuple[str, str]:
-        m = re.match(r"^\s*(.+?)\s*\((.+)\)\s*$", str(entry or "").strip())
-        if not m:
-            return "", ""
-        label = re.sub(r"\s+", " ", m.group(1)).strip(" ,")
-        detail = re.sub(r"\s+", " ", m.group(2)).strip(" ,")
-        return label, detail
-
-    @staticmethod
-    def _normalize_character_label(label: str) -> str:
-        raw = re.sub(r"\s+", " ", str(label or "").strip(" ,"))
-        if not raw:
-            return ""
-        low = raw.lower()
-        if low.startswith(("his ", "her ", "their ", "its ", "my ", "our ")):
-            return low
-        if raw[0].isupper() and " " not in raw and "'" not in raw:
-            return raw
-        if low.startswith(("the ", "a ", "an ")):
-            words = low.split()
-            if words[0] != "the":
-                low = "the " + " ".join(words[1:])
-            return low
-        return "the " + low
-
-    @staticmethod
-    def _looks_like_character_label(label: str, detail: str) -> bool:
-        low = f"{label} {detail}".lower()
-        object_terms = {
-            "slab", "rock", "rubble", "briefcase", "bag", "cape", "sword", "gun", "car", "truck", "bench",
-            "lamppost", "jewel", "jewels", "building", "tower", "door", "window", "helmet", "mask", "concrete",
-            "fire", "explosion", "smoke", "road", "street", "chair", "table", "weapon", "stone", "crystal",
-            "artifact", "device", "machine", "vehicle", "ship"
-        }
-        living_terms = {
-            "man", "men", "woman", "women", "boy", "girl", "child", "kid", "teen", "adult", "person", "people",
-            "citizen", "citizens", "hero", "superhero", "villain", "henchman", "dog", "cat", "alien", "creature",
-            "monster", "dragon", "bird", "wolf", "bear", "fox", "rabbit", "horse", "cow", "baby", "mother",
-            "father", "king", "queen", "soldier", "guard", "driver", "pilot", "wizard", "witch", "robot", "android",
-            "detective", "teacher", "student", "sidekick", "giant", "elf", "orc", "demon", "angel"
-        }
-        if any(term in low for term in living_terms):
-            return True
-        if any(term in low for term in object_terms):
-            return False
-        return False
-
-    @classmethod
-    def _clean_character_bible_entries(cls, entries: List[str]) -> List[str]:
-        cleaned: List[str] = []
-        seen: set[str] = set()
-        for entry in entries:
-            label, detail = cls._split_character_bible_entry(entry)
-            if not label or not detail:
-                continue
-            if not cls._looks_like_character_label(label, detail):
-                continue
-            norm_label = cls._normalize_character_label(label)
-            norm_detail = cls._clean_bible_detail(detail, kind="character")
-            if not norm_detail:
-                continue
-            full = f"{norm_label} ({norm_detail})"
-            key = full.lower()
-            if key in seen:
-                continue
-            seen.add(key)
-            cleaned.append(full)
-        return cleaned
-
-
-    @staticmethod
-    def _character_detail_category_flags(label: str, detail: str) -> Dict[str, bool]:
-        low = f"{label} {detail}".lower()
-        detail_low = str(detail or '').lower()
-        face_terms = (
-            'face', 'facial', 'eyes', 'eye ', 'eyebrow', 'eyebrows', 'lashes', 'cheek', 'cheekbones', 'jaw', 'jawline',
-            'nose', 'lips', 'mouth', 'chin', 'forehead', 'freckles', 'scar', 'wrinkle', 'skin', 'oval face', 'round face',
-            'square face', 'heart-shaped face', 'almond-shaped eyes'
-        )
-        hair_terms = (
-            'hair', 'hairstyle', 'hairline', 'bangs', 'fringe', 'ponytail', 'bun', 'braid', 'braids', 'curl', 'curly',
-            'wavy', 'straight hair', 'short hair', 'long hair', 'bob cut', 'pixie cut', 'beard', 'mustache', 'moustache',
-            'clean-shaven', 'sideburns', 'fur', 'mane', 'coat pattern'
-        )
-        clothing_terms = (
-            'jacket', 'coat', 'hoodie', 'shirt', 't-shirt', 'blouse', 'dress', 'skirt', 'jeans', 'pants', 'trousers',
-            'boots', 'shoes', 'sneakers', 'scarf', 'hat', 'cap', 'gloves', 'armor', 'armour', 'uniform', 'robe', 'suit',
-            'vest', 'sweater', 'cardigan', 'kimono', 'cape', 'apron', 'necklace', 'earrings', 'bracelet', 'belt'
-        )
-        species_terms = ('dog', 'cat', 'alien', 'creature', 'monster', 'dragon', 'wolf', 'bear', 'fox', 'rabbit', 'horse', 'bird')
-        is_humanish = not any(term in low for term in species_terms)
-        return {
-            'face': any(term in detail_low for term in face_terms),
-            'hair': any(term in detail_low for term in hair_terms),
-            'clothing': any(term in detail_low for term in clothing_terms),
-            'humanish': is_humanish,
-        }
-
-    @classmethod
-    def _character_entry_needs_strengthening(cls, entry: str) -> bool:
-        label, detail = cls._split_character_bible_entry(entry)
-        if not label or not detail:
-            return False
-        flags = cls._character_detail_category_flags(label, detail)
-        comma_parts = [p.strip() for p in re.split(r",|;", detail) if p.strip()]
-        if flags['humanish']:
-            score = int(flags['face']) + int(flags['hair']) + int(flags['clothing'])
-            if score < 3:
-                return True
-            if len(comma_parts) < 5:
-                return True
-            return False
-        # for non-human characters, still require at least body/fur/pattern + one style anchor
-        if len(comma_parts) < 4:
-            return True
-        return not (flags['hair'] or flags['clothing'] or flags['face'])
-
-    def _strengthen_character_bibles(self, *, entries: List[str], idea: str, story_outline: List[str], draft_prompts: List[str], shot_count: int, style_hint: str, t2i_model_hint: str) -> List[str]:
-        cleaned = self._clean_character_bible_entries(entries)
-        if not cleaned:
-            return []
-        weak = [entry for entry in cleaned if self._character_entry_needs_strengthening(entry)]
-        if not weak:
-            return cleaned
-        self._log(f"Strengthening {len(weak)} weak character bible entr{'y' if len(weak)==1 else 'ies'}...")
-        source_parts: List[str] = []
-        if story_outline:
-            source_parts.append("Story beats:\n" + "\n".join(f"{idx+1}. {beat}" for idx, beat in enumerate(story_outline)))
-        if draft_prompts:
-            source_parts.append("Draft text-to-image prompts:\n" + "\n".join(f"{idx+1}. {prompt}" for idx, prompt in enumerate(draft_prompts)))
-        source_block = "\n\n".join(source_parts) if source_parts else f"User idea:\n{idea.strip()}"
-        weak_block = "\n".join(f"- {entry}" for entry in weak)
-        rewrite_prompt = f"""
-Rewrite only the weak character bible entries below so they become strong visual identity anchors for text-to-image consistency.
-
-{source_block}
-
-Weak character bible entries:
-{weak_block}
-
-Global style hint: {style_hint or 'none'}
-Target text-to-image model: {t2i_model_hint or 'none'}
-
-Rules:
-- Return exactly {len(weak)} rewritten character bible lines.
-- Keep the same character label for each rewritten line.
-- Keep each line in this exact format: Name or label (detailed visual identity)
-- For human or human-like characters, the identity inside parentheses must include all three:
-  1) facial identity and face structure
-  2) hairstyle or facial hair
-  3) clothing style or outfit anchors
-- Good facial identity details include: face shape, eyes, eyebrows, nose, lips, jawline, cheekbones, skin details, freckles, scars, wrinkles.
-- Good hair details include: hair length, hairstyle, color, texture, beard, mustache, clean-shaven.
-- Good clothing details include: jacket, shirt, dress, trousers, boots, accessories, colors, materials, signature outfit pieces.
-- Do not write vague filler like handsome face, pretty face, casual clothes, nice outfit.
-- Do not include actions, poses, camera framing, emotion, or location.
-- Keep the label stable and natural.
-- Return only the rewritten character bible lines.
-""".strip()
-        raw = self.client.generate(
-            system_prompt=(
-                "You are an offline story and prompt engine. "
-                "Follow the requested format exactly. "
-                "Do not output chain-of-thought, thinking, explanations, JSON, markdown fences, or commentary. "
-                "Return only the requested lines."
-            ),
-            user_prompt=rewrite_prompt,
-            temperature=0.35,
-            max_tokens=max(500, len(weak) * 180),
-        )
-        rewritten = self._clean_character_bible_entries(self._extract_character_bible_lines(raw))
-        by_label = {}
-        for entry in rewritten:
-            label, detail = self._split_character_bible_entry(entry)
-            if label and detail:
-                by_label[self._normalize_character_label(label)] = entry
-        merged = []
-        for entry in cleaned:
-            label, detail = self._split_character_bible_entry(entry)
-            key = self._normalize_character_label(label)
-            replacement = by_label.get(key)
-            if replacement and not self._character_entry_needs_strengthening(replacement):
-                merged.append(replacement)
-            else:
-                merged.append(entry)
-        return self._clean_character_bible_entries(merged)
-    @staticmethod
-    def _looks_like_object_label(label: str, detail: str) -> bool:
-        low = f"{label} {detail}".lower()
-        recurring_object_terms = {
-            "guitar", "sword", "helmet", "mask", "briefcase", "backpack", "bag", "camera", "book", "journal",
-            "necklace", "ring", "amulet", "artifact", "orb", "crystal", "staff", "wand", "microphone", "coffee cup",
-            "mug", "bicycle", "bike", "motorcycle", "car", "truck", "van", "ship", "spaceship", "robot", "drone",
-            "doll", "toy", "key", "watch", "communicator", "phone", "tablet", "laptop", "lantern", "umbrella",
-            "suitcase", "case", "crown", "shield", "hammer", "glasses", "sneakers", "boots"
-        }
-        background_terms = {
-            "rock", "rubble", "bench", "lamppost", "building", "tower", "road", "street", "window", "door",
-            "wall", "floor", "ground", "smoke", "fire", "explosion", "sky", "cloud", "tree", "grass", "chair",
-            "table", "box", "boxes", "cardboard", "concrete", "bridge", "cart", "stall", "vendor cart", "city"
-        }
-        if any(term in low for term in background_terms):
-            return False
-        return any(term in low for term in recurring_object_terms)
-
-    @staticmethod
-    def _clean_bible_detail(detail: str, kind: str) -> str:
-        raw = re.sub(r"\s+", " ", str(detail or "")).strip(" ,")
-        if not raw:
-            return ""
-        parts = [p.strip(" ,") for p in re.split(r",|;", raw) if p.strip(" ,")]
-        if not parts:
-            return ""
-        banned_common = {
-            "in the background", "background", "shown as", "close-up", "wide shot", "low angle", "high angle",
-            "silhouette", "against the", "looking up", "looking at", "watching", "pointing", "running",
-            "walking", "sitting", "standing", "floating", "drifting", "holding", "firing", "mid-yawn",
-            "on the surface", "on the moon", "at the horizon", "in the sky", "earth", "horizon", "cratered",
-        }
-        kept: List[str] = []
-        for part in parts:
-            low = part.lower()
-            if any(term in low for term in banned_common):
-                continue
-            if kind == "character":
-                if low.startswith(("wearing a ", "wearing an ")):
-                    part = re.sub(r"^wearing\s+", "", part, flags=re.I)
-                if low.startswith(("shown ", "looking ", "pointing ", "standing ", "sitting ", "running ", "walking ")):
-                    continue
-            kept.append(part)
-        return ", ".join(kept[:6]).strip(" ,")
-
-    @classmethod
-    def _clean_object_bible_entries(cls, entries: List[str]) -> List[str]:
-        cleaned: List[str] = []
-        seen: set[str] = set()
-        for entry in entries:
-            label, detail = cls._split_character_bible_entry(entry)
-            if not label or not detail:
-                continue
-            norm_label = re.sub(r"\s+", " ", label).strip(" ,").lower()
-            norm_detail = cls._clean_bible_detail(detail, kind="object")
-            if not norm_label or not norm_detail:
-                continue
-            if not cls._looks_like_object_label(norm_label, norm_detail):
-                continue
-            full = f"{norm_label} ({norm_detail})"
-            key = full.lower()
-            if key in seen:
-                continue
-            seen.add(key)
-            cleaned.append(full)
-        return cleaned
-
-    @staticmethod
-    def _strip_leading_article(text: str) -> str:
-        return re.sub(r"^(?:the|a|an)\s+", "", str(text or "").strip(), flags=re.I).strip()
-
-    @classmethod
-    def _infer_character_roles(cls, label: str, detail: str) -> set[str]:
-        low = f"{label} {detail}".lower()
-        roles: set[str] = set()
-        role_groups = {
-            "man": {" man", "male", "gentleman", "husband", "father", "king", "boyfriend"},
-            "woman": {" woman", "female", "lady", "wife", "mother", "queen", "girlfriend"},
-            "boy": {" boy", "young boy", "little boy"},
-            "girl": {" girl", "young girl", "little girl"},
-            "dog": {" dog", "puppy", "hound", "canine"},
-            "cat": {" cat", "kitten", "feline"},
-            "alien": {" alien", "extraterrestrial"},
-            "robot": {" robot", "android", "machine being"},
-        }
-        padded = f" {low} "
-        for role, markers in role_groups.items():
-            if any(marker in padded for marker in markers):
-                roles.add(role)
-        return roles
-
-    @classmethod
-    def _character_entry_variants(cls, label: str, detail: str) -> List[str]:
-        raw_label = re.sub(r"\s+", " ", str(label or "").strip(" ,"))
-        if not raw_label:
-            return []
-        stripped = cls._strip_leading_article(raw_label)
-        variants = [raw_label]
-        low = raw_label.lower()
-        if stripped and stripped.lower() != low:
-            variants.append(stripped)
-        if stripped:
-            variants.extend([
-                f"the {stripped}",
-                f"a {stripped}",
-                f"an {stripped}",
-            ])
-        for role in cls._infer_character_roles(label, detail):
-            if role == "man":
-                variants.extend(["the man", "a man", "man"])
-            elif role == "woman":
-                variants.extend(["the woman", "a woman", "woman"])
-            elif role == "boy":
-                variants.extend(["the boy", "a boy", "boy"])
-            elif role == "girl":
-                variants.extend(["the girl", "a girl", "girl"])
-            elif role == "dog":
-                variants.extend(["the dog", "a dog", "dog"])
-            elif role == "cat":
-                variants.extend(["the cat", "a cat", "cat"])
-            elif role == "alien":
-                variants.extend(["the alien", "an alien", "alien"])
-            elif role == "robot":
-                variants.extend(["the robot", "a robot", "robot"])
-        unique: List[str] = []
-        seen: set[str] = set()
-        for item in variants:
-            cleaned = re.sub(r"\s+", " ", str(item or "").strip(" ,")).lower()
-            if not cleaned or cleaned in seen:
-                continue
-            seen.add(cleaned)
-            unique.append(cleaned)
-        unique.sort(key=len, reverse=True)
-        return unique
-
-    @classmethod
-    def _inject_single_character_bible(cls, text: str, label: str, detail: str) -> str:
-        updated = str(text or "")
-        if not updated.strip() or not label or not detail:
-            return updated
-        inline = f"{label} ({detail}),"
-        inline_low = inline.lower().rstrip(',')
-        if inline_low in updated.lower():
-            return cls._postprocess_inline_bible_prompt(updated)
-        for variant in cls._character_entry_variants(label, detail):
-            pattern = re.compile(rf"(?<!\w){re.escape(variant)}(?!\w)", re.I)
-            match = pattern.search(updated)
-            if not match:
-                continue
-            replacement = inline
-            if variant in {"man", "woman", "boy", "girl", "dog", "cat", "alien", "robot"}:
-                prev = updated[max(0, match.start()-4):match.start()].lower()
-                if prev.endswith(("a ", "an ", "the ")):
-                    continue
-            updated = updated[:match.start()] + replacement + updated[match.end():]
-            return cls._postprocess_inline_bible_prompt(updated)
-        return cls._postprocess_inline_bible_prompt(updated)
-
-    @classmethod
-    def _expand_gendered_pair_reference(cls, text: str, character_bibles: List[str]) -> str:
-        if len(character_bibles) != 2:
-            return text
-        parsed = []
-        for entry in character_bibles:
-            label, detail = cls._split_character_bible_entry(entry)
-            if label and detail:
-                parsed.append((label, detail, cls._infer_character_roles(label, detail)))
-        if len(parsed) != 2:
-            return text
-        male = next((item for item in parsed if "man" in item[2] or "boy" in item[2]), None)
-        female = next((item for item in parsed if "woman" in item[2] or "girl" in item[2]), None)
-        if not male or not female:
-            return text
-        replacement = f"{male[0]} ({male[1]}), and {female[0]} ({female[1]}),"
-        patterns = [
-            r"\ba man and a woman\b",
-            r"\bthe man and the woman\b",
-            r"\bman and woman\b",
-            r"\bwoman and man\b",
-            r"\ba woman and a man\b",
-            r"\bthe woman and the man\b",
-        ]
-        updated = str(text or "")
-        for pat in patterns:
-            updated2 = re.sub(pat, replacement, updated, count=1, flags=re.I)
-            if updated2 != updated:
-                return cls._postprocess_inline_bible_prompt(updated2)
-        return updated
-
-    @classmethod
-    def _force_character_bibles_in_prompts(cls, prompts: List[str], character_bibles: List[str]) -> List[str]:
-        if not prompts or not character_bibles:
-            return prompts
-        cleaned_entries = cls._clean_character_bible_entries(character_bibles)
-        if not cleaned_entries:
-            return prompts
-        pairs: List[Tuple[str, str]] = []
-        for entry in cleaned_entries:
-            label, detail = cls._split_character_bible_entry(entry)
-            if label and detail:
-                pairs.append((label, detail))
-        forced: List[str] = []
-        for prompt in prompts:
-            updated = cls._expand_gendered_pair_reference(prompt, cleaned_entries)
-            for label, detail in pairs:
-                updated = cls._inject_single_character_bible(updated, label, detail)
-            forced.append(cls._postprocess_inline_bible_prompt(updated))
-        return forced
-
-
-    @staticmethod
-    def _object_label_occurrence_count(label: str, texts: List[str]) -> int:
-        norm_label = re.sub(r"\s+", " ", str(label or "").strip().lower())
-        if not norm_label:
-            return 0
-        variants = {norm_label}
-        for prefix in ("the ", "a ", "an "):
-            if norm_label.startswith(prefix):
-                variants.add(norm_label[len(prefix):].strip())
-        count = 0
-        for txt in texts or []:
-            low = re.sub(r"\s+", " ", str(txt or "").lower())
-            if not low:
-                continue
-            if any(re.search(r"\b" + re.escape(v) + r"\b", low) for v in variants if v):
-                count += 1
-        return count
-
-    @classmethod
-    def _filter_object_bibles_by_recurrence(cls, entries: List[str], texts: List[str], min_hits: int = 2) -> List[str]:
-        if not entries:
-            return []
-        kept: List[str] = []
-        seen: set[str] = set()
-        for entry in entries:
-            label, detail = cls._split_character_bible_entry(entry)
-            if not label or not detail:
-                continue
-            if cls._object_label_occurrence_count(label, texts) < min_hits:
-                continue
-            normalized_label = re.sub(r"\s+", " ", label).strip(" ,").lower()
-            full = f"{normalized_label} ({detail})"
-            key = full.lower()
-            if key in seen:
-                continue
-            seen.add(key)
-            kept.append(full)
-        return kept
-    @staticmethod
-    def _ensure_inline_bible_commas(text: str) -> str:
-        if not text:
-            return text
-        updated = str(text)
-        updated = re.sub(r"([A-Za-z][^.,;:!?()]{0,80})\s*\(([^)]+)\)\s*(['’]s)", lambda m: f"{m.group(1).strip()} ({m.group(2).strip()}),", updated)
-        updated = re.sub(r"\b([^.,;:!?()]{1,80}?)\s*\(([^)]+)\)(?!\s*,)", lambda m: f"{m.group(1).strip()} ({m.group(2).strip()}),", updated)
-        updated = re.sub(r"\),\s*,+", "), ", updated)
-        updated = re.sub(r"\),\s+([.!?])", r")\1", updated)
-        updated = re.sub(r"\s{2,}", " ", updated).strip(" ,")
-        return updated
-
-    @classmethod
-    def _dedupe_inline_bibles_per_prompt(cls, prompts: List[str], bible_entries: List[str]) -> List[str]:
-        if not prompts or not bible_entries:
-            return prompts
-        pairs = []
-        for entry in bible_entries:
-            label, detail = cls._split_character_bible_entry(entry)
-            if label and detail:
-                pairs.append((label, detail))
-        pairs.sort(key=lambda item: len(item[0]), reverse=True)
-        fixed: List[str] = []
-        for prompt in prompts:
-            updated = cls._ensure_inline_bible_commas(prompt)
-            for label, detail in pairs:
-                inline_with_comma = f"{label} ({detail}),"
-                inline_without_comma = f"{label} ({detail})"
-                pattern = re.compile(re.escape(inline_with_comma) + r"|" + re.escape(inline_without_comma), re.IGNORECASE)
-                first = True
-                def repl(match):
-                    nonlocal first
-                    if first:
-                        first = False
-                        return inline_with_comma
-                    return label
-                updated = pattern.sub(repl, updated)
-            updated = cls._ensure_inline_bible_commas(updated)
-            fixed.append(updated)
-        return fixed
-
-    @staticmethod
-    def _postprocess_inline_bible_prompt(prompt: str) -> str:
-        text = StorylineGenerator._ensure_inline_bible_commas(prompt)
-        text = re.sub(r"\)\s*,\s*'s\s+", "), ", text)
-        text = re.sub(r"\)\s*,\s*’s\s+", "), ", text)
-
-        def _drop_stacked_article(match: re.Match) -> str:
-            label = match.group(1).strip()
-            prefix = match.group(2) or ""
-            if prefix:
-                return f"{prefix}{label[:1].upper()}{label[1:]}"
-            return label
-
-        text = re.sub(
-            r"(?i)(?:(?:a|an|the)\s+)(the\s+[A-Za-z][^,.;:!?]{0,120}?\([^)]*\),?)",
-            lambda m: _drop_stacked_article(m),
-            text,
-        )
-        text = re.sub(
-            r"(^|[.!?]\s+)(the\s+[A-Za-z][^,.;:!?]{0,120}?\([^)]*\),?)",
-            lambda m: _drop_stacked_article(m),
-            text,
-        )
-        text = re.sub(r"([Tt]he)\s+", r"", text)
-        text = re.sub(r"([Aa]n?)\s+", r"", text)
-        text = re.sub(r"\s+,", ",", text)
-        text = re.sub(r"\s{2,}", " ", text).strip(" ,")
-        return text
-
-    @classmethod
-    def _expand_known_two_character_groups(cls, prompts: List[str], character_bibles: List[str]) -> List[str]:
-        if not prompts or not character_bibles:
-            return prompts
-        pairs = []
-        for entry in character_bibles:
-            label, detail = cls._split_character_bible_entry(entry)
-            if label and detail:
-                pairs.append((label, detail))
-        if len(pairs) != 2:
-            return prompts
-        left = f"{pairs[0][0]} ({pairs[0][1]}), and {pairs[1][0]} ({pairs[1][1]}),"
-        starts = ("the ", "a ", "an ")
-        vague = {"the people", "the group", "the crowd", "the team", "the family"}
-        lowered_labels = {pairs[0][0].lower(), pairs[1][0].lower()}
-        if lowered_labels & vague:
-            return prompts
-        group_patterns = [
-            r"the\s+couple",
-            r"a\s+couple",
-            r"couple",
-            r"the\s+pair",
-            r"a\s+pair",
-            r"pair",
-            r"the\s+duo",
-            r"a\s+duo",
-            r"duo",
-        ]
-        fixed=[]
-        for prompt in prompts:
-            updated = str(prompt or "")
-            # only expand if the prompt does not already contain both known characters inline
-            low = updated.lower()
-            if not all(lbl in low for lbl in lowered_labels):
-                for pat in group_patterns:
-                    updated2 = re.sub(pat, left, updated, count=1, flags=re.I)
-                    if updated2 != updated:
-                        updated = updated2
+    def _lock_section_budget(sections: List[Dict[str, Any]], total: int) -> List[Dict[str, Any]]:
+        if not sections:
+            raise RuntimeError("Blueprint returned no story_sections.")
+        sections = [dict(s) for s in sections if isinstance(s, dict)]
+        counts = [max(1, int(s.get("clip_count") or 1)) for s in sections]
+        # If too many sections for clips, keep the architecture valid by refusing.
+        if len(counts) > total:
+            raise RuntimeError(f"Blueprint created {len(counts)} sections for only {total} clips.")
+        delta = total - sum(counts)
+        if delta > 0:
+            order = list(range(1, max(1, len(counts) - 1))) or [0]
+            pos = 0
+            while delta > 0:
+                counts[order[pos % len(order)]] += 1
+                delta -= 1
+                pos += 1
+        elif delta < 0:
+            need = -delta
+            # Trim resolution first, then largest development sections; never kill a section.
+            order = [len(counts)-1] + sorted(range(max(0, len(counts)-1)), key=lambda i: (-counts[i], i))
+            while need > 0:
+                changed = False
+                for i in order:
+                    if need <= 0:
                         break
-            updated = cls._postprocess_inline_bible_prompt(updated)
-            fixed.append(updated)
-        return fixed
-
-    def _generate_object_bibles(self, *, idea: str, story_outline: List[str], draft_prompts: List[str], shot_count: int, style_hint: str, t2i_model_hint: str) -> List[str]:
-        source_parts: List[str] = []
-        if story_outline:
-            source_parts.append("Story beats:\n" + "\n".join(f"{idx+1}. {beat}" for idx, beat in enumerate(story_outline)))
-        if draft_prompts:
-            source_parts.append("Draft text-to-image prompts:\n" + "\n".join(f"{idx+1}. {prompt}" for idx, prompt in enumerate(draft_prompts)))
-        source_block = "\n\n".join(source_parts) if source_parts else f"User idea:\n{idea.strip()}"
-        bible_prompt = f"""
-Create an object bible only for distinct recurring or clearly reused story objects that should stay visually consistent across the story.
-
-{source_block}
-
-Global style hint: {style_hint or 'none'}
-Target text-to-image model: {t2i_model_hint or 'none'}
-
-Rules:
-- Return one entry per line.
-- Include only recurring or reused important objects, props, instruments, vehicles, weapons, accessories, or artifacts that matter visually across multiple beats.
-- Good examples: a guitar used through the story, a flying motorcycle, a magic sword, a special helmet, a briefcase, a communicator, a red bicycle.
-- Do not create entries for generic scenery or one-off background items such as rocks, rubble, buildings, roads, benches, lampposts, smoke, fire, trees, or random boxes.
-- Write each line in this exact format: object label (detailed visual identity)
-- Put the descriptive identity inside parentheses immediately after the object label.
-- Keep the object label short and stable, such as the guitar, the flying motorcycle, the briefcase, the silver helmet.
-- The text inside parentheses must be visual and specific: material, color, shape, size, wear, lights, markings, special parts, and other identifying details.
-- Do not write separate explanations, keys, numbers, or summaries.
-- Return only the object bible lines.
-""".strip()
-        raw = self.client.generate(
-            system_prompt=(
-                "You are an offline story and prompt engine. "
-                "Follow the requested format exactly. "
-                "Do not output chain-of-thought, thinking, explanations, JSON, markdown fences, or commentary. "
-                "Return only the requested lines."
-            ),
-            user_prompt=bible_prompt,
-            temperature=0.4,
-            max_tokens=max(800, shot_count * 160),
-        )
-        entries = self._extract_character_bible_lines(raw)
-        cleaned = self._clean_object_bible_entries(entries)
-        recurrence_texts = list(story_outline or []) + list(draft_prompts or [])
-        return self._filter_object_bibles_by_recurrence(cleaned, recurrence_texts, min_hits=2)
-
-    def _inject_object_bibles_into_t2i(self, *, story_outline: List[str], draft_prompts: List[str], object_bibles: List[str], shot_count: int, style_hint: str, negative_hint: str, t2i_model_hint: str) -> List[str]:
-        if not draft_prompts or not object_bibles:
-            return draft_prompts
-        object_bibles = self._clean_object_bible_entries(object_bibles)
-        if not object_bibles:
-            return draft_prompts
-        beats_block = "\n".join(f"{idx+1}. {beat}" for idx, beat in enumerate(story_outline)) if story_outline else "none"
-        draft_block = "\n".join(f"{idx+1}. {draft}" for idx, draft in enumerate(draft_prompts))
-        bible_block = "\n".join(f"- {entry}" for entry in object_bibles)
-        inject_prompt = f"""
-Rewrite the numbered text-to-image prompts below so each prompt injects the matching recurring object bible inline.
-
-Story beats:
-{beats_block}
-
-Object bible:
-{bible_block}
-
-Draft text-to-image prompts:
-{draft_block}
-
-Global style hint: {style_hint or 'none'}
-Negative notes to avoid: {negative_hint or 'none'}
-Target text-to-image model: {t2i_model_hint or 'none'}
-
-Rules:
-- Return exactly {shot_count} numbered prompts.
-- Keep each prompt faithful to its matching story beat and draft prompt.
-- Use the exact same object label from the object bible every time that object appears.
-- When a listed object appears in a prompt, write the label followed immediately by its parenthetical bible and then a comma, for example: the guitar (red electric guitar, white pickguard, worn strap), ...
-- Inject each object bible only once per prompt, even if that same object is mentioned more than once.
-- Only inject recurring important objects from the object bible. Do not start tagging random background scenery.
-- Keep wording natural and rewrite the sentence if needed so the object bible sits cleanly inline.
-- Do not convert the prompt into a legend, key, or explanation.
-- Do not append a separate object section at the end of any prompt.
-- Keep each prompt direct, visual, and usable for text-to-image.
-- Return only the numbered prompts.
-""".strip()
-        prompts = self._generate_numbered_list_with_retry(
-            system_prompt=(
-                "You are an offline story and prompt engine. "
-                "Follow the requested format exactly. "
-                "Do not output chain-of-thought, thinking, explanations, JSON, markdown fences, or commentary. "
-                "Return only the requested numbered lines."
-            ),
-            user_prompt=inject_prompt,
-            expected_count=shot_count,
-            temperature=0.4,
-            max_tokens=max(1200, shot_count * 260),
-            item_kind="numbered prompts",
-        )
-        prompts = self._dedupe_inline_bibles_per_prompt(prompts, object_bibles)
-        return [self._postprocess_inline_bible_prompt(p) for p in prompts]
-
-    def _generate_character_bibles(self, *, idea: str, story_outline: List[str], draft_prompts: List[str], shot_count: int, style_hint: str, t2i_model_hint: str) -> List[str]:
-        source_parts: List[str] = []
-        if story_outline:
-            source_parts.append("Story beats:\n" + "\n".join(f"{idx+1}. {beat}" for idx, beat in enumerate(story_outline)))
-        if draft_prompts:
-            source_parts.append("Draft text-to-image prompts:\n" + "\n".join(f"{idx+1}. {prompt}" for idx, prompt in enumerate(draft_prompts)))
-        source_block = "\n\n".join(source_parts) if source_parts else f"User idea:\n{idea.strip()}"
-        bible_prompt = f"""
-Create a character bible for every distinct recurring or important living character, person, animal, creature, alien, or named figure that appears in the source below.
-
-{source_block}
-
-Global style hint: {style_hint or 'none'}
-Target text-to-image model: {t2i_model_hint or 'none'}
-
-Rules:
-- Return one entry per line.
-- Include humans, animals, aliens, creatures, and named figures that matter visually in the story.
-- If the story clearly has multiple recurring characters with the same role, keep them separate with stable labels such as the first astronaut and the second astronaut.
-- Write each line in this exact format: Name or label (detailed visual identity)
-- Put the descriptive identity inside parentheses immediately after the name or label.
-- Keep the name or label short and natural, such as Peter, his dog, the green alien, the old woman, the taxi driver.
-- The text inside parentheses must be detailed and visual: age or life stage when relevant, build, face, hair or fur, clothing or accessories, colors, species traits, and other stable identifying details.
-- Only include stable appearance traits. Do not include actions, poses, camera framing, current emotion, location, or shot-specific details.
-- Do not write separate explanations, keys, character numbers, or summaries.
-- Do not write lines like character 1 is ..., character 2 is ...
-- Do not group different characters together in one line.
-- Do not create bible entries for props, objects, rubble, vehicles, buildings, weapons, scenery, or other non-living things.
-- Use one stable label per character and keep it natural, for example: the superhero, the young child, his dog, Peter, the old woman.
-- Return only the character bible lines.
-""".strip()
-        raw = self.client.generate(
-            system_prompt=(
-                "You are an offline story and prompt engine. "
-                "Follow the requested format exactly. "
-                "Do not output chain-of-thought, thinking, explanations, JSON, markdown fences, or commentary. "
-                "Return only the requested lines."
-            ),
-            user_prompt=bible_prompt,
-            temperature=0.5,
-            max_tokens=max(600, shot_count * 220),
-        )
-        initial_entries = self._clean_character_bible_entries(self._extract_character_bible_lines(raw))
-        return self._strengthen_character_bibles(
-            entries=initial_entries,
-            idea=idea,
-            story_outline=story_outline,
-            draft_prompts=draft_prompts,
-            shot_count=shot_count,
-            style_hint=style_hint,
-            t2i_model_hint=t2i_model_hint,
-        )
-
-    def _inject_character_bibles_into_t2i(self, *, story_outline: List[str], draft_prompts: List[str], character_bibles: List[str], shot_count: int, style_hint: str, negative_hint: str, t2i_model_hint: str) -> List[str]:
-        if not draft_prompts or not character_bibles:
-            return draft_prompts
-        character_bibles = self._clean_character_bible_entries(character_bibles)
-        if not character_bibles:
-            return draft_prompts
-        beats_block = "\n".join(f"{idx+1}. {beat}" for idx, beat in enumerate(story_outline)) if story_outline else "none"
-        draft_block = "\n".join(f"{idx+1}. {draft}" for idx, draft in enumerate(draft_prompts))
-        bible_block = "\n".join(f"- {entry}" for entry in character_bibles)
-        inject_prompt = f"""
-Rewrite the numbered text-to-image prompts below so each prompt injects the matching character bible inline.
-
-Story beats:
-{beats_block}
-
-Character bible:
-{bible_block}
-
-Draft text-to-image prompts:
-{draft_block}
-
-Global style hint: {style_hint or 'none'}
-Negative notes to avoid: {negative_hint or 'none'}
-Target text-to-image model: {t2i_model_hint or 'none'}
-
-Rules:
-- Return exactly {shot_count} numbered prompts.
-- Keep each prompt faithful to its matching story beat and draft prompt.
-- Use the exact same character label from the character bible every time that character appears.
-- Keep labels consistent across all prompts. Do not switch between forms like a superhero, superhero, and the superhero. Pick the bible label and reuse it.
-- Only inject a character bible when that character is a clear visible subject or important visible entity in that shot. Do not force a character bible into environment-only or object-focused shots.
-- When a listed character appears in a prompt, write the label followed immediately by its parenthetical bible and then a comma, for example: the superhero (detail...), moves through the scene.
-- Inject each character bible only once per prompt, even if that same character is mentioned more than once in the sentence.
-- Do not create character bibles for props, objects, rubble, vehicles, buildings, weapons, or scenery.
-- Do not convert the prompt into a legend, key, cast list, or explanation.
-- Do not add lines like character 1 is ..., character 2 is ...
-- Do not append a separate character section at the end of any prompt.
-- Keep possessive wording natural and readable. Rewrite the sentence if needed so the inline bible does not become awkward.
-- Keep each prompt direct, visual, and usable for text-to-image.
-- Return only the numbered prompts.
-""".strip()
-        prompts = self._generate_numbered_list_with_retry(
-            system_prompt=(
-                "You are an offline story and prompt engine. "
-                "Follow the requested format exactly. "
-                "Do not output chain-of-thought, thinking, explanations, JSON, markdown fences, or commentary. "
-                "Return only the requested numbered lines."
-            ),
-            user_prompt=inject_prompt,
-            expected_count=shot_count,
-            temperature=0.4,
-            max_tokens=max(1200, shot_count * 260),
-            item_kind="numbered prompts",
-        )
-        prompts = self._force_character_bibles_in_prompts(prompts, character_bibles)
-        prompts = self._dedupe_inline_bibles_per_prompt(prompts, character_bibles)
-        return [self._postprocess_inline_bible_prompt(p) for p in prompts]
-
-    def _generate_numbered_list_with_retry(self, *, system_prompt: str, user_prompt: str, expected_count: int, temperature: float, max_tokens: int, item_kind: str) -> List[str]:
-        raw = self.client.generate(system_prompt=system_prompt, user_prompt=user_prompt, temperature=temperature, max_tokens=max_tokens)
-        try:
-            return self._extract_numbered_lines(raw, expected_count)
-        except RuntimeError as first_error:
-            first_pass: List[str] = []
-            for probe in (expected_count - 1, max(1, expected_count // 2), 1):
-                if probe < 1:
-                    continue
-                try:
-                    first_pass = self._extract_numbered_lines(raw, probe)
+                    if counts[i] > 1:
+                        counts[i] -= 1
+                        need -= 1
+                        changed = True
+                if not changed:
                     break
-                except Exception:
+            if need:
+                raise RuntimeError("Could not reconcile blueprint section budget with requested shot count.")
+        for sec, count in zip(sections, counts):
+            sec["clip_count"] = count
+        return sections
+
+    @staticmethod
+    def _slot_targets(sections: List[Dict[str, Any]], total: int) -> List[Dict[str, Any]]:
+        out = []
+        slot = 1
+        for sec_i, sec in enumerate(sections, 1):
+            count = int(sec.get("clip_count") or 0)
+            for local_i in range(1, count + 1):
+                if slot > total:
+                    break
+                out.append({
+                    "slot": slot,
+                    "section_index": sec_i,
+                    "section": str(sec.get("title") or f"Section {sec_i}"),
+                    "role": str(sec.get("role") or "development"),
+                    "purpose": str(sec.get("purpose") or ""),
+                    "must_achieve": str(sec.get("must_achieve") or ""),
+                    "section_beat": f"{local_i}/{count}",
+                })
+                slot += 1
+        if len(out) != total:
+            raise RuntimeError(f"Blueprint produced {len(out)} slot targets; expected {total}.")
+        return out
+
+    @staticmethod
+    def _duplicate_issue(beats: List[Dict[str, Any]]) -> Optional[str]:
+        sigs = [_sig(str(b.get("beat") or "")) for b in beats]
+        for i in range(len(sigs)):
+            for j in range(i + 1, len(sigs)):
+                if not sigs[i] or not sigs[j]:
                     continue
-            have = len(first_pass)
-            if have <= 0 or have >= expected_count:
-                raise first_error
-            missing = expected_count - have
-            self._log(f"Model returned {have}/{expected_count} {item_kind}; requesting the remaining {missing} item(s)...")
-            continuation_prompt = f"""
-The previous answer for {item_kind} stopped early.
-You already returned the first {have} items.
-Now continue and return exactly the missing items only.
+                inter = len(sigs[i] & sigs[j])
+                union = len(sigs[i] | sigs[j]) or 1
+                if inter >= 5 and inter / union >= 0.72:
+                    return f"story slots {i+1} and {j+1} are near-duplicate events"
+        return None
 
-Continue from item {have + 1} through item {expected_count}.
-Do not repeat items 1 through {have}.
-Do not restart from 1.
-Keep the same format and return only numbered lines.
+    @staticmethod
+    def _story_section_guidance(target_duration: float, shot_count: int) -> Tuple[int, int]:
+        """Return duration-aware *creative guidance* for blueprint section count.
 
-Original request:
-{user_prompt}
+        These values express the usual amount of narrative movement expected for the
+        selected runtime. They are deliberately guidance rather than a hard act count:
+        the blueprint may use fewer sections when another section would only be filler,
+        or more when the premise genuinely benefits from it. The purpose is to stop a
+        longer story from stretching a small number of story phases across too many clips.
+        """
+        duration = max(1.0, float(target_duration or 0.0))
+        shots = max(1, int(shot_count or 1))
 
-Partial output already received:
-{raw}
-""".strip()
-            continuation_raw = self.client.generate(
-                system_prompt=system_prompt,
-                user_prompt=continuation_prompt,
-                temperature=max(0.2, min(temperature, 0.45)),
-                max_tokens=max_tokens,
+        # Typical section depth by runtime. Keep short stories compact, then add
+        # narrative movements gradually as more runtime becomes available.
+        if duration < 120:          # below 2 minutes
+            lo, hi = 5, 5
+        elif duration < 180:        # 2:00 up to 3:00
+            lo, hi = 6, 6
+        elif duration < 300:        # 3:00 up to 5:00
+            lo, hi = 7, 7
+        elif duration < 480:        # 5:00 up to 8:00
+            lo, hi = 8, 8
+        elif duration < 720:        # 8:00 up to 12:00
+            lo, hi = 9, 9
+        elif duration < 900:        # 12:00 up to 15:00
+            lo, hi = 10, 10
+        elif duration < 1200:       # 15:00 up to 20:00
+            lo, hi = 11, 11
+        elif duration < 1500:       # 20:00 up to 25:00
+            lo, hi = 12, 12
+        else:                        # 25 minutes and above
+            lo, hi = 13, 15
+
+        # Never guide the model toward more sections than available clip slots.
+        hi = min(hi, shots)
+        lo = min(lo, hi)
+        return max(1, lo), max(1, hi)
+
+    def _build_blueprint(self, idea: str, style: str, shot_count: int, target_duration: float, reference_guidance: str = "", audio_context: str = "", genre_preset: str = "", genre_story_guidance: str = "") -> Dict[str, Any]:
+        section_min, section_max = self._story_section_guidance(target_duration, shot_count)
+        blueprint_max_tokens = int(min(10000, max(4200, 2600 + (section_max * 320))))
+        system = (
+            "You are the senior story architect inside FrameVision. Write the STORY structure only. "
+            "Do not write camera directions, image prompts, shot lists, or video-generation prompts. "
+            "The user's idea is authoritative. Preserve explicit plot obligations, but turn them into a causal beginning-to-ending story. "
+            "Each section is a narrative scene/phase in which something changes. Avoid filler endings, repeated reactions, alternate views, or scenery-only sections. "
+            "Return JSON only with title, story_summary, recurring_subjects, required_story_elements and story_sections. "
+            "Each story section contains title, role, purpose, must_achieve and coverage_weight. coverage_weight is only relative complexity from 1 to 3; it is NOT a clip count."
+        )
+        user = f"""AUTHORITATIVE IDEA:
+{idea}
+
+STYLE / PRESENTATION:
+{style or '[none]'}
+
+STORY GENRE / FORMAT LOCK:
+{genre_preset or '[none]'}
+
+NARRATIVE GRAMMAR FOR THAT GENRE:
+{genre_story_guidance or '[none]'}
+
+REFERENCE GUIDANCE (identity only):
+{reference_guidance or '[none]'}
+
+AUDIO / LYRIC CONTEXT (pacing only):
+{audio_context or '[none]'}
+
+Approximate finished runtime: {target_duration:.1f} seconds. FrameVision can render about {shot_count} clips later, but DO NOT design one story event per clip. Build the story first.
+For this runtime, aim for roughly {section_min}-{section_max} meaningful narrative sections when useful. Use fewer if more would be filler. The resolution belongs at the end.
+
+Return exactly:
+{{
+  "title": "...",
+  "story_summary": "complete causal beginning-to-ending summary",
+  "recurring_subjects": [{{"id":"char_1","name":"...","type":"character|creature|object","continuity_role":"..."}}],
+  "required_story_elements": ["..."],
+  "story_sections": [{{"title":"...","role":"setup|development|escalation|climax|resolution","purpose":"...","must_achieve":"...","coverage_weight":2}}]
+}}"""
+        obj = self._json_call(system, user, "blueprint", max_tokens=blueprint_max_tokens)
+        if not isinstance(obj, dict):
+            raise RuntimeError("Blueprint response was not an object.")
+        raw_sections = obj.get("story_sections")
+        if not isinstance(raw_sections, list):
+            raise RuntimeError("Blueprint is missing story_sections.")
+        sections: List[Dict[str, Any]] = []
+        for sec in raw_sections:
+            if not isinstance(sec, dict):
+                continue
+            title = _clean_line(sec.get("title"))
+            purpose = _clean_line(sec.get("purpose"))
+            must = _clean_line(sec.get("must_achieve") or purpose)
+            role = _clean_line(sec.get("role") or "development").lower()
+            try:
+                weight = int(sec.get("coverage_weight") or sec.get("clip_count") or 1)
+            except Exception:
+                weight = 1
+            weight = max(1, min(3, weight))
+            if title and purpose:
+                sections.append({"title": title, "role": role, "purpose": purpose, "must_achieve": must, "coverage_weight": weight})
+        if not sections:
+            raise RuntimeError("Blueprint returned no usable story sections.")
+        if len(sections) > shot_count:
+            raise RuntimeError(f"Blueprint created {len(sections)} story sections for only {shot_count} available clips.")
+
+        # Convert relative scene complexity into the exact clip budget in Python. The
+        # story architect never has to reason about exact clip numbering/allocation.
+        counts = [1 for _ in sections]
+        remaining = shot_count - len(sections)
+        weights = [max(1, int(x.get("coverage_weight") or 1)) for x in sections]
+        while remaining > 0:
+            best = max(range(len(sections)), key=lambda i: (weights[i] / max(1, counts[i]), -i))
+            counts[best] += 1
+            remaining -= 1
+        for sec, count in zip(sections, counts):
+            sec["clip_count"] = int(count)
+
+        subjects = [dict(x) for x in (obj.get("recurring_subjects") or []) if isinstance(x, dict)]
+        required = [_clean_line(x) for x in (obj.get("required_story_elements") or []) if _clean_line(x)]
+        if not required:
+            required = [idea]
+        return {
+            "title": _clean_line(obj.get("title") or "Planner Story"),
+            "story_summary": _clean_line(obj.get("story_summary") or idea),
+            "recurring_subjects": subjects,
+            "required_story_elements": required,
+            "story_sections": sections,
+        }
+
+    def _build_scenes(self, style: str, blueprint: Dict[str, Any], genre_preset: str = "", genre_story_guidance: str = "") -> List[Dict[str, Any]]:
+        """Expand each story section into a screenplay-like scene using fresh, narrow calls."""
+        scenes: List[Dict[str, Any]] = []
+        sections = list(blueprint.get("story_sections") or [])
+        previous_exit = ""
+        for idx, sec in enumerate(sections, 1):
+            next_sec = sections[idx] if idx < len(sections) else None
+            system = (
+                "You are the scene writer inside FrameVision. Expand ONE locked story section into a complete visible scene. "
+                "Do not write camera angles, shot numbers, image prompts, or model instructions. Write action, blocking, dialogue/reactions only when story-relevant, and cause-and-effect progression. "
+                "The scene must begin from entry_state and end in a materially changed exit_state. Break the scene into ordered action_units; each action unit must advance what happens rather than describe another view of the same moment. Return JSON only."
             )
-            combined = (raw.strip() + "\n" + continuation_raw.strip()).strip()
-            return self._extract_numbered_lines(combined, expected_count)
+            user = f"""LOCKED STORY SUMMARY:
+{blueprint.get('story_summary','')}
 
-    def _refine_prompt_list(self, *, kind: str, source_beats: List[str], draft_prompts: List[str], shot_count: int, style_hint: str, negative_hint: str, t2i_model_hint: str = "", i2v_model_hint: str = "") -> List[str]:
-        if not source_beats or not draft_prompts:
-            return draft_prompts
-        beats_block = "\n".join(f"{idx+1}. {beat}" for idx, beat in enumerate(source_beats))
-        draft_block = "\n".join(f"{idx+1}. {draft}" for idx, draft in enumerate(draft_prompts))
-        style_hint = self._clean_style_hint(style_hint)
-        negative_hint = self._normalize_prompt_text(negative_hint)
-        if kind == "t2i":
-            refine_prompt = f"""
-Rewrite the numbered text-to-image prompts below so each line stays faithful to its matching story beat.
+CURRENT SECTION:
+{json.dumps(sec, ensure_ascii=False, indent=2)}
 
-Story beats:
-{beats_block}
+STYLE (presentation only):
+{style or '[none]'}
 
-Draft prompts:
-{draft_block}
+STORY GENRE / FORMAT LOCK:
+{genre_preset or '[none]'}
 
-Global style hint: {style_hint or 'none'}
-Negative notes to avoid: {negative_hint or 'none'}
-Target text-to-image model: {t2i_model_hint or 'none'}
+GENRE STORY GUIDANCE:
+{genre_story_guidance or '[none]'}
 
-Rules:
-- Return exactly {shot_count} numbered prompts.
-- Keep each prompt faithful to its matching story beat.
-- Do not invent outcomes, props, or resolutions that are not in the beat.
-- Do not change the core action, subject, or setting.
-- Keep each line image-focused and concrete.
-- Do not add camera movement.
-- Keep the wording compact and usable.
-- Return only the numbered prompts.
-""".strip()
-            max_tokens = shot_count * 170
-        else:
-            refine_prompt = f"""
-Rewrite the numbered image-to-video prompts below so each line stays faithful to its matching story beat and source image prompt.
+PREVIOUS SCENE EXIT STATE:
+{previous_exit or '[story beginning]'}
 
-Story beats:
-{beats_block}
+NEXT SECTION PURPOSE (destination only; do not write it yet):
+{json.dumps(next_sec, ensure_ascii=False, indent=2) if next_sec else '[final section]'}
 
-Draft prompts:
-{draft_block}
+Return exactly:
+{{"scene":{{"title":"...","entry_state":"...","scene_text":"...","action_units":["event 1","event 2"],"exit_state":"..."}}}}"""
+            obj = self._json_call(system, user, f"scene {idx}", max_tokens=3600)
+            raw = obj.get("scene") if isinstance(obj, dict) and isinstance(obj.get("scene"), dict) else obj
+            if not isinstance(raw, dict):
+                raise RuntimeError(f"Scene {idx} did not return a scene object.")
+            units = [_clean_line(x) for x in (raw.get("action_units") or []) if _clean_line(x)]
+            scene_text = _clean_line(raw.get("scene_text"))
+            entry = _clean_line(raw.get("entry_state") or previous_exit or sec.get("purpose"))
+            exit_state = _clean_line(raw.get("exit_state") or sec.get("must_achieve"))
+            if not scene_text or not units or not exit_state:
+                raise RuntimeError(f"Scene {idx} is missing scene_text, action_units or exit_state.")
+            scene = {
+                "scene_index": idx,
+                "title": _clean_line(raw.get("title") or sec.get("title") or f"Scene {idx}"),
+                "role": _clean_line(sec.get("role") or "development"),
+                "purpose": _clean_line(sec.get("purpose") or ""),
+                "must_achieve": _clean_line(sec.get("must_achieve") or ""),
+                "entry_state": entry,
+                "scene_text": scene_text,
+                "action_units": units,
+                "exit_state": exit_state,
+                "clip_count": int(sec.get("clip_count") or 1),
+            }
+            scenes.append(scene)
+            previous_exit = exit_state
+        return scenes
 
-Global style hint: {style_hint or 'none'}
-Target image-to-video model: {i2v_model_hint or 'none'}
+    def _build_coverage(self, blueprint: Dict[str, Any], scenes: List[Dict[str, Any]], shot_count: int) -> List[Dict[str, Any]]:
+        """Break each complete scene into renderable clips. Story content is already locked."""
+        out: List[Dict[str, Any]] = []
+        slot = 1
+        for scene in scenes:
+            count = max(1, int(scene.get("clip_count") or 1))
+            system = (
+                "You are the shot-coverage planner inside FrameVision. The scene is LOCKED. Break its action into the requested number of chronological video clips. "
+                "Do not invent new plot, repeat one event from multiple angles, or use reaction/scenery shots merely to fill the quota. Every significant action unit must be covered once across the clips. "
+                "Each clip needs a concrete before_state, event, and after_state. after_state of one clip should naturally lead into the next. Return JSON only."
+            )
+            user = f"""LOCKED SCENE:
+{json.dumps(scene, ensure_ascii=False, indent=2)}
 
-Rules:
-- Return exactly {shot_count} numbered prompts.
-- This is for image-to-video: start from an already existing image and animate what is visible in that image.
-- Keep each prompt faithful to its matching story beat.
-- Focus on one main visible action per shot.
-- Optional: add one small secondary motion or one simple camera move only if useful.
-- Prefer actions over poses. Do not write poster captions, static pose descriptions, or appearance-only lines.
-- Do not invent resolutions, props, or actions that are not in the beat.
-- Do not flatten the action into idle breathing, standing, or drifting unless the beat itself is calm.
-- Keep each line compact, motion-first, and directly usable for animation.
-- Return only the numbered prompts.
-""".strip()
-            max_tokens = shot_count * 150
-        return self._generate_numbered_list_with_retry(system_prompt=(
-            "You are an offline story and prompt engine. "
-            "Follow the requested format exactly. "
-            "Do not output chain-of-thought, thinking, explanations, JSON, markdown fences, or commentary. "
-            "Return only the requested numbered lines. "
-            "Keep the writing concrete, visual, direct, and faithful to the source beats. "
-            "For image-to-video, favor visible action over static pose or appearance descriptions."
-        ), user_prompt=refine_prompt, expected_count=shot_count, temperature=0.45, max_tokens=max_tokens, item_kind=f"{kind} prompts")
+REQUIRED CLIPS FOR THIS SCENE: {count}
 
-    def generate_project(
-        self,
-        *,
-        title: str,
-        idea: str,
-        shot_count: int,
-        include_story_outline: bool,
-        generate_t2i: bool,
-        generate_i2v: bool,
-        style_hint: str,
-        negative_hint: str,
-        use_character_bible: bool,
-        use_object_bible: bool,
-        t2i_model_hint: str,
-        i2v_model_hint: str,
-    ) -> StoryProject:
-        if shot_count < 1:
-            raise ValueError("Shot count must be at least 1.")
-        if not idea.strip():
-            raise ValueError("Idea is empty.")
-        if not (generate_t2i or generate_i2v):
-            raise ValueError("Enable at least text-to-image or image-to-video.")
+LOCKED RECURRING SUBJECT IDS/NAMES:
+{json.dumps(blueprint.get('recurring_subjects') or [], ensure_ascii=False, indent=2)}
 
-        story_outline: List[str] = []
-        character_bibles: List[str] = []
-        object_bibles: List[str] = []
-        t2i_prompts: List[str] = []
-        i2v_prompts: List[str] = []
+Return exactly {count} items:
+{{"shots":[{{"before_state":"...","event":"...","after_state":"...","reference_ids":["..."]}}]}}"""
+            obj = self._json_call(system, user, f"coverage scene {scene['scene_index']}", max_tokens=max(2600, count * 900))
+            shots = obj.get("shots") if isinstance(obj, dict) else None
+            if not isinstance(shots, list) or len(shots) != count or not all(isinstance(x, dict) for x in shots):
+                # Deterministic fallback: partition the locked action units instead of
+                # asking the same LLM prompt over and over.
+                units = list(scene.get("action_units") or [])
+                if not units:
+                    raise RuntimeError(f"Coverage for scene {scene['scene_index']} returned the wrong number of shots.")
+                groups: List[List[str]] = [[] for _ in range(count)]
+                for i, unit in enumerate(units):
+                    groups[min(count - 1, int(i * count / max(1, len(units))))].append(unit)
+                shots = []
+                state = _clean_line(scene.get("entry_state"))
+                for i, group in enumerate(groups):
+                    event = _clean_line(" Then ".join(group) or scene.get("scene_text"))
+                    after = _clean_line(scene.get("exit_state") if i == count - 1 else event)
+                    shots.append({"before_state": state, "event": event, "after_state": after, "reference_ids": []})
+                    state = after
+
+            for local_i, item in enumerate(shots, 1):
+                event = _clean_line(item.get("event"))
+                before = _clean_line(item.get("before_state") or (scene.get("entry_state") if local_i == 1 else out[-1].get("after_state")))
+                after = _clean_line(item.get("after_state") or (scene.get("exit_state") if local_i == count else event))
+                if not event:
+                    raise RuntimeError(f"Coverage scene {scene['scene_index']} shot {local_i} returned an empty event.")
+                out.append({
+                    "slot": slot,
+                    "scene_index": int(scene["scene_index"]),
+                    "section": scene["title"],
+                    "role": scene["role"],
+                    "purpose": scene["purpose"],
+                    "must_achieve": scene["must_achieve"],
+                    "before_state": before,
+                    "beat": event,
+                    "after_state": after,
+                    "reference_ids": [str(x) for x in (item.get("reference_ids") or []) if str(x).strip()],
+                })
+                slot += 1
+        if len(out) != shot_count:
+            raise RuntimeError(f"Scene coverage produced {len(out)} clips; expected {shot_count}.")
+        issue = self._duplicate_issue(out)
+        if issue:
+            self._log(f"[story] Warning: {issue}. Keeping locked coverage instead of restarting the entire story.")
+        return out
+
+    def _build_beats(self, idea: str, style: str, blueprint: Dict[str, Any], shot_count: int, quality_feedback: str = "") -> List[Dict[str, Any]]:
+        """Create the locked shot list.
+
+        The built-in 2B model occasionally returns fewer list items than requested even
+        when the JSON itself is valid.  A wrong item count is therefore treated as a
+        recoverable generation error, not as a fatal workflow error.  We retry the
+        batch once, then fall back to one slot at a time while preserving the exact
+        locked blueprint.
+        """
+        targets = self._slot_targets(blueprint["story_sections"], shot_count)
+        all_beats: List[Dict[str, Any]] = []
+
+        def _one_beat(target: Dict[str, Any], previous_beats: List[Dict[str, Any]]) -> Dict[str, Any]:
+            system = (
+                "You are the story-beat writer inside FrameVision. The story architecture and this slot are LOCKED. "
+                "Write one concrete NEW chronological event for this slot only. Do not redesign the story or repeat an earlier event. "
+                "The event must create a visible or narrative state change. Return JSON only as "
+                "{\"beat\":\"...\",\"reference_ids\":[\"...\"]}."
+            )
+            user = (
+                f"USER IDEA:\n{idea}\n\nSTYLE:\n{style or '[none]'}\n\nLOCKED STORY SUMMARY:\n{blueprint['story_summary']}\n\n"
+                f"MANDATORY STORY ELEMENTS:\n{json.dumps(blueprint.get('required_story_elements') or [idea], ensure_ascii=False, indent=2)}\n\n"
+                f"LOCKED SLOT:\n{json.dumps(target, ensure_ascii=False, indent=2)}\n\n"
+                + (f"PREVIOUS BEATS — continue after these and do not repeat them:\n{json.dumps(previous_beats, ensure_ascii=False, indent=2)}\n\n" if previous_beats else "")
+                + "Return one beat object only."
+            )
+            obj = self._json_call(system, user, f"shot {target['slot']}", max_tokens=1800)
+            if isinstance(obj, dict) and isinstance(obj.get("beat"), str):
+                item = obj
+            elif isinstance(obj, dict) and isinstance(obj.get("beats"), list) and len(obj["beats"]) == 1 and isinstance(obj["beats"][0], dict):
+                item = obj["beats"][0]
+            else:
+                raise RuntimeError(f"Shot {target['slot']} did not return one beat object.")
+            beat = _clean_line(item.get("beat"))
+            if not beat:
+                raise RuntimeError(f"Shot {target['slot']} returned an empty beat.")
+            return {
+                "slot": int(target["slot"]), "section": target["section"], "role": target["role"],
+                "purpose": target["purpose"], "must_achieve": target["must_achieve"], "beat": beat,
+                "reference_ids": [str(x) for x in (item.get("reference_ids") or []) if str(x).strip()],
+            }
+
+        for start in range(1, shot_count + 1, 5):
+            end = min(shot_count, start + 4)
+            chunk_targets = targets[start-1:end]
+            next_targets = targets[end:min(shot_count, end+3)]
+            system = (
+                "You are the story-beat writer inside FrameVision. The complete story architecture is already locked. "
+                "Write exactly one concrete NEW chronological event for each supplied slot target. Do not redesign the story, rush ahead, repeat an earlier event, or create another clip merely to show the same event from a new angle. "
+                "Every beat must cause a visible or narrative state change: an action begins or completes, new information changes behavior, an obstacle alters the plan, a location transition advances the objective, or a consequence forces the next event. "
+                "If several slots belong to one section they must develop that phase through distinct cause-and-effect events. Return JSON only: {\"beats\":[{\"beat\":\"...\",\"reference_ids\":[\"...\"]}]} ."
+            )
+            base_user = (
+                f"USER IDEA:\n{idea}\n\nSTYLE:\n{style or '[none]'}\n\nLOCKED STORY SUMMARY:\n{blueprint['story_summary']}\n\n"
+                f"LOCKED RECURRING SUBJECTS:\n{json.dumps(blueprint['recurring_subjects'], ensure_ascii=False, indent=2)}\n\n"
+                f"MANDATORY STORY ELEMENTS FROM USER IDEA — the complete beat list must cover these:\n{json.dumps(blueprint.get('required_story_elements') or [idea], ensure_ascii=False, indent=2)}\n\n"
+                f"LOCKED FULL BLUEPRINT:\n{json.dumps(blueprint['story_sections'], ensure_ascii=False, indent=2)}\n\n"
+                f"EXACT TARGETS FOR SLOTS {start}-{end}:\n{json.dumps(chunk_targets, ensure_ascii=False, indent=2)}\n\n"
+                + (f"NEXT TARGETS FOR CONTEXT ONLY:\n{json.dumps(next_targets, ensure_ascii=False, indent=2)}\n\n" if next_targets else "")
+                + (f"ALL PREVIOUS BEATS — continue after these and do not retell them:\n{json.dumps(all_beats, ensure_ascii=False, indent=2)}\n\n" if all_beats else "")
+                + (f"QUALITY-GATE CORRECTION FROM PREVIOUS PASS:\n{quality_feedback}\n\n" if quality_feedback else "")
+            )
+
+            raw = None
+            for semantic_attempt in range(1, 3):
+                correction = "" if semantic_attempt == 1 else (
+                    f"\n\nCORRECTION: Your previous valid JSON had the wrong number of items. "
+                    f"Return EXACTLY {len(chunk_targets)} beat objects, one for every supplied slot, in the same order. Do not omit or merge slots."
+                )
+                try:
+                    obj = self._json_call(system, base_user + correction + f"\n\nReturn exactly {len(chunk_targets)} beat objects in chronological order.", f"shots {start}-{end}", max_tokens=4200)
+                except Exception:
+                    self._log(f"[story] Shot list batch {start}-{end} could not produce valid JSON; switching this batch to individual shots.")
+                    break
+                candidate = obj.get("beats") if isinstance(obj, dict) else None
+                if isinstance(candidate, list) and len(candidate) == len(chunk_targets) and all(isinstance(x, dict) for x in candidate):
+                    raw = candidate
+                    break
+                got = len(candidate) if isinstance(candidate, list) else 0
+                self._log(f"[story] Shot list batch {start}-{end} returned {got}/{len(chunk_targets)} items; retrying.")
+
+            if raw is None:
+                self._log(f"[story] Shot list batch {start}-{end} is incomplete; generating those slots individually.")
+                for target in chunk_targets:
+                    all_beats.append(_one_beat(target, all_beats))
+                continue
+
+            for idx, item in enumerate(raw):
+                beat = _clean_line(item.get("beat"))
+                if not beat:
+                    target = chunk_targets[idx]
+                    self._log(f"[story] Shot {target['slot']} beat was empty; regenerating that slot.")
+                    all_beats.append(_one_beat(target, all_beats))
+                    continue
+                target = chunk_targets[idx]
+                all_beats.append({
+                    "slot": int(target["slot"]), "section": target["section"], "role": target["role"],
+                    "purpose": target["purpose"], "must_achieve": target["must_achieve"], "beat": beat,
+                    "reference_ids": [str(x) for x in (item.get("reference_ids") or []) if str(x).strip()],
+                })
+        issue = self._duplicate_issue(all_beats)
+        if issue:
+            raise RuntimeError("Story quality check rejected plan: " + issue)
+        return all_beats
+
+    def _build_bibles(self, idea: str, style: str, blueprint: Dict[str, Any], beats: List[Dict[str, Any]], use_character_bible: bool, use_object_bible: bool, predefined: Optional[List[str]], predefined_entries: Optional[List[Dict[str, Any]]] = None) -> Tuple[List[str], List[str], Dict[str, Any]]:
+        """Build one continuity bible and bind it to the already-locked story.
+
+        The blueprint owns recurring-subject IDs. The LLM may describe those subjects,
+        but it is not allowed to invent a second ID namespace or a second shot-cast plan.
+        Shot bindings come from the locked beat reference_ids plus explicit subject-name
+        mentions in each beat. This makes the bible a consumer of the story rather than
+        a competing planner.
+        """
+        predefined = [_clean_line(x) for x in (predefined or []) if _clean_line(x)]
+        predefined_entries = [x for x in (predefined_entries or []) if isinstance(x, dict)]
+        recurring = [x for x in (blueprint.get("recurring_subjects") or []) if isinstance(x, dict)]
+
+        def _aliases(name: str) -> List[str]:
+            full = _clean_line(name)
+            out: List[str] = [full] if full else []
+            words = [w for w in re.findall(r"[A-Za-z0-9]+", full) if len(w) >= 4]
+            # A final role noun such as "guard" in "Night Guard" is useful because
+            # story beats often shorten the recurring subject name after introduction.
+            if len(words) >= 2:
+                out.append(words[-1])
+            return list(dict.fromkeys([x for x in out if x]))
+
+        def _predefined_character_items() -> List[Dict[str, Any]]:
+            out: List[Dict[str, Any]] = []
+            if predefined_entries:
+                for idx, rec in enumerate(predefined_entries, 1):
+                    prompt = _clean_line(rec.get("prompt") or "")
+                    if not prompt:
+                        continue
+                    codeword = _clean_line(rec.get("codeword") or "")
+                    out.append({
+                        "id": f"U{idx}",
+                        "display_name": codeword or f"Character {idx}",
+                        "role_tags": ([codeword] if codeword else []),
+                        "identity_anchor": prompt,
+                        "wardrobe_anchor": "",
+                        "source": "user",
+                    })
+                return out
+            for idx, line in enumerate(predefined or [], 1):
+                name = _clean_line(str(line).split(":", 1)[0]) or f"Character {idx}"
+                out.append({
+                    "id": f"U{idx}",
+                    "display_name": name,
+                    "role_tags": [name],
+                    "identity_anchor": _clean_line(line),
+                    "wardrobe_anchor": "",
+                    "source": "user",
+                })
+            return out
+
+        manual_characters = _predefined_character_items()
+        bundle: Dict[str, Any] = {
+            "characters": list(manual_characters),
+            "objects": [],
+            "shot_bindings": {},
+            "source_subjects": recurring,
+            "mode": "manual_override" if manual_characters and not use_character_bible else "automatic",
+        }
+
+        # Own Character Bible is the escape hatch/override. When normal Character Bible
+        # is OFF, do not generate a second automatic character identity set.
+        want_auto_characters = bool(use_character_bible)
+        want_auto_objects = bool(use_object_bible)
+
+        if want_auto_characters or want_auto_objects:
+            system = (
+                "You are the continuity editor inside FrameVision. The story and recurring-subject IDs are already LOCKED. "
+                "Your only job is to define a stable reusable VISUAL identity for each supplied recurring subject. "
+                "Do not invent plot events, do not invent new recurring subjects, do not rename IDs, and do not decide which shots contain which subjects. "
+                "Return JSON only with keys characters and objects. Every returned item must use the exact id supplied in RECURRING SUBJECTS and include display_name, role_tags, identity_anchor, and optional wardrobe_anchor. "
+                "Describe the visible identity appropriate to the subject itself. A person should receive stable physical and clothing details; an animal, creature, alien, vehicle, machine, prop, or other subject should receive the appropriate stable visual traits for that subject rather than human anatomy. "
+                "Make identity_anchor specific enough that an image model can reproduce the same subject across many independent images. "
+                "User-provided character bibles are authoritative and must not be replaced."
+            )
+            base_user = f"""USER IDEA:\n{idea}\n\nSTYLE:\n{style or '[none]'}\n\nLOCKED STORY SUMMARY:\n{blueprint['story_summary']}\n\nRECURRING SUBJECTS - IDs ARE IMMUTABLE:\n{json.dumps(recurring, ensure_ascii=False, indent=2)}\n\nUSER-PROVIDED CHARACTER BIBLES (authoritative):\n{json.dumps(predefined, ensure_ascii=False, indent=2)}\n\nReturn JSON only."""
+
+            parsed: Dict[str, Any] = {}
+            missing_ids: List[str] = []
+            expected_ids = {str(x.get("id") or "").strip() for x in recurring if str(x.get("id") or "").strip()}
+            for semantic_attempt in range(1, 3):
+                correction = ""
+                if missing_ids:
+                    correction = "\n\nCORRECTION: You omitted these locked recurring subject IDs: " + ", ".join(missing_ids) + ". Return them using exactly those IDs."
+                # This is the one story stage whose JSON output grows with the total
+                # clip count because it contains recurring identities plus shot bindings.
+                # Keep short jobs at the old budget, but scale long stories instead of
+                # truncating a 10-minute continuity bible at 4200 tokens.
+                _bible_subjects = len((blueprint or {}).get("recurring_subjects") or [])
+                _bible_max_tokens = int(min(16000, max(4200, 2200 + (len(beats) * 110) + (_bible_subjects * 180))))
+                obj = self._json_call(system, base_user + correction, "continuity bibles", max_tokens=_bible_max_tokens)
+                parsed = obj if isinstance(obj, dict) else {}
+                returned_ids = set()
+                for key in ("characters", "objects"):
+                    for raw in (parsed.get(key) or []) if isinstance(parsed.get(key), list) else []:
+                        if isinstance(raw, dict):
+                            rid = str(raw.get("id") or "").strip()
+                            if rid:
+                                returned_ids.add(rid)
+                # Only require locked subjects that the selected bible types intend to keep.
+                # If both are on (normal Planner mode), every recurring subject must survive.
+                if want_auto_characters and want_auto_objects:
+                    missing_ids = sorted(expected_ids - returned_ids)
+                else:
+                    missing_ids = []
+                if not missing_ids:
+                    break
+                self._log(f"[story] Continuity bible omitted {len(missing_ids)} recurring subject(s); retrying.")
+
+            recurring_by_id = {str(x.get("id") or "").strip(): x for x in recurring if str(x.get("id") or "").strip()}
+            recurring_by_name = {_name_key(x.get("name") or ""): x for x in recurring if _name_key(x.get("name") or "")}
+
+            def _normalize(raw_items: Any, source_kind: str) -> List[Dict[str, Any]]:
+                out: List[Dict[str, Any]] = []
+                seen: set[str] = set()
+                for raw in raw_items if isinstance(raw_items, list) else []:
+                    if not isinstance(raw, dict):
+                        continue
+                    rid = str(raw.get("id") or "").strip()
+                    name = _clean_line(raw.get("display_name") or raw.get("name") or "")
+                    src = recurring_by_id.get(rid)
+                    if src is None and name:
+                        src = recurring_by_name.get(_name_key(name))
+                    if src is None:
+                        # Ignore invented subjects. This is a continuity bible, not a cast creator.
+                        continue
+                    rid = str(src.get("id") or "").strip()
+                    if not rid or rid in seen:
+                        continue
+                    seen.add(rid)
+                    display_name = _clean_line(src.get("name") or name or rid)
+                    role_tags = [_clean_line(x) for x in (raw.get("role_tags") or []) if _clean_line(x)]
+                    for a in _aliases(display_name):
+                        if a not in role_tags:
+                            role_tags.append(a)
+                    identity = _clean_line(raw.get("identity_anchor") or raw.get("visual_identity") or raw.get("description") or "")
+                    wardrobe = _clean_line(raw.get("wardrobe_anchor") or raw.get("wardrobe") or "")
+                    if not identity:
+                        identity = _clean_line(src.get("continuity_role") or display_name)
+                    out.append({
+                        "id": rid,
+                        "display_name": display_name,
+                        "role_tags": role_tags,
+                        "identity_anchor": identity,
+                        "wardrobe_anchor": wardrobe,
+                        "source": "llm",
+                        "source_type": _clean_line(src.get("type") or source_kind),
+                    })
+                return out
+
+            auto_chars = _normalize(parsed.get("characters"), "character") if want_auto_characters else []
+            auto_objs = _normalize(parsed.get("objects"), "object") if want_auto_objects else []
+
+            # If a model put a recurring subject in the opposite array, preserve the
+            # identity instead of losing it. IDs/names still come from the locked blueprint.
+            normalized_all = {str(x.get("id")): x for x in auto_chars + auto_objs}
+            for src in recurring:
+                sid = str(src.get("id") or "").strip()
+                if not sid or sid in normalized_all:
+                    continue
+                # Search the opposite/raw arrays by ID or name.
+                found = None
+                for key in ("characters", "objects"):
+                    for raw in (parsed.get(key) or []) if isinstance(parsed.get(key), list) else []:
+                        if not isinstance(raw, dict):
+                            continue
+                        if str(raw.get("id") or "").strip() == sid or _name_key(raw.get("display_name") or raw.get("name") or "") == _name_key(src.get("name") or ""):
+                            found = raw
+                            break
+                    if found:
+                        break
+                if found:
+                    item = _normalize([found], "subject")
+                    if item:
+                        normalized_all[sid] = item[0]
+
+            if want_auto_characters:
+                # Character/creature-like entries returned in characters stay characters.
+                bundle["characters"] = list(manual_characters) + [x for x in normalized_all.values() if str(x.get("id")) in {str(c.get("id")) for c in auto_chars}]
+            if want_auto_objects:
+                bundle["objects"] = [x for x in normalized_all.values() if str(x.get("id")) in {str(o.get("id")) for o in auto_objs}]
+
+            # Ensure no locked recurring subject disappears just because the LLM put it
+            # into an unexpected array. Use the blueprint type only to choose storage;
+            # visual identity itself remains entirely LLM-authored.
+            have = {str(x.get("id")) for x in bundle["characters"] + bundle["objects"]}
+            for sid, item in normalized_all.items():
+                if sid in have:
+                    continue
+                src_type = _name_key(item.get("source_type") or "")
+                if src_type in {"object", "prop", "item", "vehicle", "machine", "device"}:
+                    if want_auto_objects:
+                        bundle["objects"].append(item)
+                elif want_auto_characters:
+                    bundle["characters"].append(item)
+
+        char_map = {str(c.get("id")): c for c in bundle["characters"] if isinstance(c, dict)}
+        obj_map = {str(o.get("id")): o for o in bundle["objects"] if isinstance(o, dict)}
+        source_to_kind: Dict[str, str] = {}
+        for cid in char_map:
+            source_to_kind[cid] = "character"
+        for oid in obj_map:
+            source_to_kind[oid] = "object"
+
+        # Build shot bindings from the LOCKED story, not from a second LLM cast guess.
+        for beat in beats or []:
+            slot = int(beat.get("slot") or 0)
+            beat_text = _clean_line(beat.get("beat") or "")
+            refs = [str(x).strip() for x in (beat.get("reference_ids") or []) if str(x).strip()]
+            cids: List[str] = []
+            oids: List[str] = []
+
+            def _add_subject(sid: str) -> None:
+                if sid in char_map and sid not in cids:
+                    cids.append(sid)
+                if sid in obj_map and sid not in oids:
+                    oids.append(sid)
+
+            for sid in refs:
+                _add_subject(sid)
+
+            # Beat writers occasionally omit a reference_id even while explicitly
+            # naming the subject in the beat (the museum guard case). Reconcile that
+            # omission deterministically from the locked recurring-subject names.
+            for sid, item in char_map.items():
+                aliases = [item.get("display_name"), item.get("id")] + list(item.get("role_tags") or [])
+                if _subject_present(beat_text, [str(x) for x in aliases if x], []):
+                    _add_subject(sid)
+            for sid, item in obj_map.items():
+                aliases = [item.get("display_name"), item.get("id")] + list(item.get("role_tags") or [])
+                if _subject_present(beat_text, [str(x) for x in aliases if x], []):
+                    _add_subject(sid)
+
+            # Manual override: bind only by the user's codeword/name. Do not run an
+            # automatic character detector behind the user's back.
+            if manual_characters and not use_character_bible:
+                for item in manual_characters:
+                    aliases = [item.get("display_name")] + list(item.get("role_tags") or [])
+                    if _subject_present(beat_text, [str(x) for x in aliases if x], []):
+                        uid = str(item.get("id") or "")
+                        if uid and uid not in cids:
+                            cids.append(uid)
+
+            bundle["shot_bindings"][f"S{slot:02d}"] = {"character_ids": cids, "object_ids": oids}
+
+        char_lines = _ensure_unique_identity_lines([_compose_identity_line(c, "character") for c in bundle["characters"]])
+        object_lines = _ensure_unique_identity_lines([_compose_identity_line(o, "object") for o in bundle["objects"]])
+        return char_lines, object_lines, bundle
+
+    def _build_shot_prompts(self, idea: str, style: str, blueprint: Dict[str, Any], beats: List[Dict[str, Any]], character_bibles: List[str], object_bibles: List[str], t2i_model_hint: str, i2v_model_hint: str, continuity_bundle: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+        """Direct each locked coverage clip with one fresh, narrow LLM call."""
+        continuity_bundle = continuity_bundle or {}
+        character_map = {str(x.get("id")): x for x in (continuity_bundle.get("characters") or []) if isinstance(x, dict) and x.get("id")}
+        object_map = {str(x.get("id")): x for x in (continuity_bundle.get("objects") or []) if isinstance(x, dict) and x.get("id")}
+        shot_bindings = continuity_bundle.get("shot_bindings") if isinstance(continuity_bundle.get("shot_bindings"), dict) else {}
+        out: List[Dict[str, Any]] = []
+
+        def _subjects(shot_no: int) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+            rec = shot_bindings.get(f"S{shot_no:02d}") if isinstance(shot_bindings.get(f"S{shot_no:02d}"), dict) else {}
+            chars = [character_map[cid] for cid in (rec.get("character_ids") or []) if cid in character_map]
+            objs = [object_map[oid] for oid in (rec.get("object_ids") or []) if oid in object_map]
+            return chars, objs
 
         system = (
-            "You are an offline story and prompt engine. "
-            "Follow the requested format exactly. "
-            "Do not output chain-of-thought, thinking, explanations, JSON, markdown fences, or commentary. "
-            "Return only the requested numbered lines. "
-            "Keep the writing concrete, visual, and direct."
+            "You are the final shot director inside FrameVision. You do NOT write or alter story. Direct ONE already-locked clip. "
+            "The start_frame_prompt must depict the supplied before_state immediately before the event happens. The video_prompt must execute the supplied event and visibly reach the after_state. "
+            "Do not repeat the original story idea, do not import actions from other clips, and do not replace the event with generic camera motion, posing, scenery, blinking, breathing, or another angle. "
+            "Use only the supplied visible-subject identities. Camera language may support the action but may not become the action. Return JSON only."
         )
 
-        style_hint = self._clean_style_hint(style_hint)
-        negative_hint = re.sub(r"\s+", " ", str(negative_hint or "").strip())
-        t2i_model_hint = re.sub(r"\s+", " ", str(t2i_model_hint or "").strip())
-        i2v_model_hint = re.sub(r"\s+", " ", str(i2v_model_hint or "").strip())
+        for idx, beat in enumerate(beats, 1):
+            chars, objs = _subjects(idx)
+            cast = {
+                "characters": chars,
+                "objects": objs,
+                "continuity_line": _identity_prefix_for_shot(chars, objs),
+            }
+            previous_after = _clean_line(beats[idx-2].get("after_state")) if idx > 1 else ""
+            next_event = _clean_line(beats[idx].get("beat")) if idx < len(beats) else ""
+            user = f"""STYLE / LOOK:
+{style or '[none]'}
 
-        self._log(f"Project: {title.strip() or 'Untitled project'}")
-        self._log(f"Idea: {idea.strip()}")
-        self._log(f"Shot count: {shot_count}")
-        self._log(f"Active style: {style_hint or 'none'}")
-        self._log(f"Negative notes: {negative_hint or 'none'}")
-        self._log(f"Text-to-image model: {t2i_model_hint or 'none'}")
-        self._log(f"Image-to-video model: {i2v_model_hint or 'none'}")
-        self._log(f"Character bible: {'on' if use_character_bible else 'off'}")
+LOCKED CLIP {idx}:
+{json.dumps({
+                'before_state': beat.get('before_state'),
+                'event': beat.get('beat'),
+                'after_state': beat.get('after_state'),
+                'scene': beat.get('section'),
+            }, ensure_ascii=False, indent=2)}
 
-        if include_story_outline:
-            self._log("Generating story outline...")
-            outline_prompt = f"""
-Create exactly {shot_count} numbered story beats for a visual story.
+VISIBLE SUBJECT IDENTITIES FOR THIS CLIP ONLY:
+{json.dumps(cast, ensure_ascii=False, indent=2)}
 
-User idea: {idea.strip()}
-Style notes: {style_hint.strip() or 'none'}
-Negative notes to avoid: {negative_hint.strip() or 'none'}
-Target text-to-image model: {t2i_model_hint or 'none'}
-Target image-to-video model: {i2v_model_hint or 'none'}
+PREVIOUS CLIP END (continuity only):
+{previous_after or '[none]'}
 
-Rules:
-- Write exactly {shot_count} numbered beats.
-- Each beat must describe one clear event or moment.
-- Keep each beat grounded, visual, and specific.
-- Build actual progression from beginning to ending.
-- Avoid generic filler, repeated mood labels, and poetic padding.
-- Avoid camera language unless the user asked for it.
-- No commentary before or after the list.
-""".strip()
-            story_outline = self._generate_numbered_list_with_retry(
-                system_prompt=system,
-                user_prompt=outline_prompt,
-                expected_count=shot_count,
-                temperature=0.7,
-                max_tokens=shot_count * 120,
-                item_kind="story beats",
-            )
-            self._log(self._format_lines_for_log("Story outline", story_outline))
+NEXT CLIP EVENT (do not perform it yet):
+{next_event or '[none]'}
 
-        seed_text = "\n".join(f"{idx+1}. {beat}" for idx, beat in enumerate(story_outline)) if story_outline else idea.strip()
+TARGET IMAGE MODEL: {t2i_model_hint or '[unspecified]'}
+TARGET VIDEO MODEL: {i2v_model_hint or '[unspecified]'}
 
-        if generate_t2i:
-            self._log("Generating text-to-image prompts...")
-            t2i_prompt = f"""
-Using the source below, create exactly {shot_count} numbered prompts for text-to-image.
+Return exactly:
+{{"shot":{{"purpose":"...","continuity_change":"...","start_frame_prompt":"...","video_prompt":"..."}}}}"""
+            obj = self._json_call(system, user, f"direct shot {idx}", max_tokens=2600)
+            item = obj.get("shot") if isinstance(obj, dict) and isinstance(obj.get("shot"), dict) else obj
+            if not isinstance(item, dict):
+                raise RuntimeError(f"Shot {idx} did not return a shot object.")
+            sf = _clean_line(item.get("start_frame_prompt"))
+            vp = _clean_line(item.get("video_prompt"))
+            if not sf or not vp:
+                raise RuntimeError(f"Shot {idx} is missing start_frame_prompt or video_prompt.")
+            sf = _inject_bound_identities(sf, chars, objs)
+            out.append({
+                "section": beat["section"],
+                "purpose": _clean_line(item.get("purpose") or beat.get("purpose")),
+                "change": _clean_line(item.get("continuity_change") or beat.get("after_state") or beat.get("beat")),
+                "visual": sf,
+                "i2v": vp,
+                "beat": beat["beat"],
+                "before_state": beat.get("before_state") or "",
+                "after_state": beat.get("after_state") or "",
+                "reference_ids": beat.get("reference_ids") or [],
+                "present_character_ids": [str(c.get("id")) for c in chars],
+                "present_object_ids": [str(o.get("id")) for o in objs],
+            })
+        return out
 
-Source:
-{seed_text}
+    def generate_project(self, *, title: str, idea: str, shot_count: int, include_story_outline: bool = True,
+                         generate_t2i: bool = True, generate_i2v: bool = True, style_hint: str = "",
+                         negative_hint: str = "", use_character_bible: bool = True, use_object_bible: bool = True,
+                         t2i_model_hint: str = "", i2v_model_hint: str = "", predefined_character_bibles: Optional[List[str]] = None,
+                         target_duration_sec: float = 0.0, **extra: Any) -> StoryProject:
+        reference_guidance = _clean_line(extra.get("reference_guidance") or "")
+        audio_context = _clean_line(extra.get("audio_context") or "")
+        genre_preset = _clean_line(extra.get("genre_preset") or "")
+        genre_story_guidance = _clean_line(extra.get("genre_story_guidance") or "")
+        genre_video_prefix = str(extra.get("genre_video_prefix") or "").strip()
+        genre_video_suffix = str(extra.get("genre_video_suffix") or "").strip()
+        idea = _clean_line(idea)
+        style_hint = _clean_line(style_hint)
+        if not idea:
+            raise RuntimeError("Planner idea is empty.")
+        shot_count = max(1, int(shot_count))
+        target_duration_sec = float(target_duration_sec or shot_count * 5.0)
 
-Global style hint: {style_hint.strip() or 'none'}
-Negative notes to avoid: {negative_hint.strip() or 'none'}
-Target text-to-image model: {t2i_model_hint or 'none'}
+        self._log(f"[story] Story pipeline v1.5-style: story -> scenes -> coverage -> continuity -> model prompts ({shot_count} clips)")
+        self._log("[story] Stage 1/5: creating story architecture")
+        blueprint = self._build_blueprint(idea, style_hint, shot_count, target_duration_sec, reference_guidance, audio_context, genre_preset, genre_story_guidance)
+        self._log("[story] Story sections: " + " | ".join(f"{s['title']}->{s['clip_count']} clip(s)" for s in blueprint['story_sections']))
 
-Rules:
-- Each prompt must describe one strong image.
-- Focus on subject, setting, visible action, composition, and important details.
-- Keep each prompt direct and usable.
-- Do not write camera movement.
-- Do not mention previous or next prompts.
-- Avoid repeated filler such as "the mood is" unless truly needed.
-- Return only the {shot_count} numbered prompts.
-""".strip()
-            t2i_prompts = self._generate_numbered_list_with_retry(
-                system_prompt=system,
-                user_prompt=t2i_prompt,
-                expected_count=shot_count,
-                temperature=0.65,
-                max_tokens=shot_count * 180,
-                item_kind="text-to-image prompts",
-            )
-            self._log("Refining text-to-image prompts for beat accuracy...")
-            t2i_prompts = self._refine_prompt_list(
-                kind="t2i",
-                source_beats=story_outline if story_outline else [idea.strip()] * shot_count,
-                draft_prompts=t2i_prompts,
-                shot_count=shot_count,
-                style_hint=style_hint,
-                negative_hint=negative_hint,
-                t2i_model_hint=t2i_model_hint,
-                i2v_model_hint=i2v_model_hint,
-            )
-            if use_character_bible:
-                self._log("Generating character bible...")
-                character_bibles = self._generate_character_bibles(
-                    idea=idea,
-                    story_outline=story_outline,
-                    draft_prompts=t2i_prompts,
-                    shot_count=shot_count,
-                    style_hint=style_hint,
-                    t2i_model_hint=t2i_model_hint,
-                )
-                self._log(self._format_lines_for_log("Character bible", character_bibles))
-                if character_bibles:
-                    self._log("Injecting character bible into text-to-image prompts...")
-                    t2i_prompts = self._inject_character_bibles_into_t2i(
-                        story_outline=story_outline if story_outline else [idea.strip()] * shot_count,
-                        draft_prompts=t2i_prompts,
-                        character_bibles=character_bibles,
-                        shot_count=shot_count,
-                        style_hint=style_hint,
-                        negative_hint=negative_hint,
-                        t2i_model_hint=t2i_model_hint,
-                    )
-            if use_object_bible:
-                self._log("Generating recurring object bible...")
-                object_bibles = self._generate_object_bibles(
-                    idea=idea,
-                    story_outline=story_outline,
-                    draft_prompts=t2i_prompts,
-                    shot_count=shot_count,
-                    style_hint=style_hint,
-                    t2i_model_hint=t2i_model_hint,
-                )
-                self._log(self._format_lines_for_log("Object bible", object_bibles))
-                if object_bibles:
-                    self._log("Injecting recurring object bible into text-to-image prompts...")
-                    t2i_prompts = self._inject_object_bibles_into_t2i(
-                        story_outline=story_outline if story_outline else [idea.strip()] * shot_count,
-                        draft_prompts=t2i_prompts,
-                        object_bibles=object_bibles,
-                        shot_count=shot_count,
-                        style_hint=style_hint,
-                        negative_hint=negative_hint,
-                        t2i_model_hint=t2i_model_hint,
-                    )
-            if use_character_bible and character_bibles:
-                t2i_prompts = self._expand_known_two_character_groups(t2i_prompts, character_bibles)
-            t2i_prompts = self._apply_style_to_prompt_list(t2i_prompts, style_hint)
-            self._log(self._format_lines_for_log("Text-to-image prompts", t2i_prompts))
+        self._log("[story] Stage 2/5: expanding story sections into complete scenes")
+        scenes = self._build_scenes(style_hint, blueprint, genre_preset, genre_story_guidance)
+        for sc in scenes:
+            self._log(f"[story] scene {sc['scene_index']:02d}: {sc['title']} | {sc['entry_state']} -> {sc['exit_state']}")
 
+        self._log("[story] Stage 3/5: breaking scenes into chronological clip coverage")
+        beats = self._build_coverage(blueprint, scenes, shot_count)
+        for b in beats:
+            self._log(f"[story] clip {b['slot']:02d} [{b['section']}]: {b['beat']}")
+
+        self._log("[story] Stage 4/5: creating continuity bibles")
+        # The continuity stage consumes the already-locked coverage. It does not write story.
+        chars, objects, continuity_bundle = self._build_bibles("", style_hint, blueprint, beats, use_character_bible, use_object_bible, predefined_character_bibles, extra.get("predefined_character_entries"))
+
+        self._log("[story] Stage 5/5: directing each locked clip for the selected models")
+        directed = self._build_shot_prompts("", style_hint, blueprint, beats, chars, objects, t2i_model_hint, i2v_model_hint, continuity_bundle)
+
+        t2i = [d["visual"] for d in directed] if generate_t2i else []
         if generate_i2v:
-            self._log("Generating image-to-video prompts...")
-            source_for_i2v = t2i_prompts if t2i_prompts else story_outline
-            if not source_for_i2v:
-                source_for_i2v = [idea.strip()] * shot_count
-
-            i2v_seed = "\n".join(f"{idx+1}. {item}" for idx, item in enumerate(source_for_i2v))
-            i2v_prompt = f"""
-Use the same scene order below to create exactly {shot_count} numbered prompts for image-to-video.
-
-Source prompts:
-{i2v_seed}
-
-Global style hint: {style_hint.strip() or 'none'}
-Target image-to-video model: {i2v_model_hint or 'none'}
-
-Rules:
-- This is for image-to-video, not text-to-image. Start from an already existing image and describe how it animates.
-- Each line must describe what actually changes or moves in the shot.
-- Keep the same main subject and setting from the source prompt.
-- Focus on visible action first, not appearance or pose.
-- Use one main action, plus at most one small secondary motion if useful.
-- Add only useful camera motion, and keep it simple.
-- Do not write poster captions, pose descriptions, heroic pose language, or still-image wording like illustration caption.
-- Do not add poetic filler, emotional commentary, or repeated mood labels.
-- Do not pad with lighting essays or cinematic wording unless it affects visible motion.
-- Do not say static, keep the same frame, no movement, gentle wonder, tranquil mood, or similar filler.
-- Return one compact motion prompt per line.
-- Return only the {shot_count} numbered prompts.
-""".strip()
-            i2v_prompts = self._generate_numbered_list_with_retry(
-                system_prompt=system,
-                user_prompt=i2v_prompt,
-                expected_count=shot_count,
-                temperature=0.65,
-                max_tokens=shot_count * 140,
-                item_kind="image-to-video prompts",
-            )
-            self._log("Refining image-to-video prompts for beat accuracy and stronger action...")
-            i2v_prompts = self._refine_prompt_list(
-                kind="i2v",
-                source_beats=story_outline if story_outline else source_for_i2v,
-                draft_prompts=i2v_prompts,
-                shot_count=shot_count,
-                style_hint=style_hint,
-                negative_hint=negative_hint,
-                t2i_model_hint=t2i_model_hint,
-                i2v_model_hint=i2v_model_hint,
-            )
-            i2v_prompts = self._apply_style_to_prompt_list(i2v_prompts, style_hint)
-            self._log(self._format_lines_for_log("Image-to-video prompts", i2v_prompts))
-
-        metadata = {
-            "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "app": APP_NAME,
-            "runner_path": self.client.runner_path,
-            "model_path": self.client.model_path,
-            "ctx_size": self.client.ctx_size,
-            "top_p": self.client.top_p,
-            "style_hint": style_hint,
-            "negative_hint": negative_hint,
-            "include_story_outline": include_story_outline,
-            "generate_t2i": generate_t2i,
-            "generate_i2v": generate_i2v,
-            "use_character_bible": use_character_bible,
-            "use_object_bible": use_object_bible,
-            "t2i_model_hint": t2i_model_hint,
-            "i2v_model_hint": i2v_model_hint,
-        }
+            i2v = []
+            for d in directed:
+                body = str(d["i2v"] or "").strip()
+                if genre_video_prefix and genre_video_suffix:
+                    # Hard wrapper is applied after the LLM finishes. The LLM never sees
+                    # or rewrites these Prompt Builder locks.
+                    body = "\n\n".join(x for x in (genre_video_prefix, body, genre_video_suffix) if str(x or "").strip()).strip()
+                i2v.append(body)
+        else:
+            i2v = []
+        outline = [b["beat"] for b in beats] if include_story_outline else []
+        story_bible = [f"{s['title']} [{s['role']}]: {s['purpose']} MUST: {s['must_achieve']}" for s in blueprint["story_sections"]]
+        shot_plan = []
+        per = target_duration_sec / max(1, shot_count)
+        for idx, d in enumerate(directed, 1):
+            shot_plan.append({
+                "shot": idx,
+                "beat_index": idx,
+                "section": d["section"],
+                "purpose": d["purpose"],
+                "change": d["change"],
+                "visual": d["visual"],
+                "duration_sec": round(per, 3),
+                "reference_ids": d.get("reference_ids") or [],
+                "present_character_ids": d.get("present_character_ids") or [],
+                "present_object_ids": d.get("present_object_ids") or [],
+            })
 
         return StoryProject(
-            title=title.strip() or "Untitled project",
-            idea=idea.strip(),
+            title=_clean_line(blueprint.get("title") or title or "Planner Story"),
+            idea=idea,
             shot_count=shot_count,
-            story_outline=story_outline,
-            character_bibles=character_bibles,
-            object_bibles=object_bibles,
-            text_to_image_prompts=t2i_prompts,
-            image_to_video_prompts=i2v_prompts,
-            metadata=metadata,
+            story_outline=outline,
+            character_bibles=chars,
+            object_bibles=objects,
+            text_to_image_prompts=t2i,
+            image_to_video_prompts=i2v,
+            metadata={
+                "engine": "agent_story_replacement_v15",
+                "architecture": "story->scenes->coverage->continuity->model_prompts",
+                "style_hint": style_hint,
+                "genre_preset": genre_preset,
+                "genre_story_guidance": genre_story_guidance,
+                "genre_video_lock_applied": bool(genre_video_prefix and genre_video_suffix),
+                "negative_hint": negative_hint,
+                "t2i_model_hint": t2i_model_hint,
+                "i2v_model_hint": i2v_model_hint,
+                "blueprint": blueprint,
+                "scenes": scenes,
+                "reference_guidance_present": bool(reference_guidance),
+                "audio_context_present": bool(audio_context),
+                "continuity_bundle": continuity_bundle,
+                "story_scale": {
+                    "shot_count": int(shot_count),
+                    "target_duration_sec": float(target_duration_sec),
+                    "story_section_guidance": list(self._story_section_guidance(target_duration_sec, shot_count)),
+                },
+            },
+            story_bible=story_bible,
+            narrative_beats=[b["beat"] for b in beats],
+            shot_plan=shot_plan,
         )
 
-
-# -----------------------------
-# JSON persistence
-# -----------------------------
-def save_project_json(project: StoryProject, path: str) -> None:
-    target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    with open(target, "w", encoding="utf-8") as fh:
-        json.dump(project.to_dict(), fh, indent=2, ensure_ascii=False)
-
-
-def load_project_json(path: str) -> StoryProject:
-    with open(path, "r", encoding="utf-8") as fh:
-        data = json.load(fh)
-    return StoryProject(
-        title=str(data.get("title") or "Untitled project"),
-        idea=str(data.get("idea") or ""),
-        shot_count=int(data.get("shot_count") or 1),
-        story_outline=list(data.get("story_outline") or []),
-        character_bibles=list(data.get("character_bibles") or []),
-        object_bibles=list(data.get("object_bibles") or []),
-        text_to_image_prompts=list(data.get("text_to_image_prompts") or []),
-        image_to_video_prompts=list(data.get("image_to_video_prompts") or []),
-        metadata=dict(data.get("metadata") or {}),
-    )
-
-
-# -----------------------------
-# UI
-# -----------------------------
-class App(tk.Tk):
-    def __init__(self) -> None:
-        super().__init__()
-        self.title(APP_NAME)
-        self.geometry("1320x900")
-        self.minsize(1100, 760)
-
-        APP_DIR.mkdir(parents=True, exist_ok=True)
-        DEFAULT_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-
-        self.worker_queue: "queue.Queue[Tuple[str, Any]]" = queue.Queue()
-        self.worker_thread: Optional[threading.Thread] = None
-        self.current_project: Optional[StoryProject] = None
-        self.settings = self._load_settings()
-
-        self._build_ui()
-        self._apply_settings_to_ui()
-        self.after(120, self._poll_worker_queue)
-
-    def _load_settings(self) -> Dict[str, Any]:
-        if SETTINGS_PATH.exists():
-            try:
-                with open(SETTINGS_PATH, "r", encoding="utf-8") as fh:
-                    data = json.load(fh)
-                    if isinstance(data, dict):
-                        return data
-            except Exception:
-                pass
-        return {
-            "runner_path": "",
-            "model_path": "",
-            "ctx_size": 8192,
-            "top_p": 0.9,
-            "output_dir": str(DEFAULT_OUTPUT_DIR),
-            "last_title": "",
-            "last_idea": "",
-            "last_shot_count": 8,
-            "last_style_hint": "",
-            "last_negative_hint": "",
-            "include_story_outline": True,
-            "generate_t2i": True,
-            "generate_i2v": True,
-            "use_character_bible": False,
-            "use_object_bible": False,
-            "last_t2i_model_hint": "",
-            "last_i2v_model_hint": "",
-        }
-
-    def _save_settings(self) -> None:
-        SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
-        with open(SETTINGS_PATH, "w", encoding="utf-8") as fh:
-            json.dump(self.settings, fh, indent=2, ensure_ascii=False)
-
-    def _build_ui(self) -> None:
-        self.columnconfigure(0, weight=1)
-        self.rowconfigure(0, weight=1)
-
-        notebook = ttk.Notebook(self)
-        notebook.grid(row=0, column=0, sticky="nsew")
-
-        self.tab_generate = ttk.Frame(notebook)
-        self.tab_output = ttk.Frame(notebook)
-        notebook.add(self.tab_generate, text="Generate")
-        notebook.add(self.tab_output, text="Output")
-
-        self.tab_generate.columnconfigure(0, weight=1)
-        self.tab_generate.rowconfigure(0, weight=1)
-        self.generate_canvas = tk.Canvas(self.tab_generate, highlightthickness=0)
-        self.generate_scrollbar = ttk.Scrollbar(self.tab_generate, orient="vertical", command=self.generate_canvas.yview)
-        self.generate_canvas.configure(yscrollcommand=self.generate_scrollbar.set)
-        self.generate_canvas.grid(row=0, column=0, sticky="nsew")
-        self.generate_scrollbar.grid(row=0, column=1, sticky="ns")
-        self.generate_content = ttk.Frame(self.generate_canvas)
-        self.generate_canvas_window = self.generate_canvas.create_window((0, 0), window=self.generate_content, anchor="nw")
-        self.generate_content.bind("<Configure>", self._on_generate_content_configure)
-        self.generate_canvas.bind("<Configure>", self._on_generate_canvas_configure)
-        self.generate_canvas.bind_all("<MouseWheel>", self._on_generate_mousewheel, add="+")
-
-        self._build_generate_tab()
-        self._build_output_tab()
-
-    def _build_generate_tab(self) -> None:
-        tab = self.generate_content
-        for c in range(2):
-            tab.columnconfigure(c, weight=1)
-        tab.rowconfigure(3, weight=1)
-
-        cfg = ttk.LabelFrame(tab, text="Offline LLM")
-        cfg.grid(row=0, column=0, columnspan=2, sticky="nsew", padx=10, pady=10)
-        cfg.columnconfigure(1, weight=1)
-
-        self.runner_var = tk.StringVar()
-        self.model_var = tk.StringVar()
-        self.ctx_var = tk.IntVar(value=8192)
-        self.top_p_var = tk.DoubleVar(value=0.9)
-
-        ttk.Label(cfg, text="llama-server path").grid(row=0, column=0, sticky="w", padx=6, pady=6)
-        ttk.Entry(cfg, textvariable=self.runner_var).grid(row=0, column=1, sticky="ew", padx=6, pady=6)
-        ttk.Button(cfg, text="Browse", command=self._browse_runner).grid(row=0, column=2, padx=6, pady=6)
-
-        ttk.Label(cfg, text="GGUF model path").grid(row=1, column=0, sticky="w", padx=6, pady=6)
-        ttk.Entry(cfg, textvariable=self.model_var).grid(row=1, column=1, sticky="ew", padx=6, pady=6)
-        ttk.Button(cfg, text="Browse", command=self._browse_model).grid(row=1, column=2, padx=6, pady=6)
-
-        ttk.Label(cfg, text="Context size").grid(row=2, column=0, sticky="w", padx=6, pady=6)
-        ttk.Spinbox(cfg, from_=2048, to=65536, increment=1024, textvariable=self.ctx_var, width=12).grid(row=2, column=1, sticky="w", padx=6, pady=6)
-
-        ttk.Label(cfg, text="Top-p").grid(row=2, column=2, sticky="e", padx=6, pady=6)
-        ttk.Spinbox(cfg, from_=0.1, to=1.0, increment=0.05, textvariable=self.top_p_var, width=8).grid(row=2, column=3, sticky="w", padx=6, pady=6)
-
-        prompt = ttk.LabelFrame(tab, text="Story setup")
-        prompt.grid(row=1, column=0, columnspan=2, sticky="nsew", padx=10, pady=(0, 10))
-        prompt.columnconfigure(1, weight=1)
-        prompt.rowconfigure(4, weight=1)
-
-        self.title_var = tk.StringVar()
-        self.shot_count_var = tk.IntVar(value=8)
-        self.style_var = tk.StringVar()
-        self.negative_var = tk.StringVar()
-        self.t2i_model_hint_var = tk.StringVar()
-        self.i2v_model_hint_var = tk.StringVar()
-        self.include_story_var = tk.BooleanVar(value=True)
-        self.gen_t2i_var = tk.BooleanVar(value=True)
-        self.gen_i2v_var = tk.BooleanVar(value=True)
-        self.character_bible_var = tk.BooleanVar(value=False)
-        self.object_bible_var = tk.BooleanVar(value=False)
-
-        ttk.Label(prompt, text="Project title").grid(row=0, column=0, sticky="w", padx=6, pady=6)
-        ttk.Entry(prompt, textvariable=self.title_var).grid(row=0, column=1, sticky="ew", padx=6, pady=6)
-
-        ttk.Label(prompt, text="Shot count").grid(row=0, column=2, sticky="w", padx=6, pady=6)
-        ttk.Spinbox(prompt, from_=1, to=100, textvariable=self.shot_count_var, width=8).grid(row=0, column=3, sticky="w", padx=6, pady=6)
-
-        ttk.Label(prompt, text="Style hint").grid(row=1, column=0, sticky="w", padx=6, pady=6)
-        ttk.Entry(prompt, textvariable=self.style_var).grid(row=1, column=1, columnspan=3, sticky="ew", padx=6, pady=6)
-
-        ttk.Label(prompt, text="Negative hint").grid(row=2, column=0, sticky="w", padx=6, pady=6)
-        ttk.Entry(prompt, textvariable=self.negative_var).grid(row=2, column=1, columnspan=3, sticky="ew", padx=6, pady=6)
-
-        ttk.Label(prompt, text="Text-to-image model").grid(row=3, column=0, sticky="w", padx=6, pady=6)
-        ttk.Entry(prompt, textvariable=self.t2i_model_hint_var).grid(row=3, column=1, sticky="ew", padx=6, pady=6)
-        ttk.Label(prompt, text="Image-to-video model").grid(row=3, column=2, sticky="w", padx=6, pady=6)
-        ttk.Entry(prompt, textvariable=self.i2v_model_hint_var).grid(row=3, column=3, sticky="ew", padx=6, pady=6)
-
-        checks = ttk.Frame(prompt)
-        checks.grid(row=4, column=0, columnspan=4, sticky="w", padx=6, pady=6)
-        ttk.Checkbutton(checks, text="Create story outline", variable=self.include_story_var).pack(side="left", padx=(0, 10))
-        ttk.Checkbutton(checks, text="Create text-to-image prompts", variable=self.gen_t2i_var).pack(side="left", padx=(0, 10))
-        ttk.Checkbutton(checks, text="Create image-to-video prompts", variable=self.gen_i2v_var).pack(side="left", padx=(0, 10))
-        ttk.Checkbutton(checks, text="Character bible", variable=self.character_bible_var).pack(side="left", padx=(0, 10))
-        ttk.Checkbutton(checks, text="Recurring object bible", variable=self.object_bible_var).pack(side="left", padx=(0, 10))
-
-        ttk.Label(prompt, text="Idea / story input").grid(row=5, column=0, sticky="nw", padx=6, pady=6)
-        self.idea_text = ScrolledText(prompt, height=10, wrap="word")
-        self.idea_text.grid(row=5, column=1, columnspan=3, sticky="nsew", padx=6, pady=6)
-
-        actions = ttk.Frame(tab)
-        actions.grid(row=2, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 10))
-        actions.columnconfigure(4, weight=1)
-        ttk.Button(actions, text="Test connection", command=self._test_connection).grid(row=0, column=0, padx=(0, 8))
-        self.generate_button = ttk.Button(actions, text="Generate storyline + prompts", command=self._start_generation)
-        self.generate_button.grid(row=0, column=1, padx=(0, 8))
-        ttk.Button(actions, text="Load JSON", command=self._load_project_dialog).grid(row=0, column=2, padx=(0, 8))
-        ttk.Button(actions, text="Save JSON", command=self._save_project_dialog).grid(row=0, column=3, padx=(0, 8))
-        self.status_var = tk.StringVar(value="Ready.")
-        ttk.Label(actions, textvariable=self.status_var).grid(row=0, column=4, sticky="e")
-
-        logs = ttk.LabelFrame(tab, text="Log")
-        logs.grid(row=3, column=0, columnspan=2, sticky="nsew", padx=10, pady=(0, 10))
-        logs.columnconfigure(0, weight=1)
-        logs.rowconfigure(0, weight=1)
-        self.log_text = ScrolledText(logs, height=18, wrap="word", state="disabled")
-        self.log_text.grid(row=0, column=0, sticky="nsew", padx=6, pady=6)
-        self.log_menu = tk.Menu(self, tearoff=0)
-        self.log_menu.add_command(label="Copy", command=self._copy_log_selection)
-        self.log_menu.add_command(label="Clear logs", command=self._clear_logs)
-        self.log_text.bind("<Button-3>", self._show_log_context_menu)
-
-    def _on_generate_content_configure(self, _event: tk.Event) -> None:
-        self.generate_canvas.configure(scrollregion=self.generate_canvas.bbox("all"))
-
-    def _on_generate_canvas_configure(self, event: tk.Event) -> None:
-        self.generate_canvas.itemconfigure(self.generate_canvas_window, width=event.width)
-
-    def _on_generate_mousewheel(self, event: tk.Event) -> None:
-        widget = self.winfo_containing(event.x_root, event.y_root)
-        if widget is None:
-            return
-        current = widget
-        while current is not None:
-            if current is self.generate_content:
-                delta = int(-event.delta / 120) if getattr(event, "delta", 0) else 0
-                if delta:
-                    self.generate_canvas.yview_scroll(delta, "units")
-                return
-            current = getattr(current, "master", None)
-
-    def _build_output_tab(self) -> None:
-        tab = self.tab_output
-        tab.columnconfigure(0, weight=1)
-        tab.columnconfigure(1, weight=1)
-        tab.columnconfigure(2, weight=1)
-        tab.rowconfigure(1, weight=1)
-
-        top = ttk.Frame(tab)
-        top.grid(row=0, column=0, columnspan=3, sticky="ew", padx=10, pady=10)
-        top.columnconfigure(1, weight=1)
-        self.output_dir_var = tk.StringVar()
-        ttk.Label(top, text="JSON export folder").grid(row=0, column=0, sticky="w", padx=6)
-        ttk.Entry(top, textvariable=self.output_dir_var).grid(row=0, column=1, sticky="ew", padx=6)
-        ttk.Button(top, text="Browse", command=self._browse_output_dir).grid(row=0, column=2, padx=6)
-
-        self.story_box = self._make_output_box(tab, "Story outline", 0)
-        self.t2i_box = self._make_output_box(tab, "Text-to-image prompts", 1)
-        self.i2v_box = self._make_output_box(tab, "Image-to-video prompts", 2)
-
-    def _make_output_box(self, parent: ttk.Frame, title: str, column: int) -> ScrolledText:
-        frame = ttk.LabelFrame(parent, text=title)
-        frame.grid(row=1, column=column, sticky="nsew", padx=10, pady=(0, 10))
-        frame.columnconfigure(0, weight=1)
-        frame.rowconfigure(0, weight=1)
-        box = ScrolledText(frame, wrap="word")
-        box.grid(row=0, column=0, sticky="nsew", padx=6, pady=6)
-        return box
-
-    def _apply_settings_to_ui(self) -> None:
-        self.runner_var.set(str(self.settings.get("runner_path") or ""))
-        self.model_var.set(str(self.settings.get("model_path") or ""))
-        self.ctx_var.set(int(self.settings.get("ctx_size") or 8192))
-        self.top_p_var.set(float(self.settings.get("top_p") or 0.9))
-        self.output_dir_var.set(str(self.settings.get("output_dir") or DEFAULT_OUTPUT_DIR))
-        self.title_var.set(str(self.settings.get("last_title") or ""))
-        self.shot_count_var.set(int(self.settings.get("last_shot_count") or 8))
-        self.style_var.set(str(self.settings.get("last_style_hint") or ""))
-        self.negative_var.set(str(self.settings.get("last_negative_hint") or ""))
-        self.t2i_model_hint_var.set(str(self.settings.get("last_t2i_model_hint") or ""))
-        self.i2v_model_hint_var.set(str(self.settings.get("last_i2v_model_hint") or ""))
-        self.include_story_var.set(bool(self.settings.get("include_story_outline", True)))
-        self.gen_t2i_var.set(bool(self.settings.get("generate_t2i", True)))
-        self.gen_i2v_var.set(bool(self.settings.get("generate_i2v", True)))
-        self.character_bible_var.set(bool(self.settings.get("use_character_bible", False)))
-        self.object_bible_var.set(bool(self.settings.get("use_object_bible", False)))
-        self.idea_text.delete("1.0", "end")
-        self.idea_text.insert("1.0", str(self.settings.get("last_idea") or ""))
-
-    def _sync_settings_from_ui(self) -> None:
-        self.settings.update(
-            {
-                "runner_path": self.runner_var.get().strip(),
-                "model_path": self.model_var.get().strip(),
-                "ctx_size": int(self.ctx_var.get()),
-                "top_p": float(self.top_p_var.get()),
-                "output_dir": self.output_dir_var.get().strip() or str(DEFAULT_OUTPUT_DIR),
-                "last_title": self.title_var.get().strip(),
-                "last_idea": self.idea_text.get("1.0", "end").strip(),
-                "last_shot_count": int(self.shot_count_var.get()),
-                "last_style_hint": self.style_var.get().strip(),
-                "last_negative_hint": self.negative_var.get().strip(),
-                "last_t2i_model_hint": self.t2i_model_hint_var.get().strip(),
-                "last_i2v_model_hint": self.i2v_model_hint_var.get().strip(),
-                "include_story_outline": bool(self.include_story_var.get()),
-                "generate_t2i": bool(self.gen_t2i_var.get()),
-                "generate_i2v": bool(self.gen_i2v_var.get()),
-                "use_character_bible": bool(self.character_bible_var.get()),
-                "use_object_bible": bool(self.object_bible_var.get()),
-            }
-        )
-        self._save_settings()
-
-    def _browse_runner(self) -> None:
-        path = filedialog.askopenfilename(title="Select llama-server executable")
-        if path:
-            self.runner_var.set(path)
-
-    def _browse_model(self) -> None:
-        path = filedialog.askopenfilename(title="Select GGUF model", filetypes=[("GGUF", "*.gguf"), ("All files", "*.*")])
-        if path:
-            self.model_var.set(path)
-
-    def _browse_output_dir(self) -> None:
-        path = filedialog.askdirectory(title="Select export folder")
-        if path:
-            self.output_dir_var.set(path)
-
-    def _show_log_context_menu(self, event: tk.Event) -> str:
-        try:
-            self.log_text.tag_ranges("sel")
-            selected = bool(self.log_text.tag_ranges("sel"))
-        except tk.TclError:
-            selected = False
-        self.log_menu.entryconfigure("Copy", state=("normal" if selected or self.log_text.get("1.0", "end-1c").strip() else "disabled"))
-        self.log_menu.tk_popup(event.x_root, event.y_root)
-        self.log_menu.grab_release()
-        return "break"
-
-    def _copy_log_selection(self) -> None:
-        try:
-            if self.log_text.tag_ranges("sel"):
-                text = self.log_text.get("sel.first", "sel.last")
-            else:
-                text = self.log_text.get("1.0", "end-1c")
-        except tk.TclError:
-            text = self.log_text.get("1.0", "end-1c")
-        if not text:
-            return
-        self.clipboard_clear()
-        self.clipboard_append(text)
-
-    def _clear_logs(self) -> None:
-        self.log_text.configure(state="normal")
-        self.log_text.delete("1.0", "end")
-        self.log_text.configure(state="disabled")
-
-    def _log(self, text: str) -> None:
-        self.log_text.configure(state="normal")
-        self.log_text.insert("end", text.rstrip() + "\n")
-        self.log_text.see("end")
-        self.log_text.configure(state="disabled")
-
-    def _set_outputs(self, project: StoryProject) -> None:
-        self._fill_box(self.story_box, project.story_outline)
-        self._fill_box(self.t2i_box, project.text_to_image_prompts)
-        self._fill_box(self.i2v_box, project.image_to_video_prompts)
-
-    @staticmethod
-    def _fill_box(box: ScrolledText, lines: List[str]) -> None:
-        box.delete("1.0", "end")
-        if not lines:
-            return
-        box.insert("1.0", "\n\n".join(f"[{idx+1:02d}] {line}" for idx, line in enumerate(lines)))
-
-    def _make_client(self) -> LocalLlamaClient:
-        self._sync_settings_from_ui()
-        return LocalLlamaClient(
-            runner_path=self.runner_var.get(),
-            model_path=self.model_var.get(),
-            ctx_size=int(self.ctx_var.get()),
-            top_p=float(self.top_p_var.get()),
-        )
-
-    def _test_connection(self) -> None:
-        self._sync_settings_from_ui()
-        self.generate_button.configure(state="disabled")
-        self.status_var.set("Testing local llama-server...")
-
-        def work() -> None:
-            client = self._make_client()
-            try:
-                client.start()
-                self.worker_queue.put(("log", f"Connected. llama-server is ready on {client.base_url}"))
-                self.worker_queue.put(("status", "Connection test succeeded."))
-            except Exception as exc:
-                self.worker_queue.put(("error", str(exc)))
-            finally:
-                client.stop()
-                self.worker_queue.put(("done", None))
-
-        self.worker_thread = threading.Thread(target=work, daemon=True)
-        self.worker_thread.start()
-
-    def _start_generation(self) -> None:
-        self._sync_settings_from_ui()
-        self.generate_button.configure(state="disabled")
-        self.status_var.set("Generating...")
-        self._log("Starting generation...")
-        self._log("Generated output will be printed into the log before you save any JSON.")
-
-        title = self.title_var.get().strip()
-        idea = self.idea_text.get("1.0", "end").strip()
-        shot_count = int(self.shot_count_var.get())
-        include_story = bool(self.include_story_var.get())
-        gen_t2i = bool(self.gen_t2i_var.get())
-        gen_i2v = bool(self.gen_i2v_var.get())
-        use_character_bible = bool(self.character_bible_var.get())
-        use_object_bible = bool(self.object_bible_var.get())
-        style_hint = self.style_var.get().strip()
-        negative_hint = self.negative_var.get().strip()
-        t2i_model_hint = self.t2i_model_hint_var.get().strip()
-        i2v_model_hint = self.i2v_model_hint_var.get().strip()
-
-        def work() -> None:
-            client = self._make_client()
-            generator = StorylineGenerator(client, log_callback=lambda msg: self.worker_queue.put(("log", msg)))
-            try:
-                self.worker_queue.put(("log", "Launching local llama-server..."))
-                project = generator.generate_project(
-                    title=title,
-                    idea=idea,
-                    shot_count=shot_count,
-                    include_story_outline=include_story,
-                    generate_t2i=gen_t2i,
-                    generate_i2v=gen_i2v,
-                    style_hint=style_hint,
-                    negative_hint=negative_hint,
-                    use_character_bible=use_character_bible,
-                    use_object_bible=use_object_bible,
-                    t2i_model_hint=t2i_model_hint,
-                    i2v_model_hint=i2v_model_hint,
-                )
-                self.worker_queue.put(("project", project))
-                self.worker_queue.put(("log", "Result is visible above in the log and in the output panes. Save to JSON only when you want to keep it."))
-                self.worker_queue.put(("status", "Generation finished."))
-            except Exception as exc:
-                self.worker_queue.put(("error", str(exc)))
-            finally:
-                client.stop()
-                self.worker_queue.put(("done", None))
-
-        self.worker_thread = threading.Thread(target=work, daemon=True)
-        self.worker_thread.start()
-
-    def _poll_worker_queue(self) -> None:
-        try:
-            while True:
-                kind, payload = self.worker_queue.get_nowait()
-                if kind == "log":
-                    self._log(str(payload))
-                elif kind == "status":
-                    self.status_var.set(str(payload))
-                elif kind == "project":
-                    self.current_project = payload
-                    self._set_outputs(payload)
-                    self._log("Generation completed and output panes updated.")
-                elif kind == "error":
-                    self._log(f"ERROR: {payload}")
-                    self.status_var.set("Failed.")
-                    messagebox.showerror(APP_NAME, str(payload))
-                elif kind == "done":
-                    self.generate_button.configure(state="normal")
-        except queue.Empty:
-            pass
-        self.after(120, self._poll_worker_queue)
-
-    def _save_project_dialog(self) -> None:
-        if not self.current_project:
-            messagebox.showinfo(APP_NAME, "Nothing to save yet. Generate or load a project first.")
-            return
-        self._sync_settings_from_ui()
-        initial_dir = self.output_dir_var.get().strip() or str(DEFAULT_OUTPUT_DIR)
-        DEFAULT_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-        safe_name = re.sub(r"[^a-zA-Z0-9_-]+", "_", self.current_project.title).strip("_") or "story_project"
-        path = filedialog.asksaveasfilename(
-            title="Save project JSON",
-            defaultextension=".json",
-            initialdir=initial_dir,
-            initialfile=f"{safe_name}.json",
-            filetypes=[("JSON", "*.json")],
-        )
-        if not path:
-            return
-        save_project_json(self.current_project, path)
-        self.status_var.set(f"Saved: {path}")
-        self._log(f"Saved JSON: {path}")
-
-    def _load_project_dialog(self) -> None:
-        path = filedialog.askopenfilename(title="Load project JSON", filetypes=[("JSON", "*.json")])
-        if not path:
-            return
-        try:
-            project = load_project_json(path)
-        except Exception as exc:
-            messagebox.showerror(APP_NAME, f"Failed to load JSON:\n{exc}")
-            return
-        self.current_project = project
-        self.title_var.set(project.title)
-        self.shot_count_var.set(project.shot_count)
-        self.idea_text.delete("1.0", "end")
-        self.idea_text.insert("1.0", project.idea)
-        self._set_outputs(project)
-        self.character_bible_var.set(bool((project.metadata or {}).get("use_character_bible", False)))
-        self.object_bible_var.set(bool((project.metadata or {}).get("use_object_bible", False)))
-        self.t2i_model_hint_var.set(str((project.metadata or {}).get("t2i_model_hint", "") or ""))
-        self.i2v_model_hint_var.set(str((project.metadata or {}).get("i2v_model_hint", "") or ""))
-        self.status_var.set(f"Loaded: {path}")
-        self._log(f"Loaded JSON: {path}")
-        if getattr(project, "character_bibles", None):
-            self._log(StorylineGenerator._format_lines_for_log("Character bible", project.character_bibles))
-        if getattr(project, "object_bibles", None):
-            self._log(StorylineGenerator._format_lines_for_log("Object bible", project.object_bibles))
-
-
-def main() -> None:
-    app = App()
-    app.mainloop()
-
-
-if __name__ == "__main__":
-    main()

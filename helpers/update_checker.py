@@ -200,9 +200,9 @@ def ack_release(tag: Optional[str]) -> None:
 # ---------- Beta check ----------
 
 BETA_INCLUDE_SUFFIXES = (".py",)  # repo-wide
-BETA_INCLUDE_PREFIXES = ("helpers/", "presets/viz/", "tools/vram_lab/")  # include any file types here
+BETA_INCLUDE_PREFIXES = ("helpers/", "presets/viz/", "presets/extra_env/", "tools/vram_lab/")  # include any file types here
 BETA_EXCLUDE_TOP = {"tools", "models", "output", "presets", ".venv", ".git"}  # when scanning whole tree
-# NOTE: tools/vram_lab is intentionally included above before the top-folder exclude.
+# NOTE: tools/vram_lab and presets/extra_env are intentionally included above before the top-folder exclude.
 # The rest of tools/ can still be skipped because it may contain local/debug files.
 
 @dataclass
@@ -356,11 +356,16 @@ def _auto_update_should_skip(rel: str) -> bool:
             return True
         if rl in AUTO_UPDATE_SKIP_EXACT:
             return True
-        # tools/vram_lab is shipped runtime code and should be updateable.
+        # Shipped runtime/updateable folders.
         if rl.startswith("tools/vram_lab/"):
             return False
+        if rl.startswith("presets/extra_env/"):
+            return False
+
+        # Other tools can still be skipped because they may contain local/debug files.
         if rl.startswith("tools/"):
             return True
+
         return any(rl.startswith(p) for p in AUTO_UPDATE_SKIP_PREFIXES)
     except Exception:
         return True
@@ -455,20 +460,8 @@ class _AutoZipUpdateWorker(QThread):
             self.error.emit(f"{e}\n\n{traceback.format_exc()}")
 
 def _restart_framevision(parent=None) -> None:
-    try:
-        from PySide6.QtWidgets import QApplication
-        app = QApplication.instance()
-    except Exception:
-        app = None
-    try:
-        QProcess.startDetached(sys.executable, sys.argv)
-        if app is not None:
-            app.quit()
-    except Exception as e:
-        try:
-            QMessageBox.warning(parent, "Restart failed", f"Could not restart FrameVision automatically.\n\n{e}")
-        except Exception:
-            pass
+    from helpers.app_lifecycle import request_restart
+    request_restart(parent)
 
 def _format_update_note(title: str | None, info: str | None, indent: str = "  ") -> str:
     """Small plain-text block for update titles/details."""

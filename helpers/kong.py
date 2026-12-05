@@ -41,6 +41,23 @@ PLAYER_JUMP_VELOCITY = -10.5
 BARREL_BASE_SPEED = 2.0
 BARREL_SPAWN_INTERVAL = 2.2  # seconds at level 1 (scales down with level)
 BARREL_RADIUS = 14  # visual radius of barrel body (thumbnail sits inside)
+BARREL_LADDER_DROP_CHANCE = 0.34  # one decision per ladder crossing, not every frame
+BARREL_EDGE_DROP_PAD = 42       # forgiving catch range for the next girder below
+
+# Fun/easter-egg gameplay additions
+HAMMER_DURATION = 7.0
+HAMMER_POWERUP_SIZE = 28
+HAMMER_KILL_SCORE = 25
+HAMMER_PICKUP_SCORE = 20
+
+LEVEL_MODIFIERS = [
+    {"key": "classic", "label": "Classic climb", "barrel_speed": 1.00, "spawn_mul": 1.00, "drop_chance": 0.34, "hammer_chance": 0.55, "hammer_time": 7.0},
+    {"key": "hammer", "label": "Hammer bonus", "barrel_speed": 1.00, "spawn_mul": 1.00, "drop_chance": 0.34, "hammer_chance": 1.00, "hammer_time": 9.0},
+    {"key": "barrel_storm", "label": "Barrel storm", "barrel_speed": 1.05, "spawn_mul": 0.72, "drop_chance": 0.34, "hammer_chance": 0.75, "hammer_time": 7.5},
+    {"key": "climber", "label": "Climber barrels", "barrel_speed": 1.00, "spawn_mul": 1.00, "drop_chance": 0.58, "hammer_chance": 0.60, "hammer_time": 7.0},
+    {"key": "speed", "label": "Fast belts", "barrel_speed": 1.18, "spawn_mul": 0.90, "drop_chance": 0.32, "hammer_chance": 0.65, "hammer_time": 7.0},
+    {"key": "breather", "label": "Breather round", "barrel_speed": 0.86, "spawn_mul": 1.18, "drop_chance": 0.30, "hammer_chance": 0.70, "hammer_time": 8.0},
+]
 
 FONT_NAME = "freesansbold.ttf"  # bundled with pygame
 
@@ -439,8 +456,10 @@ def build_level(level: int) -> Tuple[List[Platform], List[Ladder]]:
 
 class Player:
     def __init__(self, x: float, y: float, sprite: Optional[pygame.Surface] = None):
-        self.w = 60
-        self.h = 70
+        # Slightly smaller player: keeps the retro feel but gives the player
+        # fairer spacing on ladders/platforms and around barrels.
+        self.w = 48
+        self.h = 56
         self.x = x
         self.y = y
         self.vx = 0.0
@@ -536,15 +555,21 @@ class Player:
             self.vy += GRAVITY
 
         self.on_ground = False
-        feet = pygame.Rect(self.rect.x, self.rect.bottom, self.w, 4)
+        # Use a slightly inset foot span instead of only the center point.
+        # The old center-only test could briefly report “not grounded” near edges,
+        # which made the jump/fall state easier to desync.
+        foot_inset = max(4, int(self.w * 0.14))
+        foot_left = self.x + foot_inset
+        foot_right = self.x + self.w - foot_inset
+        feet_bottom = self.y + self.h
         for p in sorted(platforms, key=lambda p: p.y):
             px1 = min(p.x1, p.x2)
             px2 = max(p.x1, p.x2)
-            if feet.centerx >= px1 and feet.centerx <= px2:
-                if abs(feet.top - p.y) <= 6 and self.vy >= 0:
-                    self.on_ground = True
-                    self.last_platform_y = p.y
-                    break
+            has_foot_overlap = foot_right >= px1 and foot_left <= px2
+            if has_foot_overlap and abs(feet_bottom - p.y) <= 7 and self.vy >= 0:
+                self.on_ground = True
+                self.last_platform_y = p.y
+                break
 
         if self.rect.bottom >= HEIGHT and self.vy >= 0:
             self.on_ground = True
@@ -615,37 +640,48 @@ class Player:
             self.vy = 0.0
 
         if not self.on_ladder:
-            prev_bottom = self.rect.bottom - self.vy
+            # Swept landing test: compare the previous and current foot positions
+            # using float coordinates, not just the rounded pygame Rect. This makes
+            # platform landings reliable even during fast falls or a low FPS hitch.
+            prev_bottom = (self.y + self.h) - self.vy
+            current_bottom = self.y + self.h
+            foot_inset = max(4, int(self.w * 0.14))
+            foot_left = self.x + foot_inset
+            foot_right = self.x + self.w - foot_inset
+
             for p in sorted(platforms, key=lambda p: p.y):
                 if self.jumping and self.jump_lock_y is not None and p.y != self.jump_lock_y:
+                    # The jump lock exists to stop cheap upward floor-skips.
+                    # Coordinates go down as floors get lower, so only block
+                    # platforms ABOVE the jump start. Lower platforms must still
+                    # catch the player; otherwise a mistimed jump can fall through
+                    # the level below.
+                    trying_to_land_on_higher_floor = p.y < self.jump_lock_y
+                    if trying_to_land_on_higher_floor:
+                        ys_desc = sorted([pl.y for pl in platforms], reverse=True)
+                        ladder_exception = False
 
-                    ys_desc = sorted([pl.y for pl in platforms], reverse=True)
+                        if len(ys_desc) >= 2 and self.jump_lock_y == ys_desc[0] and p.y == ys_desc[1]:
+                            for lad in ladders:
+                                if lad.y_bottom == p.y and self.rect.colliderect(lad.interact_rect):
+                                    ladder_exception = True
+                                    break
 
-                    ladder_exception = False
+                        if not ladder_exception:
+                            continue
 
-                    if len(ys_desc) >= 2 and self.jump_lock_y == ys_desc[0] and p.y == ys_desc[1]:
-
-                        for lad in ladders:
-
-                            if lad.y_bottom == p.y and self.rect.colliderect(lad.interact_rect):
-
-                                ladder_exception = True
-
-                                break
-
-                    if not ladder_exception:
-                        continue
                 px1 = min(p.x1, p.x2)
                 px2 = max(p.x1, p.x2)
-                if self.rect.centerx >= px1 and self.rect.centerx <= px2:
-                    if prev_bottom <= p.y <= self.rect.bottom and self.vy >= 0:
-                        self.y = p.y - self.h
-                        self.vy = 0.0
-                        self.on_ground = True
-                        self.last_platform_y = p.y
-                        self.jumping = False
-                        self.jump_lock_y = None
-                        break
+                has_foot_overlap = foot_right >= px1 and foot_left <= px2
+                crossed_platform = prev_bottom <= p.y <= current_bottom + 2
+                if has_foot_overlap and crossed_platform and self.vy >= 0:
+                    self.y = p.y - self.h
+                    self.vy = 0.0
+                    self.on_ground = True
+                    self.last_platform_y = p.y
+                    self.jumping = False
+                    self.jump_lock_y = None
+                    break
 
         if self.invuln_time > 0:
             self.invuln_time -= dt
@@ -694,48 +730,93 @@ class Barrel:
         self.drop_target_index = None
         self.drop_target_y = None
         self._first_snap_done = False
+        # Prevent the old bug where one ladder crossing rerolled the drop chance
+        # every frame, making a 50% chance behave almost like 100%.
+        self._last_ladder_decision_x = None
 
     @property
     def rect(self) -> pygame.Rect:
         r = self.radius
         return pygame.Rect(int(self.x - r), int(self.y - r), r*2, r*2)
 
-    def update(self, platforms: List[Platform], ladders: List[Ladder], dt: float):
+    @staticmethod
+    def _platform_bounds(p: Platform) -> Tuple[int, int]:
+        return min(p.x1, p.x2), max(p.x1, p.x2)
+
+    def place_on_platform(self, platform_index: int, platform: Platform, direction: int):
+        """Put a newly-thrown barrel directly on a girder, already rolling."""
+        self.on_platform_index = platform_index
+        self.y = platform.y - self.radius
+        self.vy = 0.0
+        self.spawn_dir = 1 if direction >= 0 else -1
+        self.vx = self.spawn_dir * self.roll_speed
+        self._first_snap_done = True
+        self.drop_target_index = None
+        self.drop_target_y = None
+
+    def _find_platform_below(self, sorted_plats: List[Platform], start_index: int, x: float, pad: int = BARREL_EDGE_DROP_PAD) -> Optional[int]:
+        for j in range(start_index + 1, len(sorted_plats)):
+            below = sorted_plats[j]
+            bx1, bx2 = self._platform_bounds(below)
+            if bx1 - pad <= x <= bx2 + pad:
+                return j
+        return None
+
+    def _start_drop(self, sorted_plats: List[Platform], target_index: int, drop_x: Optional[float] = None, cooldown: float = 0.35):
+        target = sorted_plats[target_index]
+        bx1, bx2 = self._platform_bounds(target)
+        safe_x = self.x if drop_x is None else drop_x
+        # Keep the barrel inside the landing girder's forgiving catch zone.
+        self.x = min(max(safe_x, bx1 + self.radius), bx2 - self.radius)
+        self.vx = 0.0
+        self.vy = max(self.vy, 1.2)
+        self.on_platform_index = None
+        self.drop_target_index = target_index
+        self.drop_target_y = target.y
+        self.drop_cooldown = max(cooldown, self.drop_cooldown)
+
+    def _snap_to_platform(self, sorted_plats: List[Platform], platform_index: int):
+        target = sorted_plats[platform_index]
+        self.y = target.y - self.radius
+        self.vy = 0.0
+        self.on_platform_index = platform_index
+        self.vx = math.copysign(self.roll_speed, target.slope_dir)
+        self.drop_target_index = None
+        self.drop_target_y = None
+
+    def update(self, platforms: List[Platform], ladders: List[Ladder], dt: float, ladder_drop_chance: float = BARREL_LADDER_DROP_CHANCE):
         self.vy += GRAVITY
         self.drop_cooldown = max(0.0, self.drop_cooldown - dt)
 
         self.x += self.vx
         self.y += self.vy
 
-        
-        if self.x - self.radius < 0:
-            self.x = self.radius
-            self.vx = self.roll_speed
-        if self.x + self.radius > WIDTH:
-            self.x = WIDTH - self.radius
-            self.vx = -self.roll_speed
-
         sorted_plats = sorted(platforms, key=lambda p: p.y)
 
+        # Classic DK feel: when a barrel reaches the end of a girder, it drops to
+        # the next lower girder instead of bouncing off the screen wall.
         if self.on_platform_index is not None and 0 <= self.on_platform_index < len(sorted_plats):
             cur = sorted_plats[self.on_platform_index]
-            cx1 = min(cur.x1, cur.x2); cx2 = max(cur.x1, cur.x2)
-            leave_tol = 2
-            catch_pad = 18
-            if self.x < cx1 - leave_tol or self.x > cx2 + leave_tol:
-                for j in range(self.on_platform_index + 1, len(sorted_plats)):
-                    below = sorted_plats[j]
-                    bx1 = min(below.x1, below.x2) - catch_pad
-                    bx2 = max(below.x1, below.x2) + catch_pad
-                    if bx1 <= self.x <= bx2:
-                        self.drop_target_index = j
-                        self.drop_target_y = below.y
-                        self.x = min(max(self.x, bx1 + catch_pad), bx2 - catch_pad)
-                        self.vx = 0.0
-                        self.vy = max(self.vy, 1.2)
-                        self.on_platform_index = None
-                        self.drop_cooldown = max(0.15, self.drop_cooldown)
-                        break
+            cx1, cx2 = self._platform_bounds(cur)
+            direction = 1 if self.vx >= 0 else -1
+            edge_hit = (direction > 0 and self.x + self.radius >= cx2) or (direction < 0 and self.x - self.radius <= cx1)
+            if edge_hit:
+                edge_x = cx2 if direction > 0 else cx1
+                target_i = self._find_platform_below(sorted_plats, self.on_platform_index, edge_x)
+                if target_i is not None:
+                    # Nudge just past the edge, then fall vertically to the next girder.
+                    self.x = edge_x + direction * (self.radius * 0.35)
+                    self._start_drop(sorted_plats, target_i, drop_x=self.x, cooldown=0.18)
+
+        # World-wall clamp only after platform-edge handling, so edge drops win.
+        if self.x - self.radius < 0:
+            self.x = self.radius
+            if self.on_platform_index is None:
+                self.vx = self.roll_speed
+        if self.x + self.radius > WIDTH:
+            self.x = WIDTH - self.radius
+            if self.on_platform_index is None:
+                self.vx = -self.roll_speed
 
         prev_bottom = self.y - self.vy + self.radius
 
@@ -746,59 +827,48 @@ class Barrel:
                 target = sorted_plats[tgt_i]
                 plat_y = target.y
                 if prev_bottom <= plat_y <= self.y + self.radius and self.vy >= 0:
-                    self.y = plat_y - self.radius
-                    self.vy = 0.0
-                    self.on_platform_index = tgt_i
-                    speed = self.roll_speed
-                    if not self._first_snap_done:
-                        self.vx = speed * (self.spawn_dir or 1)
-                        self._first_snap_done = True
-                    else:
-                        self.vx = math.copysign(self.roll_speed, target.slope_dir)
-                    self.drop_target_index = None
-                    self.drop_target_y = None
+                    self._snap_to_platform(sorted_plats, tgt_i)
                     snapped = True
 
-        if not snapped:
+        # IMPORTANT: while a targeted drop is active, do not run the general
+        # platform snapper. The old math started a drop, then immediately
+        # re-snapped the barrel back onto the platform it was leaving because
+        # the barrel was still horizontally inside that platform for a frame.
+        # That is why later levels could trap barrels on the top girder.
+        if not snapped and self.drop_target_index is None:
             for i, p in enumerate(sorted_plats):
-                px1 = min(p.x1, p.x2)
-                px2 = max(p.x1, p.x2)
-                if self.x >= px1 and self.x <= px2:
+                px1, px2 = self._platform_bounds(p)
+                if px1 <= self.x <= px2:
                     plat_y = p.y
                     if prev_bottom <= plat_y <= self.y + self.radius and self.vy >= 0:
-                        self.y = plat_y - self.radius
-                        self.vy = 0.0
-                        self.on_platform_index = i
-                        speed = self.roll_speed
+                        self._snap_to_platform(sorted_plats, i)
                         if not self._first_snap_done:
-                            self.vx = speed * (self.spawn_dir or 1)
+                            self.vx = self.roll_speed * (self.spawn_dir or 1)
                             self._first_snap_done = True
-                        else:
-                            self.vx = math.copysign(self.roll_speed, p.slope_dir)
                         break
 
+        # Random ladder descents, but with one decision per ladder crossing.
+        # The old code rerolled every frame while overlapping a ladder, which made
+        # barrels drop far too often and looked wrong.
+        touched_ladder_x = None
         if self.on_platform_index is not None and self.drop_cooldown == 0.0:
             for lad in ladders:
                 if self.rect.colliderect(lad.rect):
-                    # 50% chance to drop through ladders
-                    if random.random() < 0.5:
-                        catch_pad = 18
-                        # choose the first platform below whose x-range covers the ladder center
-                        if 0 <= self.on_platform_index < len(sorted_plats):
-                            for j in range(self.on_platform_index + 1, len(sorted_plats)):
-                                below = sorted_plats[j]
-                                bx1 = min(below.x1, below.x2) - catch_pad
-                                bx2 = max(below.x1, below.x2) + catch_pad
-                                if bx1 <= lad.x <= bx2:
-                                    self.drop_target_index = j
-                                    self.drop_target_y = below.y
-                                    self.x = min(max(lad.x, bx1 + catch_pad), bx2 - catch_pad)
-                                    self.vx = 0.0
-                                    self.vy = max(self.vy, 1.2)
-                                    self.on_platform_index = None
-                                    self.drop_cooldown = 0.5
-                                    break
+                    touched_ladder_x = lad.x
+                    if self._last_ladder_decision_x == lad.x:
+                        break
+                    self._last_ladder_decision_x = lad.x
+                    if random.random() < ladder_drop_chance:
+                        target_i = self._find_platform_below(sorted_plats, self.on_platform_index, lad.x, pad=BARREL_EDGE_DROP_PAD)
+                        if target_i is not None:
+                            self._start_drop(sorted_plats, target_i, drop_x=lad.x, cooldown=0.45)
+                    else:
+                        self.drop_cooldown = 0.20
                     break
+
+        if touched_ladder_x is None:
+            if self._last_ladder_decision_x is not None and abs(self.x - self._last_ladder_decision_x) > self.radius * 2.0:
+                self._last_ladder_decision_x = None
 
     def draw(self, surf: pygame.Surface, t: float):
         r = self.radius
@@ -819,39 +889,79 @@ class Monkey:
         self.x = x
         self.y = y
         self.timer = 0.0
-        # Which arm the monkey will use to throw ("left" or "right").
         self.arm_side = "right"
-        # Countdown (seconds) for showing that arm before the barrel is released.
         self.prep_timer = 0.0
+        self.speech = ""
+        self.speech_timer = 0.0
+        self.mood = "normal"
 
-    def prepare_throw(self, prep_time: float = 0.4):
-        """Signal that a barrel is about to be thrown.
-        Monkey always throws to the RIGHT now."""
+    def set_mood(self, level: int, modifier_key: str = "classic"):
+        if modifier_key in ("barrel_storm", "speed") or level >= 8:
+            self.mood = "angry"
+        elif modifier_key == "hammer":
+            self.mood = "nervous"
+        else:
+            self.mood = "normal"
+
+    def speak(self, text: str, duration: float = 1.25):
+        self.speech = str(text)[:28]
+        self.speech_timer = max(self.speech_timer, duration)
+
+    def prepare_throw(self, prep_time: float = 0.4, modifier_key: str = "classic"):
+        """Signal that a barrel is about to be thrown. Monkey always throws to the RIGHT."""
         self.arm_side = "right"
         self.prep_timer = prep_time
+        if random.random() < 0.30:
+            lines = {
+                "barrel_storm": ["MORE BARRELS!", "QUEUE FULL!"],
+                "climber": ["TAKE THE LADDER!", "DROP DOWN!"],
+                "speed": ["FAST ONE!", "NO BRAKES!"],
+                "hammer": ["NO HAMMER!", "HEY!"],
+                "breather": ["LUCKY ROUND!", "TOO EASY?"],
+                "classic": ["TRY THIS!", "CATCH!"],
+            }
+            self.speak(random.choice(lines.get(modifier_key, lines["classic"])), 1.0)
+
     def update(self, dt: float):
         self.timer += dt
         if self.prep_timer > 0:
             self.prep_timer = max(0.0, self.prep_timer - dt)
+        if self.speech_timer > 0:
+            self.speech_timer = max(0.0, self.speech_timer - dt)
 
     def draw(self, surf: pygame.Surface, t: float):
         body = pygame.Rect(self.x-24, self.y-28, 48, 56)
-        pygame.draw.rect(surf, (100, 60, 30), body, border_radius=10)
-        pygame.draw.circle(surf, (140, 90, 50), (body.centerx, body.top+18), 16)
+        body_col = (115, 58, 35) if self.mood == "angry" else ((90, 62, 42) if self.mood == "nervous" else (100, 60, 30))
+        face_col = (160, 80, 55) if self.mood == "angry" else (140, 90, 50)
+        bob = int(math.sin(t * 5.0) * (3 if self.prep_timer > 0 else 1))
+        body.y += bob
+        pygame.draw.rect(surf, body_col, body, border_radius=10)
+        pygame.draw.circle(surf, face_col, (body.centerx, body.top+18), 16)
+
+        if self.mood == "angry":
+            pygame.draw.line(surf, BLACK, (body.centerx-10, body.top+12), (body.centerx-3, body.top+15), 2)
+            pygame.draw.line(surf, BLACK, (body.centerx+10, body.top+12), (body.centerx+3, body.top+15), 2)
         pygame.draw.circle(surf, BLACK, (body.centerx-5, body.top+15), 2)
         pygame.draw.circle(surf, BLACK, (body.centerx+5, body.top+15), 2)
 
-        hand_y = body.centery + int(math.sin(t*4) * 6)
-
-        # Show whichever arm is about to throw, briefly, before the barrel spawns.
-        # Otherwise default to right arm like before.
+        hand_y = body.centery + int(math.sin(t*6) * (10 if self.prep_timer > 0 else 5))
         side = self.arm_side if self.prep_timer > 0 else "right"
-        if side == "left":
-            hand_x = body.left - 8
-        else:
-            hand_x = body.right + 8
+        hand_x = body.left - 8 if side == "left" else body.right + 8
+        pygame.draw.circle(surf, body_col, (hand_x, hand_y), 8)
 
-        pygame.draw.circle(surf, (100,60,30), (hand_x, hand_y), 8)
+        # Tiny angry stomp/charge meter while preparing a throw.
+        if self.prep_timer > 0:
+            pygame.draw.arc(surf, (230, 170, 70), body.inflate(14, 14), 0, math.tau * (1.0 - min(1.0, self.prep_timer / 0.6)), 3)
+
+        if self.speech_timer > 0 and self.speech:
+            font = pygame.font.Font(FONT_NAME, 14)
+            txt = font.render(self.speech, True, BLACK)
+            pad = 6
+            box = pygame.Rect(0, 0, txt.get_width() + pad*2, txt.get_height() + pad*2)
+            box.midbottom = (body.centerx + 52, body.top - 6)
+            pygame.draw.rect(surf, (245,245,235), box, border_radius=8)
+            pygame.draw.rect(surf, (80,80,80), box, width=2, border_radius=8)
+            surf.blit(txt, (box.x + pad, box.y + pad))
 
 # --- Simple particle for reward animation -------------------------------------------------------
 class Particle:
@@ -942,6 +1052,33 @@ def add_high_score(score: int, name: str = PLAYER_NAME):
     save_scores(scores)
 
 
+
+# --- Power-ups ----------------------------------------------------------------------------------
+@dataclass
+class PowerUp:
+    kind: str
+    x: float
+    y: float
+    size: int = HAMMER_POWERUP_SIZE
+    pulse: float = 0.0
+
+    @property
+    def rect(self) -> pygame.Rect:
+        return pygame.Rect(int(self.x), int(self.y), self.size, self.size)
+
+    def update(self, dt: float):
+        self.pulse += dt
+
+    def draw(self, surf: pygame.Surface):
+        r = self.rect
+        glow = int(4 + abs(math.sin(self.pulse * 5.0)) * 5)
+        pygame.draw.circle(surf, (235, 220, 110), r.center, self.size//2 + glow, 2)
+        # Simple hammer icon: handle + head, readable at small size.
+        pygame.draw.line(surf, (120, 80, 35), (r.left+8, r.bottom-6), (r.right-7, r.top+7), 5)
+        head = pygame.Rect(r.right-18, r.top+3, 18, 10)
+        pygame.draw.rect(surf, (210, 210, 210), head, border_radius=3)
+        pygame.draw.rect(surf, (90, 90, 90), head, width=2, border_radius=3)
+
 # --- Game ---------------------------------------------------------------------------------------
 class Game:
     def __init__(self, debug: bool=False):
@@ -980,6 +1117,34 @@ class Game:
         rects = [pygame.Rect(start_x + i*(btn_w+gap), y, btn_w, btn_h) for i in range(n)]
         self.buttons = [Button(lbl, rect, act) for lbl, rect, act in zip(labels, rects, actions)]
 
+    def get_level_modifier(self) -> dict:
+        idx = (max(1, int(self.level)) - 1) % len(LEVEL_MODIFIERS)
+        return dict(LEVEL_MODIFIERS[idx])
+
+    def _next_barrel_delay(self) -> float:
+        mod = getattr(self, "level_modifier", self.get_level_modifier())
+        spawn_mul = float(mod.get("spawn_mul", 1.0))
+        return max(0.55, random.uniform(3.0, 4.0) * spawn_mul / max(0.1, self.level_speed_mul))
+
+    def _spawn_hammer_powerup(self):
+        candidates = self.platforms[1:-1] if len(self.platforms) > 3 else self.platforms[:-1]
+        if not candidates:
+            return
+        # Avoid spawning too close to the monkey/reward. Pick a playable middle/bottom girder.
+        plat = random.choice(candidates)
+        px1, px2 = min(plat.x1, plat.x2), max(plat.x1, plat.x2)
+        if px2 - px1 < HAMMER_POWERUP_SIZE + 60:
+            return
+        x = random.randint(px1 + 35, px2 - HAMMER_POWERUP_SIZE - 35)
+        y = plat.y - HAMMER_POWERUP_SIZE - 8
+        self.powerups.append(PowerUp("hammer", float(x), float(y)))
+
+    def _hammer_hit_rect(self) -> pygame.Rect:
+        direction = 1 if getattr(self.player, "facing", 1) >= 0 else -1
+        cy = self.player.rect.y + 18 + int(math.sin(self.hammer_phase * 10.0) * 15)
+        cx = self.player.rect.centerx + direction * 36
+        return pygame.Rect(cx - 18, cy - 18, 36, 36)
+
     # ---------------- State & flow -------------
     # states: "intro", "playing", "reward_anim", "game_over"
     # overlay: None | "help" | "scores"
@@ -1004,18 +1169,26 @@ class Game:
         self.cursor_timer = 0.0
         self.gameover_checked = False
         self.played_gameover = False
+        self.hammer_time = 0.0
+        self.hammer_phase = 0.0
+        self.powerups: List[PowerUp] = []
+        self.level_modifier = self.get_level_modifier()
         self.new_level(show_intro=True)
 
     def new_level(self, show_intro: bool=True):
+        self.level_modifier = self.get_level_modifier()
         self.platforms, self.ladders = build_level(self.level)
         start_plat = self.platforms[0]
-        self.player = Player(40, start_plat.y - 60, sprite=self.player_sprite_surface)
+        self.player = Player(40, start_plat.y - 56, sprite=self.player_sprite_surface)
         # reset anti-idle tracking for this level (anti-AFK scoring)
         self.idle_seconds = 0.0
         self.prev_player_pos = (self.player.x, self.player.y)
 
         top_plat = self.platforms[-1]
         self.monkey = Monkey(top_plat.x1 + 30, top_plat.y - 20)
+        self.monkey.set_mood(self.level, self.level_modifier.get("key", "classic"))
+        if self.level_modifier.get("key") != "classic":
+            self.monkey.speak(self.level_modifier.get("label", "New round"), 1.8)
         # state for barrel telegraph / delayed spawn
         self.barrel_waiting_to_spawn = False
 
@@ -1028,9 +1201,14 @@ class Game:
         self.sticker_surface, self.sticker_saved_path = generate_level_thumbnail(self.level, size=44)
 
         self.barrels: List[Barrel] = []
+        self.powerups = []
+        self.hammer_time = 0.0
+        self.hammer_phase = 0.0
         self.time_since_barrel = 0.0
-        self.level_speed_mul = 1.0 + (self.level - 1) * 0.20
-        self.next_barrel_interval = max(0.8, random.uniform(3.0, 4.0) / self.level_speed_mul)
+        self.level_speed_mul = (1.0 + (self.level - 1) * 0.20) * float(self.level_modifier.get("barrel_speed", 1.0))
+        self.next_barrel_interval = self._next_barrel_delay()
+        if random.random() < float(self.level_modifier.get("hammer_chance", 0.55)):
+            self._spawn_hammer_powerup()
 
         # Load transparent background overlay for this level
         self.bg_overlay, self.bg_path = load_random_background_overlay()
@@ -1042,30 +1220,24 @@ class Game:
             self.state = "playing"
 
     def spawn_barrel(self):
-        # Monkey always throws to the RIGHT.
-        # Spawn the barrel high (on the highest playable floor just under the reward),
-        # nudge it in from the left edge so it doesn't snag, and push it right.
+        # Classic-style first step: the monkey throws a barrel onto the TOP girder.
+        # The old version teleported it to the girder below, so the first descent
+        # never came from the monkey and the path looked mathematically wrong.
         b = Barrel(self.monkey.x + 10, self.monkey.y + 10,
                    self.level_speed_mul, self.sticker_surface)
 
         try:
-            if len(self.platforms) >= 2:
-                # platforms[-1] is the top/reward floor.
-                # platforms[-2] is the top playable floor just below it.
-                top_playable = self.platforms[-2]
-                px_left = min(top_playable.x1, top_playable.x2)
-
-                spawn_x = px_left + 40  # offset inward from the edge to avoid getting stuck
-                spawn_y = top_playable.y - b.radius - 2
-
-                b.x = spawn_x
-                b.y = spawn_y
-
-                # force roll to the right
-                b.spawn_dir = 1
-                b.vx = abs(b.roll_speed)
+            sorted_plats = sorted(self.platforms, key=lambda p: p.y)
+            if sorted_plats:
+                top_plat = sorted_plats[0]
+                px1, px2 = min(top_plat.x1, top_plat.x2), max(top_plat.x1, top_plat.x2)
+                # Spawn close to DK, but always safely inside the top girder.
+                b.x = min(max(self.monkey.x + 28, px1 + b.radius + 4), px2 - b.radius - 4)
+                # The first girder in this clone is the top girder; roll with its slope.
+                first_dir = 1 if top_plat.slope_dir >= 0 else -1
+                b.place_on_platform(0, top_plat, first_dir)
         except Exception:
-            # if anything unexpected happens, we just keep default b position/speed
+            # If anything unexpected happens, keep the default barrel position/speed.
             pass
 
         self.barrels.append(b)
@@ -1093,14 +1265,36 @@ class Game:
                 return False
             return barrel_floor_y < player_floor_y
 
+        hammer_active = getattr(self, "hammer_time", 0.0) > 0.0
+        hammer_rect = self._hammer_hit_rect() if hammer_active else None
+
         for b in list(self.barrels):
+            if hammer_active and hammer_rect is not None and hammer_rect.colliderect(b.rect):
+                try:
+                    self.barrels.remove(b)
+                except ValueError:
+                    pass
+                self.score += HAMMER_KILL_SCORE
+                if random.random() < 0.20:
+                    self.monkey.speak(random.choice(["HEY!", "MY BARREL!", "STOP THAT!"]), 0.9)
+                continue
+
             if self.player.rect.colliderect(b.rect):
                 if _barrel_is_on_higher_floor_than_player_during_jump(self.player, b):
+                    continue
+                if hammer_active:
+                    try:
+                        self.barrels.remove(b)
+                    except ValueError:
+                        pass
+                    self.score += HAMMER_KILL_SCORE
+                    self.monkey.speak("HAMMER!", 0.9)
                     continue
                 if self.player.invuln_time <= 0:
                     if hasattr(self, 'sfx'): self.sfx.play('hurt')
                     self.lives -= 1
                     self.player.invuln_time = 2.0
+                    self.monkey.speak(random.choice(["BONK!", "GOT YOU!", "TRY AGAIN!"]), 1.0)
                     if self.lives < 0:
                         if not getattr(self, "played_gameover", False):
                             if hasattr(self, 'sfx'): self.sfx.play('game_over')
@@ -1257,6 +1451,18 @@ class Game:
 
         self.player.update(keys, self.platforms, self.ladders, dt)
         self.monkey.update(dt)
+        if self.hammer_time > 0.0:
+            self.hammer_time = max(0.0, self.hammer_time - dt)
+            self.hammer_phase += dt
+        for pu in list(self.powerups):
+            pu.update(dt)
+            if self.player.rect.colliderect(pu.rect):
+                self.powerups.remove(pu)
+                if pu.kind == "hammer":
+                    self.hammer_time = float(self.level_modifier.get("hammer_time", HAMMER_DURATION))
+                    self.hammer_phase = 0.0
+                    self.score += HAMMER_PICKUP_SCORE
+                    self.monkey.speak("OH NO!", 1.0)
         # Track player movement to detect AFK farming
         moved = (abs(self.player.x - self.prev_player_pos[0]) > 0.01 or
                  abs(self.player.y - self.prev_player_pos[1]) > 0.01 or
@@ -1270,7 +1476,7 @@ class Game:
         
 
         for b in list(self.barrels):
-            b.update(self.platforms, self.ladders, dt)
+            b.update(self.platforms, self.ladders, dt, float(self.level_modifier.get("drop_chance", BARREL_LADDER_DROP_CHANCE)))
             if b.y - b.radius > HEIGHT + 80:
                 self.barrels.remove(b)
                 if self.idle_seconds < 55.0:
@@ -1284,12 +1490,12 @@ class Game:
             if self.monkey.prep_timer <= 0:
                 self.barrel_waiting_to_spawn = False
                 self.spawn_barrel()
-                self.next_barrel_interval = max(0.6, random.uniform(3.0, 4.0) / self.level_speed_mul)
+                self.next_barrel_interval = self._next_barrel_delay()
         else:
             if self.time_since_barrel >= self.next_barrel_interval:
                 self.time_since_barrel = 0.0
                 # Monkey telegraphs with either left or right arm
-                self.monkey.prepare_throw()
+                self.monkey.prepare_throw(modifier_key=self.level_modifier.get("key", "classic"))
                 self.barrel_waiting_to_spawn = True
         
         self.handle_collisions(dt)
@@ -1307,10 +1513,31 @@ class Game:
                 self.start_reward_animation()
 
 
+    def draw_hammer(self, t: float):
+        direction = 1 if getattr(self.player, "facing", 1) >= 0 else -1
+        hit = self._hammer_hit_rect()
+        px = self.player.rect.centerx + direction * 12
+        py = self.player.rect.y + 26
+        hx, hy = hit.center
+        # Handle swings up/down nonstop while active.
+        pygame.draw.line(self.screen, (130, 85, 40), (px, py), (hx, hy), 6)
+        head = pygame.Rect(0, 0, 30, 14)
+        head.center = (hx, hy)
+        pygame.draw.rect(self.screen, (220, 220, 220), head, border_radius=4)
+        pygame.draw.rect(self.screen, (80, 80, 80), head, width=2, border_radius=4)
+        # Small hit sparkle so the power feels active.
+        if int(t * 12) % 2 == 0:
+            pygame.draw.circle(self.screen, (255, 240, 120), hit.center, 20, 2)
+
+
     def draw_hud(self):
         info = f"Level {self.level}   Score {self.score}   Lives {self.lives}"
         txt = self.font.render(info, True, WHITE)
         self.screen.blit(txt, (12, 8))
+        mod_label = self.level_modifier.get("label", "Classic climb")
+        bonus = f"   Hammer {self.hammer_time:0.1f}s" if getattr(self, "hammer_time", 0.0) > 0.0 else ""
+        mod_txt = self.font.render(f"Mode: {mod_label}{bonus}", True, LIGHT)
+        self.screen.blit(mod_txt, (12, 32))
 
         # Debug diagnostics only if enabled
         if self.debug:
@@ -1377,7 +1604,13 @@ class Game:
             self.screen.blit(self.reward_surf, self.goal_rect)
             pygame.draw.rect(self.screen, (240,240,240), self.goal_rect, width=2, border_radius=REWARD_RADIUS)
 
+        for pu in self.powerups:
+            pu.draw(self.screen)
+
         self.player.draw(self.screen)
+        if getattr(self, "hammer_time", 0.0) > 0.0:
+            self.draw_hammer(t)
+
         for b in self.barrels:
             b.draw(self.screen, t)
 
@@ -1395,7 +1628,7 @@ class Game:
             overlay.fill((0,0,0,160))
             self.screen.blit(overlay, (0,0))
             title = self.bigfont.render(f"START LEVEL {self.level}", True, WHITE)
-            sub = self.font.render("Press SPACE to start", True, LIGHT)
+            sub = self.font.render(f"{self.level_modifier.get('label', 'Classic climb')}  -  Press SPACE to start", True, LIGHT)
             self.screen.blit(title, title.get_rect(center=(WIDTH//2, HEIGHT//2 - 10)))
             self.screen.blit(sub,   sub.get_rect(center=(WIDTH//2, HEIGHT//2 + 26)))
 

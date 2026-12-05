@@ -1,5 +1,15 @@
 
 from __future__ import annotations
+
+try:
+    from runtime.tool_preferences import tool_preferences
+except ModuleNotFoundError:
+    # Also support launching this helper directly from its own directory.
+    import sys as _tool_pref_sys
+    from pathlib import Path as _ToolPrefPath
+    _tool_pref_sys.path.insert(0, str(_ToolPrefPath(__file__).resolve().parents[1]))
+    from runtime.tool_preferences import tool_preferences
+
 from typing import Optional, Dict, Any
 from PySide6 import QtCore, QtWidgets
 from PySide6.QtCore import QSettings
@@ -7,7 +17,7 @@ from PySide6.QtCore import QSettings
 ORG="FrameVision"; APP="FrameVision"
 
 def _S() -> QSettings:
-    s = QSettings(ORG, APP); s.sync(); return s
+    s = tool_preferences('describer'); s.sync(); return s
 
 def get_detail() -> str: return _S().value("describe_detail_level","Medium", type=str) or "Medium"
 def set_detail(v:str)->None: _S().setValue("describe_detail_level", v)
@@ -30,6 +40,7 @@ def build_prompt(raw:str) -> str:
 class _PromptifyBox(QtWidgets.QGroupBox):
     def __init__(self, parent=None):
         super().__init__("Promptify & Decode", parent)
+        self.setProperty("_fv_own_settings", True)
         self.setObjectName("FvPromptifyBox")
         v = QtWidgets.QVBoxLayout(self)
         form = QtWidgets.QFormLayout()

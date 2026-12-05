@@ -1,15 +1,229 @@
-### ✨ FrameVision 2.4 ✨
-**All-in-one Sound/Image/Video Tool**  
-*Create, Upscale, edit, describe, play — in one streamlined app.*
----
-- Comes with a simple setup menu and a one click installer for the main app, (3 options : check requirements / repair/reset app / full install) It will install an environment for the app and the smaller models such as upscalers)
-- The bigger models can be selected/installed/downloaded/removed or hidden inside the app.
-- Installer uses Python 3.11, if the system cannot find python 3.11 it can install this (together with GIT, miniconda and other needed tools to run local a.i. models)
-- RTX graphics card with at least 8-12 gigabyte of vram is advised for most models, some models like hunyuan 1.5 and wan 2.2 may need 24 gig of vram without ofloading
+<p align="center">
+  <img src="presets/startup/logo_4.jpg" alt="FrameVision" width="900">
+</p>
 
+ <p align="center">                                  
+✨  FrameVision 2.5.6  ✨
+ <p align="center">     
+All-in-one Sound/Image/Video Tool 
+  <p align="center">     
+Create, Edit, Upscale, Play 
+
+---
+---
+                              
+## FrameVision v2.6 – December 5, 2026
+
+**New features & improvements**
+
+- New Image & Video Compare tool with high-resolution image comparison and side-by-side video playback.
+- Redesigned Images, Video and Production tabs for easier navigation.
+- MiniMax video generation updated with RefPacks support for improved character and scene consistency.
+- Added Timeline Director for creating longer, continuous video projects.
+- Integrated BeatSyncFX with music-reactive effects and animated lyrics.
+- 10 improved and 10 brand-new audio-reactive music player visualizations.
+- 3 new animated startup intros.
+- New Easter egg! Keep using FrameVision to unlock more Easter eggs.
+- Major improvements to queue performance and responsiveness.
+- Reduced background resource usage for smoother media playback.
+- Improved Settings layout and accessibility.
+- Improved model management and Hide/Unhide functionality.
+- Simplified System Monitor with less clutter and more useful information.
+- Much faster installer downloads using aria2c.
+- Updated FFmpeg and SD-CLI downloads.
+- Improved installation and update reliability.
+- Improved crash reporting and diagnostic logging.
+- Numerous bug fixes, stability improvements and performance optimizations.
+
+---
+
+- Comes with a simple setup menu and a one click installer for the main app,
+- -->  3 options : check requirements / repair-reset app / full (Cuda) install -> It will install an environment for the app and the smaller models such as upscalers)
+- The bigger models can be installed/downloaded/removed or hidden inside the app.
+- Installer uses Python 3.11, if the system cannot find python 3.11 it can install this (together with GIT, miniconda and other needed tools to run local a.i. models)
+- RTX graphics card with 12 gigabyte vram or more is advised for image and video models, smaller models and the multi tools section can run on CPU or low vram.
+ -> This app has been tested on a budget am4 motherboard with an amd ryzen 5900x + Rtx 3090 and 64 gig ddr ram. Make sure to enable pagefile and set it to 'auto' in windows to cover the bigger model loads.
+- Windows may show a Defender / SmartScreen warning the first time you run FrameVision .bat or .exe files, because the app is open source freeware and a hobby project so it's not code-signed (which costs money). This is normal for unsigned selfmade apps. -> Only continue if you downloaded this from the official GitHub. Click More info → Run anyway when you trust the source. When unsure, scan the folder first or ask Chat GPT :-) (or run 'python framevision_run.py' directly to skip the windows 'start.bat' file)
+
+---
+ <p align="center">      FrameVision available models & feature list.
+   
+---
+- 💬 LLM Chat : your own little (offline) chat gpt at home. Load any (gguf) model and start chatting/coding/creating images, video, even music with the installed models.
+  It comes with telegram bot support so tou can create music/images/video from your phone while using
+  your pc at home.
+- 🧠 The Planner : from a prompt to a finished storyline long form video in a couple of clicks. Also allows using own prompts, own character bible, reference images, TTS narration, own llama (gguf) models etc for more control.
+- 🎵 (music) videoclip creator : 3 modes : use ready made clips and a music track for creating a videoclip fast or use a workflow to create a clip from scratch with only an idea and reference images (ltx 2.3, 2.5 and minimax H3).
+The older LTX 2.3 workflow also includes Licon Studio MSR V2.
+- 🎨 TXT → IMG with SD15/SDXL- Z-Image Turbo - Chroma - Lens - Qwen 2512 - Krea 2 - Ideogram 4)
+- 🖌️ Image edit, reference, inpaint, (some also include txt 2 img)... with Qwen2511, Hi-dream studio,  Flux Klein, Boogu image and Fireredit 1.1
+- 🎬 txt/img/video to video with WAN 2.2 5B/ Wan2.2 Turbo 4 step - MiniMax H3 - Hiar (experimental) - HunyuanVideo 1.5 - LTX 2.3 - LTX 2.5 - Bernini R 1.3B (based on wan 2.1 also does image and video editing) 
+- 🧪 Upscaler with model loader (15+ open source upscale models for photo & video) + seed2VR & Hypir
+- ⏱️ RIFE Interpolation
+- 📝 Describe in detail, offline mini chatbot with framevision knowledge and prompt enhancement with Qwen3 VL instruct.
+- 🎙️ Text to speech with Qwen 3 TTS (full model pack includes voice cloning and creating own style voices from a prompt)
+- 🎙️ speech to text or subtitle creation with Whisper
+- 🎵 Ace Step 1.5 Music creation, probably the best open source a.i. music creation tool of today.
+- 🎶 Music player with playlist & 250+ beat synced visuals
+- 📁 Media Explorer with Json viewer.
+- 🎬 video timeline editor : little python based openshot clone (beta test)
+
+
+---
+ <p align="center"> 🧰 Multi tools tab :
+   
+---
+
+ - Change speed for videos (with audio sync).
+ - Reverse video / boomerang
+ - Remove Backgrounds and/or add another one
+ - Thumbnail/meme creator for easy adding text with effects to an image
+ - Image FX Lab for changing colors or adding effects to images
+ - Sound edit (mini audacity)
+ - sound mixer for adding extra or new sound/music/speech to a video
+ - Resize image/video 
+ - Create Gif files : 2 modes -> use currently playing video or load images from a folder
+ - Extract/join video frames
+ - Trim videos with preview
+ - Crop videos/images
+ - Multi rename/replace for filenames
+ - Metadata/date editor/remover
+ - Video text overlay : add text to video at chosen moments
+ - transition for video clips tool
+ - beatsynced visual tool
+   
+---
+ <p align="center"> In App features
+   
+---
+   
+- 📋 Advanced Queue with seperate worker for almost all tools
+- 📋 Extra features for some tools/models such as Batch, Extend, use end frame etc   
+- 📋 file menu with recents/favorites/converter
+- 🧮 Vram and DDR manager (beta) for a couple of the bigger models
+- 🧮 System Monitor with live info, environments check and colored Hud
+- 🕹️ EASTER EGGS : use the app to unlock them
+- 📺 in app resizable Multi media player with zoom/pan and compare side by side tools.
+- 🎨 25 Themes, visual effect overlays at startup, random startup screens, banners, font resize, nimated buttons, icon pack and many more visual on/off settings for the app. 
+   -> copy and use your own startup screens or in app default mediaplayer image.
+- All kinds of extra's i forgot to mention such as 3rd party license viewer, uninstaller/model hider, an (auto) in app updater, a Knowledge base with q&a etc.
+---
+
+ <p align="center">  ## 🛠 Installation
+
+---   
+Run **`framevision.bat`** — it automatically:
+1. Opens the installer menu if setup is incomplete. (give 1 time approval in windows to use an unknown app)
+2. select 'check requirements' if you never installed something A.i. related before to have environment, git, python, miniconda,... installed before you start the install of the app.
+3. After install it starts the app and background worker. (Always keep the background worker open when using queue)
+4. select an optional install in the app (optional downloads menu) to get the model(s) you need (wan 2.2, hunyuan, z-image,..) Hide/delete models you don't use in the hide/remove menu
+
+### Installer Menu Options
+- 1 **check requirements** + basic 'first time ai' installer.
+- 2 **Core Install:** App only (minimal).use this if app stops working to get a quick reset.
+- 3 **Full CUDA Install:** Torch CUDA setup + small models/binaries/ffmpeg bundle
+---
+ <p align="center"> User friendly, Portable & offline
+   
+---
+   
+- install must go to c:\framevision-main, once everything is installed no more internet is needed and you can move the folder to any other location on the drive.
+- One click install tries to make everything work 'out of the box' (git, python, environment..) even for 'new to ai' users (Z-image gguf models may need extra install of visual studio when you get error of missing dll files. This is rare and not included in the installer)
+- Tooltips almost everywhere (can be turned of in settings tab)
+- Draggable middle splitter & swap ui to make the app look the way user wants. (Drag completely to one side to get a full screen for the tabs or the media player)
+---
+ <p align="center">  Update changelogs 
+   
 ---
 
 <details>
+<summary>July 15 2026 Framevision V2.5.2 small uopdate brings LTX 2.3 INT4 (lower size and vram, works on RTX 30XX and up cards) selection</summary>
+  
+  - easiest switch for users who already have the full fp16 installed : It can be deleted in the 'remove/hide optional installs' section from the optional installs menu, next go to optional installs and select the INT4 low vram model selection for the LTX install, let it delete the original environment and reinstall to make sure all needed dependencies get installed to run int4 models
+  
+  - when finished go to the ltx tab in the app, move down and select 'folder locations/executable paths' -> select INT4 -> it should auto select the folder and needed files but double check to make sure it points at the correct INT model folder and files
+  
+  - Enjoy 5 second 720p videos in 2 minutes (on an RTX 3090, speed depends on amount of available vram, profile selection under the hood should support 12/16/24 gig vram cards, it will work on 8 gig of vram also but much slower). If it spills in shared memory or you want to create 10+ second clips you can still turn on the framevision vram lab to help (but while testing turning it off was much faster (less offloading) but ofcourse needs enough vram for this.)
+
+  - Planner and Music clip creator now prefer INT4 when installed, if not installed it will keep using FP16 or FP8. Default CFG for int4 was set to 3 instead of 2 (seems to work better)
+  
+  - Qwen edit now also has int4 support for RTX 30xx cards, much faster and less vram needed.
+
+  - several bugfixes in the app, also added a couple of new easter eggs (made for testing the new chat gpt 5.6, results are pretty good)
+    
+
+</details>
+
+<details>
+<summary>June 28 2026 Framevision V2.5.1 small uopdate brings Krea 2 and Boogu img</summary>
+  
+  - Krea 2 GGuf loader, download your favorite version for Vram use and use it it framevision
+    Fast and detailed images. Works with sd-cli for an easy & fast install
+  
+  - Boogu Image comes as a text to image and an image editor in 1
+    Users can download fp8/fp16/ or gguf. Works with sd-cli for an easy & fast install
+  
+  - More features for the llm chat :
+    - Pinned chats : Users can enter special prompts, save them to pinned chats and re-use them later
+    - Memory : chat has several types of memory : chat own memory (add anything in here you want to load
+    with the llm when it creates an answer, user notes (where it saves when you type 'save to memory' or
+    and projects (save to project 'name of project' so you can take work with you to another chat or llm.
+    - Answer with voice : simple tts engine (piper) for fast text to speech.
+
+
+  - bugfixes
+    + when using the video timeline editor inside framevision, it often froze the whole app, should be
+      fixed now. Also added a new layout and made it default, splitters work better and font can go as
+      small as 6px now to show everything on 1 page.
+    + fixed planner sometimes still pointing at old test workflow for ltx 2.3 & added Krea 2 to the list
+     
+</details>    
+<details>
+<summary>June 25 2026 Framevision V2.5 brings llm into framevision</summary>
+  - LLM-chat is a gguf loader for large language models with special options added such as image creation/editing, text/image or video to video and music creation.
+  - added my video timeline editor in to framevision
+  - various bugfixes and improvements
+</details>
+<details>
+<summary>June 16 2026 Framevision V2.4.2 small update</summary>
+  
+## Added Bernini R, the 1.3B version for low(er) vram
+
+- Add objects or make edits to existing video (change color dress, add a cat,...) but slow
+- Add objects or make edits to an existing image (fast and low vram)
+- text to video and text to video also is possible but not super quality
+- there are more features such as using ref image in existing video and changing what happens in an existing video but those are esperimental/don't work very well.
+- Comes with an advanced guidance settings tab (hidden by default, can be turned on in settings) for testing and finetuning
+
+## Image FX lab
+
+simple tool to change colors or add color effects to images
+some of the features : 
+brightness/sharpen/black&white/sepia/blur/invert/hue.. and many more
+Comes with 14 effect presets
+
+## Various fixes
+- Hunyuan 1.5 should now use a lot less vram when enabling vram lab, keep on auto when you have lower then 24 gig of vram. Also leave CPU offload and VAE tiling on for faster results
+
+</details>
+<details>
+<summary>June 13 2026 Framevision V2.4.1 small update</summary>
+
+ ## Z image turbo gguf now includes a new tab for selective edits
+  - beta/experimental
+  - it allows user to add a mask in an image, add a pompt of what should happen inside the mask and replace/change the mask with a newly created z image section while the rest of the image stays unchanged
+  - it should also be able to do referencing like image to image.
+## Ideogram 4 : Visual json prompt boxes
+  - Json prompt builder with prompt boxes so you can use exact location in an image to show what's in that part of the prompt
+## more fixes :
+- lora loading in ltx fixed (vram lab tab also has an extra toggle for faster lora use, but this only works for text to video)
+- wan 2.2 video extend now also works with framevision queue instead of only direct runs.
+- Fixed planner using queue in framevision (review/recreate is disabled while queue is running to avoid double gpu use)
+- Fixed LTX workflow in music video clip creator to be able to use framevision queue as well
+- system monitor / logs / cleanup updated
+
+  </details>
+ <details>  
 <summary>June 8 2026 Framevision V2.4 update</summary>
 
 ## Models that join the list
@@ -18,36 +232,35 @@
 ### LTX 2.3 Model Loader
 
 * Choice between:
-
   * **FP16** — fully configured with VRAM Lab to work on 12 GB+ cards.
-  * **FP8** — experimental, since FP8 because my rtx 3090 cannot test it properly.
-* Comes with the updated **distilled 1.1 model**.
-* Users can also load their own model safetensors, such as Eros or Sulphur.
-* Includes advanced settings such as:
-
-  * Start video and/or end video.
-  * Start image, middle image, and end image.
+  * **FP8** — experimental, because my rtx 3090 cannot test it properly.
+  * **Your own finetune fp8/fp16** - loading your own checkpoint should also work (tested with sulphur fp16)
+* Install comes with the updated **distilled 1.1 checkpoint**.
+* Works for both one phase and 2 phase (faster) runs
+* Available resolutions and max. possible frames with vramlab in one run:
+  * 480p (up to 721 frames on rtx 3090) *june 11 update : now max 1201 frames
+  * 720p (up to 577 frames on rtx 3090)
+  * 1080p (265 frames max. on rtx 3090 before 24 gig vram is full)
+  -> lower vram profiles will have lower macimum frames
+  -> For longer videos -> use finished video to start the next one for unlimited duration
 * This model is huge, so make sure there is enough disk space before installing.
 * LoRA support is currently in beta and still needs more work.
 
 ### Ideogram 4 GGUF Loader
 
 * Comes with 3 presets:
-
   * **Turbo** — 12 steps.
   * **Default** — 20 steps.
   * **HQ** — 48 steps.
 * Rumored to be one of the best open-source text-to-image creation models so far.
 * Uses a GGUF loader that needs both:
-
   * A **conditional GGUF**.
   * An **unconditional GGUF**.
 * For the conditional GGUF, choose a higher-quality quant when possible. Only pick Q4 if you have less than 12 GB VRAM.
-* The unconditional GGUF can be Q2 and still look pretty good.
+* The unconditional GGUF can be Q2 and images still look pretty good.
 * This is not a fast model.
 
 ### Chroma Text-to-Image
-
 * Added support for the popular **Chroma** text-to-image model.
 
 ---
@@ -94,6 +307,7 @@
 
 * Added a new **Auto Update** toggle in Settings.
 * When enabled, FrameVision can automatically check for updates at app start.
+  
 
 ---
 
@@ -543,78 +757,19 @@ _Metadata Tool_ – edit or delete metadata from videos and images (with batch s
 </details>
 
 ---
-FrameVision feature list
----
-### 🖌️ TXT → IMG (SD15/SDXL/Z-Image/Hidream/Flux Klein/Qwen 2512 fp16/gguf q4-q8)
-### 🎬 txt/img/video to video with WAN 2.2 5B and/or HunyuanVideo 1.5 (video extender included for direct runs)
-### 🧪 Upscaler with model loader (15+ open source upscale models for photo & video) and seed2VR
-### ⏱️ RIFE Interpolation
-### 📝 Describe in detail with Qwen3 VL
-### 🎙️ Text to speech with Qwen 3 (full model pack includes voice cloning and creating own style voices)
-### 🎵 (music) videoclip creator
-### 🎵 Ace Music creation
-### 📁 Media Explorer with Json viewer
-### 🖌 Remove Background + basic (sdXL) inpainting + Qwen edit 2511
-### 👽 Ask Framie, little offline chatbot, works with Qwen3VL 2B
-### ⏳ Batch tools for almost all tools
-### 📋 Advanced Queue with seperate worker for most tools
-### 🧮 System Monitor with Hud
-### 🕹️ EASTER EGGS : use the app to unlock them
-### 📺 in app resizable Multi media player
-### 🎶 Music player with playlist & 250+ beat synced visuals
-### 🧰 More Tools
-- Change speed for videos (with audio sync).
-- Prompt enhancer (Qwen3VL)
-- Reverse video / boomerang
-- Thumbnail/meme creator for easy adding text with effects to an image
-- Sound edit (mini audacity)
-- sound mixer for adding extra sound to video
-- Resize image/video 
-- Create Gif files : 2 sections -> use currently playing video or load images from a folder
-- Extract/join frames
-- Trim videos with preview
-- Crop videos/images
-- Whisper voice to text with option to bake subtitles into video
-- Multi rename/replace filenames
-- Metadata/date editor/remover
-### All kinds of extra's i forgot to mention such as a file menu with recents/favorites/converter, license viewer, uninstaller, compare a/b, many random 'open app' screens with visual overlays, 25 themes, an in app updater (to latest stable release or to latest files on github), a huge Knowledge base with q&a etc etc.
----
 
-## 🛠 Installation
-Run **`framevision.exe`** — it automatically:
-1. Opens the installer menu if setup is incomplete. (give 1 time approval in windows to use an unknown app)
-2. select 'check requirements' if you never installed something A.i. related before to have environment, git, python,... installed
-3. After install it starts the app and background worker. (keep the background worker open when using queue)
-4. select an optional install in the app (optional downloads menu) to get the model(s) you need (wan 2.2, hunyuan, z-image,..)
+ <p align="center">  🤝 Contributing
 
-### Installer Menu Options
-- 1 **check requirements** + basic 'first time ai' installer.
-- 2 **Core Install:** App only (minimal).use this if app stops working after install to get a quick reset
-- 3 **Full CUDA Install:** Torch CUDA + models/binaries.
----
-User friendly, Portable & offline
-(install must go to c:\framevision-main, once everything is installed no more internet is needed and you can move the folder to any other location on the drive.
-One click install tries to make everything work out of the box (git, python, environment..) even for 'new to ai' users (Z-image gguf models may need extra install of visual studio (when you get error of missing dll files.)
-Tooltips everywhere (can be turned of in settings tab)
-Draggable middle splitter & swap ui to make the app look the way user wants. (Drag completely to one side to get a full screen for the tabs or the media player)
----
-
-**Not working/bugs/todo:**
----
-- To many finished results in queue still makes video stutter, clean finished results manually when you see it happen.
-- image selection disabled in music video clip creator (needs to much re writing code to get it to work properly again, maybe one day
-- timeline editing in music video ceator is not working properly anymore after adding to many new features, is on todo list to fix this.
-- more ? let me know :-)
----
-
-## 🤝 Contributing
-bug reports or feature suggestions are welcome!  
+   bug reports or feature suggestions are welcome!  
 
 ---
 
-## 📜 License
+ <p align="center">  📜 License
+   
+- Framevision app and all helper files
 [MIT License](LICENSE)
-
+- Framevision vram lab and all files in the vram lab folder :
+[Apache 2.0](https://github.com/ZHKKKe/MODNet/blob/master/LICENSE)
 ---
 
 > Built by **Contrinsan**  

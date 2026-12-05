@@ -1460,6 +1460,14 @@ class VideoTextPane(QWidget):
         except Exception:
             pass
 
+        # Fancy banner: shared working QLabel style and per-tab default palette.
+        try:
+            from helpers.fancy_banner import install_fancy_banner
+        except ModuleNotFoundError:
+            from fancy_banner import install_fancy_banner
+        install_fancy_banner(self, 'Video Text Overlay', 'production')
+        
+
 
 
     # helpers

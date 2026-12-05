@@ -1,6 +1,6 @@
 {
   "schema_version": 2,
-  "generated_at_utc": "2026-05-29T13:40:53Z",
+  "generated_at_utc": "2026-12-05T12:21:35Z",
   "generated_from": [
     "ace_setup.bat",
     "background_download.py",
@@ -18,7 +18,15 @@
     "manual-edit: add Whisper (STT) and Qwen3-TTS (TTS) entries",
     "manual-edit: replace old Ace Step + remove HeartMula; add ACE-Step 1.5 + SeedVR2",
     "manual-edit: add Microsoft Lens / Lens-Turbo and GPT-OSS Triton kernel cache entries",
-    "manual-edit: add FrameVision main app (MIT) and FrameVision VRAM Lab (Apache-2.0) entries at top"
+    "manual-edit: add FrameVision main app (MIT) and FrameVision VRAM Lab (Apache-2.0) entries at top",
+    "manual-edit: add Ideogram 4, LTX 2.3, Microsoft Lens base, and Chroma text-to-image license entries",
+    "manual-edit: add ComfyUI KJNodes Ideogram prompt-template inspiration credit",
+    "manual-edit: fix FrameVision own app and VRAM Lab license/source buttons with GitHub URLs",
+    "manual-edit: add Bernini source code and Bernini-R 1.3B Diffusers license entries",
+    "manual-edit: add dots.tts source code and dots.tts-mf Turbo/MeanFlow model license entries",
+    "manual-edit: add Qwen-Image-Edit-2511 base assets, LAXMAYDAY Nunchaku INT4 model credit, and Nunchaku runtime license entries",
+    "manual-edit: add OzzyGT LTX-2.3 Distilled 1.1 SDNQ INT4 credit, SDNQ GPL-3.0 runtime, and explicit PyTorch/Hugging Face runtime credits; correct Nunchaku license URL",
+    "manual_update_2026-08-30_ltx25_minimaxh3_hypir_licon_msr"
   ],
   "items": [
     {
@@ -27,11 +35,11 @@
       "category": "app",
       "installed_by": "included",
       "source": "FrameVision project",
-      "download_url": "",
+      "download_url": "https://github.com/Koongrizzly/FrameVision",
       "license": "MIT",
-      "license_url": "LICENSE",
+      "license_url": "https://github.com/Koongrizzly/FrameVision/blob/main/LICENSE",
       "notes": "Main FrameVision application code. Permissive MIT license: use, modify, distribute, and sell with copyright/license notice preserved. VRAM Lab is listed separately because it uses Apache-2.0.",
-      "source_url": ""
+      "source_url": "https://github.com/Koongrizzly/FrameVision/tree/main"
     },
     {
       "id": "framevision_vram_lab",
@@ -39,11 +47,23 @@
       "category": "core",
       "installed_by": "included",
       "source": "FrameVision VRAM Lab component",
-      "download_url": "",
+      "download_url": "https://github.com/Koongrizzly/FrameVision",
       "license": "Apache-2.0",
-      "license_url": "helpers/vram_lab/LICENSE",
+      "license_url": "https://github.com/Koongrizzly/FrameVision/blob/main/helpers/vram_lab/LICENSE",
       "notes": "FrameVision's reusable VRAM profiling, budgeting, load/offload, cleanup, and logging core. Licensed separately under Apache-2.0 for clearer engine/library terms and explicit patent protection. Preserve the Apache license and NOTICE file when redistributing.",
-      "source_url": ""
+      "source_url": "https://github.com/Koongrizzly/FrameVision/tree/main/helpers/vram_lab"
+    },
+    {
+      "id": "comfyui_kjnodes_ideogram_prompt_template_inspiration",
+      "name": "Ideogram prompt template inspired by ComfyUI KJ node",
+      "category": "credit",
+      "installed_by": "not_installed",
+      "source": "kijai/ComfyUI-KJNodes (GitHub)",
+      "download_url": "https://github.com/kijai/ComfyUI-KJNodes",
+      "license": "GPL-3.0",
+      "license_url": "https://github.com/kijai/ComfyUI-KJNodes/blob/main/LICENSE",
+      "notes": "FrameVision's Ideogram 4 layout/template builder is inspired by the ComfyUI KJ Ideogram prompt node idea. No KJNodes code is bundled by this entry; it is listed for attribution and user reference.",
+      "source_url": "https://github.com/kijai/ComfyUI-KJNodes"
     },
     {
       "id": "birefnet_onnx",
@@ -69,8 +89,8 @@
       "notes": "FFmpeg binary used by the app. See the license link for legal details.",
       "source_url": "https://github.com/BtbN/FFmpeg-Builds/releases/latest/download/ffmpeg-master-latest-win64-gpl.zip",
       "installed_version": "",
-      "installed_at_utc": "2026-03-02T08:02:30Z",
-      "installed_ffmpeg_sha256": "4b6dd5e140af6faccfdf8789c67af0498a88df4085a9c81606bd626a63bd7bba",
+      "installed_at_utc": "2026-12-05T12:21:35Z",
+      "installed_ffmpeg_sha256": "0b107a63783675fcc35cc0b0b8569ad4a93e33513e383d7bd1fcf5b06969d50c",
       "build_info_path": "presets\\info\\ffmpeg_build_info.txt"
     },
     {
@@ -96,6 +116,78 @@
       "license_url": "https://pypi.org/",
       "notes": "Third-party Python packages; licenses vary by package. See each package's metadata / PyPI page for details.",
       "source_url": ""
+    },
+    {
+      "id": "pytorch_runtime",
+      "name": "PyTorch runtime",
+      "category": "python",
+      "installed_by": "default_and_optional",
+      "source": "PyTorch project",
+      "download_url": "https://pytorch.org/",
+      "license": "BSD-3-Clause",
+      "license_url": "https://github.com/pytorch/pytorch/blob/main/LICENSE",
+      "notes": "Core tensor, CUDA, neural-network, and inference runtime used throughout FrameVision's model environments. TorchVision installations are also BSD-3-Clause.",
+      "source_url": "https://github.com/pytorch/pytorch"
+    },
+    {
+      "id": "huggingface_diffusers",
+      "name": "Hugging Face Diffusers",
+      "category": "python",
+      "installed_by": "default_and_optional",
+      "source": "huggingface/diffusers (GitHub / PyPI)",
+      "download_url": "https://pypi.org/project/diffusers/",
+      "license": "Apache-2.0",
+      "license_url": "https://github.com/huggingface/diffusers/blob/main/LICENSE",
+      "notes": "Diffusion pipeline and scheduler library used by several FrameVision image and video backends. Individual model weights loaded through Diffusers may use separate model-specific licenses and are listed separately where applicable.",
+      "source_url": "https://github.com/huggingface/diffusers"
+    },
+    {
+      "id": "huggingface_transformers",
+      "name": "Hugging Face Transformers",
+      "category": "python",
+      "installed_by": "default_and_optional",
+      "source": "huggingface/transformers (GitHub / PyPI)",
+      "download_url": "https://pypi.org/project/transformers/",
+      "license": "Apache-2.0",
+      "license_url": "https://github.com/huggingface/transformers/blob/main/LICENSE",
+      "notes": "Transformer model, tokenizer, processor, and text-encoder library used by FrameVision. Model checkpoints loaded through Transformers can have separate licenses and remain governed by their own model cards.",
+      "source_url": "https://github.com/huggingface/transformers"
+    },
+    {
+      "id": "huggingface_accelerate",
+      "name": "Hugging Face Accelerate",
+      "category": "python",
+      "installed_by": "default_and_optional",
+      "source": "huggingface/accelerate (GitHub / PyPI)",
+      "download_url": "https://pypi.org/project/accelerate/",
+      "license": "Apache-2.0",
+      "license_url": "https://github.com/huggingface/accelerate/blob/main/LICENSE",
+      "notes": "Device placement, CPU offload, mixed-precision, and large-model loading support used by several FrameVision inference environments.",
+      "source_url": "https://github.com/huggingface/accelerate"
+    },
+    {
+      "id": "huggingface_hub_client",
+      "name": "Hugging Face Hub Python client",
+      "category": "python",
+      "installed_by": "default_and_optional",
+      "source": "huggingface/huggingface_hub (GitHub / PyPI)",
+      "download_url": "https://pypi.org/project/huggingface-hub/",
+      "license": "Apache-2.0",
+      "license_url": "https://github.com/huggingface/huggingface_hub/blob/main/LICENSE",
+      "notes": "Download and repository client used by FrameVision installers to retrieve model files from Hugging Face. Downloaded models retain their own separate licenses.",
+      "source_url": "https://github.com/huggingface/huggingface_hub"
+    },
+    {
+      "id": "safetensors_library",
+      "name": "Safetensors tensor format library",
+      "category": "python",
+      "installed_by": "default_and_optional",
+      "source": "huggingface/safetensors (GitHub / PyPI)",
+      "download_url": "https://pypi.org/project/safetensors/",
+      "license": "Apache-2.0",
+      "license_url": "https://github.com/huggingface/safetensors/blob/main/LICENSE",
+      "notes": "Library and file format used for safely loading many FrameVision model checkpoints. The license of a .safetensors model file is determined by that model's repository, not by the Safetensors library license.",
+      "source_url": "https://github.com/huggingface/safetensors"
     },
     {
       "id": "qwen3_vl_2b_instruct",
@@ -276,6 +368,42 @@
       "license_url": "https://huggingface.co/unsloth/Qwen-Image-2512-GGUF",
       "notes": "",
       "source_url": "https://huggingface.co/unsloth/Qwen-Image-2512-GGUF"
+    },
+    {
+      "id": "qwen_image_edit_2511_base",
+      "name": "Qwen-Image-Edit-2511 base model and shared pipeline assets",
+      "category": "model",
+      "installed_by": "optional_installs",
+      "source": "Qwen/Qwen-Image-Edit-2511 (Hugging Face)",
+      "download_url": "https://huggingface.co/Qwen/Qwen-Image-Edit-2511",
+      "license": "Apache-2.0",
+      "license_url": "https://huggingface.co/Qwen/Qwen-Image-Edit-2511/blob/main/LICENSE",
+      "notes": "Base Qwen image-editing model assets used by the INT4 installation, including the processor, tokenizer, Qwen2.5-VL text encoder, scheduler, VAE, and pipeline configuration. The original BF16 transformer weights are excluded because the selected Nunchaku INT4 checkpoint replaces them.",
+      "source_url": "https://huggingface.co/Qwen/Qwen-Image-Edit-2511"
+    },
+    {
+      "id": "qwen_image_edit_2511_nunchaku_int4_models",
+      "name": "Qwen-Image-Edit-2511 Nunchaku INT4 model files",
+      "category": "model",
+      "installed_by": "optional_installs",
+      "source": "LAXMAYDAY/Qwen_image_edit_2511_int4 (Hugging Face)",
+      "download_url": "https://huggingface.co/LAXMAYDAY/Qwen_image_edit_2511_int4",
+      "license": "Apache-2.0 base-model terms; quantized repository does not declare a separate license",
+      "license_url": "https://huggingface.co/Qwen/Qwen-Image-Edit-2511/blob/main/LICENSE",
+      "notes": "Credits LAXMAYDAY for publishing the Nunchaku INT4 safetensors variants used by FrameVision, including the selected 4-step and 8-step Lightning checkpoints. These are quantized derivatives of Qwen-Image-Edit-2511. The Hugging Face quantized repository does not currently expose a separate license declaration, so users should also follow the upstream Qwen Apache-2.0 terms and review the model repository for later updates.",
+      "source_url": "https://huggingface.co/LAXMAYDAY/Qwen_image_edit_2511_int4"
+    },
+    {
+      "id": "nunchaku_int4_runtime",
+      "name": "Nunchaku INT4 inference runtime",
+      "category": "optional",
+      "installed_by": "optional_installs",
+      "source": "nunchaku-ai/nunchaku (GitHub)",
+      "download_url": "https://github.com/nunchaku-ai/nunchaku",
+      "license": "Apache-2.0",
+      "license_url": "https://github.com/nunchaku-ai/nunchaku/blob/main/LICENSE",
+      "notes": "Low-bit inference runtime used to load and execute the Qwen-Image-Edit-2511 INT4 checkpoints. FrameVision installs a matching prebuilt Nunchaku wheel and keeps the corresponding source repository for attribution and integration reference. Nunchaku is licensed under Apache-2.0.",
+      "source_url": "https://github.com/nunchaku-ai/nunchaku"
     },
     {
       "id": "qwen25_vl_7b_gguf",
@@ -528,6 +656,210 @@
       "license_url": "https://huggingface.co/kernels-community/gpt-oss-triton-kernels",
       "notes": "Kernel cache used by the Lens/GPT-OSS text encoder path. Cached locally during the Lens optional install so first run can work offline.",
       "source_url": "https://huggingface.co/kernels-community/gpt-oss-triton-kernels"
+    },
+    {
+      "id": "ideogram4_model_weights",
+      "name": "Ideogram 4 text-to-image model weights",
+      "category": "model",
+      "installed_by": "optional_installs",
+      "source": "ideogram-ai/ideogram-4-nf4 / ideogram-ai/ideogram-4-fp8 (Hugging Face)",
+      "download_url": "https://huggingface.co/ideogram-ai/ideogram-4-nf4",
+      "license": "Ideogram Non-Commercial Model Agreement",
+      "license_url": "https://huggingface.co/ideogram-ai/ideogram-4-nf4/blob/main/LICENSE.md",
+      "notes": "Ideogram 4 open-weight text-to-image model weights. Non-commercial license: allowed for research, evaluation, prototyping, and personal/non-commercial projects. Commercial/production/client work needs a separate Ideogram license. Inference code may be under separate terms.",
+      "source_url": "https://huggingface.co/ideogram-ai/ideogram-4-nf4"
+    },
+    {
+      "id": "ltx_2_3_model_weights",
+      "name": "LTX 2.3 video/audio generation model weights",
+      "category": "model",
+      "installed_by": "optional_installs",
+      "source": "Lightricks/LTX-2.3 (Hugging Face)",
+      "download_url": "https://huggingface.co/Lightricks/LTX-2.3",
+      "license": "LTX-2 Community License Agreement",
+      "license_url": "https://huggingface.co/Lightricks/LTX-2.3/blob/main/LICENSE",
+      "notes": "LTX 2.3 model weights, including full, distilled, LoRA, and upscaler files when installed from the Lightricks/LTX-2.3 repository. Use/redistribution must follow the LTX-2 Community License Agreement and any model-card restrictions.",
+      "source_url": "https://huggingface.co/Lightricks/LTX-2.3"
+    },
+    {
+      "id": "ltx_2_3_distilled_1_1_sdnq_int4",
+      "name": "LTX 2.3 Distilled 1.1 SDNQ dynamic INT4 model",
+      "category": "model",
+      "installed_by": "optional_installs",
+      "source": "OzzyGT/LTX-2.3-Distilled-1.1-sdnq-dynamic-int4 (Hugging Face)",
+      "download_url": "https://huggingface.co/OzzyGT/LTX-2.3-Distilled-1.1-sdnq-dynamic-int4",
+      "license": "LTX-2 Community License Agreement",
+      "license_url": "https://huggingface.co/Lightricks/LTX-2.3/blob/main/LICENSE",
+      "notes": "Credits OzzyGT for publishing the SDNQ dynamic INT4 conversion used by FrameVision. This checkpoint is identified by Hugging Face as a quantized derivative of Lightricks/LTX-2.3 and therefore remains subject to the upstream LTX-2 Community License Agreement, including its redistribution, acceptable-use, and commercial-entity conditions.",
+      "source_url": "https://huggingface.co/OzzyGT/LTX-2.3-Distilled-1.1-sdnq-dynamic-int4"
+    },
+    {
+      "id": "sdnq_quantization_engine",
+      "name": "SDNQ quantization engine",
+      "category": "python",
+      "installed_by": "optional_installs",
+      "source": "Disty0/sdnq (GitHub / PyPI)",
+      "download_url": "https://pypi.org/project/sdnq/",
+      "license": "GPL-3.0",
+      "license_url": "https://github.com/Disty0/sdnq/blob/main/LICENSE",
+      "notes": "SD.Next Quantization engine used to load and execute SDNQ quantized model components. SDNQ is distributed under GPL-3.0; preserve the license and source availability obligations when redistributing the software.",
+      "source_url": "https://github.com/Disty0/sdnq"
+    },
+    {
+      "id": "microsoft_lens_model",
+      "name": "Microsoft Lens text-to-image model weights",
+      "category": "model",
+      "installed_by": "optional_installs",
+      "source": "microsoft/Lens (Hugging Face)",
+      "download_url": "https://huggingface.co/microsoft/Lens",
+      "license": "MIT",
+      "license_url": "https://huggingface.co/microsoft/Lens/blob/main/LICENSE",
+      "notes": "Base Lens text-to-image model. The model card lists MIT license and says the model is released for research purposes only and is not intended for product or service deployment. Lens-Turbo and Lens source/inference code are listed separately if installed.",
+      "source_url": "https://huggingface.co/microsoft/Lens"
+    },
+    {
+      "id": "chroma_text_to_image_model",
+      "name": "Chroma text-to-image model weights",
+      "category": "model",
+      "installed_by": "optional_installs",
+      "source": "lodestones/Chroma (Hugging Face)",
+      "download_url": "https://huggingface.co/lodestones/Chroma",
+      "license": "Apache-2.0",
+      "license_url": "https://huggingface.co/lodestones/Chroma",
+      "notes": "Chroma 8.9B text-to-image model based on FLUX.1-schnell. The Hugging Face repository lists Apache-2.0. The repository is marked Not-For-All-Audiences / sensitive content, so keep normal user-facing safety and content warnings where appropriate.",
+      "source_url": "https://huggingface.co/lodestones/Chroma"
+    },
+    {
+      "id": "bernini_source_code",
+      "name": "Bernini source / inference code",
+      "category": "optional",
+      "installed_by": "optional_installs",
+      "source": "bytedance/Bernini (GitHub)",
+      "download_url": "https://github.com/bytedance/Bernini.git",
+      "license": "Apache-2.0",
+      "license_url": "https://github.com/bytedance/Bernini/blob/main/LICENSE",
+      "notes": "Optional Bernini inference/source component used by FrameVision's Bernini-R helper. The upstream repo describes Bernini as a unified framework for video generation and editing and lists Apache-2.0. FrameVision's helper wrapper does not vendor/copy Bernini model code.",
+      "source_url": "https://github.com/bytedance/Bernini"
+    },
+    {
+      "id": "bernini_r_13b_diffusers_model",
+      "name": "Bernini-R 1.3B Diffusers model weights",
+      "category": "model",
+      "installed_by": "optional_installs",
+      "source": "ByteDance/Bernini-R-1.3B-Diffusers (Hugging Face)",
+      "download_url": "https://huggingface.co/ByteDance/Bernini-R-1.3B-Diffusers",
+      "license": "Apache-2.0",
+      "license_url": "https://huggingface.co/ByteDance/Bernini-R-1.3B-Diffusers",
+      "notes": "Renderer-only 1.3B Bernini-R Diffusers model. The Hugging Face card lists Apache-2.0 and notes the 1.3B release is fine-tuned from Wan2.1-1.3B; it is intended as the small/local Bernini-R option for simple/local image-video edits compared with the larger Bernini variants.",
+      "source_url": "https://huggingface.co/ByteDance/Bernini-R-1.3B-Diffusers"
+    },
+    {
+      "id": "dots_tts_code",
+      "name": "dots.tts source / inference code",
+      "category": "optional",
+      "installed_by": "optional_installs",
+      "source": "rednote-hilab/dots.tts (GitHub)",
+      "download_url": "https://github.com/rednote-hilab/dots.tts.git",
+      "license": "Apache-2.0",
+      "license_url": "https://github.com/rednote-hilab/dots.tts/blob/main/LICENSE",
+      "notes": "Optional dots.tts text-to-speech / voice-cloning code used by FrameVision through the separate environments/.dots_tts conda environment. The upstream repo lists Apache-2.0.",
+      "source_url": "https://github.com/rednote-hilab/dots.tts"
+    },
+    {
+      "id": "dots_tts_mf_turbo_model",
+      "name": "dots.tts-mf Turbo / MeanFlow TTS model",
+      "category": "model",
+      "installed_by": "optional_installs",
+      "source": "rednote-hilab/dots.tts-mf (Hugging Face)",
+      "download_url": "https://huggingface.co/rednote-hilab/dots.tts-mf",
+      "license": "Apache-2.0",
+      "license_url": "https://huggingface.co/rednote-hilab/dots.tts-mf",
+      "notes": "MeanFlow-distilled dots.tts checkpoint used for low-latency few-step TTS and voice cloning. The model card lists Apache-2.0 and recommends NFE/num_steps=4 as the quality/latency trade-off; guidance_scale is ignored because CFG is fused into the distilled student.",
+      "source_url": "https://huggingface.co/rednote-hilab/dots.tts-mf"
+    },
+    {
+      "id": "ltx_2_5_model_weights",
+      "name": "LTX 2.5 full / distilled video-audio model weights",
+      "category": "model",
+      "installed_by": "optional_installs",
+      "source": "Lightricks/LTX-2.5 (Hugging Face)",
+      "download_url": "https://huggingface.co/Lightricks/LTX-2.5",
+      "license": "LTX-2.x Community License Agreement",
+      "license_url": "https://github.com/Lightricks/LTX-2/blob/main/LICENSE",
+      "notes": "LTX 2.5 model family used by FrameVision, including the BF16 full/dev and distilled components, text encoder, VAEs, audio components, latent upscaler and related official files. The Hugging Face repository is gated and use/redistribution is subject to the LTX-2.x Community License Agreement and model-card terms.",
+      "source_url": "https://huggingface.co/Lightricks/LTX-2.5"
+    },
+    {
+      "id": "ltx_2_5_comfy_int8_convrot",
+      "name": "LTX 2.5 Comfy INT8 ConvRot model weights",
+      "category": "model",
+      "installed_by": "optional_installs",
+      "source": "Lightricks/LTX-2.5 (Hugging Face)",
+      "download_url": "https://huggingface.co/Lightricks/LTX-2.5",
+      "license": "LTX-2.x Community License Agreement",
+      "license_url": "https://github.com/Lightricks/LTX-2/blob/main/LICENSE",
+      "notes": "Official ComfyUI-format INT8 ConvRot LTX 2.5 transformer/text-encoder weights. The upstream model card identifies these ConvRot checkpoints as ComfyUI-only and licenses them under the same LTX-2.x Community License Agreement as the rest of LTX 2.5.",
+      "source_url": "https://huggingface.co/Lightricks/LTX-2.5"
+    },
+    {
+      "id": "comfyui_mini_backend",
+      "name": "ComfyUI core (mini/headless backend used by FrameVision)",
+      "category": "backend",
+      "installed_by": "optional_installs",
+      "source": "Comfy-Org/ComfyUI (GitHub)",
+      "download_url": "https://github.com/Comfy-Org/ComfyUI",
+      "license": "GPL-3.0",
+      "license_url": "https://github.com/Comfy-Org/ComfyUI/blob/master/LICENSE",
+      "notes": "FrameVision uses a reduced/headless ComfyUI backend for selected LTX 2.5 ConvRot and MiniMax H3 workflows rather than exposing the full ComfyUI application. Any bundled or modified ComfyUI core code remains subject to GPL-3.0 requirements.",
+      "source_url": "https://github.com/Comfy-Org/ComfyUI"
+    },
+    {
+      "id": "comfy_kitchen",
+      "name": "Comfy Kitchen accelerated diffusion kernels",
+      "category": "library",
+      "installed_by": "optional_installs",
+      "source": "Comfy-Org/comfy-kitchen (GitHub)",
+      "download_url": "https://github.com/Comfy-Org/comfy-kitchen",
+      "license": "Apache-2.0",
+      "license_url": "https://github.com/Comfy-Org/comfy-kitchen/blob/main/LICENSE",
+      "notes": "Kernel library used by recent ComfyUI quantized inference paths, including INT8 ConvRot support used by MiniMax H3/LTX 2.5 configurations. Preserve the Apache-2.0 license and upstream NOTICE information when redistributing applicable binaries or source.",
+      "source_url": "https://github.com/Comfy-Org/comfy-kitchen"
+    },
+    {
+      "id": "minimax_h3_model_weights",
+      "name": "MiniMax H3 video/audio generation model weights",
+      "category": "model",
+      "installed_by": "optional_installs",
+      "source": "MiniMaxAI/MiniMax-H3 (Hugging Face)",
+      "download_url": "https://huggingface.co/MiniMaxAI/MiniMax-H3",
+      "license": "MiniMax H3 Community License Agreement",
+      "license_url": "https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE",
+      "notes": "MiniMax H3 model family used by FrameVision's mini-ComfyUI backend, including video/audio generation components and official derivatives where applicable. IMPORTANT: the August 2, 2026 MiniMax H3 Community License defines the Applicable Territory as worldwide excluding the European Union, United Kingdom, Republic of Korea and United States; use in an excluded territory requires separate authorization from MiniMax. The upstream license also contains redistribution, NOTICE, use-restriction and commercial terms. The Qwen3-VL-32B encoder used by H3 is separately licensed under Apache-2.0.",
+      "source_url": "https://huggingface.co/MiniMaxAI/MiniMax-H3"
+    },
+    {
+      "id": "hypir_image_restoration",
+      "name": "HYPIR AI image restoration / super-resolution",
+      "category": "model_and_code",
+      "installed_by": "optional_installs",
+      "source": "XPixelGroup/HYPIR (GitHub)",
+      "download_url": "https://github.com/XPixelGroup/HYPIR",
+      "license": "Non-commercial use only (upstream HYPIR terms)",
+      "license_url": "https://github.com/XPixelGroup/HYPIR",
+      "notes": "Official HYPIR implementation used for AI image restoration/upscaling. Upstream explicitly restricts the software to non-commercial use unless prior written permission is obtained from the HYPIR authors. This entry refers to the official XPixelGroup project; third-party ComfyUI wrappers can have separate additional license terms.",
+      "source_url": "https://github.com/XPixelGroup/HYPIR"
+    },
+    {
+      "id": "liconstudio_comfyui_licon_msr",
+      "name": "Licon MSR ComfyUI custom node",
+      "category": "plugin",
+      "installed_by": "optional_installs",
+      "source": "liconstudio/ComfyUI-Licon-MSR (GitHub)",
+      "download_url": "https://github.com/liconstudio/ComfyUI-Licon-MSR",
+      "license": "MIT",
+      "license_url": "https://github.com/liconstudio/ComfyUI-Licon-MSR/blob/main/LICENSE",
+      "notes": "ComfyUI custom node used to create fixed-frame reference videos for LTX MSR (Multiple-Subject-Reference) workflows. Keep the MIT copyright/license notice when redistributing the node or substantial portions of its code.",
+      "source_url": "https://github.com/liconstudio/ComfyUI-Licon-MSR"
     }
   ]
 }

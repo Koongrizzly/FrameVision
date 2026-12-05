@@ -790,6 +790,14 @@ class WhisperWidget(QWidget):
         self._apply_settings_to_ui()
         self._update_backend_labels()
 
+        # Fancy banner: shared working QLabel style and per-tab default palette.
+        try:
+            from helpers.fancy_banner import install_fancy_banner
+        except ModuleNotFoundError:
+            from fancy_banner import install_fancy_banner
+        install_fancy_banner(self, 'Whisper Lab', 'sound')
+        
+
     # ----------------------------- UI setup -----------------------------
 
     def _setup_ui(self) -> None:

@@ -1,5 +1,15 @@
 
 from __future__ import annotations
+
+try:
+    from runtime.tool_preferences import tool_preferences
+except ModuleNotFoundError:
+    # Also support launching this helper directly from its own directory.
+    import sys as _tool_pref_sys
+    from pathlib import Path as _ToolPrefPath
+    _tool_pref_sys.path.insert(0, str(_ToolPrefPath(__file__).resolve().parents[1]))
+    from runtime.tool_preferences import tool_preferences
+
 import importlib, inspect, json, os, traceback, tempfile, webbrowser
 from pathlib import Path
 
@@ -197,7 +207,7 @@ def _mk_persist_model_choice_stub_for(cls):
         try:
             from PySide6.QtCore import QSettings
             val = _read_val(self, "combo_dml_model", "currentText", "")
-            s = QSettings("FrameVision", "Upscaler")
+            s = tool_preferences('upscaler')
             s.setValue("dml_model", val)
             s.sync()
             lbl = getattr(self, "lbl_model_hint", None)
@@ -220,7 +230,7 @@ def _mk_download_real_for(cls):
 
     def _ensure_models_dir(self):
         try:
-            s = QSettings("FrameVision", "Upscaler")
+            s = tool_preferences('upscaler')
             root = s.value("ModelsRoot", "", str)
         except Exception:
             root = ""
@@ -262,7 +272,7 @@ def _mk_download_real_for(cls):
             if not path:
                 return
             try:
-                s = QSettings("FrameVision", "Upscaler")
+                s = tool_preferences('upscaler')
                 s.setValue("ModelsRoot", path); s.sync()
             except Exception:
                 pass

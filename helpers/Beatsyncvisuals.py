@@ -769,6 +769,14 @@ class BeatSyncVisualsTool(QWidget):
         self._refresh_modes()
         self._update_ui_state()
 
+        # Fancy banner: shared working QLabel style and per-tab default palette.
+        try:
+            from helpers.fancy_banner import install_fancy_banner
+        except ModuleNotFoundError:
+            from fancy_banner import install_fancy_banner
+        install_fancy_banner(self, 'Beat-synced Visuals', 'production')
+        
+
     # ----------------------------- ui -------------------------------------
     def _build_ui(self) -> None:
         outer = QVBoxLayout(self)

@@ -321,11 +321,32 @@ def _apply_framevision_app_icon(app, win=None):
         pass
 
 
+def _set_framevision_windows_app_id():
+    """Give the Python-hosted GUI its own Windows taskbar identity."""
+    try:
+        import os as _os
+        if _os.name != "nt":
+            return
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+            "GetGoingFast.FrameVision"
+        )
+    except Exception:
+        pass
+
+
 def main():
     _fv_profile_mark("main() entered")
 
+    # Must be set before QApplication/window creation. FrameVision ultimately runs
+    # inside python.exe even when start.bat was launched by FrameVision.exe, so
+    # Windows otherwise keeps the generic Python taskbar identity/icon.
+    _set_framevision_windows_app_id()
+
     with _fv_profile_section("QApplication creation"):
         app = QApplication(sys.argv)
+        app.setApplicationName("FrameVision")
+        app.setApplicationDisplayName("FrameVision")
         _apply_framevision_app_icon(app)
 
     with _fv_profile_section("MainWindow construction"):
@@ -389,25 +410,8 @@ def main():
             pass
 
 
-    # -- Heartbeat for worker auto-shutdown --
-    with _fv_profile_section("setup worker heartbeat timer"):
-        try:
-            from pathlib import Path as _Path
-            import time as _time
-            hb_path = _Path(".").resolve() / "app_alive.ping"
-            def _write_hb():
-                try:
-                    hb_path.write_text(datetime.now().strftime("%Y-%m-%d %H:%M:%S"), encoding="utf-8")
-                except Exception:
-                    pass
-            _write_hb()
-            win._heartbeat_timer = QTimer(win)
-            win._heartbeat_timer.setInterval(2000)
-            win._heartbeat_timer.timeout.connect(_write_hb)
-            win._heartbeat_timer.start()
-            app.aboutToQuit.connect(lambda: (hb_path.exists() and hb_path.unlink()))
-        except Exception:
-            pass
+    # Worker heartbeat auto-shutdown intentionally removed.
+    # Queue workers should keep running when the main app closes, restarts, or crashes.
 
     # F11 fullscreen toggle
     with _fv_profile_section("setup F11 fullscreen shortcut"):

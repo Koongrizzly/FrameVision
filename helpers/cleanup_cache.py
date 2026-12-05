@@ -1,5 +1,5 @@
 from __future__ import annotations
-import os, shutil, sys, time, tempfile
+import os, shutil, sys, time, tempfile, fnmatch, stat
 from pathlib import Path
 
 
@@ -14,10 +14,92 @@ def _rm(path: Path) -> int:
         return 0
 
 
-def _iter_matches(base: Path, patterns: list[str]):
-    for pat in patterns:
-        for p in base.rglob(pat):
-            yield p
+def _safe_abs_path(path: Path) -> str:
+    """Return a normalized absolute path string without forcing junction resolution.
+
+    Using Path.resolve() on broken/recursive Windows junctions can raise WinError 1921.
+    For cleanup scans we only need stable path comparison, not target resolution.
+    """
+    try:
+        return os.path.normcase(os.path.abspath(os.fspath(path)))
+    except Exception:
+        try:
+            return os.path.normcase(str(path))
+        except Exception:
+            return ""
+
+
+def _is_under_any(path: Path, roots: list[Path]) -> bool:
+    """Return True if path is equal to or inside any of the given roots.
+
+    This intentionally avoids resolving junction targets. Some model folders contain
+    recursive Windows reparse points, and resolving those can crash the cleanup scan.
+    """
+    p = _safe_abs_path(path)
+    if not p:
+        return False
+    for root in roots or []:
+        r = _safe_abs_path(root)
+        if not r:
+            continue
+        if p == r or p.startswith(r.rstrip(os.sep) + os.sep):
+            return True
+    return False
+
+
+def _is_reparse_or_link_dir(path: Path) -> bool:
+    """Best-effort detection for symlink/junction/reparse directories."""
+    try:
+        if path.is_symlink():
+            return True
+    except Exception:
+        pass
+    try:
+        attrs = getattr(path.lstat(), "st_file_attributes", 0)
+        return bool(attrs & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0))
+    except Exception:
+        return False
+
+
+def _iter_matches(base: Path, patterns: list[str], exclude_roots: list[Path] | None = None):
+    """Yield paths under base matching patterns, while pruning unsafe folders first.
+
+    This avoids pathlib.rglob() because rglob can walk into Windows junction loops
+    before caller-side filters get a chance to reject the path.
+    """
+    exclude_roots = list(exclude_roots or [])
+    try:
+        base = Path(base)
+    except Exception:
+        return
+    if _is_under_any(base, exclude_roots):
+        return
+
+    def _matches(name: str) -> bool:
+        try:
+            return any(fnmatch.fnmatch(name, pat) for pat in patterns)
+        except Exception:
+            return False
+
+    for root, dirs, files in os.walk(base, topdown=True, followlinks=False, onerror=lambda _e: None):
+        root_path = Path(root)
+        kept_dirs = []
+        for d in list(dirs):
+            p = root_path / d
+            if _is_under_any(p, exclude_roots):
+                continue
+            if _is_reparse_or_link_dir(p):
+                continue
+            kept_dirs.append(d)
+            if _matches(d):
+                yield p
+        dirs[:] = kept_dirs
+
+        for f in files:
+            if _matches(f):
+                p = root_path / f
+                if not _is_under_any(p, exclude_roots):
+                    yield p
 
 
 def _huggingface_cache_dirs() -> list[Path]:
@@ -37,21 +119,6 @@ def _huggingface_cache_dirs() -> list[Path]:
             seen.add(d)
     return out
 
-
-def _is_under_any(path: Path, roots: list[Path]) -> bool:
-    """Return True if path is equal to or inside any of the given roots."""
-    try:
-        path_resolved = path.resolve()
-    except Exception:
-        path_resolved = path
-    for root in roots:
-        try:
-            root_resolved = root.resolve()
-        except Exception:
-            root_resolved = root
-        if root_resolved == path_resolved or root_resolved in path_resolved.parents:
-            return True
-    return False
 
 def _is_older_than(path: Path, cutoff_ts: float) -> bool:
     try:
@@ -129,34 +196,36 @@ def run_cleanup(
 ) -> dict:
     """
     Returns dict with counts of removed items by category.
-    Safe defaults: remove __pycache__ and *.pyc/*.pyo and simple log/thumbnail caches under the project.
+    Safe defaults: remove app-side __pycache__/*.pyc/*.pyo and simple log/thumbnail caches under the project. Model folders, environments, presets/extra_env, and /models/wan22 are skipped.
     """
     base = Path(project_root or os.getcwd()).resolve()
     removed = {"pycache": 0, "pyc_pyo": 0, "logs": 0, "thumbs": 0, "qt": 0, "hf": 0, "temp": 0}
 
-    if clean_pyc:
-        # Do not touch bytecode inside our virtual envs / extra env presets
-        exclude_roots = [
-            (base / ".venv"),
-            (base / ".ace_env"),
-            (base / "models"),
-            (base / ".qwen2512"),
-            (base / ".sdxl_inpaint"),
-            (base / ".comfy_env"),
-            (base / ".zimage_env"),
-            (base / ".wan_env"),
-            (base / ".hunyuan15_env"),
-            (base / "presets" / "extra_env"),
-        ]
+    # Global cleanup exclusions. These are pruned before walking so recursive
+    # model junctions cannot crash the cleanup helper. /models/wan22 is kept
+    # explicit because Wan Turbo installs can contain nested reparse paths.
+    exclude_roots = [
+        (base / ".venv"),
+        (base / ".env"),
+        (base / "environments"),
+        (base / ".ace_env"),
+        (base / "models"),
+        (base / "models" / "wan22"),
+        (base / ".qwen2512"),
+        (base / ".sdxl_inpaint"),
+        (base / ".comfy_env"),
+        (base / ".zimage_env"),
+        (base / ".wan_env"),
+        (base / ".hunyuan15_env"),
+        (base / "presets" / "extra_env"),
+    ]
 
-        for p in _iter_matches(base, ["__pycache__"]):
-            if _is_under_any(p, exclude_roots):
-                continue
+    if clean_pyc:
+        # Do not touch bytecode inside virtual envs, model folders, or extra env presets.
+        for p in _iter_matches(base, ["__pycache__"], exclude_roots):
             removed["pycache"] += _rm(p)
 
-        for p in _iter_matches(base, ["*.pyc", "*.pyo"]):
-            if _is_under_any(p, exclude_roots):
-                continue
+        for p in _iter_matches(base, ["*.pyc", "*.pyo"], exclude_roots):
             removed["pyc_pyo"] += _rm(p)
 
     if clean_logs:
@@ -182,11 +251,8 @@ def run_cleanup(
         for p in _iter_matches(
             base,
             ["thumbs", "thumbnails", ".thumbs", ".thumbnails", "cache", "tmp", ".tmp"],
+            exclude_roots,
         ):
-            # don't nuke venv or models
-            low = p.as_posix().lower()
-            if any(x in low for x in ("/.venv", "\\.venv", "/env", "\\env", "/models", "\\models")):
-                continue
             removed["thumbs"] += _rm(p)
 
         # Also clear items older than 48 hours inside a top-level /temp/ folder under the project root, if present
@@ -221,8 +287,10 @@ def run_cleanup(
                     pass
 
     if clean_temp:
-        # Project temp/work folders (keeps folder itself)
-        for d in (base / "output" / "_temp", base / "work"):
+        # Explicit temp cleanup: completely empty all FrameVision temp/work
+        # folders, including nested subfolders, while keeping the top-level
+        # folders themselves so callers can continue using them immediately.
+        for d in (base / "temp", base / "output" / "_temp", base / "work"):
             if d.exists() and d.is_dir():
                 removed["temp"] += _clear_dir_contents(d)
 
@@ -246,7 +314,7 @@ if __name__ == "__main__":
     ap.add_argument("--no-thumbs", action="store_true", help="Do not remove thumbnail/cache/temp folders")
     ap.add_argument("--no-qt", action="store_true", help="Do not remove Qt cache dirs under the user profile")
     ap.add_argument("--clean-hf-cache", action="store_true", help="Also remove HuggingFace cache (can be large)")
-    ap.add_argument("--clean-temp", action="store_true", help="Also remove project temp folders (output/_temp, work) and FrameVision temp in OS temp")
+    ap.add_argument("--clean-temp", action="store_true", help="Completely empty project temp folders (temp, output/_temp, work) and remove FrameVision temp in OS temp")
     ap.add_argument("--json", action="store_true", help="Print result as JSON")
 
     args = ap.parse_args()

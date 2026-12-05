@@ -1,3 +1,6 @@
+from helpers.app_lifecycle import init_diagnostics as _startup_diag, checkpoint as _checkpoint
+_startup_diag()
+_checkpoint("Importing FrameVision application")
 from tools.diag_probe import init_diagnostics as _fv_diag_init
 from typing import Optional
 
@@ -9,6 +12,7 @@ except Exception:
     pass
 
 _fv_diag_init()
+_startup_diag()  # retain dedicated fault-handler output after optional diagnostics
 # --- BEGIN: FrameVision log silencer (auto-injected) ---
 # Hide harmless multimedia/FFmpeg + thread shutdown warnings.
 # Scope:
@@ -36,7 +40,6 @@ try:
         __silence_substrings = (
             "CreateFontFaceFromHDC",      # font noise on some Windows setups
             "MS Sans Serif",
-            "QThread: Destroyed while thread is still running",  # harmless during shutdown
             "Could not update timestamps for skipped samples",   # FFmpeg mp3float notice
             "Could not find codec parameters for stream",        # cover-art streams in mp3
             "analyzeduration", "probesize"
@@ -44,6 +47,8 @@ try:
         def __fv_qt_msg_filter(mode, ctx, msg):
             try:
                 __s = str(msg)
+                if "QThread" in __s or mode in (__fv_QtCore.QtMsgType.QtFatalMsg, __fv_QtCore.QtMsgType.QtCriticalMsg):
+                    _checkpoint(f"Qt {mode}: {__s}")
                 if any(sub in __s for sub in __silence_substrings):
                     return
             except Exception:
@@ -96,7 +101,6 @@ try:
         __patterns = (
             "[mp3 @", "[mp3float @", "Could not update timestamps for skipped samples",
             "Could not find codec parameters for stream", "analyzeduration", "probesize",
-            "QThread: Destroyed while thread is still running"
         )
         __fv_sys.stderr = __FVFilteredStderr(__fv_sys.stderr, __patterns)
     except Exception:
@@ -143,9 +147,9 @@ from helpers.img_fallback import load_pixmap
 from helpers.worker_led import WorkerStatusWidget
 
 try:
-    from helpers.queue_pane import QueuePane
+    from helpers.queue_tab import QueuePane
 except Exception:
-    from queue_pane import QueuePane
+    from queue_tab import QueuePane
 
 from helpers.tools_tab import CollapsibleSection as ToolsCollapsibleSection
 from pathlib import Path
@@ -189,7 +193,32 @@ from pathlib import Path
 import os
 from datetime import datetime
 from PySide6.QtCore import QUrl, Qt, QTimer, QUrl, Signal, QRect, QEasingCurve, QPropertyAnimation, QByteArray, QEvent
-from PySide6.QtCore import QUrl, QSettings
+from PySide6.QtCore import QUrl
+
+def _fv_read_ui_setting(key, default=None):
+    """JSON-only FrameVision UI preferences; no registry/QSettings access."""
+    try:
+        p = Path(__file__).resolve().parent.parent / "presets" / "setsave" / "framevision_ui_settings.json"
+        if p.is_file():
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data.get(key, default)
+    except Exception:
+        pass
+    return default
+
+def _fv_startup_lazy_load_tools_enabled() -> bool:
+    """Settings > Fast startup / load some tools when opened."""
+    try:
+        return bool(_fv_read_ui_setting("startup_lazy_load_tools", False))
+    except Exception:
+        pass
+    try:
+        from helpers.framevision_app import config as _cfg
+        return bool((_cfg or {}).get("startup_lazy_load_tools", False))
+    except Exception:
+        return False
+
 from PySide6.QtGui import QAction, QPixmap, QImage, QKeySequence, QColor, QDesktopServices, QShortcut
 
 # --- BEGIN: Image allocation limit bump ---
@@ -210,6 +239,19 @@ except Exception:
     pass
 # --- END: Image allocation limit bump ---
 
+# Preload Qt WebEngine before QApplication is created.
+# MiniMax H3 is imported later as an embedded tool; loading QtWebEngine for the
+# first time after QApplication already exists can make Qt abort during startup.
+# Preloading it here keeps FrameVision startup order safe while allowing the
+# embedded Prompt Builder to reuse the already-loaded WebEngine modules.
+try:
+    from PySide6.QtWebEngineWidgets import QWebEngineView as _FV_QWebEngineView  # noqa: F401
+    from PySide6.QtWebEngineCore import QWebEnginePage as _FV_QWebEnginePage  # noqa: F401
+    _FV_WEBENGINE_PRELOADED = True
+except Exception as _fv_webengine_error:
+    _FV_WEBENGINE_PRELOADED = False
+    print("[framevision] Qt WebEngine preload failed:", _fv_webengine_error)
+
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QPushButton, QFileDialog, QTabWidget, QSplitter, QStackedWidget, QListWidget, QListWidgetItem, QLineEdit, QFormLayout, QMessageBox, QComboBox, QSpinBox, QDoubleSpinBox, QTextEdit, QCheckBox, QTreeWidget, QTreeWidgetItem, QHeaderView, QStyle, QSlider, QToolButton, QSizePolicy, QScrollArea, QFrame, QGroupBox, QScrollArea, QFrame)
 from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput, QVideoSink
 from helpers.tools_tab import InstantToolsPane
@@ -219,33 +261,22 @@ from helpers.volume_new import add_new_volume_popup
 from helpers.background import install_background_tool
 
 
-# >>> FRAMEVISION_TXT2IMG_BEGIN
-# Safe import of the txt2img pane; never crash app on failure.
+# >>> FRAMEVISION_IMAGES_BEGIN
+# Import only the neutral host. Individual image engines load on selection.
 try:
-    from helpers.txt2img import Txt2ImgPane
+    from helpers.images_tab import ImagesPane
 except Exception as _e:
-    print("[framevision] txt2img tab import failed:", _e)
-    Txt2ImgPane = None
-# <<< FRAMEVISION_TXT2IMG_END
+    print("[framevision] Images tab import failed:", _e)
+    ImagesPane = None
+# <<< FRAMEVISION_IMAGES_END
 
-# >>> FRAMEVISION_PLANNER_TAB_BEGIN
-# Safe import of the Planner tab; never crash app on failure.
+# >>> FRAMEVISION_PRODUCTION_BEGIN
 try:
-    from helpers.planner import PlannerPane
+    from helpers.production_tab import ProductionPane
 except Exception as _e:
-    print("[framevision] planner tab import failed:", _e)
-    PlannerPane = None
-# <<< FRAMEVISION_PLANNER_TAB_END
-
-
-# >>> FRAMEVISION_MUSICCLIP_BEGIN
-# Safe import of the Music Clip Creator tab; never crash app on failure.
-try:
-    from helpers.auto_music_sync import OneClickVideoClipTab as MusicClipCreatorTab
-except Exception as _e:
-    print("[framevision] Music Clip Creator tab import failed:", _e)
-    MusicClipCreatorTab = None
-# <<< FRAMEVISION_MUSICCLIP_END
+    print("[framevision] Production tab import failed:", _e)
+    ProductionPane = None
+# <<< FRAMEVISION_PRODUCTION_END
 
 # >>> CORRECT FRAMEVISION_EDITOR_IMPORT BEGIN
 # Safe import of the Editor pane; never crash app on failure.
@@ -256,69 +287,46 @@ except Exception as _e:
 #    EditorPane = None
 # <<< FRAMEVISION_EDITOR_END
 
-# >>> FRAMEVISION_WAN22_BEGIN
-# Safe import of the WAN 2.2 pane; never crash app on failure.
-# We import the module first so that a class name mismatch is easier to debug,
-# and we try a few common pane class names before giving up.
-Wan22Pane = None
+# Video navigation is independent of the individual generation helpers.
 try:
-    import helpers.wan22 as _wan22_mod
-    for _name in ("Wan22Pane", "WAN22Pane", "WanPane", "WanTab", "Wan22Tab"):
-        Wan22Pane = getattr(_wan22_mod, _name, None)
-        if Wan22Pane is not None:
-            break
-    if Wan22Pane is None:
-        print("[framevision] WAN22: module imported but no suitable pane class found. "
-              "Expected one of Wan22Pane/WAN22Pane/WanPane/WanTab/Wan22Tab.")
+    from helpers.video_tab import VideoGenerationPane
 except Exception as _e:
-    print("[framevision] WAN22 tab import failed:", _e)
-    Wan22Pane = None
-# <<< FRAMEVISION_WAN22_END
+    print("[framevision] Video tab import failed:", _e)
+    VideoGenerationPane = None
 
-# >>> FRAMEVISION_QWEN2511_BEGIN
-# Safe import of the Qwen2511 pane; never crash app on failure.
-# We import the module first so that a class name mismatch is easier to debug,
-# and we try a few common pane class names before giving up.
-Qwen2511Pane = None
+
+# Qwen Edit is now imported lazily by helpers.images_tab.
+
+
+
+
+
+# >>> FRAMEVISION_LLM_CHAT_BEGIN
+# Fast-startup mode intentionally avoids importing llm_chat_tab until its tab is opened.
+LlamaChatPane = None
+if not _fv_startup_lazy_load_tools_enabled():
+    try:
+        import helpers.llm_chat_tab as _llama_chat_mod
+        for _name in ("LlamaChatPane", "LlamaChatTab", "LlamaChatWidget", "LlamaChatWindow"):
+            LlamaChatPane = getattr(_llama_chat_mod, _name, None)
+            if LlamaChatPane is not None:
+                break
+        if LlamaChatPane is None:
+            print("[framevision] LLM Chat: module imported but no suitable pane/window class found.")
+    except Exception as _e:
+        print("[framevision] LLM Chat tab import failed:", _e)
+        LlamaChatPane = None
+# <<< FRAMEVISION_LLM_CHAT_END
+
+# Timeline Editor is loaded by ProductionPane on demand.
+
+# Sound host: independent, lazy-loaded engines.
 try:
-    import helpers.qwen2511 as _qwen2511_mod
-    for _name in ("Qwen2511Pane", "Qwen2511Tab", "QwenPane", "Qwen2511Widget"):
-        Qwen2511Pane = getattr(_qwen2511_mod, _name, None)
-        if Qwen2511Pane is not None:
-            break
-    if Qwen2511Pane is None:
-        print("[framevision] Qwen2511: module imported but no suitable pane class found. "
-              "Expected one of Qwen2511Pane/Qwen2511Tab/QwenPane/Qwen2511Widget.")
+    from helpers.sound_tab import SoundGenerationPane
 except Exception as _e:
-    print("[framevision] Qwen2511 tab import failed:", _e)
-    Qwen2511Pane = None
-# <<< FRAMEVISION_QWEN2511_END
+    print("[framevision] Sound tab import failed:", _e)
+    SoundGenerationPane = None
 
-
-
-
-# >>> FRAMEVISION_ACE_STEP_15_BEGIN
-# Safe import of Ace-Step 1.5 pane; never crash app on failure.
-AceStep15Pane = None
-try:
-    import helpers.ace_step_15 as _ace15_mod
-    # Prefer an embeddable QWidget pane if provided.
-    for _name in ("AceStep15Pane", "AceStep15Tab", "AceStep15Widget"):
-        AceStep15Pane = getattr(_ace15_mod, _name, None)
-        if AceStep15Pane is not None:
-            break
-    # Fallback: factory function
-    if AceStep15Pane is None:
-        _factory = getattr(_ace15_mod, "create_pane", None)
-        if callable(_factory):
-            AceStep15Pane = _factory
-    if AceStep15Pane is None:
-        print("[framevision] Ace-Step 1.5: module imported but no suitable pane found. "
-              "Expected AceStep15Pane (or create_pane()).")
-except Exception as _e:
-    print("[framevision] Ace-Step 1.5 tab import failed:", _e)
-    AceStep15Pane = None
-# <<< FRAMEVISION_ACE_STEP_15_END
 
 
 
@@ -531,14 +539,14 @@ def _migrate_legacy_tree():
     base = ROOT
     # Create target dirs first
     for p in ["output/video","output/trims","output/screenshots","output/descriptions","output/_temp",
-              "jobs/pending","jobs/running","jobs/done","jobs/failed","logs","models","helpers"]:
+              "jobs/pending","jobs/running","jobs/done","jobs/failed","jobs/stale","logs","models","helpers"]:
         (base / p).mkdir(parents=True, exist_ok=True)
     # Move files from legacy trees into the root-based structure
     for legacy in LEGACY_BASES:
         if not legacy.exists() or legacy == base:
             continue
         for rel in ["output/video","output/trims","output/screenshots","output/descriptions","output/_temp",
-                    "jobs/pending","jobs/running","jobs/done","jobs/failed","logs"]:
+                    "jobs/pending","jobs/running","jobs/done","jobs/failed","jobs/stale","logs"]:
             src = legacy / rel
             dst = base / rel
             if not src.exists():
@@ -565,7 +573,7 @@ def _migrate_legacy_tree():
 def ensure_out_root():
     base = ROOT
     for p in ["output/video","output/trims","output/screenshots","output/descriptions","output/_temp",
-              "jobs/pending","jobs/running","jobs/done","jobs/failed","logs","models","helpers"]:
+              "jobs/pending","jobs/running","jobs/done","jobs/failed","jobs/stale","logs","models","helpers"]:
         (base / p).mkdir(parents=True, exist_ok=True)
     return base
 
@@ -584,6 +592,7 @@ JOBS_DIRS = {
     "running": BASE / "jobs" / "running",
     "done": BASE / "jobs" / "done",
     "failed": BASE / "jobs" / "failed",
+    "stale": BASE / "jobs" / "stale",
 }
 HELPERS   = BASE / "helpers"
 LOGS      = BASE / "logs"
@@ -1032,18 +1041,12 @@ class VideoPane(QWidget):
 
     # --- Compact label logic (auto) ---
     def _apply_compact_label(self, btn, compact: bool, full_text: str, compact_text: str):
-        """Toggle a QPushButton between full text and 1-letter compact mode.
-
-        Compact mode:
-          - Shows a single bold capital letter.
-          - Adds tooltip with the full label.
-        """
+        """Toggle a QPushButton between full text and 1-letter compact mode."""
         try:
             if btn is None:
                 return
             want = bool(compact)
 
-            # Cache original font/text once.
             if not hasattr(btn, "_fv_full_font"):
                 try:
                     btn._fv_full_font = btn.font()
@@ -1053,64 +1056,78 @@ class VideoPane(QWidget):
                 btn._fv_full_text = str(full_text)
 
             cur = bool(getattr(btn, "_fv_compact_label", False))
-            if want == cur:
-                return
+            if want != cur:
+                btn._fv_compact_label = want
 
-            btn._fv_compact_label = want
-
-            if want:
-                # 1-letter label
-                letter = (str(compact_text or "")[:1] or str(full_text or "")[:1] or "?").upper()
-                btn.setText(letter)
-                # Bold
-                try:
-                    f = btn.font()
-                    f.setBold(True)
-                    btn.setFont(f)
-                except Exception:
-                    pass
-                # Tooltip
-                try:
-                    btn.setToolTip(str(full_text))
-                except Exception:
-                    pass
-            else:
-                btn.setText(str(full_text))
-                # Restore original font
-                try:
-                    if getattr(btn, "_fv_full_font", None) is not None:
-                        btn.setFont(btn._fv_full_font)
-                    else:
+                if want:
+                    letter = (str(compact_text or "")[:1] or str(full_text or "")[:1] or "?").upper()
+                    btn.setText(letter)
+                    try:
                         f = btn.font()
-                        f.setBold(False)
+                        f.setBold(True)
                         btn.setFont(f)
-                except Exception:
-                    pass
-                try:
-                    btn.setToolTip("")
-                except Exception:
-                    pass
+                    except Exception:
+                        pass
+                    try:
+                        btn.setToolTip(str(full_text))
+                    except Exception:
+                        pass
+                else:
+                    btn.setText(str(full_text))
+                    try:
+                        if getattr(btn, "_fv_full_font", None) is not None:
+                            btn.setFont(btn._fv_full_font)
+                        else:
+                            f = btn.font()
+                            f.setBold(False)
+                            btn.setFont(f)
+                    except Exception:
+                        pass
+                    try:
+                        btn.setToolTip("")
+                    except Exception:
+                        pass
+
+            # Keep the custom blue/orange/repeat styling in sync with compact/full mode.
+            try:
+                obj = str(btn.objectName() or "")
+                if obj == "btn_upscale_quick":
+                    btn.setStyleSheet(getattr(
+                        self,
+                        "_btn_upscale_style_compact" if want else "_btn_upscale_style_full",
+                        btn.styleSheet(),
+                    ))
+                elif obj == "btn_ask_chat":
+                    btn.setStyleSheet(getattr(
+                        self,
+                        "_btn_ask_style_compact" if want else "_btn_ask_style_full",
+                        btn.styleSheet(),
+                    ))
+                elif obj == "btn_repeat":
+                    self._update_repeat_style()
+            except Exception:
+                pass
         except Exception:
             pass
 
-    def _update_compact_button_labels(self):
-        """Auto-switch the bottom action buttons to bold single letters when space is tight.
+    def _update_compact_button_labels(self, allow_restore: bool = True, live_resize: bool = False):
+        """Switch Upscale / Ask Framie / Repeat to one-letter labels when space is tight.
 
-        IMPORTANT: Avoid a feedback loop where compact text reduces sizeHint(), the layout shrinks the
-        button, and then it can never grow back. We decide compact/full based on *available bar width*
-        (and font metrics), not the button's current width.
+        The three action buttons are treated as one group, so they change together:
+        Upscale / Ask Framie / Repeat  <->  U / A / R.
+
+        During live splitter/window resizing we avoid changing back and forth on every pixel.
+        Full labels are restored only after resize settles, and compacting is delayed until the
+        full labels are genuinely close to clipping.
         """
         try:
             bu = getattr(self, "btn_upscale", None)
             ba = getattr(self, "btn_ask", None)
             br = getattr(self, "btn_repeat", None)
-
-            if bu is None or ba is None or getattr(self, "_controls_bar_layout", None) is None:
+            bar = getattr(self, "_controls_bar_layout", None)
+            if bu is None or ba is None or bar is None:
                 return
 
-            bar = self._controls_bar_layout
-
-            # Layout can report 0 sizes early in init; retry once we're laid out.
             if self.width() <= 10:
                 try:
                     from PySide6.QtCore import QTimer as _QTimer
@@ -1123,100 +1140,115 @@ class VideoPane(QWidget):
             full_a = getattr(self, "_btn_ask_full_text", "Ask Framie")
             full_r = getattr(self, "_btn_repeat_full_text", "Repeat")
 
-            # Estimate required width for a given label on a given button.
+            actions = []
+            if bu is not None and bu.isVisible():
+                actions.append((bu, full_u, "U"))
+            if ba is not None and ba.isVisible():
+                actions.append((ba, full_a, "A"))
+            if br is not None and br.isVisible():
+                actions.append((br, full_r, "R"))
+            if not actions:
+                return
+
+            try:
+                from PySide6.QtGui import QFontMetrics
+            except Exception:
+                QFontMetrics = None
+
             def _need_w(btn, label: str, bold: bool) -> int:
                 try:
-                    from PySide6.QtGui import QFontMetrics
+                    if QFontMetrics is None:
+                        return int(btn.sizeHint().width())
                     f = btn.font()
                     f.setBold(bool(bold))
                     fm = QFontMetrics(f)
-                    # Conservative padding (Qt styles vary). Keep this a little generous to avoid clipping.
-                    pad = 28
+                    # Padding matches the custom styles. Keep this realistic rather than huge,
+                    # otherwise the buttons compact while there is still plenty of room.
+                    pad = 32 if not bold else 24
                     return int(fm.horizontalAdvance(str(label))) + pad
                 except Exception:
-                    return 0
+                    return 80 if not bold else 42
 
-            # We decide compact/full for visible action buttons using a greedy "compact from right" rule.
-            actions = []
-            actions.append(("up", bu, full_u, "U"))
-            actions.append(("ask", ba, full_a, "A"))
-            if br is not None and br.isVisible():
-                actions.append(("rep", br, full_r, "R"))
-
-            # Compute the bar width available after accounting for other widgets/spacers.
-            try:
-                margins = bar.contentsMargins()
-                bar_w = int(self.width()) - int(margins.left()) - int(margins.right())
-                bar_w = max(0, bar_w)
-            except Exception:
-                bar_w = int(self.width())
-
-            other_w = 0
             try:
                 spacing = int(bar.spacing()) if bar.spacing() is not None else 6
             except Exception:
                 spacing = 6
 
-            # Sum widths of all items in the bar except our action buttons, and ignore stretch/spacers.
             try:
-                n = bar.count()
-                widgets_counted = 0
-                for i in range(n):
-                    it = bar.itemAt(i)
-                    if it is None:
+                margins = bar.contentsMargins()
+                bar_w = max(0, int(self.width()) - int(margins.left()) - int(margins.right()))
+            except Exception:
+                bar_w = int(self.width())
+
+            other_w = 0
+            visible_widgets = []
+            action_widgets = {a[0] for a in actions}
+            try:
+                for i in range(bar.count()):
+                    item = bar.itemAt(i)
+                    if item is None:
                         continue
-                    w = it.widget()
-                    if w is not None:
-                        if w in (bu, ba, br):
-                            continue
-                        if not w.isVisible():
-                            continue
-                        other_w += int(w.sizeHint().width())
-                        widgets_counted += 1
-                    else:
-                        # Spacers/stretch: ignore (they are the leftover space sink)
-                        pass
-                # Account for spacing between the non-action widgets (roughly).
-                if widgets_counted > 1:
-                    other_w += spacing * (widgets_counted - 1)
+                    w = item.widget()
+                    if w is None or not w.isVisible():
+                        continue
+                    visible_widgets.append(w)
+                    if w in action_widgets:
+                        continue
+                    other_w += int(max(w.width(), w.sizeHint().width()))
             except Exception:
                 pass
 
-            # Available for action buttons (and spacing between them).
+            try:
+                if len(visible_widgets) > 1:
+                    other_w += spacing * (len(visible_widgets) - 1)
+            except Exception:
+                pass
+
             avail = max(0, bar_w - other_w - 8)
+            full_need = sum(_need_w(btn, full, False) for btn, full, letter in actions)
+            compact_need = sum(_need_w(btn, letter, True) for btn, full, letter in actions)
+            if len(actions) > 1:
+                full_need += spacing * (len(actions) - 1)
+                compact_need += spacing * (len(actions) - 1)
 
-            # Start with all FULL, then compact from the right until it fits.
-            state = {key: "full" for key, *_ in actions}
+            currently_compact = any(bool(getattr(btn, "_fv_compact_label", False)) for btn, _full, _letter in actions)
 
-            def _total_needed() -> int:
-                tot = 0
-                visible_actions = [a for a in actions if a[1] is not None and a[1].isVisible()]
-                for idx, (key, btn, full, letter) in enumerate(visible_actions):
-                    if state.get(key) == "full":
-                        tot += _need_w(btn, full, bold=False)
-                    else:
-                        tot += _need_w(btn, letter, bold=True)
-                    if idx < len(visible_actions) - 1:
-                        tot += spacing
-                return tot
+            # Real clipping check, only while labels are currently full. Keep it conservative;
+            # this is a safety net, not the main trigger.
+            clipped_now = False
+            if not currently_compact:
+                try:
+                    for btn, full, letter in actions:
+                        real_w = int(btn.width() or 0)
+                        need_w = int(_need_w(btn, full, False))
+                        if real_w > 0 and real_w < (need_w - 10):
+                            clipped_now = True
+                            break
+                except Exception:
+                    clipped_now = False
 
-            # Greedy compaction: repeat -> ask -> upscale
-            order = [a[0] for a in reversed(actions)]
-            guard = 0
-            while _total_needed() > avail and guard < 10:
-                guard += 1
-                changed = False
-                for key in order:
-                    if state.get(key) == "full":
-                        state[key] = "compact"
-                        changed = True
-                        break
-                if not changed:
-                    break
+            if bool(live_resize):
+                # While dragging, never restore full labels and do not hover around the boundary.
+                # Compact only when the full labels are truly too tight. This removes the
+                # yes/no/yes/no flicker when shrinking.
+                if currently_compact:
+                    want_compact = True
+                else:
+                    want_compact = (avail < (full_need - 10)) or clipped_now
+            else:
+                # Normal/settled state. Compact slightly before clipping, restore with a smaller
+                # margin so it returns faster once there is room again.
+                compact_trigger = (avail < (full_need - 4)) or clipped_now
+                full_restore = (avail >= (full_need + 22))
+                if currently_compact:
+                    want_compact = True if not bool(allow_restore) else (not full_restore)
+                else:
+                    want_compact = compact_trigger
 
-            # Apply.
-            for key, btn, full, letter in actions:
-                want_compact = (state.get(key) == "compact")
+            if avail < compact_need:
+                want_compact = True
+
+            for btn, full, letter in actions:
                 self._apply_compact_label(btn, want_compact, full, letter)
 
         except Exception:
@@ -2052,81 +2084,82 @@ class VideoPane(QWidget):
                         pm_right = getattr(self, "_compare_right_image_pm_orig", None)
                     elif kind == "video":
                         rf = getattr(self, "_compare_right_frame", None)
-                        if rf is not None and (not rf.isNull()):
+                        if rf is not None and not rf.isNull():
                             pm_right = QPixmap.fromImage(rf)
                 except Exception:
                     pm_right = None
 
-                if pm_right is not None and (not pm_right.isNull()):
-                    def _render(pm):
+                if pm_right is not None and not pm_right.isNull():
+                    from PySide6.QtGui import QPainter, QColor, QPen
+                    from PySide6.QtCore import QRect
+
+                    scale_mode = str(getattr(self, "_compare_scale_mode", "fill") or "fill").lower()
+                    if scale_mode not in ("fill", "fit", "stretch"):
+                        scale_mode = "fill"
+
+                    def _normalized_canvas(pm):
+                        """Render either source into the exact same output canvas."""
+                        canvas = QPixmap(tw, th)
+                        canvas.fill(QColor(0, 0, 0))
+                        if pm is None or pm.isNull():
+                            return canvas
+
+                        # Apply the media player's zoom/pan before compare scaling.
                         try:
-                            if pm is None or pm.isNull():
-                                return None
-                            if mode == 0:
-                                return self._center_zoom(pm, target)
-                            cropped = self._apply_zoom_and_pan(pm)
-                            return self._choose_scaled(cropped, target)
+                            src = self._apply_zoom_and_pan(pm) if z > 1.0 else pm
                         except Exception:
-                            return pm
+                            src = pm
 
-                    sp_left = _render(pm_left)
-                    sp_right = _render(pm_right)
-                    if sp_left is not None and (not sp_left.isNull()) and sp_right is not None and (not sp_right.isNull()):
-                        out = QPixmap(tw, th)
+                        painter = QPainter(canvas)
                         try:
-                            out.fill(Qt.transparent)
-                        except Exception:
-                            pass
+                            if scale_mode == "stretch":
+                                painter.drawPixmap(QRect(0, 0, tw, th), src)
+                            elif scale_mode == "fit":
+                                scaled = src.scaled(tw, th, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+                                x = (tw - scaled.width()) // 2
+                                y = (th - scaled.height()) // 2
+                                painter.drawPixmap(x, y, scaled)
+                            else:  # fill / cover
+                                scaled = src.scaled(tw, th, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
+                                sx = max(0, (scaled.width() - tw) // 2)
+                                sy = max(0, (scaled.height() - th) // 2)
+                                painter.drawPixmap(0, 0, scaled, sx, sy, tw, th)
+                        finally:
+                            painter.end()
+                        return canvas
 
-                        from PySide6.QtGui import QPainter, QColor, QPen
-                        from PySide6.QtCore import QRect
-
-                        p = QPainter(out)
-
-                        oxL = int((tw - sp_left.width()) / 2)
-                        oyL = int((th - sp_left.height()) / 2)
-                        oxR = int((tw - sp_right.width()) / 2)
-                        oyR = int((th - sp_right.height()) / 2)
-
-                        # Base: RIGHT on the canvas
-                        p.drawPixmap(oxR, oyR, sp_right)
-
-                        # Reveal: LEFT from the left edge (so Left stays on the left, Right on the right)
-                        wipe = int(getattr(self, "_compare_wipe", 500) or 500)
-                        wipe = max(0, min(1000, wipe))
-                        reveal = int(round(sp_left.width() * (wipe / 1000.0)))
-
+                    left_canvas = _normalized_canvas(pm_left)
+                    right_canvas = _normalized_canvas(pm_right)
+                    out = QPixmap(tw, th)
+                    out.fill(QColor(0, 0, 0))
+                    p = QPainter(out)
+                    try:
+                        # Left remains left of the divider, right remains right.
+                        p.drawPixmap(0, 0, right_canvas)
+                        wipe = max(0, min(1000, int(getattr(self, "_compare_wipe", 500) or 500)))
+                        cut_x = int(round(tw * (wipe / 1000.0)))
                         p.save()
-                        p.setClipRect(QRect(oxL, oyL, reveal, sp_left.height()))
-                        p.drawPixmap(oxL, oyL, sp_left)
+                        p.setClipRect(QRect(0, 0, cut_x, th))
+                        p.drawPixmap(0, 0, left_canvas)
                         p.restore()
 
-                        x = oxL + reveal
-                        # Cache divider geometry for hover/drag hit-testing
-                        try:
-                            self._compare_divider_x = int(x)
-                            # Reuse existing variable names; these now represent the LEFT (revealed) pane.
-                            self._compare_right_ox = int(oxL)
-                            self._compare_right_oy = int(oyL)
-                            self._compare_right_w = int(max(1, sp_left.width()))
-                            self._compare_right_h = int(max(1, sp_left.height()))
-                        except Exception:
-                            pass
-                        try:
-                            pen = QPen(QColor(255, 255, 255, 200))
-                            pen.setWidth(2)
-                            p.setPen(pen)
-                            p.drawLine(int(x), 0, int(x), th)
-                        except Exception:
-                            pass
-
+                        pen = QPen(QColor(255, 255, 255, 220))
+                        pen.setWidth(2)
+                        p.setPen(pen)
+                        p.drawLine(cut_x, 0, cut_x, th)
+                    finally:
                         p.end()
 
-                        if z <= 1.0:
-                            self._pan_cx = 0.5; self._pan_cy = 0.5
-
-                        self.label.setPixmap(out)
-                        return
+                    self._compare_divider_x = cut_x
+                    self._compare_right_ox = 0
+                    self._compare_right_oy = 0
+                    self._compare_right_w = tw
+                    self._compare_right_h = th
+                    if z <= 1.0:
+                        self._pan_cx = 0.5
+                        self._pan_cy = 0.5
+                    self.label.setPixmap(out)
+                    return
 
             if mode == 0:
                 spm = self._center_zoom(pm_left, target)
@@ -2316,7 +2349,8 @@ class VideoPane(QWidget):
         # QtMultimedia backend stalls/crashes when swapping sources while the compare
         # right-player is still winding down.
         try:
-            if getattr(self, "_compare_active", False) and not getattr(self, "_compare_opening", False):
+            if (getattr(self, "_compare_active", False) or
+                    getattr(self, "_compare_pending", False)) and not getattr(self, "_compare_opening", False):
                 try:
                     # Matches the manual workaround ("Stop" first), but automatic.
                     self._handle_stop()
@@ -3181,24 +3215,28 @@ class VideoPane(QWidget):
         except Exception:
             pass
         try:
-            self._update_compact_button_labels()
+            # While dragging the main splitter/window, only allow the buttons to shrink.
+            # Restoring to full labels is debounced until resizing has stopped, preventing
+            # rapid U/A/R <-> full-name flicker around the threshold.
+            self._update_compact_button_labels(allow_restore=False, live_resize=True)
         except Exception:
             pass
         try:
-            # Defer a second pass so layout-adjusted button widths are measured after the resize settles.
             from PySide6.QtCore import QTimer as _QTimer
-            if not getattr(self, "_fv_compact_defer_pending", False):
-                self._fv_compact_defer_pending = True
-                def _fv_defer_compact_labels():
+            t = getattr(self, "_fv_compact_restore_timer", None)
+            if t is None:
+                t = _QTimer(self)
+                t.setSingleShot(True)
+                def _fv_restore_compact_labels():
                     try:
-                        self._fv_compact_defer_pending = False
-                        self._update_compact_button_labels()
+                        self._update_compact_button_labels(allow_restore=True)
                     except Exception:
-                        try:
-                            self._fv_compact_defer_pending = False
-                        except Exception:
-                            pass
-                _QTimer.singleShot(0, _fv_defer_compact_labels)
+                        pass
+                t.timeout.connect(_fv_restore_compact_labels)
+                self._fv_compact_restore_timer = t
+            # Restart on every resize event. The full label check runs only after
+            # the splitter/window has been still for a short moment.
+            t.start(140)
         except Exception:
             pass
         # PATCH 2025-10-03: also refresh the idle background logo on resize
@@ -3377,72 +3415,40 @@ class VideoPane(QWidget):
             pass
 
     def _on_compare_right_frame(self, frame):
+        """Store the newest right-hand frame.
 
-        # Early FPS cap: drop compare frames BEFORE converting to QImage.
-        try:
-            import time as _t
-            _tgt = float(getattr(self, '_fps_target', 30.0) or 30.0)
-            if _tgt > 0:
-                if not hasattr(self, '_compare_last_accept_ts'):
-                    self._compare_last_accept_ts = 0.0
-                _now = _t.perf_counter()
-                _interval = max(0.001, 1.0 / float(_tgt))
-                if (_now - float(self._compare_last_accept_ts or 0.0)) < _interval:
-                    return
-                self._compare_last_accept_ts = _now
-        except Exception:
-            pass
+        During playback the left/main video is the render clock.  Rendering again for
+        every right-hand frame made the label repaint up to twice per display frame,
+        which caused visible flicker and uneven playback on higher-resolution clips.
+        When paused/seeking we still request one coalesced repaint so the comparison
+        updates immediately.
+        """
         try:
             img = frame.toImage()
             if img and not img.isNull():
                 self._compare_right_frame = img
+            else:
+                return
         except Exception:
             return
-        if not hasattr(self, "_compare_present_pending"):
-            self._compare_present_pending = False
-        if self._compare_present_pending:
+
+        try:
+            if self.player.playbackState() == QMediaPlayer.PlayingState:
+                return
+        except Exception:
+            pass
+
+        if getattr(self, "_compare_present_pending", False):
             return
         self._compare_present_pending = True
         try:
-            from PySide6.QtCore import QTimer
             QTimer.singleShot(0, self._present_compare_frame)
         except Exception:
-            try:
-                self._present_compare_frame()
-            except Exception:
-                pass
+            self._present_compare_frame()
 
     def _present_compare_frame(self):
-        # Present compare frame; throttle to the same FPS cap as the main presenter.
         try:
             self._compare_present_pending = False
-        except Exception:
-            pass
-
-        # --- FPS throttle ---
-        try:
-            from PySide6.QtCore import QTimer
-            import time as _t
-            if not hasattr(self, '_fps_target') or not self._fps_target:
-                self._fps_target = 30  # default cap
-            if not hasattr(self, '_compare_last_present_ts'):
-                self._compare_last_present_ts = 0.0
-            _now = _t.perf_counter()
-            _interval = max(0.001, 1.0 / float(self._fps_target))
-            _elapsed = _now - float(self._compare_last_present_ts or 0.0)
-            if _elapsed < _interval:
-                _ms = int((_interval - _elapsed) * 1000)
-                if _ms > 0:
-                    # Coalesce: schedule a later present and don't spam the UI thread.
-                    if not getattr(self, "_compare_present_pending", False):
-                        self._compare_present_pending = True
-                        QTimer.singleShot(max(0, _ms), self._present_compare_frame)
-                    return
-            self._compare_last_present_ts = _now
-        except Exception:
-            pass
-
-        try:
             self._refresh_label_pixmap()
         except Exception:
             pass
@@ -3463,7 +3469,7 @@ class VideoPane(QWidget):
             if t is None:
                 t = QTimer(self)
                 try:
-                    t.setInterval(80)
+                    t.setInterval(120)
                 except Exception:
                     pass
                 try:
@@ -3485,77 +3491,101 @@ class VideoPane(QWidget):
             pass
 
     def _compare_sync_tick(self):
+        """Keep the silent right player close to the main player without seek-spam.
+
+        QMediaPlayer positions are not frame-accurate on every Windows backend.  The
+        old 12/25 ms threshold repeatedly sought the right decoder, which is the main
+        cause of freezing, flashing and backwards jumps.  Small drift is harmless;
+        only correct meaningful drift and rate-limit hard seeks.
+        """
         try:
             if not getattr(self, "_compare_active", False) or getattr(self, "_compare_kind", None) != "video":
-                try:
-                    self._compare_end_video_sync()
-                except Exception:
-                    pass
+                self._compare_end_video_sync()
                 return
 
             rp = getattr(self, "_compare_right_player", None)
             if rp is None:
                 return
 
-            # Keep playback rate in sync.
-            try:
-                rp.setPlaybackRate(self.player.playbackRate())
-            except Exception:
-                pass
+            from PySide6.QtMultimedia import QMediaPlayer as _QMP
+            import time as _t
 
-            # Mirror play/pause state.
-            try:
-                from PySide6.QtMultimedia import QMediaPlayer as _QMP
-                lp_state = self.player.playbackState()
-                rp_state = rp.playbackState()
-                if lp_state == _QMP.PlayingState and rp_state != _QMP.PlayingState:
-                    rp.play()
-                    try:
-                        import time as _t
-                        self._compare_sync_soft_until = float(_t.perf_counter()) + 1.6
-                    except Exception:
-                        pass
-                elif lp_state != _QMP.PlayingState and rp_state == _QMP.PlayingState:
-                    rp.pause()
-            except Exception:
-                pass
+            lp_state = self.player.playbackState()
+            rp_state = rp.playbackState()
 
-            # Drift correction (skip while the user is scrubbing).
             try:
-                if hasattr(self, "slider") and self.slider.isSliderDown():
+                base_rate = float(self.player.playbackRate() or 1.0)
+            except Exception:
+                base_rate = 1.0
+
+            # Mirror play/pause, but never restart the decoder on every timer tick.
+            if lp_state == _QMP.PlayingState and rp_state != _QMP.PlayingState:
+                rp.setPosition(int(self.player.position() or 0))
+                rp.setPlaybackRate(base_rate)
+                rp.play()
+                self._compare_last_hard_sync = _t.perf_counter()
+                return
+            if lp_state != _QMP.PlayingState and rp_state == _QMP.PlayingState:
+                rp.pause()
+
+            try:
+                if self.slider.isSliderDown():
                     return
             except Exception:
                 pass
-            try:
-                import time as _t
-                lp = int(self.player.position() or 0)
-                rp_pos = int(rp.position() or 0)
-                delta = rp_pos - lp
-                now = float(_t.perf_counter())
-                soft_until = float(getattr(self, "_compare_sync_soft_until", 0.0) or 0.0)
-                thr = 12 if now <= soft_until else 25
-                if abs(delta) >= thr:
+
+            lp = int(self.player.position() or 0)
+            rr = int(rp.position() or 0)
+            delta = rr - lp
+            now = _t.perf_counter()
+            last_hard = float(getattr(self, "_compare_last_hard_sync", 0.0) or 0.0)
+
+            # While paused, seeking should be exact and immediate.
+            if lp_state != _QMP.PlayingState:
+                if abs(delta) >= 20:
                     rp.setPosition(lp)
-                    # Some backends can "stick" after a position snap; re-issue play if needed.
-                    try:
-                        from PySide6.QtMultimedia import QMediaPlayer as _QMP
-                        if self.player.playbackState() == _QMP.PlayingState:
-                            rp.play()
-                    except Exception:
-                        pass
-            except Exception:
-                pass
+                    self._compare_last_hard_sync = now
+                try:
+                    rp.setPlaybackRate(base_rate)
+                except Exception:
+                    pass
+                return
+
+            # Let normal decoder jitter pass. Correct only visible drift, and no more
+            # than once every 0.75 s so the backend has time to settle.
+            if abs(delta) >= 140 and (now - last_hard) >= 0.75:
+                rp.setPosition(lp)
+                rp.setPlaybackRate(base_rate)
+                rp.play()
+                self._compare_last_hard_sync = now
+            else:
+                # Gentle temporary rate correction avoids a disruptive seek for
+                # medium drift. Keep the adjustment tiny to remain visually stable.
+                if delta > 55:
+                    rp.setPlaybackRate(max(0.90, base_rate * 0.985))
+                elif delta < -55:
+                    rp.setPlaybackRate(min(1.10, base_rate * 1.015))
+                else:
+                    rp.setPlaybackRate(base_rate)
         except Exception:
             pass
 
 
     def open_compare(self, left_path: str, right_path: str, kind: str, scale_mode: str = None):
-        try:
-            try:
-                self.close_compare()
-            except Exception:
-                pass
+        """Replace a comparison only after the previous Qt video backend has unwound."""
+        self.close_compare()
+        self._compare_pending = True
+        session = int(getattr(self, "_compare_session", 0))
+        # On Windows QtMultimedia's decoder teardown is asynchronous. Building
+        # another pair in the same event-loop turn can crash the process.
+        QTimer.singleShot(220, lambda: self._start_compare(
+            left_path, right_path, kind, scale_mode, session))
 
+    def _start_compare(self, left_path, right_path, kind, scale_mode, session):
+        if session != getattr(self, "_compare_session", 0):
+            return  # Another compare/open/close superseded this request.
+        self._compare_pending = False
+        try:
             self._compare_opening = True
             try:
                 self.open(Path(left_path))
@@ -3621,44 +3651,49 @@ class VideoPane(QWidget):
 
                 self._compare_right_frame = None
                 try:
-                    self._compare_right_player = QMediaPlayer(self)
-                    self._compare_right_audio = None  # compare-right is silent (prevents audio clock drift)
-
-                    self._compare_right_sink = QVideoSink(self)
-                    self._compare_right_player.setVideoSink(self._compare_right_sink)
-                    try:
-                        self._compare_right_sink.videoFrameChanged.connect(self._on_compare_right_frame)
-                    except Exception:
-                        pass
+                    # Keep the right-side QtMultimedia backend alive across comparisons.
+                    # Destroying it while the left player is also being rebuilt is prone
+                    # to native FFmpeg/Windows decoder deadlocks on the second compare.
+                    right_player = getattr(self, "_compare_right_player", None)
+                    if right_player is None:
+                        right_player = QMediaPlayer(self)
+                        self._compare_right_player = right_player
+                    self._compare_right_audio = None  # right comparison stays silent
+                    right_sink = getattr(self, "_compare_right_sink", None)
+                    if right_sink is None:
+                        right_sink = QVideoSink(self)
+                        self._compare_right_sink = right_sink
+                        right_player.setVideoSink(right_sink)
+                    def _session_frame(frame, _session=session):
+                        if _session == getattr(self, "_compare_session", 0):
+                            self._on_compare_right_frame(frame)
+                    self._compare_right_frame_slot = _session_frame
+                    self._compare_right_sink.videoFrameChanged.connect(_session_frame)
 
                     rp = Path(str(right_path))
-                    self._compare_right_player.setSource(QUrl.fromLocalFile(str(rp)))
+                    # An old comparison may have left the media position and rate behind.
+                    right_player.setSource(QUrl.fromLocalFile(str(rp)))
                     # Ensure initial alignment happens after the backend has actually loaded the media.
                     try:
-                        def _rp_loaded(st):
+                        def _rp_loaded(st, _player=right_player, _session=session):
+                            if (_session != getattr(self, "_compare_session", 0)
+                                    or _player is not getattr(self, "_compare_right_player", None)):
+                                return
                             try:
                                 from PySide6.QtMultimedia import QMediaPlayer as _QMP
                                 if st == _QMP.LoadedMedia:
+                                    _player.setPosition(int(self.player.position() or 0))
+                                    _player.setPlaybackRate(self.player.playbackRate())
+                                    if self.player.playbackState() == _QMP.PlayingState:
+                                        _player.play()
                                     try:
-                                        self._compare_right_player.setPosition(int(self.player.position() or 0))
-                                    except Exception:
+                                        _player.mediaStatusChanged.disconnect(_rp_loaded)
+                                    except (RuntimeError, TypeError):
                                         pass
-                                    try:
-                                        self._compare_right_player.setPlaybackRate(self.player.playbackRate())
-                                    except Exception:
-                                        pass
-                                    try:
-                                        if self.player.playbackState() == _QMP.PlayingState:
-                                            self._compare_right_player.play()
-                                    except Exception:
-                                        pass
-                                    try:
-                                        self._compare_right_player.mediaStatusChanged.disconnect(_rp_loaded)
-                                    except Exception:
-                                        pass
-                            except Exception:
+                            except (RuntimeError, TypeError):
                                 pass
-                        self._compare_right_player.mediaStatusChanged.connect(_rp_loaded)
+                        self._compare_right_status_slot = _rp_loaded
+                        right_player.mediaStatusChanged.connect(_rp_loaded)
                     except Exception:
                         pass
 
@@ -3669,6 +3704,7 @@ class VideoPane(QWidget):
                     try:
                         import time as _t
                         self._compare_sync_soft_until = float(_t.perf_counter()) + 1.6
+                        self._compare_last_hard_sync = 0.0
                     except Exception:
                         pass
                     try:
@@ -3681,9 +3717,9 @@ class VideoPane(QWidget):
                     except Exception:
                         pass
                 except Exception:
-                    self._compare_right_player = None
-                    self._compare_right_audio = None
-                    self._compare_right_sink = None
+                    # Keep existing native objects for the next reset/retry.
+                    self._compare_active = False
+                    self._compare_end_video_sync()
 
             try:
                 self._refresh_label_pixmap()
@@ -3699,90 +3735,69 @@ class VideoPane(QWidget):
             pass
 
     def close_compare(self):
-        try:
-            self._compare_active = False
-            self._compare_kind = None
-        except Exception:
-            pass
+        """Reset comparison state without destroying reusable multimedia backends.
 
-
-        try:
-            self._update_compare_info_labels()
-        except Exception:
-            pass
-
-
+        The right-hand native decoder remains allocated (but unloaded) so that
+        consecutive comparisons don't race QtMultimedia's asynchronous teardown.
+        """
+        self._compare_session = int(getattr(self, "_compare_session", 0)) + 1
+        self._compare_pending = False
+        self._compare_active = False
+        self._compare_kind = None
+        self._compare_dragging = False
+        self._compare_present_pending = False
+        self._compare_right_frame = None
+        self._compare_right_image_pm_orig = None
+        self._compare_left_path = None
+        self._compare_right_path = None
+        self._compare_divider_x = None
+        self._compare_right_ox = None
+        self._compare_right_w = None
+        self._compare_right_h = None
+        self._compare_last_accept_ts = 0.0
+        self._compare_last_present_ts = 0.0
+        self._compare_last_hard_sync = 0.0
         try:
             self._compare_end_video_sync()
         except Exception:
             pass
-
-        try:
-            rp = getattr(self, "_compare_right_player", None)
-            if rp is not None:
+        rp = getattr(self, "_compare_right_player", None)
+        rs = getattr(self, "_compare_right_sink", None)
+        # Disconnect session callbacks BEFORE unloading media. Unloading can emit
+        # mediaStatusChanged and videoFrameChanged synchronously.
+        if rs is not None:
+            slot = getattr(self, "_compare_right_frame_slot", None)
+            if slot is not None:
                 try:
-                    rp.stop()
-                except Exception:
+                    rs.videoFrameChanged.disconnect(slot)
+                except (RuntimeError, TypeError):
                     pass
+        self._compare_right_frame_slot = None
+        if rp is not None:
+            slot = getattr(self, "_compare_right_status_slot", None)
+            if slot is not None:
                 try:
-                    rp.setSource(QUrl())
-                except Exception:
+                    rp.mediaStatusChanged.disconnect(slot)
+                except (RuntimeError, TypeError):
                     pass
-        except Exception:
-            pass
-
-        try:
-            rs = getattr(self, "_compare_right_sink", None)
-            if rs is not None:
-                try:
-                    rs.videoFrameChanged.disconnect(self._on_compare_right_frame)
-                except Exception:
-                    pass
-        except Exception:
-            pass
-
-
-        # Fully dispose compare-right multimedia objects (avoids leaks / backend freezes).
-        try:
-            rp = getattr(self, "_compare_right_player", None)
-            rs = getattr(self, "_compare_right_sink", None)
-            ra = getattr(self, "_compare_right_audio", None)
-            if rp is not None:
-                try:
-                    rp.setVideoSink(None)
-                except Exception:
-                    pass
-                try:
-                    rp.setAudioOutput(None)
-                except Exception:
-                    pass
-            for obj in (rs, ra, rp):
-                try:
-                    if obj is not None:
-                        obj.deleteLater()
-                except Exception:
-                    pass
-        except Exception:
-            pass
-
-
-        for k in ["_compare_right_player","_compare_right_audio","_compare_right_sink",
-                  "_compare_right_frame","_compare_right_image_pm_orig",
-                  "_compare_left_path","_compare_right_path"]:
+            self._compare_right_status_slot = None
             try:
-                setattr(self, k, None)
-            except Exception:
+                rp.stop()
+            except (RuntimeError, TypeError):
                 pass
-
+            try:
+                rp.setSource(QUrl())
+            except (RuntimeError, TypeError):
+                pass
+        try:
+            self._update_compare_info_labels()
+        except Exception:
+            pass
         try:
             self.compare_slider.hide()
-        except Exception:
-            pass
-        try:
             self.slider.show()
         except Exception:
             pass
-
         try:
             self._refresh_label_pixmap()
         except Exception:
@@ -3847,9 +3862,8 @@ class HUD(QWidget):
         safe = False
         try:
             import os
-            from PySide6.QtCore import QUrl, QSettings
             env = os.environ.get('FRAMEVISION_SAFE','0').lower() in ('1','true','on','yes')
-            ini = str(QSettings('FrameVision','FrameVision').value('perf_safe','0')).lower() in ('1','true','on','yes')
+            ini = str(_fv_read_ui_setting('perf_safe', '0')).lower() in ('1','true','on','yes')
             safe = bool(env or ini)
         except Exception:
             safe = False
@@ -3985,6 +3999,9 @@ class PresetsPane(QWidget):
         self.lst_r.itemClicked.connect(lambda i: self.load_into("resize", i))
         self.lst_e.itemClicked.connect(lambda i: self.load_into("export", i))
         self.lst_c.itemClicked.connect(lambda i: self.load_into("crop", i))
+
+        from helpers.fancy_banner import install_fancy_banner
+        install_fancy_banner(self, 'Presets', 'presets', reuse_nested=True)
     def refresh(self):
         self.lst_r.clear(); self.lst_e.clear(); self.lst_c.clear()
         for k in sorted(presets.get("resize",{}).keys()): self.lst_r.addItem(QListWidgetItem(k))
@@ -4032,6 +4049,9 @@ class DescribePane(QWidget):
         self.txt=QTextEdit(); lay_out = QVBoxLayout(); lay_out.addWidget(self.txt)
         row2 = QHBoxLayout(); b1=QPushButton("Copy"); b2=QPushButton("Save"); row2.addWidget(b1); row2.addWidget(b2); row2.addStretch(1); lay_out.addLayout(row2); w2=QWidget(); w2.setLayout(lay_out); sec_out.setContentLayout(lay_out); v.addWidget(sec_out)
         btn.clicked.connect(self.describe_now, Qt.ConnectionType.UniqueConnection); b1.clicked.connect(lambda: QApplication.clipboard().setText(self.txt.toPlainText())); b2.clicked.connect(self.save_text, Qt.ConnectionType.UniqueConnection)
+
+        from helpers.fancy_banner import install_fancy_banner
+        install_fancy_banner(self, 'Describe Media', 'describe', reuse_nested=True)
     def on_pause_capture(self, qimg: QImage):
         if self.chk.isChecked(): self.describe_now()
     def describe_now(self):
@@ -4056,7 +4076,7 @@ class DescribePane(QWidget):
         fname=OUT_DESCR / f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{first}.txt"; fname.write_text(text, encoding="utf-8")
         QMessageBox.information(self,"Saved", str(fname))
 
-# --- Queue Pane (moved to helpers/queue_pane.py)
+# --- Queue Pane (moved to helpers/queue_tab.py)
 
 
 class SettingsPane(QWidget):
@@ -4115,6 +4135,9 @@ class BackgroundPane(QWidget):
             except Exception:
                 pass
 
+        from helpers.fancy_banner import install_fancy_banner
+        install_fancy_banner(self, 'Background Remover', 'background', reuse_nested=True)
+
     def setContentLayout(self, layout):
         old = self._container.layout()
         if old is not None:
@@ -4158,7 +4181,10 @@ class MainWindow(QMainWindow):
                     n = self.tabs.count()
                     if n <= 0:
                         return
-                    self.tabs.setCurrentIndex(max(0, i - 1))
+                    for target in range(i - 1, -1, -1):
+                        if self.tabs.isTabVisible(target):
+                            self.tabs.setCurrentIndex(target)
+                            break
                 except Exception:
                     pass
     
@@ -4168,7 +4194,10 @@ class MainWindow(QMainWindow):
                     n = self.tabs.count()
                     if n <= 0:
                         return
-                    self.tabs.setCurrentIndex(min(n - 1, i + 1))
+                    for target in range(i + 1, n):
+                        if self.tabs.isTabVisible(target):
+                            self.tabs.setCurrentIndex(target)
+                            break
                 except Exception:
                     pass
     
@@ -4353,48 +4382,183 @@ class MainWindow(QMainWindow):
         finally:
             self._tab_order_applying = False
 
+    def _tab_order_store_path(self):
+        """Small JSON fallback for main-tab order.
+
+        QSettings can return lists differently across PySide/Windows setups. The JSON
+        file gives us a boring, readable source of truth and prevents startup from
+        silently falling back to the default order after the user reorders tabs.
+        """
+        try:
+            root = ROOT if 'ROOT' in globals() else Path(__file__).resolve().parents[1]
+        except Exception:
+            root = Path(os.getcwd())
+        return Path(root) / "presets" / "setsave" / "main_tabs_order.json"
+
+    def _coerce_tab_order_ids(self, val) -> list[str]:
+        """Convert QSettings/JSON variants into a clean list of tab ids."""
+        out: list[str] = []
+        try:
+            if val is None:
+                return []
+            if isinstance(val, (list, tuple)):
+                raw = list(val)
+            elif isinstance(val, str):
+                txt = val.strip()
+                if not txt:
+                    return []
+                raw = None
+                # JSON list or dict from our fallback.
+                try:
+                    import json as _json
+                    obj = _json.loads(txt)
+                    if isinstance(obj, dict):
+                        raw = obj.get("order") or obj.get("ids") or obj.get("main_tabs_order")
+                    elif isinstance(obj, list):
+                        raw = obj
+                except Exception:
+                    raw = None
+                # Python-list-ish text from some settings backends.
+                if raw is None and txt.startswith("[") and txt.endswith("]"):
+                    try:
+                        import ast as _ast
+                        obj = _ast.literal_eval(txt)
+                        if isinstance(obj, (list, tuple)):
+                            raw = list(obj)
+                    except Exception:
+                        raw = None
+                # Last fallback: comma/semicolon separated ids.
+                if raw is None:
+                    raw = [x.strip() for x in txt.replace(";", ",").split(",") if x.strip()]
+            elif isinstance(val, dict):
+                raw = val.get("order") or val.get("ids") or val.get("main_tabs_order") or []
+            else:
+                raw = []
+
+            for item in raw or []:
+                tid = str(item or "").strip()
+                if tid in ("Txt2ImgPane", "tab_Txt2ImgPane", "tab_txt2img", "tab_txt_to_img", "tab_qwen2511", "Qwen2511Pane"):
+                    tid = "tab_images"
+                if tid in ("tab_planner", "music_clip_creator_tab", "tab_music_clip_creator", "tab_timeline_editor"):
+                    tid = "tab_production"
+                if tid in ("tab_txt_img_vid_to_video", "tab_Wan22Pane", "Wan22Pane", "tab_wan22"):
+                    tid = "tab_video"
+                if tid in ("tab_AceStep15Pane", "AceStep15Pane", "tab_ace_step_15", "tab_music_creation"):
+                    tid = "tab_sound"
+                if tid == "tab_media_explorer":
+                    tid = "tab_tools"
+                if tid and tid not in out:
+                    out.append(tid)
+        except Exception:
+            return []
+        return out
+
+    def _load_saved_tab_order_ids(self) -> list[str]:
+        """Load saved tab order from JSON only."""
+        try:
+            p = self._tab_order_store_path()
+            if p.exists():
+                import json as _json
+                data = _json.loads(p.read_text(encoding="utf-8", errors="replace"))
+                ids = self._coerce_tab_order_ids(data)
+                if ids:
+                    return ids
+        except Exception:
+            pass
+        return []
+
     def _save_tab_order_ids(self):
         if getattr(self, "_tab_order_applying", False):
             return
+        ids = self._current_tab_order_ids()
+        if not ids:
+            return
         try:
-            s = QSettings("FrameVision", "FrameVision")
-            s.setValue("main_tabs_order", self._current_tab_order_ids())
+            import json as _json, time as _time
+            p = self._tab_order_store_path()
+            p.parent.mkdir(parents=True, exist_ok=True)
+            tmp = p.with_suffix(p.suffix + ".tmp")
+            payload = {
+                "order": ids,
+                "saved_at": _time.strftime("%Y-%m-%d %H:%M:%S"),
+            }
+            tmp.write_text(_json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            os.replace(str(tmp), str(p))
         except Exception:
             pass
 
     def _restore_saved_tab_order_ids(self):
         try:
-            s = QSettings("FrameVision", "FrameVision")
-            val = s.value("main_tabs_order", None)
-            if not val:
-                return
-            if isinstance(val, (list, tuple)):
-                desired = [str(x) for x in val]
-            else:
-                # Some backends may return a single string; ignore in that case
-                return
+            desired = self._load_saved_tab_order_ids()
+            if not desired:
+                return False
+
+            # Existing installs may have an older saved tab order that does not know
+            # about newly added tabs. Inject missing tabs once, but keep all existing
+            # saved positions untouched. LLM Chat is inserted before Queue/Settings
+            # only when it was missing from the saved order.
+            changed = False
+            try:
+                current_ids = self._current_tab_order_ids()
+                for tid in current_ids:
+                    if tid in desired:
+                        continue
+                    changed = True
+                    if tid == "tab_llm_chat":
+                        anchors = [
+                            desired.index(a)
+                            for a in ("tab_queue", "tab_settings")
+                            if a in desired
+                        ]
+                        insert_at = min(anchors) if anchors else len(desired)
+                        desired.insert(insert_at, tid)
+                    else:
+                        desired.append(tid)
+            except Exception:
+                pass
+
             self._apply_tab_order_ids(desired)
+            if changed:
+                self._save_tab_order_ids()
+            return True
+        except Exception:
+            return False
+
+    def _post_init_tab_order_setup(self):
+        # Do not run this while tabs are still being inserted. Some pane constructors
+        # process events, so a QTimer(0) posted early can otherwise save an incomplete
+        # or default order and wipe the user's custom layout.
+        try:
+            if not getattr(self, "_main_tabs_ready_for_order", False):
+                QTimer.singleShot(80, self._post_init_tab_order_setup)
+                return
         except Exception:
             pass
 
-    def _post_init_tab_order_setup(self):
-        # Ensure stable ids and capture default order before applying any saved order
+        # Ensure stable ids and capture default order before applying any saved order.
         try:
             self._ensure_main_tab_object_names()
             if not hasattr(self, "_default_tab_order_ids"):
                 self._default_tab_order_ids = self._current_tab_order_ids()
         except Exception:
             pass
-        # Apply saved order (always)
+
+        restored = False
         try:
-            self._restore_saved_tab_order_ids()
+            restored = bool(self._restore_saved_tab_order_ids())
+        except Exception:
+            restored = False
+
+        # On a true first install there is no saved order yet; persist the default.
+        # On existing installs, _restore_saved_tab_order_ids() already saves only when
+        # it had to inject a newly added tab.
+        try:
+            if not restored:
+                if not self._load_saved_tab_order_ids():
+                    self._save_tab_order_ids()
         except Exception:
             pass
-        # Save once so new tabs get persisted even if user never drags
-        try:
-            self._save_tab_order_ids()
-        except Exception:
-            pass
+
 
     def reset_tab_order_to_default(self):
         """Reset current tabs to the default order from this run, and persist it."""
@@ -4451,13 +4615,27 @@ class MainWindow(QMainWindow):
             pass
 
 
+
+    def _install_main_tab_tooltips(self):
+        """Legacy no-op: main tab hover tooltip was removed because it appeared across the app."""
+        try:
+            bar = self.tabs.tabBar()
+            bar.setToolTip("")
+        except Exception:
+            pass
+        try:
+            self.tabs.setToolTip("")
+        except Exception:
+            pass
+        try:
+            for i in range(self.tabs.count()):
+                self.tabs.setTabToolTip(i, "")
+        except Exception:
+            pass
+
     def _install_tab_reorder_behavior(self):
         """Wire up movable tabs + persistence."""
-        try:
-            s = QSettings("FrameVision", "FrameVision")
-            en = s.value("tabs_reorder_enabled", False, type=bool)
-        except Exception:
-            en = False
+        en = _fv_read_ui_setting("tabs_reorder_enabled", False)
         try:
             self.set_tabs_reorder_enabled(bool(en))
         except Exception:
@@ -4470,9 +4648,11 @@ class MainWindow(QMainWindow):
             self.tabs.tabBar().tabMoved.connect(lambda *_: self._save_tab_order_ids())
         except Exception:
             pass
-        # Defer restore until all optional tabs are created/inserted
+        # Tab-order restore is triggered after all startup tab insert/remove work is done.
+        # Do not post a QTimer here: some pane constructors process events before all
+        # tabs exist, which can save the default/incomplete order over the user's order.
         try:
-            QTimer.singleShot(0, self._post_init_tab_order_setup)
+            self._main_tabs_ready_for_order = False
         except Exception:
             pass
 
@@ -4501,6 +4681,7 @@ class MainWindow(QMainWindow):
                 return False
     
     def _restore_active_tab_by_name(self):
+                _checkpoint("_restore_active_tab_by_name")
     
                 try:
                     ss = config.get("session_restore", {})
@@ -4522,10 +4703,23 @@ class MainWindow(QMainWindow):
                         return str(x).strip().lower()
                 if name_saved:
                     target = _norm(name_saved)
+                    if target == "media explorer":
+                        self.tools.select_tool("media_explorer")
+                        target = "tools"
+                    if target == "music creation":
+                        target = "sound"
+                    if target == "txt to img":
+                        target = "images"
+                    if target == "txt/img/vid to video":
+                        target = "video"
+                    if target in ("planner", "music clip creator", "timeline editor"):
+                        if hasattr(self.production, "select_tool"):
+                            self.production.select_tool({"planner": "planner", "music clip creator": "music_clip", "timeline editor": "timeline_editor"}[target])
+                        target = "production"
                     found = -1
                     try:
                         for _i in range(self.tabs.count()):
-                            if _norm(self.tabs.tabText(_i)) == target:
+                            if self.tabs.isTabVisible(_i) and _norm(self.tabs.tabText(_i)) == target:
                                 found = _i
                                 break
                     except Exception:
@@ -4540,7 +4734,10 @@ class MainWindow(QMainWindow):
                 try:
                     if idx_saved < 0 or idx_saved >= self.tabs.count():
                         idx_saved = max(0, min(self.tabs.count()-1, idx_saved))
-                    self.tabs.setCurrentIndex(idx_saved)
+                    if not self.tabs.isTabVisible(idx_saved):
+                        idx_saved = next((i for i in range(self.tabs.count()) if self.tabs.isTabVisible(i)), -1)
+                    if idx_saved >= 0:
+                        self.tabs.setCurrentIndex(idx_saved)
                 except Exception:
                     pass
             
@@ -4658,7 +4855,26 @@ class MainWindow(QMainWindow):
     # <<< FRAMEVISION_MEDIA_EXPLORER_HARDFAIL_END
 
 
-    def open_media_explorer_folder(self, folder: str, *, preset: Optional[str] = None, include_subfolders: Optional[bool] = None, activate: bool = True, rescan: bool = True, clear_first: bool = True) -> None:
+    def activate_media_explorer(self):
+        """Route old and new result shortcuts to the shared Explorer page."""
+        # Select the actual main-tab page, even if an older layout wraps Tools.
+        index = self.tabs.indexOf(self.tools)
+        if index < 0:
+            for i in range(self.tabs.count()):
+                page = self.tabs.widget(i)
+                if page is not None and page.isAncestorOf(self.tools):
+                    index = i
+                    break
+        if index < 0:
+            raise RuntimeError("Tools workspace is not registered in the main tabs.")
+        if not self.tabs.isTabVisible(index):
+            self.tabs.setTabVisible(index, True)
+        self.tabs.setCurrentIndex(index)
+        if not self.tools.select_tool("media_explorer"):
+            raise RuntimeError("Media Explorer is not registered in Tools.")
+        return self.media_explorer
+
+    def open_media_explorer_folder(self, folder: str, *, preset: Optional[str] = None, include_subfolders: Optional[bool] = None, activate: bool = True, rescan: bool = True, clear_first: bool = True, want_images: Optional[bool] = None, want_videos: Optional[bool] = None, want_audio: Optional[bool] = None) -> None:
         """Open the Media Explorer tab, point it to a folder, and optionally trigger a scan.
 
         This is intended as a single reusable entry-point that *any* tab can call.
@@ -4685,68 +4901,9 @@ class MainWindow(QMainWindow):
                 pass
             return
 
-        # Locate the Media Explorer tab index WITHOUT relying on the visible tab text.
-        idx = -1
-        tab_ref = None
-        try:
-            tab_ref = getattr(self, "media_explorer", None)
-        except Exception:
-            tab_ref = None
-
-        # Preferred: direct widget reference.
-        try:
-            if tab_ref is not None:
-                idx = int(self.tabs.indexOf(tab_ref))
-        except Exception:
-            idx = -1
-
-        # Fallback: stable objectName.
-        if idx < 0:
-            try:
-                found = self._find_tab_index_by_id("tab_media_explorer")
-                if found is not None:
-                    idx = int(found)
-            except Exception:
-                pass
-
-        # Last-resort: normalize tabText and match a stable slug.
-        if idx < 0:
-            try:
-                target = "media_explorer"
-                for i in range(self.tabs.count()):
-                    if self._slug_tab_name(self.tabs.tabText(i)) == target:
-                        idx = i
-                        break
-            except Exception:
-                pass
-
-        if activate and idx >= 0:
-            try:
-                self.tabs.setCurrentIndex(idx)
-            except Exception:
-                pass
-
-        # Get the actual tab widget (handle potential QScrollArea wrappers).
-        tab = None
-        try:
-            tab = getattr(self, "media_explorer", None)
-        except Exception:
-            tab = None
-        if tab is None and idx >= 0:
-            try:
-                tab = self.tabs.widget(idx)
-            except Exception:
-                tab = None
-        try:
-            from PySide6.QtWidgets import QScrollArea
-            if tab is not None and isinstance(tab, QScrollArea):
-                try:
-                    tab = tab.widget()
-                except Exception:
-                    pass
-        except Exception:
-            pass
-
+        tab = self.activate_media_explorer() if activate else getattr(self, "media_explorer", None)
+        if isinstance(tab, QScrollArea):
+            tab = tab.widget()
         if tab is None:
             return
 
@@ -4778,6 +4935,11 @@ class MainWindow(QMainWindow):
                     if hasattr(tab, "cb_audio"): tab.cb_audio.setChecked(True)
         except Exception:
             pass
+
+        # Backward-compatible filter keywords used by older model helpers.
+        for attr, value in (("cb_images", want_images), ("cb_videos", want_videos), ("cb_audio", want_audio)):
+            if value is not None and hasattr(tab, attr):
+                getattr(tab, attr).setChecked(bool(value))
 
         # Point to folder + scan
         try:
@@ -4872,14 +5034,16 @@ class MainWindow(QMainWindow):
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle(APP_NAME + " V2.4 " + TAGLINE)
+        self.setWindowTitle(APP_NAME + " V2.5.6 " + TAGLINE)
         self.resize(1280, 800)
         self.setMinimumSize(700, 500)
         self.current_path = None
 
         # left: video
+        _checkpoint("Initializing Media player")
         self.video = VideoPane(self)
         # right: hud + tabs
+        _checkpoint("Initializing HUD")
         self.hud = HUD(self)
         self.tabs = QTabWidget(self)
         try:
@@ -4905,7 +5069,7 @@ class MainWindow(QMainWindow):
                 except Exception:
                     import remove_hide as _rh
                 try:
-                    _st = _rh.load_state(_rh.get_state_path())
+                    _st = {"hidden_ids": list(_rh.runtime_hidden_ids())}
                 except Exception:
                     _st = {}
                 _hid = _st.get('hidden_ids', []) if isinstance(_st, dict) else []
@@ -4918,34 +5082,25 @@ class MainWindow(QMainWindow):
 
 
 
-        # >>> FRAMEVISION_TXT2IMG_BEGIN
-        # Insert txt2img tab as the leftmost tab; label exactly "TXT to IMG".
+        # >>> FRAMEVISION_IMAGES_BEGIN
+        # Images replaces both former image tabs.
+        self.images = None
+        self.qwen2511 = None  # populated lazily by Images for result comparison
+        self._txt2img_qwen = None  # compatibility alias for existing tab placement
         try:
-            _hid = getattr(self, '_optional_hidden_ids', set()) or set()
-            _txt2img_all_hidden = set(['sdxl_txt2img', 'zimage_turbo_fp16', 'zimage_turbo_gguf', 'qwen_image_2512']).issubset(_hid)
-        except Exception:
-            _txt2img_all_hidden = False
-
-        if not _txt2img_all_hidden:
-            try:
-                if 'Txt2ImgPane' in globals() and Txt2ImgPane is not None:
-                    self._txt2img_qwen = Txt2ImgPane(self)
-                    self.tabs.insertTab(0, self._txt2img_qwen, "TXT to IMG")
-                    # Wire to player: open resulting image in the left player
-                    try:
-                        self._txt2img_qwen.fileReady.connect(self.video.open)
-                    except Exception:
-                        pass
-            except Exception as _e:
-                print("[framevision] txt2img tab insert failed:", _e)
-        else:
-            try:
-                self._txt2img_qwen = None
-            except Exception:
-                pass
-        # <<< FRAMEVISION_TXT2IMG_END
+            if ImagesPane is not None:
+                _checkpoint("Initializing Images")
+                self.images = ImagesPane(self)
+                self._txt2img_qwen = self.images
+                self.tabs.insertTab(0, self.images, "Images")
+                self.images.fileReady.connect(self.video.open)
+                self.images.refresh_hidden_tools(force=True)
+        except Exception as _e:
+            print("[framevision] Images tab insert failed:", _e)
+        # <<< FRAMEVISION_IMAGES_END
         # The analyzer integration was disabled to avoid runtime errors.
         # (Previously initialized QuickActionDriver and installed it here.)
+        _checkpoint("Initializing Edit")
         self.edit = InterpPane(self, {
             'ROOT': ROOT,
             'BASE': BASE,
@@ -4954,34 +5109,22 @@ class MainWindow(QMainWindow):
             'MANIFEST_PATH': MANIFEST_PATH,
             'config': config
         })
+        from helpers.fancy_banner import set_banner_group
+        set_banner_group(self.edit, 'edit')
+        _checkpoint("Initializing Tools")
         self.tools = InstantToolsPane(self)
+        _checkpoint("Initializing Describe")
         self.describe = DescribePane(self)
-        # >>> FRAMEVISION_PLANNER_TAB_INIT_BEGIN
-        try:
-            if 'PlannerPane' in globals() and PlannerPane is not None:
-                self.planner = PlannerPane(self)
-                try:
-                    self.planner.setObjectName("tab_planner")
-                except Exception:
-                    pass
-            else:
-                self.planner = QWidget()
-                _lay = QVBoxLayout(self.planner)
-                _lay.setContentsMargins(12, 12, 12, 12)
-                _lay.addWidget(QLabel("Planner tab failed to load."))
-                _lay.addStretch(1)
-        except Exception as _e:
-            print("[framevision] planner init failed:", _e)
-            self.planner = QWidget()
-            _lay = QVBoxLayout(self.planner)
-            _lay.setContentsMargins(12, 12, 12, 12)
-            _lay.addWidget(QLabel("Planner tab failed to load."))
-            _lay.addStretch(1)
-        # <<< FRAMEVISION_PLANNER_TAB_INIT_END
+        # Production children are constructed only when selected.
+        self.planner = None
+        self.music_clip_creator = None
+        self.production = None
+        _checkpoint("Initializing Background")
         self.background = BackgroundPane(self)
         # Models Manager tab was an older placeholder/legacy tab.
         # Keep the attribute for compatibility, but do not construct/add the old Models UI.
         self.models = None
+        _checkpoint("Initializing Queue")
         self.queue = QueuePane(self, {'BASE': BASE, 'JOBS_DIRS': JOBS_DIRS, 'config': config, 'save_config': save_config})
         try:
             self.queue.setObjectName("tab_queue")
@@ -5003,24 +5146,42 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
 
+        _checkpoint("Initializing Presets")
         self.presets_tab = PresetsPane(self)
+        _checkpoint("Initializing Settings")
         self.settings = SettingsPane(self)
 
-        # >>> FRAMEVISION_MUSICCLIP_INIT_BEGIN
-        # Create Music Clip Creator tab instance if available.
+        # >>> FRAMEVISION_LLM_CHAT_INIT_BEGIN
+        # In Fast startup mode keep only a cheap placeholder. The real helper is
+        # imported and constructed the first time the tab is selected.
+        self._startup_lazy_tabs_enabled = _fv_startup_lazy_load_tools_enabled()
+        self._startup_lazy_tabs_ready = not bool(self._startup_lazy_tabs_enabled)
+        self._startup_lazy_tab_loading = set()
+
+        if self._startup_lazy_tabs_enabled:
+            self.llm_chat = self._make_startup_lazy_placeholder(
+                "tab_llm_chat", "LLM Chat",
+                "LLM Chat is not loaded yet.\nOpen this tab to load it."
+            )
+        else:
+            _checkpoint("Initializing LLM Chat")
+            self.llm_chat = self._build_llm_chat_pane()
+        # <<< FRAMEVISION_LLM_CHAT_INIT_END
+
+        self.timeline_editor = None  # populated by ProductionPane
+
+
         try:
-            if 'MusicClipCreatorTab' in globals() and MusicClipCreatorTab is not None:
-                self.music_clip_creator = MusicClipCreatorTab(main=self, parent=self)
-                try:
-                    self.music_clip_creator.setObjectName("music_clip_creator_tab")
-                except Exception:
-                    pass
-            else:
-                self.music_clip_creator = None
+            if ProductionPane is not None:
+                _checkpoint("Initializing Production")
+                self.production = ProductionPane(self)
         except Exception as _e:
-            print("[framevision] Music Clip Creator init failed:", _e)
-            self.music_clip_creator = None
-        # <<< FRAMEVISION_MUSICCLIP_INIT_END
+            print("[framevision] Production init failed:", _e)
+        if self.production is None:
+            self.production = QWidget(self)
+            self.production.setObjectName("tab_production")
+            _lay = QVBoxLayout(self.production)
+            _lay.addWidget(QLabel("Production tab failed to load. Check helpers/production_tab.py."))
 
 # >>> FRAMEVISION_EDITOR_INIT_BEGIN
         # Create Editor tab instance if available
@@ -5037,6 +5198,7 @@ class MainWindow(QMainWindow):
         self.video.frameCaptured.connect(self.describe.on_pause_capture)
         # >>> FRAMEVISION_MEDIA_EXPLORER_INIT_BEGIN
         # Media Explorer is optional: if it fails to load we show a placeholder tab and keep running.
+        _checkpoint("Initializing Media Explorer")
         self.media_explorer = self._init_media_explorer_hardfail()
         try:
             # Stable internal id (do NOT depend on tab label text, which may be emoji-only).
@@ -5048,16 +5210,10 @@ class MainWindow(QMainWindow):
                     pass
         except Exception:
             pass
+        self.tools.attach_media_explorer(self.media_explorer)
         # <<< FRAMEVISION_MEDIA_EXPLORER_INIT_END
 
-        _main_tabs = [("Edit", self.edit),("Background", self.background),("Media Explorer", self.media_explorer),("Tools", self.tools),("Describe", self.describe),("Planner", self.planner),("Queue", self.queue),("Presets", self.presets_tab),("Settings", self.settings)]
-        try:
-            if getattr(self, "music_clip_creator", None) is not None:
-                # Insert right after Media Explorer so it sits near other creation tools.
-                _main_tabs.insert(3, ("Music Clip Creator", self.music_clip_creator))
-        except Exception:
-            pass
-
+        _main_tabs = [("Edit", self.edit),("Background", self.background),("Tools", self.tools),("Describe", self.describe),("Production", self.production),("LLM Chat", getattr(self, "llm_chat", None)),("Queue", self.queue),("Presets", self.presets_tab),("Settings", self.settings)]
         for name, w in _main_tabs:
             if w is None:
                 continue
@@ -5078,184 +5234,66 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
 
-        # >>> FRAMEVISION_MEDIA_EXPLORER_POSTCHECK_BEGIN
-        # Crash loudly if the tab still isn't present (so we don't silently fail).
-        # IMPORTANT: Do NOT depend on the visible label text (it may include emojis or be empty).
+        # Safety: LLM Chat is a core tab once the helper exists. Older saved tab
+        # orders should not be able to make it disappear or end up buried after Settings.
         try:
-            ok = False
-            try:
-                if getattr(self, "media_explorer", None) is not None:
-                    ok = (self.tabs.indexOf(self.media_explorer) >= 0)
-            except Exception:
-                ok = False
-            if not ok:
+            _llm = getattr(self, "llm_chat", None)
+            if _llm is not None:
                 try:
-                    ok = (self._find_tab_index_by_id("tab_media_explorer") is not None)
-                except Exception:
-                    ok = False
-            if not ok:
-                try:
-                    for _i in range(self.tabs.count()):
-                        if self._slug_tab_name(self.tabs.tabText(_i)) == "media_explorer":
-                            ok = True
-                            break
+                    _llm.setObjectName("tab_llm_chat")
                 except Exception:
                     pass
-            if not ok:
-                raise RuntimeError("Media Explorer tab was not added to the main tabs.")
-        except Exception as _e:
-            import traceback
-            from PySide6.QtWidgets import QMessageBox
-            details = "Media Explorer post-check failed.\n\n" + traceback.format_exc()
-            try:
-                QMessageBox.critical(self, "Media Explorer not present", str(_e), details=details)
-            except Exception:
-                print(details)
-            raise
-        # <<< FRAMEVISION_MEDIA_EXPLORER_POSTCHECK_END
-
-
-        # Create WAN 2.2 tab (always show; model loaders handle missing environments)
-
-        # >>> FRAMEVISION_WAN22_INIT_BEGIN
-        try:
-            _hid = getattr(self, '_optional_hidden_ids', set()) or set()
-            _wan_all_hidden = set(['wan22', 'hunyuan15']).issubset(_hid)
-        except Exception:
-            _wan_all_hidden = False
-
-        if _wan_all_hidden:
-            try:
-                self.wan22 = None
-            except Exception:
-                pass
-        else:
-            try:
-                if 'Wan22Pane' in globals() and Wan22Pane is not None:
+                if self.tabs.indexOf(_llm) < 0:
+                    _insert_at = -1
                     try:
-                        self.wan22 = Wan22Pane(self)
-                    except Exception as _e:
-                        # If the pane itself raises, show a friendly error tab instead of hiding it.
-                        print("[framevision] WAN22 init failed in pane constructor:", _e)
-                        err = QWidget(self)
-                        lay = QVBoxLayout(err)
-                        lab = QLabel(f"WAN 2.2 failed to load:\n{_e}", err)
-                        lab.setWordWrap(True)
-                        lay.addWidget(lab)
-                        self.wan22 = err
-                else:
-                    # Module imported but no usable pane class, or import failed completely.
-                    err = QWidget(self)
-                    lay = QVBoxLayout(err)
-                    txt = (
-                        "WAN 2.2 module not found or no Wan22Pane class defined.\n"
-                        "Make sure helpers/wan22.py defines a QWidget subclass named 'Wan22Pane'."
-                    )
-                    lab = QLabel(txt, err)
-                    lab.setWordWrap(True)
-                    lay.addWidget(lab)
-                    self.wan22 = err
-                # Insert WAN 2.2 tab just after TXT to IMG if present; otherwise append.
-                try:
-                    idx_txt = -1
-                    try:
-                        idx_txt = self.tabs.indexOf(getattr(self, "_txt2img_qwen", None))
+                        _insert_at = self.tabs.indexOf(self.queue)
                     except Exception:
-                        idx_txt = -1
-                    if idx_txt is not None and idx_txt >= 0:
-                        self.tabs.insertTab(idx_txt + 1, self.wan22, "TXT/IMG/VID to Video")
-                    else:
-                        self.tabs.addTab(self.wan22, "TXT/IMG/VID to Video")
-                except Exception as _attach_e:
-                    try:
-                        self.tabs.addTab(self.wan22, "TXT/IMG/VID to Video")
-                    except Exception as _e2:
-                        print("[framevision] WAN22 tab attach failed:", _e2)
-            except Exception as _e:
-                print("[framevision] WAN22 init failed:", _e)
-        # <<< FRAMEVISION_WAN22_INIT_END
-
-        # >>> FRAMEVISION_QWEN2511_INIT_BEGIN
-        try:
-            _hid = getattr(self, '_optional_hidden_ids', set()) or set()
-            _qwen_hidden = ('qwen_edit_2511' in _hid)
-        except Exception:
-            _qwen_hidden = False
-
-        if _qwen_hidden:
-            try:
-                self.qwen2511 = None
-            except Exception:
-                pass
-        else:
-            try:
-                if 'Qwen2511Pane' in globals() and Qwen2511Pane is not None:
-                    try:
-                        self.qwen2511 = Qwen2511Pane(self)
-                    except Exception as _e:
-                        # If the pane itself raises, show a friendly error tab instead of hiding it.
-                        print("[framevision] Qwen2511 init failed in pane constructor:", _e)
-                        err = QWidget(self)
-                        lay = QVBoxLayout(err)
-                        lab = QLabel(f"Qwen2511 failed to load:\n{_e}", err)
-                        lab.setWordWrap(True)
-                        lay.addWidget(lab)
-                        self.qwen2511 = err
-                else:
-                    # Module imported but no usable pane class, or import failed completely.
-                    err = QWidget(self)
-                    lay = QVBoxLayout(err)
-                    txt = (
-                        "Qwen2511 module not found or no Qwen2511Pane class defined.\n"
-                        "Make sure helpers/qwen2511.py defines a QWidget subclass named 'Qwen2511Pane'."
-                    )
-                    lab = QLabel(txt, err)
-                    lab.setWordWrap(True)
-                    lay.addWidget(lab)
-                    self.qwen2511 = err
-
-                # Give the pane a reference to the main window (enables Media Explorer + internal player helpers).
-                try:
-                    setattr(self.qwen2511, 'main', self)
-                except Exception:
-                    pass
-
-                # Stable internal id (avoid depending on tab label text).
-                try:
-                    if getattr(self, 'qwen2511', None) is not None:
-                        if not str(getattr(self.qwen2511, 'objectName', lambda: '')() or ''):
-                            self.qwen2511.setObjectName('tab_qwen2511')
-                except Exception:
-                    pass
-
-                # Insert Qwen2511 tab just after WAN 2.2 if present; otherwise after TXT to IMG; otherwise append.
-                try:
-                    idx_wan = -1
-                    try:
-                        idx_wan = self.tabs.indexOf(getattr(self, 'wan22', None))
-                    except Exception:
-                        idx_wan = -1
-
-                    if idx_wan is not None and idx_wan >= 0:
-                        self.tabs.insertTab(idx_wan + 1, self.qwen2511, ' Image Edit')
-                    else:
-                        idx_txt = -1
+                        _insert_at = -1
+                    if _insert_at is None or _insert_at < 0:
                         try:
-                            idx_txt = self.tabs.indexOf(getattr(self, '_txt2img_qwen', None))
+                            _insert_at = self.tabs.indexOf(self.settings)
                         except Exception:
-                            idx_txt = -1
-                        if idx_txt is not None and idx_txt >= 0:
-                            self.tabs.insertTab(idx_txt + 1, self.qwen2511, ' Image Edit')
-                        else:
-                            self.tabs.addTab(self.qwen2511, ' Image Edit')
-                except Exception as _attach_e:
-                    try:
-                        self.tabs.addTab(self.qwen2511, ' Image Edit')
-                    except Exception as _e2:
-                        print('[framevision] Qwen2511 tab attach failed:', _e2)
-            except Exception as _e:
-                print('[framevision] Qwen2511 init failed:', _e)
-        # <<< FRAMEVISION_QWEN2511_INIT_END
+                            _insert_at = -1
+                    if _insert_at is not None and _insert_at >= 0:
+                        self.tabs.insertTab(_insert_at, _llm, "LLM Chat")
+                    else:
+                        self.tabs.addTab(_llm, "LLM Chat")
+        except Exception as _e:
+            print("[framevision] LLM Chat restore check failed:", _e)
+
+        # Explorer lives inside Tools; never add a second main tab.
+        if self.tools._explorer_page is not self.media_explorer:
+            raise RuntimeError("Media Explorer was not attached to Tools.")
+
+
+
+        # Video models are hosted by the independent, lazy-loaded Video tab.
+        try:
+            if VideoGenerationPane is None:
+                raise RuntimeError("helpers/video_tab.py could not be imported")
+            _checkpoint("Initializing Video")
+            self.video_tab = VideoGenerationPane(self)
+        except Exception as _e:
+            print("[framevision] Video tab init failed:", _e)
+            self.video_tab = QWidget(self)
+            _layout = QVBoxLayout(self.video_tab)
+            _label = QLabel(f"Video tab failed to load: {_e}")
+            _label.setWordWrap(True)
+            _layout.addWidget(_label)
+        self.video_tab.setObjectName("tab_video")
+        # Legacy alias for external callers that locate the video tab by this attribute.
+        self.wan22 = self.video_tab
+        _idx = self.tabs.indexOf(getattr(self, "_txt2img_qwen", None)) if getattr(self, "_txt2img_qwen", None) is not None else -1
+        if _idx >= 0:
+            self.tabs.insertTab(_idx + 1, self.video_tab, "Video")
+        else:
+            self.tabs.addTab(self.video_tab, "Video")
+        if hasattr(self.video_tab, "refresh_hidden_tools"):
+            self.video_tab.refresh_hidden_tools(force=True)
+
+
+        # Image editors are hosted by ImagesPane.
+
 
 
                 # >>> FRAMEVISION_ace_INIT_BEGIN
@@ -5281,36 +5319,22 @@ class MainWindow(QMainWindow):
     #        print('[framevision] ace init failed:', _e)
         # <<< FRAMEVISION_ace_INIT_END
 
-        # >>> FRAMEVISION_ACE_STEP_15_INIT_BEGIN
-        # Attach Ace-Step 1.5 as a main tab if its pane is available.
+        self.ace_step_15 = None  # legacy attribute; engines are hosted in Sound
         try:
-            _hid = getattr(self, '_optional_hidden_ids', set()) or set()
-            if 'ace_step_15' in _hid:
-                self.ace_step_15 = None
-            elif 'AceStep15Pane' in globals() and AceStep15Pane is not None:
-                try:
-                    # Support either class (QWidget) or factory function returning QWidget
-                    self.ace_step_15 = AceStep15Pane(self) if isinstance(AceStep15Pane, type) else AceStep15Pane(self)
-                except Exception:
-                    self.ace_step_15 = None
-
-                if self.ace_step_15 is not None:
-                    # Place it near other creation tools if possible (before Tools).
-                    try:
-                        idx_tools = self.tabs.indexOf(self.tools)
-                    except Exception:
-                        idx_tools = -1
-
-                    if idx_tools is not None and idx_tools >= 0:
-                        self.tabs.insertTab(idx_tools, self.ace_step_15, 'Ace-Step 1.5')
-                    else:
-                        self.tabs.addTab(self.ace_step_15, 'Ace-Step 1.5')
-            else:
-                self.ace_step_15 = None
+            if SoundGenerationPane is None:
+                raise RuntimeError("Sound host unavailable")
+            _checkpoint("Initializing Sound")
+            self.sound_tab = SoundGenerationPane(self)
         except Exception as _e:
-            print('[framevision] Ace-Step 1.5 init failed:', _e)
-            self.ace_step_15 = None
-        # <<< FRAMEVISION_ACE_STEP_15_INIT_END
+            self.sound_tab = QWidget(self)
+            QVBoxLayout(self.sound_tab).addWidget(QLabel(f"Sound tab failed to load: {_e}"))
+        self.sound_tab.setObjectName("tab_sound")
+        idx_tools = self.tabs.indexOf(self.tools)
+        if idx_tools >= 0:
+            self.tabs.insertTab(idx_tools, self.sound_tab, "Sound")
+        else:
+            self.tabs.addTab(self.sound_tab, "Sound")
+
 
 
 
@@ -5363,6 +5387,15 @@ class MainWindow(QMainWindow):
         left.setMinimumSize(320, 240); right.setMinimumSize(360, 240)
         self.tabs.setMinimumWidth(360)
         splitter.addWidget(left); splitter.addWidget(right); splitter.setStretchFactor(0, 1); splitter.setStretchFactor(1, 1)
+        # Allow either side of the main splitter to collapse fully.
+        # Keep the normal minimum sizes above so the UI does not jitter while dragging,
+        # but let QSplitter ignore those minimums at the far edges.
+        try:
+            splitter.setChildrenCollapsible(True)
+            splitter.setCollapsible(0, True)
+            splitter.setCollapsible(1, True)
+        except Exception:
+            pass
         splitter.setMinimumSize(680, 480)
 
         # Default ratio favoring the right pane (tabs) unless a saved state exists
@@ -5388,6 +5421,22 @@ class MainWindow(QMainWindow):
             pass
         self.setCentralWidget(splitter)
 
+        # LLM Chat pseudo-fullscreen uses the main splitter. Keep the splitter usable:
+        # dragging the handle back open counts as leaving LLM fullscreen and updates the button.
+        try:
+            splitter.splitterMoved.connect(self._on_main_splitter_moved)
+            splitter.splitterMoved.connect(self.tools.on_main_splitter_moved)
+            if self.images is not None:
+                splitter.splitterMoved.connect(self.images.on_main_splitter_moved)
+            if hasattr(self.production, "on_main_splitter_moved"):
+                splitter.splitterMoved.connect(self.production.on_main_splitter_moved)
+            if hasattr(self.video_tab, "on_main_splitter_moved"):
+                splitter.splitterMoved.connect(self.video_tab.on_main_splitter_moved)
+            if hasattr(self.sound_tab, "on_main_splitter_moved"):
+                splitter.splitterMoved.connect(self.sound_tab.on_main_splitter_moved)
+        except Exception:
+            pass
+
         # --- Shortcut: ESC exits fullscreen (video overlay or window) ---
         try:
             esc_shortcut = QShortcut(QKeySequence(Qt.Key_Escape), self)
@@ -5397,6 +5446,15 @@ class MainWindow(QMainWindow):
                     if getattr(self.video, 'is_fullscreen', False) or getattr(self.video, '_fs_win', None) is not None:
                         self.video.toggle_fullscreen()
                         return
+                    # Images workspace fullscreen restores the media pane first.
+                    images = getattr(self, "images", None)
+                    if images is not None and images._fullscreen_restore is not None:
+                        images.set_fullscreen(False)
+                        return
+                    for pane in (getattr(self, "video_tab", None), getattr(self, "production", None), getattr(self, "sound_tab", None), getattr(self, "tools", None)):
+                        if getattr(pane, "_fullscreen_restore", None) is not None:
+                            pane.set_fullscreen(False)
+                            return
                     # Else if the main window itself is fullscreen, exit to normal
                     if self.isFullScreen():
                         self.showNormal()
@@ -5407,6 +5465,7 @@ class MainWindow(QMainWindow):
             pass
         # Restore saved UI state (tabs, splitters, geometry, etc.)
         try:
+            _checkpoint("Initializing Session restore")
             state_persist.restore_all(self)
         except Exception:
             pass
@@ -5414,29 +5473,46 @@ class MainWindow(QMainWindow):
         try:
             from PySide6.QtCore import QTimer
             QTimer.singleShot(0, self._restore_active_tab_by_name)
+            if bool(getattr(self, "_startup_lazy_tabs_enabled", False)):
+                # Do not let session restore import heavy tabs inside MainWindow startup.
+                # Once the window/event loop has settled, a restored current lazy tab may load.
+                QTimer.singleShot(750, self._arm_startup_lazy_tabs)
         except Exception:
             pass
         # Ensure correct active tab after potential tab removals
         try:
             ss = config.get("session_restore", {})
             name_saved = str(ss.get("active_tab_name", "")).strip()
+            if name_saved.lower() == "media explorer":
+                self.tools.select_tool("media_explorer")
+                name_saved = "Tools"
+            if name_saved.lower() == "music creation":
+                name_saved = "Sound"
+            if name_saved.lower() == "txt to img":
+                name_saved = "Images"
+            if name_saved.lower() == "txt/img/vid to video":
+                name_saved = "Video"
+            if name_saved.lower() in ("planner", "music clip creator", "timeline editor"):
+                if hasattr(self.production, "select_tool"):
+                    self.production.select_tool({"planner": "planner", "music clip creator": "music_clip", "timeline editor": "timeline_editor"}[name_saved.lower()])
+                name_saved = "Production"
             idx = int(ss.get("active_tab", 0) or 0)
             if name_saved:
                 for _i in range(self.tabs.count()):
-                    if str(self.tabs.tabText(_i)).strip() == name_saved:
+                    if self.tabs.isTabVisible(_i) and str(self.tabs.tabText(_i)).strip() == name_saved:
                         idx = _i
                         break
-            if idx < 0 or idx >= self.tabs.count():
+            if idx < 0 or idx >= self.tabs.count() or not self.tabs.isTabVisible(idx):
                 # Default to Planner on fresh installs / missing saved tab
                 try:
                     _p = None
                     try:
-                        _p = self._find_tab_index_by_id("tab_planner")
+                        _p = self._find_tab_index_by_id("tab_production")
                     except Exception:
                         _p = None
                     if _p is None:
                         try:
-                            _w = getattr(self, "planner", None)
+                            _w = getattr(self, "production", None)
                             _p = self.tabs.indexOf(_w) if _w is not None else -1
                         except Exception:
                             _p = -1
@@ -5446,12 +5522,16 @@ class MainWindow(QMainWindow):
                         idx = 0
                 except Exception:
                     idx = 0
-            self.tabs.setCurrentIndex(idx)
+            if not self.tabs.isTabVisible(idx):
+                idx = next((i for i in range(self.tabs.count()) if self.tabs.isTabVisible(i)), -1)
+            if idx >= 0:
+                self.tabs.setCurrentIndex(idx)
         except Exception:
             pass
-        # Enforce a real, visible vertical scrollbar on Tools
+        # Tools now owns its scroll area and fullscreen workspace. Do not wrap
+        # the whole pane: doing so breaks main-tab identity and result routing.
         try:
-            self._ensure_scrollbar_on_tabs({"Tools","Upscaler","Upscale","Queue"})
+            self._ensure_scrollbar_on_tabs({"Upscaler","Upscale","Queue"})
             try:
                 self._ensure_scrollbar_on_tabs({"Editor"})
             except Exception:
@@ -5464,59 +5544,13 @@ class MainWindow(QMainWindow):
             if self.tabs.tabText(_i).lower().startswith('preset'):
                 self.tabs.removeTab(_i)
 
-        # Safety: Media Explorer is a core tab. Some older tab-order/cleanup patches
-        # could accidentally leave the widget constructed but no longer present in the
-        # tab bar. Restore the existing widget instead of touching media_explorer_tab.py.
+        # Final tab-order restore now that startup tab inserts/removals have completed.
         try:
-            _me = getattr(self, "media_explorer", None)
-            if _me is None:
-                try:
-                    _me = self._init_media_explorer_hardfail()
-                    self.media_explorer = _me
-                except Exception:
-                    _me = None
-
-            if _me is not None:
-                try:
-                    if not str(_me.objectName() or ""):
-                        _me.setObjectName("tab_media_explorer")
-                except Exception:
-                    pass
-
-                _present = False
-                try:
-                    _present = (self.tabs.indexOf(_me) >= 0)
-                except Exception:
-                    _present = False
-                if not _present:
-                    try:
-                        _present = (self._find_tab_index_by_id("tab_media_explorer") is not None)
-                    except Exception:
-                        _present = False
-
-                if not _present:
-                    _inserted = False
-                    try:
-                        _idx_tools = self.tabs.indexOf(getattr(self, "tools", None))
-                    except Exception:
-                        _idx_tools = -1
-                    try:
-                        if _idx_tools is not None and _idx_tools >= 0:
-                            self.tabs.insertTab(_idx_tools, _me, "Media Explorer")
-                            _inserted = True
-                    except Exception:
-                        _inserted = False
-                    if not _inserted:
-                        try:
-                            self.tabs.addTab(_me, "Media Explorer")
-                        except Exception:
-                            pass
-        except Exception as _e:
-            try:
-                print("[framevision] Media Explorer restore check failed:", _e)
-            except Exception:
-                pass
-
+            self._main_tabs_ready_for_order = True
+            self._post_init_tab_order_setup()
+            QTimer.singleShot(250, self._post_init_tab_order_setup)
+        except Exception:
+            pass
 
         # Hide any legacy 'Fix Layout' button
         for btn in self.findChildren(QPushButton):
@@ -5524,24 +5558,9 @@ class MainWindow(QMainWindow):
             if t == "fix layout":
                 btn.hide(); btn.setEnabled(False)
 
-        # Auto Compare (Before / After): poll finished jobs and open Compare when requested.
-        try:
-            self._auto_compare_seen = set()
-            self._auto_compare_timer = QTimer(self)
-            try:
-                import time as _t
-                self._auto_compare_start_time = float(_t.time())
-            except Exception:
-                self._auto_compare_start_time = 0.0
-            try:
-                self._auto_compare_pending = {}
-            except Exception:
-                pass
-            self._auto_compare_timer.setInterval(750)
-            self._auto_compare_timer.timeout.connect(self._auto_compare_poll_done_jobs)
-            self._auto_compare_timer.start()
-        except Exception:
-            pass
+        # Queued Qwen2511 jobs do not use Auto Compare. Do not start the old
+        # finished-history polling timer: Qwen's direct-run completion handler
+        # performs standalone comparison without scanning the FrameVision queue.
 
 
 
@@ -5553,238 +5572,8 @@ class MainWindow(QMainWindow):
             pass
 
     def _auto_compare_poll_done_jobs(self):
-        """Job-finished hook: open Compare when a finished job requests it.
-
-        Goals:
-        - Works for queued jobs (including Qwen) without depending on the "Show last result" behavior.
-        - Does NOT resurrect old compare overlays after restarting the app.
-
-        Rules:
-        - Only react to jobs whose own finished/started/created timestamp is AFTER this app session started.
-        - After Compare successfully opens for a job, stamp the DONE json with auto_compare_consumed=True.
-        """
-        try:
-            done_dir = JOBS_DIRS.get("done", None)
-            if not done_dir:
-                return
-            done_dir = Path(done_dir)
-            if not done_dir.exists():
-                return
-        except Exception:
-            return
-
-        # Only scan a small window of the most recent job manifests.
-        try:
-            files = list(done_dir.glob("*.json"))
-            files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-            files = files[:120]
-        except Exception:
-            return
-
-        try:
-            start_ts = float(getattr(self, "_auto_compare_start_time", 0.0) or 0.0)
-        except Exception:
-            start_ts = 0.0
-
-        try:
-            seen = getattr(self, "_auto_compare_seen", set())
-            if not isinstance(seen, set):
-                seen = set(seen)
-        except Exception:
-            seen = set()
-
-        try:
-            pending = getattr(self, "_auto_compare_pending", {})
-            if not isinstance(pending, dict):
-                pending = {}
-        except Exception:
-            pending = {}
-
-        def _parse_job_ts(job: dict, jf: Path) -> float:
-            """Return a best-effort timestamp for *when this job finished*.
-
-            Important: do NOT rely on file mtime alone (moves between folders can preserve mtime).
-            """
-            try:
-                import time as _t
-                from datetime import datetime as _dt
-
-                for k in ("finished_at", "finished", "ended_at", "ended", "started_at", "created_at"):
-                    v = job.get(k)
-                    if not v:
-                        continue
-                    # Numeric timestamp?
-                    try:
-                        if isinstance(v, (int, float)):
-                            return float(v)
-                    except Exception:
-                        pass
-                    # "YYYY-mm-dd HH:MM:SS" (worker format)
-                    try:
-                        return _t.mktime(_t.strptime(str(v), "%Y-%m-%d %H:%M:%S"))
-                    except Exception:
-                        pass
-                    # ISO fallback
-                    try:
-                        return float(_dt.fromisoformat(str(v)).timestamp())
-                    except Exception:
-                        pass
-            except Exception:
-                pass
-
-            try:
-                return float(jf.stat().st_mtime)
-            except Exception:
-                return 0.0
-
-        def _bump_pending(jid: str) -> int:
-            try:
-                n = int(pending.get(jid, 0) or 0) + 1
-            except Exception:
-                n = 1
-            pending[jid] = n
-            try:
-                self._auto_compare_pending = pending
-            except Exception:
-                pass
-            return n
-
-        def _mark_consumed(jf: Path, job: dict) -> None:
-            """Persistently mark a DONE manifest so it won't re-open Compare after restart."""
-            try:
-                import time as _t
-                job["auto_compare_consumed"] = True
-                job["auto_compare_consumed_at"] = _t.strftime("%Y-%m-%d %H:%M:%S")
-                tmp = jf.with_suffix(jf.suffix + ".tmp")
-                tmp.write_text(json.dumps(job, indent=2), encoding="utf-8")
-                try:
-                    tmp.replace(jf)
-                except Exception:
-                    jf.write_text(json.dumps(job, indent=2), encoding="utf-8")
-            except Exception:
-                pass
-
-        for jf in files:
-            try:
-                jid = jf.stem
-            except Exception:
-                continue
-
-            try:
-                if jid in seen:
-                    continue
-            except Exception:
-                pass
-
-            try:
-                job = load_json(str(jf), default={})
-                if not isinstance(job, dict) or not job:
-                    continue
-            except Exception:
-                continue
-
-            # Never re-open consumed jobs (including across app restarts).
-            try:
-                if bool(job.get("auto_compare_consumed", False)):
-                    try:
-                        seen.add(jid)
-                    except Exception:
-                        pass
-                    continue
-            except Exception:
-                pass
-
-            # Session fence: ignore DONE jobs from before this launch.
-            try:
-                if start_ts:
-                    jts = _parse_job_ts(job, jf)
-                    # Allow a small margin to avoid edge cases right at startup.
-                    if jts and (jts < (start_ts - 1.0)):
-                        try:
-                            seen.add(jid)
-                        except Exception:
-                            pass
-                        continue
-            except Exception:
-                pass
-
-            # Eligibility: explicit request OR Qwen auto-compare toggle for Qwen jobs.
-            try:
-                is_generic = bool(job.get("auto_compare", False))
-            except Exception:
-                is_generic = False
-
-            try:
-                is_qwen = (not is_generic) and bool(self._qwen2511_job_wants_autocompare(job))
-            except Exception:
-                is_qwen = False
-
-            if not is_generic and not is_qwen:
-                continue
-
-            # Extract before/after.
-            try:
-                if is_generic:
-                    left, right = self._auto_compare_extract_paths(job)
-                else:
-                    left, right = self._qwen2511_extract_before_after(job)
-            except Exception:
-                left, right = "", ""
-
-            # If paths aren't ready yet (common for just-finished queue jobs), retry a few times.
-            if not left or not right:
-                tries = _bump_pending(jid)
-                if tries >= 16:
-                    try:
-                        seen.add(jid)
-                    except Exception:
-                        pass
-                    try:
-                        pending.pop(jid, None)
-                    except Exception:
-                        pass
-                continue
-
-            # Mark handled in-memory so we don't keep reopening during this session.
-            try:
-                seen.add(jid)
-            except Exception:
-                pass
-            try:
-                pending.pop(jid, None)
-            except Exception:
-                pass
-
-            def _do_open(_jf=jf, _job=job, _l=left, _r=right):
-                try:
-                    # Ensure VideoPane is visible.
-                    try:
-                        self.clear_left_override_widget(owner=None)
-                    except Exception:
-                        pass
-
-                    from helpers.compare_dialog import open_with_files
-                    _ll, _rr, kind = open_with_files(self, _l, _r)
-                    if kind is not None:
-                        _mark_consumed(_jf, _job)
-                except Exception:
-                    pass
-
-            # Delay slightly: queue may auto-open the result first (which would close compare).
-            try:
-                QTimer.singleShot(650, _do_open)
-            except Exception:
-                _do_open()
-
-        # Persist back (best-effort)
-        try:
-            self._auto_compare_seen = seen
-        except Exception:
-            pass
-        try:
-            self._auto_compare_pending = pending
-        except Exception:
-            pass
+        'Compatibility no-op: queued Auto Compare is disabled.'
+        return
 
 
     def _auto_compare_extract_paths(self, job: dict):
@@ -5896,7 +5685,10 @@ class MainWindow(QMainWindow):
         try:
             pane = getattr(self, 'qwen2511', None)
             if pane is None:
-                return False
+                from helpers.images_tab import SETTINGS_PATH, _read_json
+                return bool(_read_json(SETTINGS_PATH.with_name('qwen2511.json')).get('auto_compare', False))
+            if hasattr(pane, 'chk_auto_compare'):
+                return bool(pane.chk_auto_compare.isChecked())
             from PySide6.QtWidgets import QCheckBox
             for cb in pane.findChildren(QCheckBox):
                 try:
@@ -5915,15 +5707,8 @@ class MainWindow(QMainWindow):
         return False
 
     def _qwen2511_job_wants_autocompare(self, job: dict) -> bool:
-        try:
-            if not self._qwen2511_autocompare_enabled():
-                return False
-        except Exception:
-            return False
-        try:
-            return bool(self._is_qwen2511_job(job))
-        except Exception:
-            return False
+        'Queue jobs never use the standalone comparison preference.'
+        return False
 
     def _is_qwen2511_job(self, job: dict) -> bool:
         """Detect Qwen2511 jobs from queue manifests (best-effort)."""
@@ -6100,6 +5885,7 @@ class MainWindow(QMainWindow):
             pass
 
     def _startup_layout_fix_pass(self, pass_no: int = 0):
+        _checkpoint(f"Startup layout pass {pass_no}")
         try:
             if not self.isVisible():
                 return
@@ -6170,11 +5956,7 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
 
-        # 3) Give Qt one chance to process queued layout events
-        try:
-            QApplication.processEvents()
-        except Exception:
-            pass
+        # Let the normal event loop process layout updates after this callback returns.
 
         # 4) Pixel-nudge (only when not maximized/fullscreen) to trigger a real resize event
         #    This mimics the user "making it bigger then smaller" without noticeable change.
@@ -6486,7 +6268,135 @@ class MainWindow(QMainWindow):
         except Exception:
             return False
 
+    def _make_startup_lazy_placeholder(self, object_name, title, message):
+        page = QWidget(self)
+        try:
+            page.setObjectName(str(object_name))
+            page.setProperty("fv_startup_lazy_placeholder", True)
+            page.setProperty("fv_startup_lazy_title", str(title))
+        except Exception:
+            pass
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(18, 18, 18, 18)
+        lab = QLabel(str(message), page)
+        lab.setWordWrap(True)
+        lay.addWidget(lab)
+        lay.addStretch(1)
+        return page
+
+    def _build_llm_chat_pane(self):
+        global LlamaChatPane
+        try:
+            if LlamaChatPane is None:
+                import helpers.llm_chat_tab as _llama_chat_mod
+                for _name in ("LlamaChatPane", "LlamaChatTab", "LlamaChatWidget", "LlamaChatWindow"):
+                    LlamaChatPane = getattr(_llama_chat_mod, _name, None)
+                    if LlamaChatPane is not None:
+                        break
+            if LlamaChatPane is None:
+                raise RuntimeError("LLM Chat module has no suitable pane/window class.")
+            pane = LlamaChatPane()
+            pane.setObjectName("tab_llm_chat")
+            try:
+                if hasattr(pane, "framevisionFullscreenRequested"):
+                    pane.framevisionFullscreenRequested.connect(self.set_llm_chat_splitter_fullscreen)
+            except Exception:
+                pass
+            return pane
+        except Exception as _e:
+            print("[framevision] LLM Chat init failed:", _e)
+            page = self._make_startup_lazy_placeholder(
+                "tab_llm_chat", "LLM Chat", f"LLM Chat failed to load:\n{_e}"
+            )
+            try:
+                page.setProperty("fv_startup_lazy_placeholder", False)
+            except Exception:
+                pass
+            return page
+
+
+    def _replace_startup_lazy_tab(self, idx, title, new_widget, attr_name):
+        try:
+            old = self.tabs.widget(idx)
+            self.tabs.removeTab(idx)
+            self.tabs.insertTab(idx, new_widget, title)
+            setattr(self, attr_name, new_widget)
+            self.tabs.setCurrentIndex(idx)
+            try:
+                if old is not None and old is not new_widget:
+                    old.deleteLater()
+            except Exception:
+                pass
+            return True
+        except Exception as _e:
+            print(f"[framevision] lazy tab replacement failed for {title}:", _e)
+            return False
+
+    def _load_startup_lazy_tab(self, idx):
+        if not bool(getattr(self, "_startup_lazy_tabs_enabled", False)):
+            return
+        if not bool(getattr(self, "_startup_lazy_tabs_ready", False)):
+            return
+        try:
+            title = str(self.tabs.tabText(idx)).strip()
+        except Exception:
+            return
+        key = title.lower()
+        if key != "llm chat":
+            return
+        loading = getattr(self, "_startup_lazy_tab_loading", set())
+        if key in loading:
+            return
+        try:
+            current = self.tabs.widget(idx)
+            if current is None or not bool(current.property("fv_startup_lazy_placeholder")):
+                return
+        except Exception:
+            return
+        loading.add(key)
+        try:
+            if key == "llm chat":
+                pane = self._build_llm_chat_pane()
+                self._replace_startup_lazy_tab(idx, "LLM Chat", pane, "llm_chat")
+        finally:
+            loading.discard(key)
+
+    def _arm_startup_lazy_tabs(self):
+        _checkpoint("_arm_startup_lazy_tabs")
+        self._startup_lazy_tabs_ready = True
+        try:
+            idx = int(self.tabs.currentIndex())
+            self._load_startup_lazy_tab(idx)
+        except Exception:
+            pass
+
     def _on_tab_changed(self, idx):
+        if hasattr(getattr(self, "tools", None), "on_main_tab_changed"):
+            self.tools.on_main_tab_changed(idx)
+        sound = getattr(self, "sound_tab", None)
+        if hasattr(sound, "on_main_tab_changed"):
+            sound.on_main_tab_changed(idx)
+        try:
+            video_tab = getattr(self, "video_tab", None)
+            if hasattr(video_tab, "on_main_tab_changed"):
+                video_tab.on_main_tab_changed(idx)
+        except Exception:
+            pass
+        try:
+            if hasattr(self.production, "on_main_tab_changed"):
+                self.production.on_main_tab_changed(idx)
+        except Exception:
+            pass
+        try:
+            images = getattr(self, "images", None)
+            if images is not None:
+                images.on_main_tab_changed(idx)
+        except Exception:
+            pass
+        try:
+            self._load_startup_lazy_tab(idx)
+        except Exception:
+            pass
         try:
             name = str(self.tabs.tabText(idx)).strip().lower()
             if name == "queue":
@@ -6538,8 +6448,12 @@ class MainWindow(QMainWindow):
         if sp:
             try: self.centralWidget().findChild(QSplitter).restoreState(QByteArray.fromBase64(sp.encode("ascii")))
             except Exception: pass
-        try: self.tabs.setCurrentIndex(int(ss.get("active_tab",1)))
-        except Exception: pass
+        try:
+            idx = int(ss.get("active_tab", 1))
+            if 0 <= idx < self.tabs.count() and self.tabs.isTabVisible(idx):
+                self.tabs.setCurrentIndex(idx)
+        except Exception:
+            pass
         last = ss.get("last_file",""); pos = int(ss.get("last_position_ms",0) or 0)
         try:
             if bool(ss.get("is_fullscreen", False)):
@@ -6557,6 +6471,167 @@ class MainWindow(QMainWindow):
             pass
 
 
+    def _main_splitter(self):
+        try:
+            cw = self.centralWidget()
+            if isinstance(cw, QSplitter):
+                return cw
+            if cw is not None:
+                return cw.findChild(QSplitter, 'main_splitter') or cw.findChild(QSplitter)
+        except Exception:
+            pass
+        return None
+
+    def _sync_llm_fullscreen_button(self, active: bool):
+        """Tell the LLM tab that the FrameVision splitter fullscreen state changed externally."""
+        try:
+            llm = getattr(self, 'llm_chat', None)
+            if llm is not None and hasattr(llm, 'set_framevision_fullscreen_active'):
+                llm.set_framevision_fullscreen_active(bool(active))
+        except Exception:
+            pass
+
+    def _restore_llm_splitter_constraints(self, splitter=None, left=None):
+        restore = getattr(self, '_llm_splitter_restore', {}) if hasattr(self, '_llm_splitter_restore') else {}
+        try:
+            if splitter is None:
+                splitter = self._main_splitter()
+            if left is None and splitter is not None and splitter.count() >= 1:
+                left = splitter.widget(0)
+        except Exception:
+            pass
+        if left is not None:
+            try:
+                if 'left_min_size' in restore:
+                    left.setMinimumSize(restore.get('left_min_size'))
+                elif 'left_min_w' in restore:
+                    left.setMinimumWidth(int(restore.get('left_min_w', 320)))
+                else:
+                    left.setMinimumWidth(320)
+            except Exception:
+                pass
+            try:
+                if 'left_max_size' in restore:
+                    left.setMaximumSize(restore.get('left_max_size'))
+                else:
+                    left.setMaximumWidth(16777215)
+            except Exception:
+                pass
+        if splitter is not None:
+            try:
+                if 'children_collapsible' in restore:
+                    splitter.setChildrenCollapsible(bool(restore.get('children_collapsible')))
+                else:
+                    splitter.setChildrenCollapsible(True)
+            except Exception:
+                pass
+            try:
+                if 'left_collapsible' in restore:
+                    splitter.setCollapsible(0, bool(restore.get('left_collapsible')))
+            except Exception:
+                pass
+
+    def _on_main_splitter_moved(self, pos=None, index=None):
+        """Manual splitter movement cancels LLM pseudo-fullscreen.
+
+        The old behavior forced the left pane to width 0 and left the LLM button checked
+        until the button was clicked again. This lets the user simply drag the splitter
+        back open; once the left pane has visible width, the LLM tab is no longer in
+        fullscreen mode.
+        """
+        try:
+            if getattr(self, '_llm_splitter_programmatic', False):
+                return
+            restore = getattr(self, '_llm_splitter_restore', {}) if hasattr(self, '_llm_splitter_restore') else {}
+            if not (isinstance(restore, dict) and restore.get('active')):
+                return
+            splitter = self._main_splitter()
+            if splitter is None or splitter.count() < 2:
+                return
+            sizes = list(splitter.sizes())
+            # A few pixels can appear from style/layout rounding; treat real manual reopening as visible width.
+            if len(sizes) >= 2 and int(sizes[0]) > 24:
+                left = splitter.widget(0)
+                self._restore_llm_splitter_constraints(splitter, left)
+                self._llm_splitter_restore = {'active': False}
+                self._sync_llm_fullscreen_button(False)
+        except Exception:
+            pass
+
+    def set_llm_chat_splitter_fullscreen(self, active: bool):
+        """Hide/restore the left media pane while keeping the main splitter manually usable."""
+        try:
+            splitter = self._main_splitter()
+            if splitter is None or splitter.count() < 2:
+                return
+            left = splitter.widget(0)
+            if left is None:
+                return
+            active = bool(active)
+            if active:
+                if not hasattr(self, '_llm_splitter_restore') or not isinstance(getattr(self, '_llm_splitter_restore', None), dict):
+                    self._llm_splitter_restore = {}
+                restore = self._llm_splitter_restore
+                if not restore.get('active'):
+                    try:
+                        restore['sizes'] = list(splitter.sizes())
+                    except Exception:
+                        restore['sizes'] = []
+                    try:
+                        restore['left_min_w'] = int(left.minimumWidth())
+                        restore['left_max_w'] = int(left.maximumWidth())
+                        restore['left_min_size'] = left.minimumSize()
+                        restore['left_max_size'] = left.maximumSize()
+                    except Exception:
+                        pass
+                    try:
+                        restore['children_collapsible'] = bool(splitter.childrenCollapsible())
+                    except Exception:
+                        pass
+                    try:
+                        restore['left_collapsible'] = bool(splitter.isCollapsible(0))
+                    except Exception:
+                        pass
+                    restore['active'] = True
+                try:
+                    left.setMinimumWidth(0)
+                    # Do NOT set maximumWidth(0): that locks out manual splitter recovery.
+                    left.setMaximumWidth(16777215)
+                    splitter.setChildrenCollapsible(True)
+                    splitter.setCollapsible(0, True)
+                except Exception:
+                    pass
+                try:
+                    total = max(1, sum(splitter.sizes()) or splitter.width() or self.width())
+                    self._llm_splitter_programmatic = True
+                    splitter.setSizes([0, total])
+                finally:
+                    self._llm_splitter_programmatic = False
+                self._sync_llm_fullscreen_button(True)
+            else:
+                restore = getattr(self, '_llm_splitter_restore', {}) if hasattr(self, '_llm_splitter_restore') else {}
+                self._restore_llm_splitter_constraints(splitter, left)
+                try:
+                    sizes = restore.get('sizes') if isinstance(restore, dict) else None
+                    self._llm_splitter_programmatic = True
+                    if sizes and len(sizes) >= 2 and sum(sizes) > 0:
+                        splitter.setSizes([int(sizes[0]), int(sizes[1])])
+                    else:
+                        total = max(1000, splitter.width() or self.width())
+                        splitter.setSizes([int(total * 0.50), int(total * 0.50)])
+                finally:
+                    self._llm_splitter_programmatic = False
+                try:
+                    self._llm_splitter_restore = {'active': False}
+                except Exception:
+                    pass
+                self._sync_llm_fullscreen_button(False)
+        except Exception as _e:
+            try:
+                print('[framevision] LLM Chat fullscreen splitter toggle failed:', _e)
+            except Exception:
+                pass
+
     def save_session(self):
         ss = config.setdefault("session_restore", {})
         try:
@@ -6565,7 +6640,21 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
         try:
-            ss["splitter_state_b64"] = bytes(self.centralWidget().findChild(QSplitter).saveState().toBase64()).decode("ascii")
+            _restore = getattr(self, '_llm_splitter_restore', {}) if hasattr(self, '_llm_splitter_restore') else {}
+            _saved_normal_sizes = _restore.get('sizes') if isinstance(_restore, dict) and _restore.get('active') else None
+            _sp = self.centralWidget().findChild(QSplitter)
+            if _sp is not None and _saved_normal_sizes and len(_saved_normal_sizes) >= 2:
+                _current_sizes = list(_sp.sizes())
+                try:
+                    _sp.setSizes([int(_saved_normal_sizes[0]), int(_saved_normal_sizes[1])])
+                    ss["splitter_state_b64"] = bytes(_sp.saveState().toBase64()).decode("ascii")
+                finally:
+                    try:
+                        _sp.setSizes(_current_sizes)
+                    except Exception:
+                        pass
+            elif _sp is not None:
+                ss["splitter_state_b64"] = bytes(_sp.saveState().toBase64()).decode("ascii")
         except Exception:
             pass
         ss["is_maximized"] = bool(self.isMaximized())
@@ -6579,8 +6668,56 @@ class MainWindow(QMainWindow):
         save_config()
 
     def closeEvent(self, ev):
-        try: self.save_session()
-        finally: super().closeEvent(ev)
+        _checkpoint("Main window close entered")
+        try:
+            queue = getattr(self, "queue", None)
+            if queue is not None:
+                try:
+                    queue.stop_auto()
+                    queue._queue_monitor.shutdown()
+                except Exception as exc:
+                    _checkpoint(f"Queue shutdown: {exc!r}")
+            sound = getattr(self, "sound_tab", None)
+            if hasattr(sound, "shutdown"):
+                try:
+                    sound.shutdown()
+                except Exception as _e:
+                    print("[framevision] Sound shutdown failed:", _e)
+            video_tab = getattr(self, "video_tab", None)
+            if hasattr(video_tab, "shutdown"):
+                try:
+                    video_tab.shutdown()
+                except Exception as _e:
+                    print("[framevision] Video shutdown failed:", _e)
+            production = getattr(self, "production", None)
+            if hasattr(production, "shutdown"):
+                try:
+                    production.shutdown()
+                except Exception as _e:
+                    print("[framevision] Production shutdown failed:", _e)
+            images = getattr(self, "images", None)
+            if images is not None:
+                try:
+                    images.shutdown()
+                except Exception as _e:
+                    print("[framevision] Images shutdown failed:", _e)
+            llm = getattr(self, "llm_chat", None)
+            if llm is not None:
+                try:
+                    if hasattr(llm, "_cleanup_boot_thread"):
+                        llm._cleanup_boot_thread()
+                    if hasattr(llm, "_stop_process_only"):
+                        llm._stop_process_only()
+                    if hasattr(llm, "_apply_settings_to_current_session"):
+                        llm._apply_settings_to_current_session()
+                    if hasattr(llm, "_save_all"):
+                        llm._save_all()
+                except Exception:
+                    pass
+            self.save_session()
+        finally:
+            _checkpoint("Main window cleanup finished")
+            super().closeEvent(ev)
 
     def open_file(self):
         d = config.get("last_open_dir", str(ROOT))
@@ -6602,17 +6739,44 @@ class MainWindow(QMainWindow):
 from helpers import job_helper  # noqa
 
 def main():
+    _checkpoint("Creating QApplication")
+    if os.name == 'nt':
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID('FrameVision.FrameVision')
+        except Exception as exc:
+            _checkpoint(f'AppUserModelID: {exc!r}')
     app = QApplication(sys.argv)
+    _checkpoint("QApplication created; loading hidden-model snapshot")
+    from helpers.remove_hide import runtime_hidden_ids
+    runtime_hidden_ids()
     from PySide6.QtGui import QIcon
-    try:
-        icon_path = str((ROOT / 'assets' / 'icons' / 'fv.png')) if 'ROOT' in globals() else 'assets/icons/fv.png'
-        app.setWindowIcon(QIcon(icon_path))
-    except Exception:
-        pass
-
+    assets = Path(__file__).resolve().parent.parent / 'assets'
+    icon = QIcon()
+    for relative in ('icons/fv.png', 'icons/fv.ico', 'fv.png', 'fv.ico', 'framevision.ico', 'framevision.png', 'icons/framevision.ico', 'icons/framevision.png'):
+        candidate = assets / relative
+        if candidate.is_file():
+            icon = QIcon(str(candidate))
+            if not icon.isNull():
+                app.setWindowIcon(icon)
+                _checkpoint(f'Icon loaded: {candidate}')
+                break
+    if icon.isNull():
+        _checkpoint(f'FrameVision icon not found or invalid in {assets}')
+    _checkpoint("Applying theme")
     apply_theme(app, config.get("theme","Auto"))
-    w = MainWindow(); w.show()
-    sys.exit(app.exec())
+    _checkpoint("Constructing main window")
+    w = MainWindow()
+    if not icon.isNull():
+        w.setWindowIcon(icon)
+    _checkpoint("Showing main window")
+    w.show()
+    app.aboutToQuit.connect(lambda: _checkpoint("Qt aboutToQuit"))
+    QTimer.singleShot(0, lambda: _checkpoint("Qt event loop entered"))
+    _checkpoint("Entering Qt event loop")
+    code = app.exec()
+    _checkpoint(f"Qt event loop returned {code}")
+    sys.exit(code)
 
 if __name__ == "__main__":
     main()

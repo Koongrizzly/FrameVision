@@ -8,6 +8,7 @@ boundary telemetry/reporting. The default remains the original one-stage path.
 """
 
 import argparse
+import math
 import gc
 import importlib
 import importlib.util
@@ -19,6 +20,7 @@ import runpy
 import shutil
 import sys
 import time
+import threading
 from datetime import datetime
 import traceback
 import warnings
@@ -143,17 +145,28 @@ LTX_AUTO_RESOLUTION_ANCHORS = {
     "480p": {
         "label": "480p",
         "size": "832x512",
-        "max_frames_24gb": 481,
+        # Per-profile Auto ceilings for 480p.
+        "max_frames_24gb": 1201,
+        "max_frames_16gb": 901,
+        "max_frames_12gb": 601,
+        "max_frames_default": 481,
         "anchors": [
             (121, 21.0, 21.0, 18.5),
             (241, 19.5, 19.5, 17.0),
             (481, 16.5, 16.5, 14.5),
+            (601, 15.5, 15.5, 12.5),
+            (721, 14.5, 14.5, 11.0),
+            (901, 13.0, 13.0, 9.5),
+            (1140, 11.0, 11.0, 7.0),
+            (1201, 11.0, 11.0, 1.5),
         ],
     },
     "704p": {
         "label": "704p",
         "size": "1280x704",
-        "max_frames_24gb": 481,
+        "max_frames_24gb": 577,
+        "max_frames_16gb": 433,
+        "max_frames_12gb": 289,
         "anchors": [
             (24, 20.3, 20.3, 19.0),
             (73, 19.0, 19.0, 17.5),
@@ -162,20 +175,28 @@ LTX_AUTO_RESOLUTION_ANCHORS = {
             (217, 17.5, 17.5, 14.0),
             (241, 17.5, 17.5, 13.0),
             (265, 17.0, 17.0, 13.0),
+            (289, 17.0, 17.0, 12.5),
             (313, 17.0, 17.0, 12.5),
             (361, 16.0, 16.0, 10.8),
             (409, 15.0, 15.0, 9.7),
+            (433, 14.5, 14.5, 9.5),
             (481, 14.0, 14.0, 6.5),
+            (521, 13.5, 13.5, 5.5),
+            (577, 13.0, 13.0, 3.0),
         ],
     },
     "1088p": {
         "label": "1088p",
         "size": "1920x1088",
         "max_frames_24gb": 265,
+        "max_frames_16gb": 199,
+        "max_frames_12gb": 133,
         "anchors": [
             (73, 18.0, 18.0, 15.5),
             (121, 17.0, 17.0, 13.0),
-            (185, 15.3, 15.3, 7.5),
+            (133, 16.8, 16.8, 12.5),
+            (185, 15.3, 15.3, 10.5),
+            (199, 15.0, 15.0, 9.5),
             (265, 13.2, 13.2, 1.5),
         ],
     },
@@ -252,15 +273,32 @@ def _ltx_auto_survival_value_at_frame(anchors: List[Tuple[int, float, float, flo
     return hotset if str(workflow_group).strip().lower() == "one_stage" else stage2
 
 
-def _ltx_auto_survival_floor_for_workflow(workflow_group: str) -> float:
-    return LTX_AUTO_HOTSET_SURVIVAL_FLOOR_GB if str(workflow_group).strip().lower() == "one_stage" else LTX_AUTO_STAGE2_SURVIVAL_FLOOR_GB
+def _ltx_auto_survival_floor_for_workflow(workflow_group: str, vram_profile_gb: int | None = None) -> float:
+    workflow = str(workflow_group).strip().lower()
+    if workflow == "one_stage":
+        return LTX_AUTO_HOTSET_SURVIVAL_FLOOR_GB
+    try:
+        profile = int(float(vram_profile_gb or 24))
+    except Exception:
+        profile = 24
+    if profile < 16:
+        return 0.5
+    return LTX_AUTO_STAGE2_SURVIVAL_FLOOR_GB
+
+
+def _ltx_auto_hard_max_frames_for_profile(table: Dict[str, Any], anchors: List[Tuple[int, float, float, float]], vram_profile_gb: int) -> int:
+    if int(vram_profile_gb) >= 24:
+        return int(table.get("max_frames_24gb", anchors[-1][0]))
+    if int(vram_profile_gb) >= 16:
+        return int(table.get("max_frames_16gb", table.get("max_frames_default", min(table.get("max_frames_24gb", anchors[-1][0]), 481))))
+    return int(table.get("max_frames_12gb", table.get("max_frames_default", min(table.get("max_frames_24gb", anchors[-1][0]), 481))))
 
 
 def _ltx_auto_max_frames_for_profile(anchors: List[Tuple[int, float, float, float]], vram_profile_gb: int, hard_max_frames: int, workflow_group: str = "two_stage") -> int:
     ordered = sorted(anchors, key=lambda item: int(item[0]))
     if not ordered:
         return 0
-    floor = _ltx_auto_survival_floor_for_workflow(workflow_group)
+    floor = _ltx_auto_survival_floor_for_workflow(workflow_group, vram_profile_gb)
     first_frame = int(ordered[0][0])
     first_value = _ltx_auto_survival_value_at_frame(ordered, int(vram_profile_gb), first_frame, workflow_group)
     if first_value < floor:
@@ -286,8 +324,13 @@ def _calculate_ltx_auto_vram_settings(vram_profile_gb: int, width: int, height: 
     key = _ltx_auto_resolution_key(int(width), int(height))
     table = LTX_AUTO_RESOLUTION_ANCHORS.get(key) or LTX_AUTO_RESOLUTION_ANCHORS["704p"]
     anchors = list(table["anchors"])
-    hard_max = int(table.get("max_frames_24gb", anchors[-1][0]))
+    hard_max = _ltx_auto_hard_max_frames_for_profile(table, anchors, profile)
     max_frames = _ltx_auto_max_frames_for_profile(anchors, profile, hard_max, workflow)
+    # Per-profile frame ceilings are user-facing limits, not only survival
+    # suggestions from the anchor scan. Keep the full hard max so the tuned
+    # 12/16/24 GB caps remain reachable without the old generic 481-frame gate
+    # blocking the run.
+    max_frames = max(int(max_frames), int(hard_max))
     frames = int(frame_count)
     if max_frames <= 0:
         return {
@@ -318,7 +361,7 @@ def _calculate_ltx_auto_vram_settings(vram_profile_gb: int, width: int, height: 
     lower, upper, _base_values = _interpolate_ltx_auto_anchor_value(anchors, frames)
     hotset, stage1, stage2 = _ltx_auto_scaled_values_at_frame(anchors, profile, frames, workflow)
     survival_value = hotset if workflow == "one_stage" else stage2
-    floor = _ltx_auto_survival_floor_for_workflow(workflow)
+    floor = _ltx_auto_survival_floor_for_workflow(workflow, profile)
     if survival_value < floor:
         return {
             "supported": False,
@@ -388,7 +431,28 @@ def _apply_ltx_cli_auto_workflow_profile(
         profile["main_hot_window_override_gb"] = hotset
     if getattr(args, "stage2_block_size_limit_gb", None) is None and stage2 > 0.0:
         profile["stage2_hot_window_gb"] = stage2
-    profile.setdefault("stage1_stable_hotset_fraction", 1.15)
+
+    # Auto must carry its calculated hotset through to the residency manager.
+    # Previously Auto updated only the profile's block limits while leaving the
+    # fixed stable-hotset budget at the argparse default of 0.0.  On a 24 GB
+    # card that made planned_hotset derive a different layout and doubled the
+    # steady-state block churn (about 50 moves instead of 25 per step).
+    # Preserve an explicit caller override, but otherwise use Auto's own hotset.
+    try:
+        requested_budget = float(getattr(args, "stable_hotset_budget_gb", 0.0) or 0.0)
+    except Exception:
+        requested_budget = 0.0
+    if requested_budget <= 0.0 and hotset > 0.0:
+        args.stable_hotset_budget_gb = hotset
+
+    # Match the proven explicit 24 GB profile's Stage-1 residency tuning when
+    # Auto detects a 24 GB card. Explicit CLI/UI stage-fraction overrides still
+    # win because main() reads args first. Other VRAM profiles keep their own
+    # existing defaults.
+    if int(profile_gb) >= 24 and getattr(args, "stage1_stable_hotset_fraction", None) is None:
+        profile["stage1_stable_hotset_fraction"] = 1.12
+    else:
+        profile.setdefault("stage1_stable_hotset_fraction", 1.15)
     profile.setdefault("stage2_stable_hotset_fraction", 0.9)
     profile["note"] = (
         str(profile.get("note", "selected LTX VRAM profile"))
@@ -548,6 +612,257 @@ def _cuda_snapshot(torch_module: Any | None = None) -> str:
     return "n/a"
 
 
+
+def _latent_preview_sidecar_write(ctx: Dict[str, Any] | None, event: Dict[str, Any]) -> None:
+    """Append a tiny JSONL event for FrameVision's LTX Latent Preview strip.
+
+    This is intentionally wrapper-side. The native LTX pipeline is still left
+    untouched; these events let the UI update during direct runs and queued runs
+    where stdout belongs to the global worker instead of the LTX widget.
+    """
+    try:
+        if ctx is None:
+            return
+        if str(ctx.get("latent_preview_enabled", "NO")).upper() != "YES":
+            return
+        path_text = str(ctx.get("latent_preview_sidecar", "") or "").strip()
+        if not path_text:
+            return
+        path = Path(path_text)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = dict(event or {})
+        payload.setdefault("time", time.time())
+        with path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+# LTX 2.x latent RGB preview factors from the Comfy/KJ LTX preview node.
+# Shape: 128 latent channels -> RGB. Used only for rough UI previews; final output still uses the official decoder.
+_FRAMEVISION_LTX2_LATENT_RGB_FACTORS = [[0.002269406570121646, -0.02110900916159153, -0.009850316680967808], [-0.016038373112678528, -0.012462412007153034, -0.01112896017730236], [0.025274179875850677, 0.011209743097424507, 0.025426799431443214], [0.04690725728869438, 0.041542328894138336, 0.03568895906209946], [-0.02388044260442257, -0.0018645941745489836, 0.01858334057033062], [0.03720448538661003, 0.0220357533544302, 0.027937663719058037], [-0.07273884862661362, -0.09326262027025223, -0.11579664051532745], [-0.063837431371212, 0.00026216846890747547, 0.03042735904455185], [0.02903873845934868, 0.042082373052835464, 0.030649805441498756], [0.03777873516082764, 0.0322984978556633, -0.005671461578458548], [-0.0075670829974114895, -0.012113905511796474, -0.01638956367969513], [0.026524530723690987, 0.060518112033605576, 0.059549521654844284], [0.10093028098344803, 0.10073262453079224, 0.0505094900727272], [0.03725508227944374, 0.015382086858153343, 0.005786076188087463], [-0.03139607608318329, -0.01690264232456684, -0.0013519978383556008], [-0.027200624346733093, -0.02517341822385788, -0.008874989114701748], [0.024963486939668655, 0.04293748363852501, 0.05582639202475548], [-0.0364827960729599, -0.026975594460964203, -0.021950015798211098], [0.027655167505145073, 0.025136707350611687, 0.043967027217149734], [0.035822272300720215, 0.013104500249028206, 0.01113432738929987], [0.05353763327002525, 0.013606574386358261, -0.018720127642154694], [-0.013587888330221176, -0.01689346879720688, -0.027842802926898003], [0.059415675699710846, 0.03734271228313446, 0.04562298208475113], [-0.02946414425969124, -0.038338612765073776, 0.001805233070626855], [0.03921474143862724, 0.0651894062757492, 0.10681862384080887], [-0.00744189927354455, 0.007951526902616024, 0.020728807896375656], [-0.04038553684949875, -0.05215264856815338, -0.07213657349348068], [-0.004655141849070787, 0.01305423304438591, 0.026104029268026352], [0.03434251993894577, 0.018448110669851303, 0.013096392154693604], [0.0022075253073126078, -0.0011812079465016723, 0.0002940484555438161], [-0.00043441299931146204, 0.02366728149354458, 0.035889431834220886], [-0.030657343566417694, -0.024926183745265007, -0.012355240061879158], [-0.018955843523144722, -0.017360301688313484, -0.008214764297008514], [-0.01113052573055029, -0.01201171800494194, -0.002986249281093478], [0.018902746960520744, 0.01758778840303421, 0.026414571329951286], [-0.019977254793047905, -0.01605399139225483, -0.019136475399136543], [-0.00300968368537724, -0.017609693109989166, -0.013655650429427624], [0.0022096361499279737, 0.017998533323407173, 0.01815750263631344], [0.05186990648508072, 0.03285299986600876, 0.016072165220975876], [0.012626334093511105, 0.0013884707586839795, -0.012077193707227707], [-0.0037861645687371492, -0.013902144506573677, -0.01911942847073078], [-0.014163163490593433, -0.00513274222612381, -0.014303527772426605], [-0.010461323894560337, 0.009658926166594028, 0.01644069515168667], [-0.008665377274155617, 0.002501955023035407, -0.009703717194497585], [-0.03404829278588295, -0.02546044997870922, -0.014914450235664845], [0.04997691139578819, 0.06592527031898499, 0.073111392557621], [0.027394814416766167, 0.024555068463087082, 0.019957970827817917], [-0.027501430362462997, -0.01673700101673603, -0.03089248389005661], [-0.018696032464504242, -0.0020940247923135757, 0.015244065783917904], [-0.0062704551964998245, -0.0067006442695856094, -0.007532030809670687], [0.014871004968881607, 0.009914354421198368, 0.020960720255970955], [0.03662937879562378, 0.04413224756717682, 0.04220828413963318], [-0.011242181062698364, -0.013539309613406658, -0.016438307240605354], [-0.014854325912892818, 0.0038217694964259863, -0.002461288822814822], [-0.014826249331235886, 0.0009719038498587906, -0.012078499421477318], [-0.029396841302514076, -0.01432017982006073, 0.013018904253840446], [0.02755064144730568, 0.028369395062327385, 0.01640605367720127], [0.12049165368080139, 0.1395745575428009, 0.14566579461097717], [0.019721267744898796, 0.009739740751683712, 0.0023876908235251904], [-0.007320966571569443, 0.0065013207495212555, 0.01603059470653534], [0.007391378283500671, -0.0073603675700724125, -0.01770283281803131], [0.02984853833913803, 0.012391146272420883, 0.010563627816736698], [-0.013479884713888168, -0.008637298829853535, -0.013457189314067364], [0.04127075523138046, 0.03032625839114189, 0.024770958349108696], [-0.06524652987718582, -0.012209279462695122, 0.02087211236357689], [-0.1179763451218605, -0.060323599725961685, -0.07592175155878067], [-0.07122819870710373, -0.04385707899928093, -0.022124603390693665], [-0.04682473465800285, -0.022610662505030632, -0.010107148438692093], [-0.0054328180849552155, -0.010368981398642063, -0.008167334832251072], [0.029181398451328278, 0.030588403344154358, 0.028090540319681168], [0.016619984060525894, 0.004931286443024874, -0.006450849585235119], [0.01035264041274786, 0.002237115055322647, 0.0013903985964134336], [-0.04313831403851509, -0.061772625893354416, -0.08946335315704346], [0.0150345079600811, 0.007781678810715675, 0.0011013159528374672], [-0.013585779815912247, 0.008117705583572388, 0.020367907360196114], [-0.172962948679924, -0.16406646370887756, -0.1668281853199005], [0.0083833709359169, 0.0015236001927405596, -0.01731627807021141], [0.021939430385828018, 0.018004458397626877, 0.014768349006772041], [0.008083095774054527, -0.013463049195706844, -0.022061636671423912], [0.024328550323843956, 0.0128010343760252, 0.014966367743909359], [0.05850301682949066, 0.027980001643300056, 0.02225641906261444], [0.09690416604280472, 0.06929530203342438, 0.03253814950585365], [0.048208240419626236, 0.025294817984104156, 0.023508133366703987], [-0.026432134211063385, -0.040383171290159225, -0.03950457274913788], [-0.021598653867840767, -0.017070941627025604, -0.010933087207376957], [0.011645167134702206, 0.002806191798299551, 0.003779367310926318], [0.10478592664003372, 0.08954174816608429, 0.06555330753326416], [0.015151776373386383, -0.016160616651177406, -0.024905217811465263], [0.019659176468849182, 0.008487952873110771, 0.002426224760711193], [-0.05173315480351448, -0.026337839663028717, -0.02127116546034813], [0.016987523064017296, 0.006270893849432468, 0.0015798212261870503], [0.007938026450574398, -0.005250005517154932, -0.020408453419804573], [0.013017759658396244, 0.01654384844005108, 0.04163840040564537], [-0.009886542335152626, -0.026848411187529564, -0.03070281818509102], [0.01108171883970499, 0.01827266439795494, -0.007332107983529568], [-0.0285995751619339, -0.031727731227874756, -0.03370537981390953], [0.005299570970237255, 0.05678633600473404, 0.02825017087161541], [-0.055322226136922836, -0.09084303677082062, -0.12999044358730316], [0.01844066195189953, 0.031044499948620796, 0.021148500964045525], [-0.004471115302294493, 0.005830412730574608, 0.00911418441683054], [-0.04053843766450882, -0.016424428671598434, -0.0010634599020704627], [0.03858831524848938, 0.007309338077902794, -0.005618985276669264], [0.01423253770917654, -0.0055681923404335976, 3.394074519746937e-05], [0.11455483734607697, 0.14653916656970978, 0.1488018035888672], [-0.005231931805610657, -0.0033921014983206987, -0.000995257287286222], [0.01449565589427948, 0.019586293026804924, 0.04565812274813652], [-0.005179048050194979, -0.011201606132090092, -0.0008710073889233172], [-0.015361929312348366, 0.00778581015765667, -0.008238887414336205], [-0.1147838830947876, -0.09109023958444595, -0.050579313188791275], [0.09037500619888306, 0.09597006440162659, 0.10811734944581985], [0.001873677596449852, -0.01772197335958481, -0.07681205868721008], [-0.020383257418870926, -0.016072455793619156, -0.01077069528400898], [-0.060444317758083344, -0.05499502643942833, -0.06153025105595589], [-0.016717270016670227, 0.026493264362215996, 0.021835654973983765], [0.008203534409403801, 0.00418612826615572, 0.013867748901247978], [0.0789225772023201, 0.05467747151851654, 0.016568133607506752], [-0.15149451792240143, -0.1526806503534317, -0.14325062930583954], [0.00538366474211216, 0.010192245244979858, -0.00449327751994133], [-0.004906965419650078, -0.005569908302277327, -0.02096559666097164], [0.024530155584216118, 0.010962833650410175, 0.0034586559049785137], [0.03551010414958, 0.017310436815023422, 0.007064413744956255], [0.11111932247877121, 0.09825586527585983, 0.08827318251132965], [-0.051722846925258636, -0.047595202922821045, -0.03763044252991676], [-0.02975175902247429, -0.02153967320919037, -0.021425534039735794], [-0.03462936729192734, -0.025198571383953094, -0.017322326079010963], [-0.016921017318964005, -0.012419789098203182, -0.0154880927875638], [-0.08035065978765488, -0.08451078832149506, -0.09623870998620987], [-0.03870908170938492, -0.04211008921265602, -0.04383759945631027]]
+_FRAMEVISION_LTX2_LATENT_RGB_BIAS = [-0.6957847476005554, -0.7276281118392944, -0.7405748963356018]
+
+def _latent_preview_output_dir(ctx: Dict[str, Any] | None) -> Path | None:
+    try:
+        if ctx is None or str(ctx.get("latent_preview_enabled", "NO")).upper() != "YES":
+            return None
+        sidecar = str(ctx.get("latent_preview_sidecar", "") or "").strip()
+        if sidecar:
+            root = Path(sidecar).with_suffix("")
+        else:
+            root = APP_ROOT / "temp" / "ltx23_latent_preview" / REPORT_STAMP
+        root.mkdir(parents=True, exist_ok=True)
+        return root
+    except Exception:
+        return None
+
+def _latent_preview_should_emit(ctx: Dict[str, Any] | None, stage_key: str, step: int, total: int) -> bool:
+    try:
+        if ctx is None or str(ctx.get("latent_preview_enabled", "NO")).upper() != "YES":
+            return False
+        key = f"_latent_preview_last_emit_{stage_key}"
+        now = time.time()
+        last = float(ctx.get(key, 0.0) or 0.0)
+        try:
+            rate = max(1, min(30, int(ctx.get("latent_preview_rate", "8") or 8)))
+        except Exception:
+            rate = 8
+        # Always emit first and final step. Otherwise obey the requested rate.
+        if int(step) not in {1, int(total)} and (now - last) < (1.0 / float(rate)):
+            return False
+        ctx[key] = now
+        return True
+    except Exception:
+        return False
+
+def _latent_preview_infer_video_grid(ctx: Dict[str, Any] | None, tensor: Any) -> tuple[int, int, int] | None:
+    try:
+        import torch  # type: ignore
+        if not isinstance(tensor, torch.Tensor):
+            return None
+        shape = tuple(int(x) for x in tensor.shape)
+        if len(shape) == 5:
+            return shape[2], shape[3], shape[4]
+        if len(shape) != 3:
+            return None
+        tokens = int(shape[1])
+        frames = int(ctx.get("latent_preview_num_frames", 0) or ctx.get("num_frames", 0) or 0) if ctx else 0
+        width = int(ctx.get("latent_preview_width", 0) or ctx.get("width", 0) or 0) if ctx else 0
+        height = int(ctx.get("latent_preview_height", 0) or ctx.get("height", 0) or 0) if ctx else 0
+        latent_f = ((frames - 1) // 8 + 1) if frames > 0 else 0
+        candidates: list[tuple[int, int, int, str]] = []
+        if latent_f > 0 and width > 0 and height > 0:
+            candidates.append((latent_f, max(1, (height // 2) // 32), max(1, (width // 2) // 32), "stage1"))
+            candidates.append((latent_f, max(1, height // 32), max(1, width // 32), "stage2"))
+        for f, h, w, _name in candidates:
+            if f * h * w == tokens:
+                return f, h, w
+        # Fallback: factor tokens into a plausible video grid. Prefer known frame count.
+        if latent_f > 0 and tokens % latent_f == 0:
+            hw = tokens // latent_f
+            # Use requested aspect ratio to choose h/w.
+            aspect = (float(width) / float(height)) if width > 0 and height > 0 else 16.0 / 9.0
+            h = max(1, int(round((hw / aspect) ** 0.5)))
+            while h > 1 and hw % h != 0:
+                h -= 1
+            w = max(1, hw // h)
+            return latent_f, h, w
+    except Exception:
+        return None
+    return None
+
+def _latent_preview_to_5d(ctx: Dict[str, Any] | None, tensor: Any) -> Any | None:
+    try:
+        import torch  # type: ignore
+        if not isinstance(tensor, torch.Tensor):
+            return None
+        x = tensor.detach()
+        if x.ndim == 5:
+            return x
+        if x.ndim == 3:
+            grid = _latent_preview_infer_video_grid(ctx, x)
+            if grid is None:
+                return None
+            f, h, w = grid
+            if int(x.shape[1]) < f * h * w:
+                return None
+            x = x[:, : f * h * w, :]
+            # b (f h w) c -> b c f h w, patch size is 1 in LTX 2.x pipelines.
+            return x.reshape(x.shape[0], f, h, w, x.shape[2]).permute(0, 4, 1, 2, 3).contiguous()
+    except Exception:
+        return None
+    return None
+
+def _latent_preview_make_contact_sheet(ctx: Dict[str, Any] | None, denoised_video: Any, step: int, total: int, stage_key: str = "stage") -> Path | None:
+    try:
+        import torch  # type: ignore
+        import torch.nn.functional as F  # type: ignore
+        from PIL import Image, ImageDraw  # type: ignore
+        x5 = _latent_preview_to_5d(ctx, denoised_video)
+        if x5 is None or x5.ndim != 5 or int(x5.shape[1]) != 128:
+            if ctx is not None:
+                ctx["latent_preview_last_skip"] = f"unsupported tensor shape: {tuple(getattr(denoised_video, 'shape', ()))}"
+            return None
+        out_dir = _latent_preview_output_dir(ctx)
+        if out_dir is None:
+            return None
+        # Pick a few temporal samples so the strip gives a sense of the clip, not only frame zero.
+        frame_count = int(x5.shape[2])
+        if frame_count <= 1:
+            frame_ids = [0]
+        else:
+            frame_ids = sorted(set([0, frame_count // 3, (2 * frame_count) // 3, frame_count - 1]))
+        sample = x5[:1, :, frame_ids, :, :].detach().to(device="cpu", dtype=torch.float32)
+        # n c h w -> n h w c
+        sample = sample[0].permute(1, 2, 3, 0).contiguous()
+        factors = torch.tensor(_FRAMEVISION_LTX2_LATENT_RGB_FACTORS, dtype=sample.dtype)
+        bias = torch.tensor(_FRAMEVISION_LTX2_LATENT_RGB_BIAS, dtype=sample.dtype)
+        img = F.linear(sample, factors.t(), bias=bias).sigmoid().clamp(0, 1)
+        # Enlarge tiny latent grids for readable UI thumbnails. Optional upscale gets a little more size.
+        scale = 8 if str(ctx.get("latent_preview_upscale", "NO")).upper() == "YES" else 6
+        img = img.permute(0, 3, 1, 2)
+        img = F.interpolate(img, scale_factor=scale, mode="nearest").permute(0, 2, 3, 1)
+        arr = (img.mul(255).byte().numpy())
+        pil_frames = [Image.fromarray(a, mode="RGB") for a in arr]
+        gap = 4
+        label_h = 18
+        w = sum(p.width for p in pil_frames) + gap * max(0, len(pil_frames) - 1)
+        h = max(p.height for p in pil_frames) + label_h
+        sheet = Image.new("RGB", (w, h), (24, 28, 36))
+        draw = ImageDraw.Draw(sheet)
+        xoff = 0
+        for idx, frame_img in zip(frame_ids, pil_frames):
+            sheet.paste(frame_img, (xoff, 0))
+            draw.text((xoff + 3, frame_img.height + 2), f"f{idx}", fill=(230, 235, 245))
+            xoff += frame_img.width + gap
+        safe_stage = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(stage_key or "stage"))[:40]
+        path = out_dir / f"latent_preview_{safe_stage}_step{int(step):03d}_of_{int(total):03d}.jpg"
+        sheet.save(path, format="JPEG", quality=90, optimize=False)
+        return path
+    except Exception as exc:
+        if ctx is not None:
+            ctx["latent_preview_last_error"] = f"{type(exc).__name__}: {exc}"
+        return None
+
+def _latent_preview_emit_image(ctx: Dict[str, Any] | None, denoised_video: Any, step: int, total: int, stage_key: str = "stage") -> None:
+    try:
+        if not _latent_preview_should_emit(ctx, stage_key, int(step), int(total)):
+            return
+        path = _latent_preview_make_contact_sheet(ctx, denoised_video, int(step), int(total), stage_key)
+        if path is None:
+            return
+        event = {
+            "kind": "image",
+            "step": int(step),
+            "total": int(total),
+            "stage": str(stage_key),
+            "path": str(path),
+            "message": f"{stage_key} step {int(step)}/{int(total)}",
+        }
+        _latent_preview_sidecar_write(ctx, event)
+        print(f"[framevision-latent-preview] stage={stage_key} step={int(step)}/{int(total)} path={path}", flush=True)
+    except Exception as exc:
+        if ctx is not None:
+            ctx["latent_preview_emit_error"] = f"{type(exc).__name__}: {exc}"
+
+def _install_native_ltx_latent_preview_hook(ctx: Dict[str, Any]) -> None:
+    """Patch LTX's Euler denoising loop so FrameVision can preview real x0/denoised video latents.
+
+    This does not edit LTX repo files. It replaces the imported loop before
+    runpy imports the selected pipeline, captures the denoised video latent each
+    sampling step, converts it to a tiny RGB contact sheet, and writes JSONL
+    events for the UI preview strip.
+    """
+    try:
+        if str(ctx.get("latent_preview_enabled", "NO")).upper() != "YES":
+            ctx["latent_preview_hook_installed"] = "NO: disabled"
+            return
+        import importlib as _importlib
+        from dataclasses import replace as _replace
+        samplers = _importlib.import_module("ltx_pipelines.utils.samplers")
+        blocks = _importlib.import_module("ltx_pipelines.utils.blocks")
+        if getattr(samplers, "_framevision_latent_preview_hooked", False):
+            ctx["latent_preview_hook_installed"] = "YES: already installed"
+            return
+        original_euler = getattr(samplers, "euler_denoising_loop", None)
+        original_step_state = getattr(samplers, "_step_state", None)
+        original_post = getattr(samplers, "post_process_latent", None)
+        original_tqdm = getattr(samplers, "tqdm", None)
+        if original_euler is None or original_step_state is None or original_tqdm is None:
+            raise AttributeError("required sampler symbols missing")
+
+        def _fv_euler_denoising_loop(sigmas, video_state, audio_state, stepper, transformer, denoiser):
+            total = max(0, int(len(sigmas) - 1))
+            stage_index = int(ctx.get("_latent_preview_stage_index", 0) or 0) + 1
+            ctx["_latent_preview_stage_index"] = stage_index
+            stage_key = "stage1" if stage_index == 1 else "stage2" if stage_index == 2 else f"stage{stage_index}"
+            for step_idx, _ in enumerate(original_tqdm(sigmas[:-1])):
+                video_result, audio_result = denoiser(transformer, video_state, audio_state, sigmas, step_idx)
+                denoised_video = video_result.denoised if video_result is not None else None
+                denoised_audio = audio_result.denoised if audio_result is not None else None
+                preview_video = denoised_video
+                try:
+                    if video_state is not None and denoised_video is not None and original_post is not None:
+                        preview_video = original_post(denoised_video, video_state.denoise_mask, video_state.clean_latent)
+                except Exception:
+                    preview_video = denoised_video
+                _latent_preview_emit_image(ctx, preview_video, int(step_idx) + 1, total, stage_key)
+                video_state = original_step_state(video_state, denoised_video, stepper, sigmas, step_idx)
+                audio_state = original_step_state(audio_state, denoised_audio, stepper, sigmas, step_idx)
+            return (video_state, audio_state)
+
+        setattr(_fv_euler_denoising_loop, "_framevision_latent_preview_loop", True)
+        setattr(samplers, "euler_denoising_loop", _fv_euler_denoising_loop)
+        # DiffusionStage.run resolves this global name from blocks.py when loop=None.
+        setattr(blocks, "euler_denoising_loop", _fv_euler_denoising_loop)
+        setattr(samplers, "_framevision_latent_preview_hooked", True)
+        ctx["latent_preview_hook_installed"] = "YES: patched ltx_pipelines.utils.samplers.euler_denoising_loop"
+        ctx["latent_preview_runtime"] = "native x0/denoised latent RGB preview hook active"
+        _latent_preview_sidecar_write(ctx, {"kind": "status", "message": "Native latent RGB preview hook active."})
+    except Exception as exc:
+        ctx["latent_preview_hook_installed"] = f"NO: {type(exc).__name__}: {exc}"
+        _latent_preview_sidecar_write(ctx, {"kind": "status", "message": f"Latent preview hook failed: {type(exc).__name__}: {exc}"})
+
 def _ltx_quiet_status(ctx: Dict[str, Any] | None, message: str, enabled: bool | None = None) -> None:
     """Print one tiny progress breadcrumb for No Boundary Echo mode.
 
@@ -568,6 +883,7 @@ def _ltx_quiet_status(ctx: Dict[str, Any] | None, message: str, enabled: bool | 
             ctx.setdefault("ltx_quiet_status_events", []).append(msg)
             last = str(ctx.get("_ltx_quiet_status_last", "") or "")
             ctx["_ltx_quiet_status_last"] = msg
+        _latent_preview_sidecar_write(ctx, {"kind": "status", "message": msg})
         if not should_print or msg == last:
             return
         print(f"[ltx-status] {msg}", flush=True)
@@ -1666,9 +1982,10 @@ def _install_ltx_gemma_partial_streaming_gate(ctx: Dict[str, Any], allow_main_tr
       * PromptEncoder/Gemma may use official streaming before CUDA fill.
       * DiffusionStage/main transformer is forced back to normal GPU path, so it
         does not enter official full CPU offload.
-      * Gemma's streaming builder gets a small hybrid source: budgeted pinned
-        hot blocks plus disk-backed cold blocks. That prevents full Gemma RAM
-        pinning while avoiding pure disk mode.
+      * Gemma's streaming builder gets a small hybrid source: optional hot
+        blocks plus disk-backed cold blocks, with CPU staging unpinned by
+        default. That prevents the startup shared-memory spike while avoiding
+        the old full-Gemma CUDA slam.
 
     It does not patch Tensor.to, does not patch Module.to, does not edit LTX repo
     files, and does not modify VRAM Lab 0.7.4 denoise hook logic.
@@ -1680,6 +1997,11 @@ def _install_ltx_gemma_partial_streaming_gate(ctx: Dict[str, Any], allow_main_tr
     ctx["ltx_gemma_partial_stream_gate_pinned_budget_gb"] = "0"
     ctx["ltx_gemma_partial_stream_gate_main_transformer"] = "not patched"
     ctx["ltx_gemma_partial_stream_gate_errors"] = "none"
+    ctx["ltx_gemma_checkpoint_prefix_selected"] = "n/a"
+    ctx["ltx_gemma_checkpoint_prefix_candidates"] = "n/a"
+    ctx["ltx_gemma_checkpoint_block_indices"] = "0"
+    ctx["ltx_gemma_checkpoint_non_block_keys"] = "0"
+    ctx["ltx_gemma_checkpoint_prefix_note"] = "n/a"
 
     try:
         import torch  # type: ignore
@@ -1696,20 +2018,27 @@ def _install_ltx_gemma_partial_streaming_gate(ctx: Dict[str, Any], allow_main_tr
         ctx["ltx_gemma_partial_stream_gate_errors"] = f"import failed: {type(exc).__name__}: {exc}"
         return
 
-    # Tuned after the 19GB compromise feedback:
-    # Do NOT tie Gemma's VRAM target to the CPU hot-pin budget. The 22GB tune
-    # raised both, which can fill 64GB DDR even when Task Manager does not show
-    # Gemma visibly reaching the target VRAM. Keep the requested aggressive Gemma VRAM
-    # target, but keep CPU pinned hot blocks small. Cold blocks use the small
-    # disk/LRU source instead of full DDR residency.
+    # Startup VRAM guard:
+    # The previous shared-memory guard stopped pinned/shared staging but still
+    # allowed Gemma to preallocate a very large CUDA slot pool. That showed up as
+    # the 9s->12s jump from ~2.7GB to ~20GB allocated before the text encoder
+    # flushed. Keep Gemma streaming, keep CPU staging unpinned, and lower the
+    # default startup CUDA target so the builder cannot shove ~20GB into VRAM
+    # before the wrapper is ready. Advanced testers can override with
+    # FRAMEVISION_LTX_GEMMA_TARGET_VRAM_GB.
     try:
-        hot_budget_gb = float(os.environ.get("FRAMEVISION_LTX_GEMMA_HOT_PIN_GB", "6.0") or "6.0")
+        hot_budget_gb = float(os.environ.get("FRAMEVISION_LTX_GEMMA_HOT_PIN_GB", "0.0") or "0.0")
     except Exception:
-        hot_budget_gb = 6.0
+        hot_budget_gb = 0.0
     try:
-        gemma_target_vram_gb = float(os.environ.get("FRAMEVISION_LTX_GEMMA_TARGET_VRAM_GB", "20.5") or "20.5")
+        gemma_target_vram_gb = float(os.environ.get("FRAMEVISION_LTX_GEMMA_TARGET_VRAM_GB", "12.0") or "12.0")
     except Exception:
-        gemma_target_vram_gb = 20.5
+        gemma_target_vram_gb = 12.0
+    try:
+        pin_gemma_env = os.environ.get("FRAMEVISION_LTX_GEMMA_PIN_STAGING", "0").strip().lower()
+        pin_gemma_staging = pin_gemma_env in {"1", "true", "yes", "on"}
+    except Exception:
+        pin_gemma_staging = False
     try:
         disk_slots_count = int(os.environ.get("FRAMEVISION_LTX_GEMMA_DISK_SLOTS", "6") or "6")
     except Exception:
@@ -1785,7 +2114,64 @@ def _install_ltx_gemma_partial_streaming_gate(ctx: Dict[str, Any], allow_main_tr
             meta_model.eval()
 
             blocks = resolve_attr(meta_model, self.blocks_attr)
-            block_key_map, non_block_keys = builder_mod._scan_checkpoint_keys(checkpoint_paths, self.model_sd_ops, self.blocks_prefix)
+            def _candidate_prefixes(prefix: str) -> List[str]:
+                base = str(prefix or "")
+                candidates: List[str] = []
+                def add(value: str) -> None:
+                    value = str(value or "").strip(".")
+                    if value and value not in candidates:
+                        candidates.append(value)
+                add(base)
+                # Gemma checkpoints found in the wild differ in how much model
+                # nesting is present after SDOps. If the prefix is wrong, all
+                # decoder layers are treated as non-block weights and the text
+                # encoder gets shoved into CUDA at startup (~20GB). Try the
+                # common variants and pick the one that actually discovers the
+                # language-layer block weights.
+                if base.startswith("model.model."):
+                    add(base[len("model."):])
+                    add(base[len("model.model."):])
+                if base.startswith("model."):
+                    add(base[len("model."):])
+                    add("model." + base)
+                add("model.model.language_model.layers")
+                add("model.language_model.layers")
+                add("language_model.layers")
+                return candidates
+
+            prefix_results: List[tuple[str, Dict[int, List[tuple[str, str]]], List[tuple[str, str]]]] = []
+            for _prefix in _candidate_prefixes(self.blocks_prefix):
+                try:
+                    _bmap, _non = builder_mod._scan_checkpoint_keys(checkpoint_paths, self.model_sd_ops, _prefix)
+                    prefix_results.append((_prefix, _bmap, _non))
+                except Exception:
+                    continue
+            if prefix_results:
+                chosen_prefix, block_key_map, non_block_keys = max(
+                    prefix_results,
+                    key=lambda item: (len(item[1]), sum(len(v) for v in item[1].values()), -len(item[2])),
+                )
+            else:
+                chosen_prefix = self.blocks_prefix
+                block_key_map, non_block_keys = builder_mod._scan_checkpoint_keys(checkpoint_paths, self.model_sd_ops, self.blocks_prefix)
+            if not block_key_map:
+                # Hard fallback to the official builder rather than repeating
+                # the broken behavior where every decoder layer becomes a
+                # non-block CUDA load. This makes a missed prefix obvious and
+                # prevents the guard from pretending it worked.
+                ctx["ltx_gemma_checkpoint_prefix_note"] = "no block keys found; falling back to official builder"
+                return original_build(self, target_device=target_device, dtype=dtype, cpu_slots_count=cpu_slots_count, gpu_slots_count=gpu_slots_count, **kwargs)
+            ctx["ltx_gemma_checkpoint_prefix_selected"] = str(chosen_prefix)
+            ctx["ltx_gemma_checkpoint_prefix_candidates"] = " | ".join(
+                f"{p}:blocks={len(b)}:entries={sum(len(v) for v in b.values())}:non={len(n)}"
+                for p, b, n in prefix_results
+            ) or "none"
+            ctx["ltx_gemma_checkpoint_block_indices"] = str(len(block_key_map))
+            ctx["ltx_gemma_checkpoint_non_block_keys"] = str(len(non_block_keys))
+            ctx["ltx_gemma_checkpoint_prefix_note"] = (
+                "selected checkpoint prefix by scanning safetensors keys before non-block load; "
+                "this prevents Gemma language blocks from being misclassified as startup CUDA non-block weights"
+            )
             reader = DiskTensorReader(checkpoint_paths)
             lora_sources = [LoraSource(lora.path, lora.sd_ops, lora.strength) for lora in self.loras]
 
@@ -1806,8 +2192,8 @@ def _install_ltx_gemma_partial_streaming_gate(ctx: Dict[str, Any], allow_main_tr
             base_layout = derive_layout(dict(blocks[0].named_parameters()), dtype)
             per_block_bytes = max(1, _estimate_tensor_layout_bytes(base_layout))
             available_indices = sorted(int(i) for i in block_key_map.keys())
-            max_hot_by_budget = max(1, int(hot_budget_bytes // per_block_bytes)) if hot_budget_bytes > 0 else 1
-            hot_count = min(len(available_indices), max_hot_by_budget)
+            max_hot_by_budget = int(hot_budget_bytes // per_block_bytes) if hot_budget_bytes > 0 else 0
+            hot_count = min(len(available_indices), max(0, max_hot_by_budget))
             hot_indices = set(available_indices[:hot_count])
 
             pinned: Dict[int, Dict[str, Any]] = {}
@@ -1817,12 +2203,12 @@ def _install_ltx_gemma_partial_streaming_gate(ctx: Dict[str, Any], allow_main_tr
                     for block_idx in sorted(hot_indices)
                     for name, spec in base_layout.items()
                 }
-                hot_views = allocate_layout_views(hot_memory_layout, device=torch.device("cpu"), pin_memory=True)
+                hot_views = allocate_layout_views(hot_memory_layout, device=torch.device("cpu"), pin_memory=pin_gemma_staging)
                 block_reader = DiskBlockReader(
                     reader=reader,
                     block_key_map=block_key_map,
                     sd_ops=self.model_sd_ops,
-                    blocks_prefix=self.blocks_prefix,
+                    blocks_prefix=chosen_prefix,
                 )
                 for block_idx in sorted(hot_indices):
                     target = {name: hot_views[f"{block_idx}/{name}"] for name in base_layout}
@@ -1836,13 +2222,13 @@ def _install_ltx_gemma_partial_streaming_gate(ctx: Dict[str, Any], allow_main_tr
                 min(max(1, disk_slots_count), max(1, len(available_indices))),
                 torch.device("cpu"),
                 reuse_barrier=lambda event: event.synchronize(),
-                pin_memory=True,
+                pin_memory=pin_gemma_staging,
             )
             disk_reader = DiskBlockReader(
                 reader=reader,
                 block_key_map=block_key_map,
                 sd_ops=self.model_sd_ops,
-                blocks_prefix=self.blocks_prefix,
+                blocks_prefix=chosen_prefix,
             )
             disk_source = builder_mod.DiskWeightSource(disk_pool, disk_reader)
             source = _FrameVisionPartialPinnedDiskSource(pinned, disk_source, base_layout)
@@ -1870,7 +2256,7 @@ def _install_ltx_gemma_partial_streaming_gate(ctx: Dict[str, Any], allow_main_tr
                 target_device,
                 reuse_barrier=lambda event: copy_stream.wait_event(event),
             )
-            provider = WeightsProvider(gpu_pool, copy_stream, target_device, source, lora_sources, self.blocks_prefix)
+            provider = WeightsProvider(gpu_pool, copy_stream, target_device, source, lora_sources, chosen_prefix)
             ctx["ltx_gemma_partial_stream_gate_hot_blocks"] = str(len(pinned))
             ctx["ltx_gemma_partial_stream_gate_disk_slots"] = str(disk_slots_count)
             ctx["ltx_gemma_partial_stream_gate_gpu_slots"] = str(resolved_gpu_slots)
@@ -1878,10 +2264,18 @@ def _install_ltx_gemma_partial_streaming_gate(ctx: Dict[str, Any], allow_main_tr
             ctx["ltx_gemma_partial_stream_gate_alloc_before_gpu_pool"] = _fmt_bytes(alloc_before_gpu_pool)
             ctx["ltx_gemma_partial_stream_gate_pinned_budget_gb"] = f"{hot_budget_gb:.2f}"
             ctx["ltx_gemma_partial_stream_gate_per_block"] = _fmt_bytes(per_block_bytes)
+            ctx["ltx_gemma_startup_shared_guard"] = "ON"
+            ctx["ltx_gemma_startup_pin_staging"] = "ON" if pin_gemma_staging else "OFF"
+            ctx["ltx_gemma_startup_shared_guard_note"] = (
+                "Gemma startup CUDA target capped lower to avoid the old ~20GB pre-wrapper shove; "
+                "CPU staging remains unpinned by default; set FRAMEVISION_LTX_GEMMA_TARGET_VRAM_GB / "
+                "FRAMEVISION_LTX_GEMMA_PIN_STAGING to override for tests."
+            )
             ctx["ltx_gemma_partial_stream_gate_status"] = (
-                f"Gemma streaming targets about {gemma_target_vram_gb:.1f}GB VRAM with {resolved_gpu_slots} GPU slots, "
-                f"but CPU hot pinning is capped at {hot_budget_gb:.1f}GB ({len(pinned)} blocks) to avoid DDR fill; "
-                f"{disk_slots_count} disk-backed cold slots; main transformer streaming probe={'ON' if allow_main_transformer_streaming else 'OFF'}."
+                f"Gemma startup shared-memory guard: target about {gemma_target_vram_gb:.1f}GB VRAM with {resolved_gpu_slots} GPU slots; "
+                f"CPU hot cache {len(pinned)} block(s) from {hot_budget_gb:.1f}GB budget; "
+                f"CPU staging pin_memory={'ON' if pin_gemma_staging else 'OFF'}; "
+                f"{disk_slots_count} disk-backed cold slot(s); main transformer streaming probe={'ON' if allow_main_transformer_streaming else 'OFF'}."
             )
             return BlockStreamingWrapper(
                 model=meta_model,
@@ -2341,29 +2735,49 @@ def _ltx_component_name_from_configurator(configurator: Any) -> str | None:
 
 
 def _ltx_find_component_file_override(ctx: Dict[str, Any], component: str) -> Path | None:
-    """Find FrameVision's optional small file for LTX Vocoder only.
+    """Find FrameVision's optional small split file for final component loads.
 
-    Important: this resolver is intentionally vocoder-only for now. A previous
-    broad component redirect proved unsafe: the split VAE file matched 0 tensors
-    in the native VideoEncoder path and left the module on meta tensors. User
-    LoRA, text encoder, video VAE, and audio VAE are not redirected here.
+    Keep this intentionally narrow. Vocoder was already routed through the split
+    file in this base; this patch only adds VideoDecoder and AudioDecoder.
+    VideoEncoder, text encoder, EmbeddingsProcessor, main transformer, and LoRA
+    paths are deliberately not redirected here.
     """
-    if component != "Vocoder":
-        return None
+    component = str(component or "").strip()
     try:
         root = Path(str(ctx.get("ltx_root") or APP_ROOT))
     except Exception:
         root = APP_ROOT
     base = root / "models" / "ltx23"
-    names = [
-        # Current FrameVision installer/default split name.
-        "vocoder.safetensors",
-        # Older/manual extracted names kept for backwards compatibility.
-        "ltx2322bvocoder.safetensors",
-        "ltx-2.3-22b_vocoder.safetensors",
-        "ltx_2_3_22b_vocoder.safetensors",
-    ]
-    subdirs = ["split", "", "vocoder", "support/vocoder", "audio_vae", "support/audio_vae"]
+
+    if component == "Vocoder":
+        names = [
+            # Current FrameVision installer/default split name.
+            "vocoder.safetensors",
+            # Older/manual extracted names kept for backwards compatibility.
+            "ltx2322bvocoder.safetensors",
+            "ltx-2.3-22b_vocoder.safetensors",
+            "ltx_2_3_22b_vocoder.safetensors",
+        ]
+        subdirs = ["split", "", "vocoder", "support/vocoder", "audio_vae", "support/audio_vae"]
+    elif component == "AudioDecoder":
+        names = [
+            "audio_vae.safetensors",
+            "ltx2322baudiovae.safetensors",
+            "ltx-2.3-22b_audio_vae.safetensors",
+            "ltx_2_3_22b_audio_vae.safetensors",
+        ]
+        subdirs = ["split", "audio_vae", "support/audio_vae", ""]
+    elif component == "VideoDecoder":
+        names = [
+            "vae.safetensors",
+            "ltx2322bvae.safetensors",
+            "ltx-2.3-22b_vae.safetensors",
+            "ltx_2_3_22b_vae.safetensors",
+        ]
+        subdirs = ["split", "vae", "video_vae", "support/vae", "support/video_vae", ""]
+    else:
+        return None
+
     for sub in subdirs:
         folder = base / sub if sub else base
         for name in names:
@@ -2379,8 +2793,8 @@ def _ltx_find_component_file_override(ctx: Dict[str, Any], component: str) -> Pa
 def _ltx_component_name_from_model_instance(model: Any) -> str | None:
     """Classify the actual meta model instance for final-load redirection.
 
-    This is intentionally stricter than the configurator classifier. Only
-    VocoderWithBWE is currently redirected.
+    This stays stricter than configurator/file-name matching so we only redirect
+    the exact late components that have matching split files.
     """
     try:
         name = f"{type(model).__module__}.{type(model).__name__}"
@@ -2389,6 +2803,10 @@ def _ltx_component_name_from_model_instance(model: Any) -> str | None:
     low = name.lower()
     if "audio_vae.vocoder" in low and "vocoderwithbwe" in low:
         return "Vocoder"
+    if "audio_vae.audio_vae" in low and "audiodecoder" in low:
+        return "AudioDecoder"
+    if "video_vae.video_vae" in low and "videodecoder" in low:
+        return "VideoDecoder"
     return None
 
 
@@ -2732,6 +3150,8 @@ def _install_ltx_main_direct_load_state_gate(ctx: Dict[str, Any], torch_module: 
     ctx["ltx_main_direct_load_gate_forced_cpu_loads"] = "0"
     ctx["ltx_main_direct_load_gate_skipped_non_main_loads"] = "0"
     ctx["ltx_main_direct_load_gate_active_weight_model"] = "none"
+    ctx["ltx_main_direct_load_gate_checkpoint_independent"] = "YES: main LTXModel CPU gate uses model class/context, not checkpoint folder/name"
+    ctx["ltx_main_direct_load_gate_last_reason"] = "none"
     ctx["ltx_main_direct_load_gate_x0_to_intercepts"] = "0"
     ctx["ltx_main_direct_load_gate_ltx_to_intercepts"] = "0"
     ctx["ltx_main_direct_load_gate_left_cpu_blocks"] = "0"
@@ -3061,18 +3481,26 @@ def _install_ltx_main_direct_load_state_gate(ctx: Dict[str, Any], torch_module: 
                 is_main_path = _path_is_main_transformer(model_path)
                 is_cuda = _is_cuda_device(device)
                 active_model = _active_weight_model_name()
-                if is_main_path and is_cuda and _active_weight_model_is_main_ltx():
+                if is_cuda and _active_weight_model_is_main_ltx():
+                    # Checkpoint-location-independent safety gate.  User models such as
+                    # Sulphur/Eros/dev safetensors must get the same CPU-first path even
+                    # when they live outside models/ltx23/distilled-1.1/.  Do not depend
+                    # on file name/folder here; the active builder/model class tells us
+                    # this is the main transformer.
+                    reason = "model class/context match; checkpoint path independent"
                     ctx["ltx_main_direct_load_gate_calls"] = str(int(str(ctx.get("ltx_main_direct_load_gate_calls", "0") or "0")) + 1)
                     ctx["ltx_main_direct_load_gate_forced_cpu_loads"] = str(int(str(ctx.get("ltx_main_direct_load_gate_forced_cpu_loads", "0") or "0")) + 1)
-                    ctx["ltx_main_direct_load_gate_status"] = f"forcing main LTXModel load_state_dict device from CUDA to CPU; active_model={active_model}"
+                    ctx["ltx_main_direct_load_gate_checkpoint_independent"] = "YES"
+                    ctx["ltx_main_direct_load_gate_last_reason"] = reason
+                    ctx["ltx_main_direct_load_gate_status"] = f"forcing main LTXModel load_state_dict device from CUDA to CPU; active_model={active_model}; reason={reason}"
                     ctx["ltx_main_direct_load_gate_model_file_summary"] = _summarise_model_paths(model_path)
                     _ltx_quiet_status(ctx, "Loading main/distilled safetensor")
                     if echo:
                         try:
-                            print(f"[vram-lab-ltx-main-direct] load_state_dict main LTXModel: {device} -> cpu | active_model={active_model} | {_summarise_model_paths(model_path)} | {_cuda_snapshot(torch)}", flush=True)
+                            print(f"[vram-lab-ltx-main-direct] load_state_dict main LTXModel: {device} -> cpu | active_model={active_model} | reason={reason} | {_summarise_model_paths(model_path)} | {_cuda_snapshot(torch)}", flush=True)
                         except Exception:
                             pass
-                    _record_ltx_main_load_trace(ctx, "FrameVisionMainDirectLoadGate:load_state_dict", f"forced device {device} -> cpu; active_model={active_model}; {_summarise_model_paths(model_path)}", torch, echo)
+                    _record_ltx_main_load_trace(ctx, "FrameVisionMainDirectLoadGate:load_state_dict", f"forced device {device} -> cpu; active_model={active_model}; reason={reason}; {_summarise_model_paths(model_path)}", torch, echo)
                     return original_load_state_dict(model_path, loader, registry, torch.device("cpu"), model_sd_ops)
 
                 # Stability guard for VAE component reloads around the Stage-1/Stage-2/finalize path.
@@ -3490,13 +3918,14 @@ def _install_ltx_main_load_start_trace(
                 dtype = kwargs.get("dtype", args[6] if len(args) > 6 else None)
                 model_name = f"{type(meta_model).__module__}.{type(meta_model).__name__}" if meta_model is not None else "unknown"
 
-                # Final and safe vocoder-only redirect. The builder object is frozen,
-                # but this call boundary receives the actual model_path argument
-                # that the safetensors loader will open. Do not redirect VAE/audio
-                # files here until their key layouts have been proven to match.
+                # Final split-file redirect. Vocoder already used this route in the
+                # base file; this patch only extends the same single hook to the
+                # late VideoDecoder and AudioDecoder split files. VideoEncoder and
+                # text/embedding components are deliberately left untouched.
                 component = _ltx_component_name_from_model_instance(meta_model)
-                if component == "Vocoder":
-                    override = _ltx_find_component_file_override(ctx, "Vocoder")
+                if component in ("Vocoder", "VideoDecoder", "AudioDecoder"):
+                    override = _ltx_find_component_file_override(ctx, component)
+                    component_key = str(component).lower()
                     if override is not None:
                         original_summary = _file_size_summary(_normalise_model_paths(model_path))
                         replacement = str(override)
@@ -3508,10 +3937,10 @@ def _install_ltx_main_load_start_trace(
                             arg_list[1] = replacement
                             args = tuple(arg_list)
                         model_path = replacement
-                        status = f"Vocoder: final load redirected to small component file {override} ({_file_size_summary([replacement])}); original was {original_summary}"
-                        ctx["ltx_component_file_vocoder_status"] = "redirected_final_load"
-                        ctx["ltx_component_file_vocoder_path"] = replacement
-                        ctx["ltx_component_file_vocoder_original"] = original_summary
+                        status = f"{component}: final load redirected to split component file {override} ({_file_size_summary([replacement])}); original was {original_summary}"
+                        ctx[f"ltx_component_file_{component_key}_status"] = "redirected_final_load"
+                        ctx[f"ltx_component_file_{component_key}_path"] = replacement
+                        ctx[f"ltx_component_file_{component_key}_original"] = original_summary
                         try:
                             events = ctx.setdefault("ltx_component_file_events", [])
                             if isinstance(events, list) and len(events) < 100:
@@ -3524,8 +3953,8 @@ def _install_ltx_main_load_start_trace(
                             except Exception:
                                 pass
                     else:
-                        status = f"Vocoder: no small override file found at final load; using original path(s): {_file_size_summary(_normalise_model_paths(model_path))}"
-                        ctx["ltx_component_file_vocoder_status"] = "fallback_original_final_load"
+                        status = f"{component}: no split component file found at final load; using original path(s): {_file_size_summary(_normalise_model_paths(model_path))}"
+                        ctx[f"ltx_component_file_{component_key}_status"] = "fallback_original_final_load"
                         try:
                             events = ctx.setdefault("ltx_component_file_events", [])
                             if isinstance(events, list) and len(events) < 100:
@@ -4203,6 +4632,252 @@ def _apply_runtime_block_limit_for_role(
                 pass
     except Exception as exc:
         ctx["stage2_block_limit_runtime_errors"] = f"apply failed for {role}: {type(exc).__name__}: {exc}"
+
+
+def _ltx_runtime_hotset_watchdog_check(
+    ctx: Dict[str, Any],
+    runtime: Any,
+    role: str,
+    torch_module: Any | None = None,
+    echo: bool = False,
+    low_duration_hint_s: float = 0.0,
+    reason: str = "after-forward",
+) -> None:
+    """Lower the active LTX hotset/block budget for this run only under sustained VRAM pressure.
+
+    This is intentionally runtime-only: it does not save JSON and does not create
+    per-checkpoint model rules.  It reacts to real driver-free VRAM observed
+    during the current run and lowers the current role's hot-window by 0.5 GB
+    when pressure stays too high long enough.  The goal is to continue the run
+    instead of letting a near-full 24 GB card drift into shared memory or a
+    native/device mismatch crash.
+    """
+    try:
+        if runtime is None or str(ctx.get("ltx_runtime_hotset_watchdog_enabled", "YES")).upper().startswith("NO"):
+            return
+        tm = torch_module
+        if tm is None:
+            try:
+                import torch as tm  # type: ignore
+            except Exception:
+                tm = None
+        if tm is None or not hasattr(tm, "cuda") or not tm.cuda.is_available():
+            return
+        try:
+            free_b, total_b = tm.cuda.mem_get_info()
+        except Exception:
+            return
+        now = time.monotonic()
+        role_s = str(role or "stage1_initial_denoise")
+        try:
+            floor_gb = _ctx_float(ctx, "vram_emergency_driver_free_floor_requested_gb", _ctx_float(ctx, "vram_emergency_driver_free_floor", 1.0))
+        except Exception:
+            floor_gb = 1.0
+        # Use the configured emergency/free floor as the maximum allowed pressure.
+        # Keep a sane minimum so custom low floors still get protection.
+        threshold_gb = max(0.75, min(3.0, _ctx_float(ctx, "ltx_runtime_hotset_watchdog_threshold_gb", floor_gb)))
+        hold_s = max(1.0, min(10.0, _ctx_float(ctx, "ltx_runtime_hotset_watchdog_hold_s", 3.0)))
+        step_gb = max(0.1, min(2.0, _ctx_float(ctx, "ltx_runtime_hotset_watchdog_step_gb", 0.5)))
+        min_gb = max(1.5, min(18.0, _ctx_float(ctx, "ltx_runtime_hotset_watchdog_min_gb", 1.5)))
+        max_retunes = max(1, min(20, int(_ctx_float(ctx, "ltx_runtime_hotset_watchdog_max_retunes", 8))))
+        threshold_b = int(float(threshold_gb) * 1024 ** 3)
+        # Hard pressure means Task Manager can already show shared-memory spill
+        # or driver_free can be zero during a long Stage-2 forward. Do not wait
+        # for the soft hold timer in that case; lower the active budget now.
+        hard_threshold_gb = max(0.50, min(1.00, _ctx_float(ctx, "ltx_runtime_hotset_watchdog_hard_threshold_gb", 0.75)))
+        hard_threshold_b = int(float(hard_threshold_gb) * 1024 ** 3)
+        hard_pressure = int(free_b) <= hard_threshold_b
+        if hard_pressure:
+            step_gb = max(float(step_gb), _ctx_float(ctx, "ltx_runtime_hotset_watchdog_hard_step_gb", 0.5))
+        ctx["ltx_runtime_hotset_watchdog_last_driver_free"] = _fmt_bytes(int(free_b))
+        ctx["ltx_runtime_hotset_watchdog_last_role"] = role_s
+        if int(free_b) >= threshold_b:
+            ctx["_ltx_runtime_hotset_watchdog_low_since"] = None
+            return
+        low_since = ctx.get("_ltx_runtime_hotset_watchdog_low_since")
+        if not isinstance(low_since, (int, float)):
+            low_since = now
+            ctx["_ltx_runtime_hotset_watchdog_low_since"] = low_since
+        observed_s = max(float(now - float(low_since)), float(low_duration_hint_s or 0.0))
+        if hard_pressure:
+            observed_s = max(observed_s, hold_s)
+        pressure_kind = "hard" if hard_pressure else "soft"
+        ctx["ltx_runtime_hotset_watchdog_pressure"] = (
+            f"{pressure_kind} pressure: driver_free={_fmt_bytes(int(free_b))} below {float(threshold_gb):.2f} GB "
+            f"for about {observed_s:.2f}s; hard threshold={float(hard_threshold_gb):.2f} GB"
+        )
+        if observed_s < hold_s:
+            return
+        retune_count = int(_ctx_float(ctx, "ltx_runtime_hotset_watchdog_retune_count", 0))
+        if retune_count >= max_retunes:
+            ctx["ltx_runtime_hotset_watchdog_status"] = f"limit reached: {retune_count}/{max_retunes} retunes"
+            return
+        current_gb, source = _block_limit_for_role(ctx, role_s)
+        if current_gb <= 0.0:
+            return
+        new_gb = max(float(min_gb), round((float(current_gb) - float(step_gb)) * 10.0) / 10.0)
+        if new_gb >= float(current_gb) - 1e-6:
+            ctx["ltx_runtime_hotset_watchdog_status"] = f"at minimum {float(min_gb):.1f} GB; cannot lower {role_s} further"
+            return
+        before = _cuda_snapshot(tm)
+        bytes_value = int(float(new_gb) * 1024 ** 3)
+        try:
+            setattr(runtime, "hot_block_budget_bytes", bytes_value)
+            setattr(runtime, "safe_hot_window_gb", float(new_gb))
+            setattr(runtime, "balanced_hot_window_gb", float(new_gb))
+            policy = getattr(runtime, "policy", None)
+            if isinstance(policy, dict):
+                policy["hot_block_budget_bytes"] = bytes_value
+                policy["safe_hot_window_gb"] = float(new_gb)
+                policy["safe_hot_window_bytes"] = bytes_value
+                policy["balanced_hot_window_gb"] = float(new_gb)
+                policy["balanced_hot_window_bytes"] = bytes_value
+        except Exception as exc:
+            ctx["ltx_runtime_hotset_watchdog_errors"] = f"runtime budget update failed: {type(exc).__name__}: {exc}"
+            return
+        role_l = role_s.lower()
+        if "stage2" in role_l or "refine" in role_l:
+            ctx["stage2_block_size_limit_gb"] = f"{float(new_gb):.1f}"
+            ctx["active_block_limit_for_stage2_refine_denoise"] = f"{float(new_gb):.1f} GB"
+            ctx["stage2_limit_source"] = f"runtime watchdog lowered from {float(current_gb):.1f} GB ({source})"
+        else:
+            ctx["stage1_block_size_limit_gb"] = f"{float(new_gb):.1f}"
+            ctx["active_block_limit_for_stage1_initial_denoise"] = f"{float(new_gb):.1f} GB"
+            ctx["ltx_main_profile_hot_window_gb"] = f"{float(new_gb):.1f}"
+            ctx["ltx_main_hot_window_override_gb"] = f"{float(new_gb):.1f}"
+        ctx["last_active_stage_block_limit"] = f"{role_s}: {float(new_gb):.1f} GB (runtime watchdog lowered from {float(current_gb):.1f} GB)"
+        trim_status = "not attempted"
+        try:
+            if hasattr(runtime, "_trim_hot_blocks"):
+                runtime._trim_hot_blocks(keep_name="")
+                trim_status = "trimmed hot blocks"
+            else:
+                trim_status = "runtime has no _trim_hot_blocks"
+            if hard_pressure:
+                try:
+                    if hasattr(tm, "cuda"):
+                        tm.cuda.empty_cache()
+                        if hasattr(tm.cuda, "ipc_collect"):
+                            tm.cuda.ipc_collect()
+                    trim_status += " + hard-pressure cuda cleanup"
+                except Exception as cleanup_exc:
+                    trim_status += f" + cleanup failed: {type(cleanup_exc).__name__}: {cleanup_exc}"
+        except Exception as exc:
+            trim_status = f"trim failed: {type(exc).__name__}: {exc}"
+        try:
+            if hasattr(runtime, "update_context"):
+                runtime.update_context(ctx)
+                _copy_vram_runtime_fields(ctx, attached_name="BatchSplitAdapterEarly", attached_status="runtime hotset watchdog lowered active budget")
+        except Exception:
+            pass
+        after = _cuda_snapshot(tm)
+        retune_count += 1
+        ctx["ltx_runtime_hotset_watchdog_retune_count"] = str(retune_count)
+        ctx["ltx_runtime_hotset_watchdog_last_retune"] = (
+            f"{role_s}: {float(current_gb):.1f}->{float(new_gb):.1f} GB; "
+            f"reason={reason}; free={_fmt_bytes(int(free_b))}; observed={observed_s:.2f}s; {trim_status}"
+        )
+        hist = ctx.setdefault("ltx_runtime_hotset_watchdog_history", [])
+        if isinstance(hist, list):
+            hist.append(
+                f"{time.strftime('%H:%M:%S')} | {role_s}: {float(current_gb):.1f}->{float(new_gb):.1f} GB | "
+                f"free={_fmt_bytes(int(free_b))} below {float(threshold_gb):.2f}GB for {observed_s:.2f}s | "
+                f"reason={reason} | before={before} | after={after} | {trim_status}"
+            )
+            del hist[40:]
+        ctx["ltx_runtime_hotset_watchdog_status"] = "retuned active hotset for this run only"
+        ctx["_ltx_runtime_hotset_watchdog_low_since"] = now
+        if echo:
+            try:
+                print(
+                    f"[vram-lab-ltx-watchdog] {role_s}: lowered hotset {float(current_gb):.1f}->{float(new_gb):.1f}GB "
+                    f"because driver_free={_fmt_bytes(int(free_b))} stayed below {float(threshold_gb):.2f}GB for {observed_s:.2f}s; {trim_status} | {after}",
+                    flush=True,
+                )
+            except Exception:
+                pass
+    except Exception as exc:
+        try:
+            ctx["ltx_runtime_hotset_watchdog_errors"] = f"{type(exc).__name__}: {exc}"
+        except Exception:
+            pass
+
+
+def _start_ltx_runtime_hotset_watchdog_poller(
+    ctx: Dict[str, Any],
+    torch_module: Any | None,
+    *,
+    echo: bool = False,
+    interval_s: float = 0.75,
+) -> Any:
+    """Poll VRAM during long denoise forwards so Stage 2 can retune mid-step."""
+    stop_event = threading.Event()
+    try:
+        interval = max(0.25, min(2.0, float(interval_s)))
+    except Exception:
+        interval = 0.75
+    ctx["ltx_runtime_hotset_watchdog_poller"] = "ON"
+    ctx["ltx_runtime_hotset_watchdog_poller_interval_s"] = f"{interval:.2f}"
+    ctx["ltx_runtime_hotset_watchdog_poller_checks"] = "0"
+
+    def _current_runtime() -> Any:
+        try:
+            rt = ctx.get("_ltx_phase_retention_runtime")
+            if rt is not None:
+                return rt
+            runtimes = ctx.get("_ltx_early_residency_runtimes")
+            if isinstance(runtimes, list) and runtimes:
+                return runtimes[-1]
+        except Exception:
+            return None
+        return None
+
+    def _current_role() -> str:
+        try:
+            text = str(ctx.get("last_active_stage_block_limit", "") or "").lower()
+            if "stage2" in text or "refine" in text:
+                return "stage2_refine_denoise"
+            step_events = ctx.get("ltx_stage2_step_events")
+            if isinstance(step_events, list) and any("stage2_refine_denoise" in str(x) for x in step_events[-4:]):
+                return "stage2_refine_denoise"
+        except Exception:
+            pass
+        return "stage1_initial_denoise"
+
+    def _loop() -> None:
+        checks = 0
+        while not stop_event.wait(interval):
+            runtime = _current_runtime()
+            if runtime is None:
+                continue
+            checks += 1
+            ctx["ltx_runtime_hotset_watchdog_poller_checks"] = str(checks)
+            try:
+                _ltx_runtime_hotset_watchdog_check(
+                    ctx,
+                    runtime,
+                    _current_role(),
+                    torch_module=torch_module,
+                    echo=echo,
+                    low_duration_hint_s=interval,
+                    reason="in-step poller",
+                )
+            except Exception as exc:
+                ctx["ltx_runtime_hotset_watchdog_errors"] = f"poller failed: {type(exc).__name__}: {exc}"
+
+    thread = threading.Thread(target=_loop, name="FrameVisionLTXHotsetWatchdog", daemon=True)
+    thread.start()
+
+    def _stop() -> None:
+        try:
+            stop_event.set()
+            thread.join(timeout=2.0)
+        except Exception:
+            pass
+        ctx["ltx_runtime_hotset_watchdog_poller"] = "STOPPED"
+
+    return _stop
+
 
 def _update_ltx_early_residency_runtimes(ctx: Dict[str, Any], detach: bool = False) -> None:
     runtimes = ctx.get("_ltx_early_residency_runtimes") or []
@@ -5132,6 +5807,19 @@ def _install_ltx_stage2_step_profiler_on_adapter(
                         _copy_vram_runtime_fields(ctx, attached_name="BatchSplitAdapterEarly", attached_status="attached early to BatchSplitAdapter before first forward")
                 except Exception as exc:
                     ctx.setdefault("notes", []).append(f"stage2 profiler runtime update failed: {type(exc).__name__}: {exc}")
+                if failed is None:
+                    try:
+                        _ltx_runtime_hotset_watchdog_check(
+                            ctx,
+                            runtime,
+                            role,
+                            torch_module=torch_module,
+                            echo=echo,
+                            low_duration_hint_s=dt,
+                            reason=f"after {role} call {call_no}",
+                        )
+                    except Exception as exc:
+                        ctx["ltx_runtime_hotset_watchdog_errors"] = f"check failed: {type(exc).__name__}: {exc}"
                 # Stage-1 churn/move summaries disabled for clean stability baseline.
                 after_load = _safe_int_ctx(ctx, "vram_block_load_count", _safe_int_ctx(ctx, "block_load_count", before_load))
                 after_unload = _safe_int_ctx(ctx, "vram_block_unload_count", _safe_int_ctx(ctx, "block_unload_count", before_unload))
@@ -5454,6 +6142,7 @@ def _parse_args() -> argparse.Namespace:
     detected_root = _find_repo_root_from_python()
     parser = argparse.ArgumentParser(description="Run LTX 2.3 through FrameVision VRAM Lab wrapper.")
     parser.add_argument("--pipeline", choices=sorted(PIPELINE_MODULES), default="one_stage", help="Official LTX pipeline module to run. one_stage/two_stages are prompt-driven; a2vid_two_stage uses prompt + audio conditioning.")
+    parser.add_argument("--fast-iclora-route", choices=["on", "off"], default=os.environ.get("FRAMEVISION_LTX_FAST_ICLORA_ROUTE", "on"), help="For regular two_stages runs, use the native ltx_pipelines.ic_lora route with a tiny neutral conditioning clip to chase the faster ~10s late Phase-1 steps. Default: on.")
     parser.add_argument("--vram-lab", choices=["off", "safe", "edge", "balanced", "aggressive"], default="safe", help="VRAM Lab mode: safe/off. Legacy names (balanced, edge, aggressive) are accepted but map to the selected safe profile.")
     parser.add_argument("--vram-profile", choices=["auto", "24", "16", "12"], default=os.environ.get("FRAMEVISION_LTX_VRAM_PROFILE_GB", "24"), help="LTX VRAM profile in GB. Use auto to select from detected GPU VRAM: <16GB -> 12, 16-22.99GB -> 16, 23GB+ -> 24. All main profiles include a 3GB I2V safety derate.")
     parser.add_argument("--main-hot-window-gb", type=float, default=None, help="Optional override for the main/distilled 41GB safetensor VRAM load/hot-window budget. Leave unset to use the selected 12/16/24GB profile default. Reduce for longer videos to avoid shared-memory spill. Gemma follows the selected VRAM profile.")
@@ -5506,18 +6195,65 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--disable-distilled-lora", action="store_true", default=True, help="Default ON: for two-stage runs, do not pass the official distilled LoRA to LTX. Spatial upsampler is still required. This flag is kept for command compatibility.")
     parser.add_argument("--distilled-lora", action="append", nargs="+", default=[], metavar=("PATH", "STRENGTH"), help="Required by official two-stage LTX modules unless --disable-distilled-lora is used. Pass PATH and optional STRENGTH, for example: --distilled-lora path/to/distilled_lora.safetensors 0.8")
     parser.add_argument("--lora", action="append", nargs="+", default=[], metavar=("PATH", "STRENGTH"), help="Optional user LoRA passthrough. Accepted here to avoid argparse ambiguity with --lora-fusion-cache options, then forwarded to the selected official LTX pipeline as --lora PATH [STRENGTH].")
+    parser.add_argument("--lora-budget-reserve-ui-applied", action="store_true", default=False, help="Internal FrameVision UI flag: visible Stage 1/hotset/Stage 2 values were already reduced for user LoRA size; CLI reports but does not subtract again.")
+    parser.add_argument("--lora-budget-ui-total-gb", type=float, default=0.0, help=argparse.SUPPRESS)
+    parser.add_argument("--lora-budget-ui-stage1-deduction-gb", type=float, default=0.0, help=argparse.SUPPRESS)
+    parser.add_argument("--lora-budget-ui-stage2-deduction-gb", type=float, default=0.0, help=argparse.SUPPRESS)
     parser.add_argument("--spatial-upsampler-path", default=None, help="Required by official two-stage LTX modules: path to the spatial upsampler .safetensors file.")
     parser.add_argument("--ltx-root", default=str(detected_root if detected_root.exists() else DEFAULT_LTX_ROOT))
     parser.add_argument("--report-path", default=str(REPORT_PATH))
+    parser.add_argument("--latent-preview", action="store_true", help="Experimental FrameVision latent preview toggle. Enables wrapper-side preview reporting and future sampling callback wiring.")
+    parser.add_argument("--latent-preview-mode", choices=["fast_rgb", "tae"], default="fast_rgb", help="Latent preview mode. fast_rgb uses LTX latent RGB factors; tae requests a TAE-style preview path when available.")
+    parser.add_argument("--latent-preview-rate", type=int, default=8, help="Requested latent preview FPS/rate. Clamped to 1..30 by the wrapper.")
+    parser.add_argument("--latent-preview-sidecar", default="", help="Optional JSONL sidecar path for FrameVision UI latent-preview/step events.")
+    parser.add_argument("--latent-preview-upscale", action="store_true", help="Request optional latent-upscale preview handling when available.")
+    parser.add_argument("--latent-preview-tae-decode", action="store_true", help="Request TAE-style VAE preview handling when available.")
     parser.add_argument("--no-boundary-echo", action="store_true", help="Do not print [vram-lab-boundary] lines live.")
     parser.add_argument("--deep-lifecycle-log", action="store_true", help="Opt-in noisy logger for Module.to/_apply and CUDA memory polling during LTX run.")
     parser.add_argument("--deep-log-interval", type=float, default=1.0, help="Seconds between deep lifecycle CUDA memory samples.")
     parser.add_argument("--deep-log-max-events", type=int, default=4000, help="Maximum deep lifecycle events kept in the report.")
     parser.add_argument("--deep-log-path", default=str(DEEP_LIVE_LOG_PATH), help="Live deep lifecycle txt log path. Written/flushed after every event.")
+    parser.add_argument("--msr-enabled", action="store_true", help="Enable FrameVision MSR multi-reference preparation for LTX 2.3.")
+    parser.add_argument("--msr-ref-1", default="", help="MSR subject/reference image 1.")
+    parser.add_argument("--msr-ref-2", default="", help="MSR subject/reference image 2.")
+    parser.add_argument("--msr-ref-3", default="", help="MSR subject/reference image 3.")
+    parser.add_argument("--msr-ref-4", default="", help="MSR subject/reference image 4.")
+    parser.add_argument("--msr-background", default="", help="Optional MSR background/world reference image. Leave empty to let LTX create the background from the prompt.")
+    parser.add_argument("--msr-end-frame", default="", help="Optional MSR end frame, conditioned at the last generated frame.")
+    parser.add_argument("--msr-ref-1-description", default="")
+    parser.add_argument("--msr-ref-2-description", default="")
+    parser.add_argument("--msr-ref-3-description", default="")
+    parser.add_argument("--msr-ref-4-description", default="")
+    parser.add_argument("--msr-background-description", default="")
+    parser.add_argument("--msr-frame-count", type=int, choices=[17, 25, 33, 41], default=17)
+    parser.add_argument("--msr-fps", type=int, default=50)
+    parser.add_argument("--msr-resize-mode", choices=["stretch", "fit", "fill"], default="stretch")
+    parser.add_argument("--msr-output-dir", default="")
+    parser.add_argument("--msr-save-video", action="store_true")
+    parser.add_argument("--msr-prompt-block", default="", help="Optional global reference prompt block to prepend for this run.")
+    parser.add_argument("--msr-transport", choices=["auto", "native-iclora"], default="auto", help=argparse.SUPPRESS)
+    parser.add_argument("--msr-strength", type=float, default=1.0, help="MSR / IC-LoRA video-conditioning strength.")
+    parser.add_argument("--fast-iclora-neutral-frames", type=int, default=int(os.environ.get("FRAMEVISION_LTX_FAST_ICLORA_NEUTRAL_FRAMES", "17")), help=argparse.SUPPRESS)
+    parser.add_argument("--fast-iclora-neutral-max-dim", type=int, default=int(os.environ.get("FRAMEVISION_LTX_FAST_ICLORA_NEUTRAL_MAX_DIM", "320")), help=argparse.SUPPRESS)
+    parser.add_argument("--fast-iclora-neutral-fps", type=int, default=int(os.environ.get("FRAMEVISION_LTX_FAST_ICLORA_NEUTRAL_FPS", "8")), help=argparse.SUPPRESS)
     parser.add_argument("--extra", nargs=argparse.REMAINDER, default=[], help="Extra arguments passed to the selected official ltx_pipelines module")
     args = parser.parse_args()
     args = _sanitize_one_stage_lora_args(args)
     args = _sanitize_disabled_distilled_lora_args(args)
+
+    # Normal user LoRA 1-4 must NOT go through SingleGPUModelBuilder's full
+    # apply_loras/fuse_lora_weights route. Earlier tests also proved that simply
+    # forcing --main-transformer-stream-probe is the wrong fix: this repo only
+    # reached the Gemma streaming builder, not the main transformer LoRA source,
+    # and it made denoise very slow. Keep LoRA as a FrameVision-owned runtime
+    # hook instead: upstream can parse --lora, but DiffusionStage is patched
+    # before construction so those LoRAs are not passed into the official fuse path.
+    if _args_or_extra_contain_user_lora(args):
+        setattr(args, "_user_lora_runtime_forward_hooks", True)
+        setattr(args, "_user_lora_fast_stream_forced", False)
+    else:
+        setattr(args, "_user_lora_runtime_forward_hooks", False)
+        setattr(args, "_user_lora_fast_stream_forced", False)
     if args.pipeline in ("two_stages", "two_stages_hq", "a2vid_two_stage"):
         extra = list(args.extra or [])
         args.distilled_lora = []
@@ -5533,27 +6269,193 @@ def _parse_args() -> argparse.Namespace:
     return args
 
 
+def _configure_latent_preview_runtime(args: argparse.Namespace, ctx: Dict[str, Any]) -> None:
+    """Record and export FrameVision latent preview settings.
+
+    The Comfy node reference wraps the sampling callback and converts x0 latents
+    to JPEG previews using LTX latent RGB factors. Native FrameVision LTX runs
+    do not use Comfy's PromptServer, so this wrapper keeps the controls and
+    command path isolated here and exposes stable environment/settings for the
+    later native callback bridge without forwarding unknown args to LTX.
+    """
+    enabled = bool(getattr(args, "latent_preview", False))
+    mode = str(getattr(args, "latent_preview_mode", "fast_rgb") or "fast_rgb").strip().lower()
+    if mode not in {"fast_rgb", "tae"}:
+        mode = "fast_rgb"
+    try:
+        rate = max(1, min(30, int(getattr(args, "latent_preview_rate", 8) or 8)))
+    except Exception:
+        rate = 8
+    upscale = bool(getattr(args, "latent_preview_upscale", False))
+    tae_decode = bool(getattr(args, "latent_preview_tae_decode", False) or mode == "tae")
+
+    ctx["latent_preview_enabled"] = "YES" if enabled else "NO"
+    ctx["latent_preview_mode"] = mode
+    ctx["latent_preview_rate"] = str(rate)
+    ctx["latent_preview_upscale"] = "YES" if upscale else "NO"
+    ctx["latent_preview_tae_decode"] = "YES" if tae_decode else "NO"
+    ctx["latent_preview_sidecar"] = str(getattr(args, "latent_preview_sidecar", "") or "").strip()
+    ctx["latent_preview_width"] = str(getattr(args, "width", "") or "")
+    ctx["latent_preview_height"] = str(getattr(args, "height", "") or "")
+    ctx["latent_preview_num_frames"] = str(getattr(args, "num_frames", "") or "")
+    ctx["latent_preview_runtime"] = "native x0/denoised latent RGB preview requested" if enabled else "disabled"
+    if enabled:
+        try:
+            sidecar = ctx.get("latent_preview_sidecar", "")
+            if sidecar:
+                sp = Path(str(sidecar))
+                sp.parent.mkdir(parents=True, exist_ok=True)
+                sp.write_text("", encoding="utf-8")
+        except Exception:
+            pass
+        _latent_preview_sidecar_write(ctx, {"kind": "status", "message": f"Latent preview enabled ({mode}, {rate} fps). Waiting for sampling."})
+
+    os.environ["FRAMEVISION_LTX_LATENT_PREVIEW"] = "1" if enabled else "0"
+    os.environ["FRAMEVISION_LTX_LATENT_PREVIEW_MODE"] = mode
+    os.environ["FRAMEVISION_LTX_LATENT_PREVIEW_RATE"] = str(rate)
+    os.environ["FRAMEVISION_LTX_LATENT_PREVIEW_UPSCALE"] = "1" if upscale else "0"
+    os.environ["FRAMEVISION_LTX_LATENT_PREVIEW_TAE"] = "1" if tae_decode else "0"
+    if enabled:
+        ctx.setdefault("notes", []).append(
+            f"Latent Preview requested: mode={mode}, rate={rate} fps, upscale={'yes' if upscale else 'no'}, tae={'yes' if tae_decode else 'no'}."
+        )
+
+
 def _selected_module(args: argparse.Namespace) -> str:
+    # MSR always uses the native IC-LoRA route. For normal two_stages runs,
+    # the fast IC-LoRA route can be toggled on/off without keeping the MSR UI.
+    if bool(getattr(args, "msr_enabled", False)):
+        audio_path = str(getattr(args, "audio_path", "") or "").strip()
+        if audio_path:
+            return "ltx23_msr_audio_pipeline"
+        return "ltx_pipelines.ic_lora"
+    if str(getattr(args, "pipeline", "")) == "two_stages" and str(getattr(args, "fast_iclora_route", "on")).lower().strip() == "on":
+        return "ltx_pipelines.ic_lora"
     return PIPELINE_MODULES[str(args.pipeline)]
+
+
+def _ltx_module_source_contains(module_name: str, option: str) -> bool:
+    """Best-effort check whether the selected native LTX module knows an option."""
+    try:
+        spec = importlib.util.find_spec(str(module_name))
+        origin = getattr(spec, "origin", None) if spec is not None else None
+        if not origin:
+            return False
+        path = Path(str(origin))
+        if not path.exists() or not path.is_file():
+            return False
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        return str(option) in text
+    except Exception:
+        return False
+
+
+def _msr_reference_args_for_ltx(args: argparse.Namespace, selected_module: str) -> List[str]:
+    """Compatibility stub.
+
+    Real MSR routing is owned by helpers/ltx23_msr_iclora_workflow.py and is
+    selected at the start of _ltx_argv(). Do not add normal --image fallback
+    transport here.
+    """
+    return []
+
+
+def _uses_native_ic_lora_fast_route(args: argparse.Namespace, selected_module: str) -> bool:
+    return str(selected_module).strip() == "ltx_pipelines.ic_lora"
+
+
+def _ensure_neutral_ic_lora_conditioning_video(args: argparse.Namespace) -> str:
+    """Create/reuse a tiny neutral black conditioning MP4 for the fast IC-LoRA route.
+
+    The native ic_lora parser requires --video-conditioning, but using a full-size
+    full-length dummy clip caused heavy shared-memory spill. For the speed path we
+    intentionally keep the placeholder tiny: a small black clip with a short fixed
+    frame count and low FPS. It is only meant to unlock the faster parser/module
+    path, not to act as a real visual reference.
+    """
+    out_w = max(64, int(getattr(args, "width", 1280) or 1280))
+    out_h = max(64, int(getattr(args, "height", 704) or 704))
+    max_dim = max(96, int(getattr(args, "fast_iclora_neutral_max_dim", 320) or 320))
+    frames = max(1, min(33, int(getattr(args, "fast_iclora_neutral_frames", 17) or 17)))
+    fps_safe = max(1, min(30, int(getattr(args, "fast_iclora_neutral_fps", 8) or 8)))
+
+    def _round32_down(v: int) -> int:
+        return max(64, int(v) // 32 * 32)
+
+    scale = min(float(max_dim) / float(out_w), float(max_dim) / float(out_h), 1.0)
+    width = _round32_down(int(round(out_w * scale)))
+    height = _round32_down(int(round(out_h * scale)))
+    width = min(width, max_dim)
+    height = min(height, max_dim)
+
+    try:
+        root = Path(str(APP_ROOT))
+    except Exception:
+        root = Path.cwd()
+    out_dir = root / "temp" / "video_refs" / "fast_ic_lora"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_path = out_dir / f"neutral_black_small_{width}x{height}_{frames}f_{fps_safe}fps.mp4"
+    if out_path.is_file() and out_path.stat().st_size > 0:
+        return str(out_path)
+
+    try:
+        import cv2
+        import numpy as np
+        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+        writer = cv2.VideoWriter(str(out_path), fourcc, float(fps_safe), (int(width), int(height)))
+        if not writer.isOpened():
+            raise RuntimeError("cv2.VideoWriter failed to open")
+        frame = np.zeros((int(height), int(width), 3), dtype=np.uint8)
+        for _ in range(int(frames)):
+            writer.write(frame)
+        writer.release()
+        if out_path.is_file() and out_path.stat().st_size > 0:
+            return str(out_path)
+    except Exception as exc:
+        raise RuntimeError(f"Failed to create fast IC-LoRA neutral conditioning video: {type(exc).__name__}: {exc}") from exc
+
+    raise RuntimeError("Failed to create fast IC-LoRA neutral conditioning video: output file missing")
 
 
 def _ltx_argv(args: argparse.Namespace) -> List[str]:
     selected_module = _selected_module(args)
-    argv = [
-        selected_module,
-        "--checkpoint-path", str(args.checkpoint_path),
-        "--gemma-root", str(args.gemma_root),
-        "--prompt", str(args.prompt),
-        "--output-path", str(args.output_path),
-        "--height", str(int(args.height)),
-        "--width", str(int(args.width)),
-        "--num-frames", str(int(args.num_frames)),
-        "--frame-rate", str(int(args.frame_rate)),
-        "--num-inference-steps", str(int(args.num_inference_steps)),
-        "--seed", str(int(args.seed)),
-    ]
+    if bool(getattr(args, "msr_enabled", False)):
+        try:
+            from ltx23_msr_iclora_workflow import prepare_msr_iclora_plan
+        except Exception:
+            from helpers.ltx23_msr_iclora_workflow import prepare_msr_iclora_plan
+        plan = prepare_msr_iclora_plan(args, app_root=APP_ROOT, report_stamp=REPORT_STAMP)
+        return list(plan.argv)
+    uses_ic_lora_fast_route = _uses_native_ic_lora_fast_route(args, selected_module)
+    if uses_ic_lora_fast_route:
+        argv = [
+            selected_module,
+            "--distilled-checkpoint-path", str(args.checkpoint_path),
+            "--gemma-root", str(args.gemma_root),
+            "--prompt", str(args.prompt),
+            "--output-path", str(args.output_path),
+            "--height", str(int(args.height)),
+            "--width", str(int(args.width)),
+            "--num-frames", str(int(args.num_frames)),
+            "--frame-rate", str(float(args.frame_rate)),
+            "--seed", str(int(args.seed)),
+        ]
+    else:
+        argv = [
+            selected_module,
+            "--checkpoint-path", str(args.checkpoint_path),
+            "--gemma-root", str(args.gemma_root),
+            "--prompt", str(args.prompt),
+            "--output-path", str(args.output_path),
+            "--height", str(int(args.height)),
+            "--width", str(int(args.width)),
+            "--num-frames", str(int(args.num_frames)),
+            "--frame-rate", str(int(args.frame_rate)),
+            "--num-inference-steps", str(int(args.num_inference_steps)),
+            "--seed", str(int(args.seed)),
+        ]
     if str(args.pipeline) in ("two_stages", "two_stages_hq", "a2vid_two_stage"):
-        if not bool(getattr(args, "disable_distilled_lora", False)):
+        if not uses_ic_lora_fast_route and not bool(getattr(args, "disable_distilled_lora", False)):
             for lora_args in list(args.distilled_lora or []):
                 argv.append("--distilled-lora")
                 argv.extend(str(x) for x in lora_args)
@@ -5578,15 +6480,16 @@ def _ltx_argv(args: argparse.Namespace) -> List[str]:
             str(int(getattr(args, "i2v_image_crf", 0))),
         ])
 
-    if getattr(args, "ltx_video_cfg", None) is not None and not _has_cli_option(extra, "--video-cfg-guidance-scale"):
-        argv.extend(["--video-cfg-guidance-scale", str(float(args.ltx_video_cfg))])
-    if getattr(args, "ltx_video_stg", None) is not None and not _has_cli_option(extra, "--video-stg-guidance-scale"):
-        argv.extend(["--video-stg-guidance-scale", str(float(args.ltx_video_stg))])
-    if getattr(args, "ltx_video_rescale", None) is not None and not _has_cli_option(extra, "--video-rescale-scale"):
-        argv.extend(["--video-rescale-scale", str(float(args.ltx_video_rescale))])
-    stg_blocks = getattr(args, "ltx_video_stg_blocks", None)
-    if stg_blocks not in (None, "") and not _has_cli_option(extra, "--video-stg-blocks"):
-        argv.extend(["--video-stg-blocks", str(stg_blocks)])
+    if not uses_ic_lora_fast_route:
+        if getattr(args, "ltx_video_cfg", None) is not None and not _has_cli_option(extra, "--video-cfg-guidance-scale"):
+            argv.extend(["--video-cfg-guidance-scale", str(float(args.ltx_video_cfg))])
+        if getattr(args, "ltx_video_stg", None) is not None and not _has_cli_option(extra, "--video-stg-guidance-scale"):
+            argv.extend(["--video-stg-guidance-scale", str(float(args.ltx_video_stg))])
+        if getattr(args, "ltx_video_rescale", None) is not None and not _has_cli_option(extra, "--video-rescale-scale"):
+            argv.extend(["--video-rescale-scale", str(float(args.ltx_video_rescale))])
+        stg_blocks = getattr(args, "ltx_video_stg_blocks", None)
+        if stg_blocks not in (None, "") and not _has_cli_option(extra, "--video-stg-blocks"):
+            argv.extend(["--video-stg-blocks", str(stg_blocks)])
 
     for user_lora_args in list(getattr(args, "lora", None) or []):
         clean_lora_args = [str(x) for x in (user_lora_args or []) if str(x).strip()]
@@ -5594,12 +6497,26 @@ def _ltx_argv(args: argparse.Namespace) -> List[str]:
             argv.append("--lora")
             argv.extend(clean_lora_args)
 
+    if uses_ic_lora_fast_route and not _has_cli_option(extra, "--video-conditioning"):
+        neutral_conditioning_video = _ensure_neutral_ic_lora_conditioning_video(args)
+        argv.extend(["--video-conditioning", neutral_conditioning_video, "0"])
+
     if str(getattr(args, "vram_lab", "off")).lower().strip() != "off" and not _has_cli_option(extra, "--offload"):
         # Request the official pre-CUDA streaming owner point, then the
         # FrameVision Gemma-only partial streaming gate below prevents the old
         # full-transformer CPU-offload/DDR-fill behavior.
         argv.extend(["--offload", "cpu"])
     if extra:
+        if uses_ic_lora_fast_route:
+            try:
+                from ltx23_msr_iclora_workflow import _filter_ic_lora_extra_args
+            except Exception:
+                try:
+                    from helpers.ltx23_msr_iclora_workflow import _filter_ic_lora_extra_args
+                except Exception:
+                    _filter_ic_lora_extra_args = None
+            if _filter_ic_lora_extra_args is not None:
+                extra = _filter_ic_lora_extra_args(extra)
         argv.extend(extra)
     return argv
 
@@ -5650,6 +6567,27 @@ def _scan_argv_lora_groups(argv: List[str]) -> List[List[str]]:
     return groups
 
 
+def _args_or_extra_contain_user_lora(args: argparse.Namespace) -> bool:
+    """Return True when normal user LoRA args are present.
+
+    FrameVision UI/queue can send LoRA either through wrapper --lora or
+    through --extra --lora PATH STRENGTH.  This helper is intentionally tiny
+    and side-effect free so _parse_args can decide whether to force the safe
+    streaming route before the upstream LTX parser sees the arguments.
+    """
+    try:
+        if _normalise_user_lora_groups(getattr(args, "lora", None)):
+            return True
+    except Exception:
+        pass
+    try:
+        if _scan_argv_lora_groups(list(getattr(args, "extra", []) or [])):
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def _user_lora_group_summary(groups: List[List[str]]) -> str:
     if not groups:
         return "none"
@@ -5660,6 +6598,177 @@ def _user_lora_group_summary(groups: List[List[str]]) -> str:
         exists, size, norm_path = _safe_file_size_text(path)
         parts.append(f"slot {idx}: exists={'YES' if exists else 'NO'}; size={size}; strength={strength}; path={norm_path}")
     return " | ".join(parts)
+
+
+def _collect_user_lora_groups_from_args(args: argparse.Namespace) -> List[List[str]]:
+    """Collect normal user LoRA groups from wrapper args and --extra.
+
+    This intentionally ignores the official distilled LoRA path.  It is used
+    for runtime LoRA hooks and for the temporary VRAM budget reservation.
+    """
+    groups: List[List[str]] = []
+    try:
+        groups.extend(_normalise_user_lora_groups(getattr(args, "lora", None)))
+    except Exception:
+        pass
+    try:
+        groups.extend(_scan_argv_lora_groups(list(getattr(args, "extra", []) or [])))
+    except Exception:
+        pass
+    return groups
+
+
+def _user_lora_total_size_bytes(groups: List[List[str]]) -> int:
+    """Return total on-disk size for existing user LoRA files.
+
+    The current runtime-forward implementation keeps LoRA tensors resident on
+    CUDA, so this size is a useful conservative reservation input.  Missing
+    paths contribute 0 so bad UI paths do not break argparse/setup.
+    """
+    total = 0
+    seen: set[str] = set()
+    for group in groups or []:
+        try:
+            path_text = str(group[0]).strip() if group else ""
+            if not path_text:
+                continue
+            path = Path(path_text).expanduser()
+            key = str(path).lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            if path.is_file():
+                total += int(path.stat().st_size)
+        except Exception:
+            continue
+    return int(total)
+
+
+def _apply_user_lora_budget_reservation(
+    args: argparse.Namespace,
+    profile: Dict[str, Any],
+    stage2_limit_gb: float,
+    stage2_enabled: bool,
+    stable_hotset_budget_gb: float,
+) -> tuple[float, bool, float, Dict[str, str]]:
+    """Temporarily reserve VRAM for CUDA-resident user LoRAs.
+
+    This is a simple safety workaround until VRAM Lab treats runtime LoRA
+    tensors as first-class permanent residents.  Stage 1/main hot-window and
+    the stable hotset budget lose roughly LoRA size + headroom.  Stage 2 loses
+    about 2x LoRA size + headroom because tests showed refine needs much more
+    breathing room to avoid spill.
+    """
+    info: Dict[str, str] = {
+        "ltx_user_lora_budget_adjust": "OFF: no user LoRA",
+        "ltx_user_lora_budget_total_bytes": "0 B",
+        "ltx_user_lora_budget_total_gb": "0.00",
+        "ltx_user_lora_budget_stage1_deduction_gb": "0.00",
+        "ltx_user_lora_budget_stage2_deduction_gb": "0.00",
+        "ltx_user_lora_budget_original_stage1_gb": f"{float(profile.get('main_hot_window_gb', 0.0) or 0.0):.2f}",
+        "ltx_user_lora_budget_effective_stage1_gb": f"{float(profile.get('main_hot_window_gb', 0.0) or 0.0):.2f}",
+        "ltx_user_lora_budget_original_stage2_gb": f"{float(stage2_limit_gb or 0.0):.2f}",
+        "ltx_user_lora_budget_effective_stage2_gb": f"{float(stage2_limit_gb or 0.0):.2f}",
+        "ltx_user_lora_budget_original_hotset_budget_gb": f"{float(stable_hotset_budget_gb or 0.0):.2f}",
+        "ltx_user_lora_budget_effective_hotset_budget_gb": f"{float(stable_hotset_budget_gb or 0.0):.2f}",
+        "ltx_user_lora_budget_note": "not active",
+    }
+    groups = _collect_user_lora_groups_from_args(args)
+    if not groups:
+        return float(stage2_limit_gb or 0.0), bool(stage2_enabled), float(stable_hotset_budget_gb or 0.0), info
+
+    total_bytes = _user_lora_total_size_bytes(groups)
+    total_gb = float(total_bytes) / float(1024 ** 3) if total_bytes > 0 else 0.0
+
+    if bool(getattr(args, "lora_budget_reserve_ui_applied", False)):
+        try:
+            ui_total_gb = float(getattr(args, "lora_budget_ui_total_gb", 0.0) or 0.0)
+        except Exception:
+            ui_total_gb = total_gb
+        try:
+            ui_stage1_deduct = float(getattr(args, "lora_budget_ui_stage1_deduction_gb", 0.0) or 0.0)
+        except Exception:
+            ui_stage1_deduct = 0.0
+        try:
+            ui_stage2_deduct = float(getattr(args, "lora_budget_ui_stage2_deduction_gb", 0.0) or 0.0)
+        except Exception:
+            ui_stage2_deduct = 0.0
+        info.update({
+            "ltx_user_lora_budget_adjust": "ON: already applied by UI command builder",
+            "ltx_user_lora_budget_total_bytes": _fmt_bytes(total_bytes),
+            "ltx_user_lora_budget_total_gb": f"{(ui_total_gb or total_gb):.2f}",
+            "ltx_user_lora_budget_stage1_deduction_gb": f"{ui_stage1_deduct:.2f}",
+            "ltx_user_lora_budget_stage2_deduction_gb": f"{ui_stage2_deduct:.2f}",
+            "ltx_user_lora_budget_original_stage1_gb": "UI already reduced",
+            "ltx_user_lora_budget_effective_stage1_gb": f"{float(profile.get('main_hot_window_gb', 0.0) or 0.0):.2f}",
+            "ltx_user_lora_budget_original_stage2_gb": "UI already reduced",
+            "ltx_user_lora_budget_effective_stage2_gb": f"{float(stage2_limit_gb or 0.0):.2f}",
+            "ltx_user_lora_budget_original_hotset_budget_gb": "UI already reduced",
+            "ltx_user_lora_budget_effective_hotset_budget_gb": f"{float(stable_hotset_budget_gb or 0.0):.2f}",
+            "ltx_user_lora_budget_note": "UI command builder already subtracted LoRA reserve from Stage 1/main, stable hotset, and Stage 2; CLI skipped second subtraction.",
+        })
+        return float(stage2_limit_gb or 0.0), bool(stage2_enabled), float(stable_hotset_budget_gb or 0.0), info
+
+    # Environment overrides are intentionally simple for edge testing.
+    try:
+        headroom_gb = max(0.0, float(os.environ.get("FRAMEVISION_LTX_LORA_BUDGET_HEADROOM_GB", "0.5") or 0.5))
+    except Exception:
+        headroom_gb = 0.5
+    try:
+        stage2_mult = max(1.0, float(os.environ.get("FRAMEVISION_LTX_LORA_STAGE2_MULTIPLIER", "2.0") or 2.0))
+    except Exception:
+        stage2_mult = 2.0
+    try:
+        min_limit_gb = max(1.5, float(os.environ.get("FRAMEVISION_LTX_LORA_MIN_BLOCK_LIMIT_GB", "1.5") or 1.5))
+    except Exception:
+        min_limit_gb = 1.5
+
+    stage1_deduct = total_gb + headroom_gb
+    stage2_deduct = (total_gb * stage2_mult) + headroom_gb
+
+    original_stage1 = float(profile.get("main_hot_window_gb", 0.0) or 0.0)
+    original_stage2 = float(stage2_limit_gb or 0.0)
+    original_hotset = float(stable_hotset_budget_gb or 0.0)
+
+    effective_stage1 = max(min_limit_gb, original_stage1 - stage1_deduct) if original_stage1 > 0 else original_stage1
+    effective_stage2 = max(min_limit_gb, original_stage2 - stage2_deduct) if original_stage2 > 0 else original_stage2
+    effective_hotset = max(min_limit_gb, original_hotset - stage1_deduct) if original_hotset > 0 else original_hotset
+
+    # Round down a little so we do not keep planning exactly on the pressure edge.
+    if effective_stage1 > 0:
+        effective_stage1 = math.floor(effective_stage1 * 10.0) / 10.0
+    if effective_stage2 > 0:
+        effective_stage2 = math.floor(effective_stage2 * 10.0) / 10.0
+    if effective_hotset > 0:
+        effective_hotset = math.floor(effective_hotset * 10.0) / 10.0
+
+    if original_stage1 > 0:
+        profile["main_hot_window_gb"] = float(effective_stage1)
+        profile["main_hot_window_lora_original_gb"] = float(original_stage1)
+    if original_hotset > 0:
+        stable_hotset_budget_gb = float(effective_hotset)
+    if original_stage2 > 0:
+        stage2_limit_gb = float(effective_stage2)
+        stage2_enabled = bool(stage2_limit_gb > 0.0 and str(getattr(args, "pipeline", "")).strip() in TWO_STAGE_PIPELINE_SET)
+
+    info.update({
+        "ltx_user_lora_budget_adjust": "ON",
+        "ltx_user_lora_budget_total_bytes": _fmt_bytes(total_bytes),
+        "ltx_user_lora_budget_total_gb": f"{total_gb:.2f}",
+        "ltx_user_lora_budget_stage1_deduction_gb": f"{stage1_deduct:.2f}",
+        "ltx_user_lora_budget_stage2_deduction_gb": f"{stage2_deduct:.2f}",
+        "ltx_user_lora_budget_original_stage1_gb": f"{original_stage1:.2f}",
+        "ltx_user_lora_budget_effective_stage1_gb": f"{float(profile.get('main_hot_window_gb', 0.0) or 0.0):.2f}",
+        "ltx_user_lora_budget_original_stage2_gb": f"{original_stage2:.2f}",
+        "ltx_user_lora_budget_effective_stage2_gb": f"{float(stage2_limit_gb or 0.0):.2f}",
+        "ltx_user_lora_budget_original_hotset_budget_gb": f"{original_hotset:.2f}",
+        "ltx_user_lora_budget_effective_hotset_budget_gb": f"{float(stable_hotset_budget_gb or 0.0):.2f}",
+        "ltx_user_lora_budget_note": (
+            f"temporary reservation: Stage1/main and stable hotset subtract LoRA size + {headroom_gb:.2f}GB; "
+            f"Stage2 subtracts LoRA size x{stage2_mult:.2f} + {headroom_gb:.2f}GB; min limit {min_limit_gb:.1f}GB"
+        ),
+    })
+    return float(stage2_limit_gb or 0.0), bool(stage2_enabled), float(stable_hotset_budget_gb or 0.0), info
 
 
 def _record_user_lora_event(ctx: Dict[str, Any], label: str, detail: str, torch_module: Any | None = None, echo: bool = True) -> None:
@@ -5723,6 +6832,497 @@ def _record_user_lora_argv(ctx: Dict[str, Any], argv: List[str], torch_module: A
         _record_user_lora_event(ctx, "warning", "wrapper args contained LoRA groups but final argv did not", torch_module, echo)
 
 
+
+def _install_ltx_user_lora_runtime_source_patch(ctx: Dict[str, Any], torch_module: Any | None = None, echo: bool = True) -> None:
+    """Replace LTX block-streaming LoraSource with a FrameVision runtime source.
+
+    The upstream LoraSource always builds a pinned-memory CPU cache.  On Windows
+    that shows up as Shared GPU memory and can make LoRA 1-4 slow even when the
+    full apply_loras/fuse_lora_weights path is blocked.  This wrapper-side
+    source keeps normal user LoRAs out of the SingleGPU fuse route, then keeps
+    the LoRA A/B tensors resident on CUDA when there is enough dedicated VRAM.
+    It falls back to ordinary non-pinned CPU tensors instead of pinned/pageable
+    staging, so it should not create the old NVMe/DDR/shared-memory storm.
+    """
+    ctx["ltx_user_lora_runtime_source_patch"] = "NO"
+    ctx.setdefault("ltx_user_lora_runtime_source_residency", "n/a")
+    ctx.setdefault("ltx_user_lora_runtime_source_bytes", "0 B")
+    ctx.setdefault("ltx_user_lora_runtime_source_pairs", "0")
+    ctx.setdefault("ltx_user_lora_runtime_source_errors", "none")
+    try:
+        torch = torch_module
+        if torch is None:
+            import torch as torch  # type: ignore
+        import safetensors  # type: ignore
+        disk_mod = importlib.import_module("ltx_core.block_streaming.disk")
+        builder_mod = importlib.import_module("ltx_core.block_streaming.builder")
+        fuse_mod = importlib.import_module("ltx_core.loader.fuse_loras")
+    except Exception as exc:
+        ctx["ltx_user_lora_runtime_source_patch"] = f"FAILED import: {type(exc).__name__}: {exc}"
+        ctx["ltx_user_lora_runtime_source_errors"] = ctx["ltx_user_lora_runtime_source_patch"]
+        return
+
+    try:
+        original_source = getattr(disk_mod, "_framevision_original_lora_source", None)
+        if original_source is None and hasattr(disk_mod, "LoraSource"):
+            original_source = getattr(disk_mod, "LoraSource")
+            setattr(disk_mod, "_framevision_original_lora_source", original_source)
+
+        LoraProduct = getattr(fuse_mod, "LoraProduct")
+
+        def _tensor_bytes(t: Any) -> int:
+            try:
+                if torch.is_tensor(t):
+                    return int(t.numel()) * int(t.element_size())
+            except Exception:
+                pass
+            return 0
+
+        def _fmt_local(n: int) -> str:
+            try:
+                return _fmt_bytes(int(n))
+            except Exception:
+                return f"{n} B"
+
+        class FrameVisionRuntimeLoraSource:
+            def __init__(self, path: str, sd_ops: Any, strength: float) -> None:
+                self.path = str(path)
+                self.strength = float(strength)
+                self._pinned_ab: Dict[str, tuple[Any, Any]] = {}
+                self._residency = "uninitialized"
+                self._bytes = 0
+                self._pairs = 0
+                self._errors = "none"
+
+                a_keys: Dict[str, str] = {}
+                b_keys: Dict[str, str] = {}
+                try:
+                    with safetensors.safe_open(self.path, framework="pt", device="cpu") as handle:
+                        for sft_key in handle.keys():
+                            model_key = sd_ops.apply_to_key(sft_key) if sd_ops is not None else sft_key
+                            if model_key is None:
+                                continue
+                            if str(model_key).endswith(".lora_A.weight"):
+                                a_keys[str(model_key)[: -len(".lora_A.weight")]] = sft_key
+                            elif str(model_key).endswith(".lora_B.weight"):
+                                b_keys[str(model_key)[: -len(".lora_B.weight")]] = sft_key
+
+                        matched_prefixes = list(a_keys.keys() & b_keys.keys())
+                        cpu_pairs: Dict[str, tuple[Any, Any]] = {}
+                        total_bytes = 0
+                        for prefix in matched_prefixes:
+                            a = handle.get_tensor(a_keys[prefix])
+                            b = handle.get_tensor(b_keys[prefix])
+                            total_bytes += _tensor_bytes(a) + _tensor_bytes(b)
+                            cpu_pairs[prefix] = (a, b)
+
+                    prefer_cuda = os.environ.get("FRAMEVISION_LTX_USER_LORA_RESIDENCY", "cuda").strip().lower()
+                    cuda_ok = False
+                    if prefer_cuda not in {"cpu", "normal_cpu", "no_cuda"}:
+                        try:
+                            cuda_ok = bool(torch.cuda.is_available())
+                        except Exception:
+                            cuda_ok = False
+
+                    # Keep some real headroom.  This is LoRA-only residency, not a
+                    # model hotset target.  If the LoRA cannot fit cleanly, use
+                    # ordinary CPU tensors instead of pinned shared-memory tensors.
+                    headroom_bytes = int(float(os.environ.get("FRAMEVISION_LTX_USER_LORA_CUDA_HEADROOM_GB", "0.50") or "0.50") * (1024**3))
+                    if cuda_ok:
+                        try:
+                            free_bytes, _total_bytes = torch.cuda.mem_get_info()
+                            cuda_ok = int(free_bytes) > int(total_bytes) + headroom_bytes
+                        except Exception:
+                            cuda_ok = False
+
+                    if cuda_ok:
+                        device = torch.device("cuda:0")
+                        resident: Dict[str, tuple[Any, Any]] = {}
+                        for prefix, (a, b) in cpu_pairs.items():
+                            resident[prefix] = (a.to(device=device, non_blocking=False), b.to(device=device, non_blocking=False))
+                        self._pinned_ab = resident
+                        self._residency = "cuda"
+                        try:
+                            torch.cuda.synchronize()
+                        except Exception:
+                            pass
+                    else:
+                        self._pinned_ab = cpu_pairs
+                        self._residency = "cpu_unpinned"
+
+                    self._bytes = int(total_bytes)
+                    self._pairs = len(self._pinned_ab)
+                    try:
+                        ctx["ltx_user_lora_runtime_source_residency"] = self._residency
+                        ctx["ltx_user_lora_runtime_source_bytes"] = _fmt_local(self._bytes)
+                        ctx["ltx_user_lora_runtime_source_pairs"] = str(self._pairs)
+                        ctx["ltx_user_lora_runtime_source_path"] = self.path
+                        _record_user_lora_event(
+                            ctx,
+                            "runtime_source:init",
+                            f"residency={self._residency}; pairs={self._pairs}; bytes={_fmt_local(self._bytes)}; path={self.path}",
+                            torch,
+                            echo,
+                        )
+                    except Exception:
+                        pass
+                except Exception as exc:
+                    self._errors = f"{type(exc).__name__}: {exc}"
+                    ctx["ltx_user_lora_runtime_source_errors"] = self._errors
+                    _record_user_lora_event(ctx, "runtime_source:error", self._errors, torch, echo)
+                    raise
+
+            def get_ab(self, param_prefix: str, device: Any | None = None, dtype: Any | None = None) -> Any | None:
+                pair = self._pinned_ab.get(param_prefix)
+                if pair is None:
+                    return None
+                a, b = pair
+
+                # If CUDA resident, keep it resident and only cast once.  If CPU
+                # fallback, return transfer/cast tensors without creating pinned
+                # shared staging memory.
+                try:
+                    target_device = device if device is not None else None
+                    if target_device is not None and getattr(target_device, "type", str(target_device)) == "cuda":
+                        if getattr(a, "device", None) != target_device:
+                            a = a.to(device=target_device, non_blocking=False)
+                            b = b.to(device=target_device, non_blocking=False)
+                    if dtype is not None and getattr(a, "dtype", None) != dtype:
+                        a = a.to(dtype=dtype)
+                        b = b.to(dtype=dtype)
+                    # Cache the converted pair only for CUDA-resident mode.  This
+                    # avoids repeated per-block casts without turning CPU fallback
+                    # into a hidden permanent CUDA allocation when VRAM is tight.
+                    if getattr(a, "is_cuda", False) and self._residency == "cuda":
+                        self._pinned_ab[param_prefix] = (a, b)
+                except Exception:
+                    # Let the original caller surface real dtype/device failures.
+                    raise
+                return LoraProduct(a, b, self.strength)
+
+            def cleanup(self) -> None:
+                try:
+                    self._pinned_ab.clear()
+                except Exception:
+                    pass
+
+        setattr(disk_mod, "LoraSource", FrameVisionRuntimeLoraSource)
+        try:
+            setattr(builder_mod, "LoraSource", FrameVisionRuntimeLoraSource)
+        except Exception:
+            pass
+
+        ctx["ltx_user_lora_runtime_source_patch"] = "YES: FrameVision CUDA-resident/non-pinned runtime LoraSource"
+        ctx.setdefault("notes", []).append(
+            "Installed FrameVision runtime LoRA source: user LoRA A/B tensors prefer CUDA dedicated VRAM; fallback is ordinary CPU, not pinned shared-memory staging."
+        )
+        _record_user_lora_event(ctx, "runtime_source", ctx["ltx_user_lora_runtime_source_patch"], torch, echo)
+    except Exception as exc:
+        ctx["ltx_user_lora_runtime_source_patch"] = f"FAILED patch: {type(exc).__name__}: {exc}"
+        ctx["ltx_user_lora_runtime_source_errors"] = ctx["ltx_user_lora_runtime_source_patch"]
+        _record_user_lora_event(ctx, "runtime_source", ctx["ltx_user_lora_runtime_source_patch"], torch_module, echo)
+
+
+
+def _install_ltx_user_lora_forward_hook_patch(ctx: Dict[str, Any], torch_module: Any | None = None, echo: bool = True) -> None:
+    """Apply user LoRA 1-4 as runtime Linear hooks instead of official fusion.
+
+    This is the FrameVision path for normal user LoRAs.  The local LTX 2.3 repo's
+    normal ``--lora`` path reaches SingleGPUModelBuilder.apply_loras /
+    fuse_lora_weights, which materializes hundreds of full transformer deltas and
+    hammers NVMe/RAM.  The repo's LoraSource path is only reached when the main
+    transformer uses the official StreamingModelBuilder; our VRAM Lab route uses
+    the direct-load + BatchSplitAdapter path, so LoraSource was never instantiated.
+
+    This patch therefore intercepts DiffusionStage before it gives LoRAs to the
+    official builders, stores them on the stage, and attaches temporary forward
+    hooks to matching Linear modules for the duration of each denoise call.
+    """
+    ctx["ltx_user_lora_runtime_forward_patch"] = "NO"
+    ctx["ltx_user_lora_runtime_forward_status"] = "not installed"
+    ctx["ltx_user_lora_runtime_forward_loras"] = "0"
+    ctx["ltx_user_lora_runtime_forward_targets"] = "0"
+    ctx["ltx_user_lora_runtime_forward_pairs"] = "0"
+    ctx["ltx_user_lora_runtime_forward_bytes"] = "0 B"
+    ctx["ltx_user_lora_runtime_forward_residency"] = "n/a"
+    ctx["ltx_user_lora_runtime_forward_errors"] = "none"
+    try:
+        torch = torch_module
+        if torch is None:
+            import torch as torch  # type: ignore
+        import safetensors  # type: ignore
+        import types as _types
+        blocks_mod = importlib.import_module("ltx_pipelines.utils.blocks")
+        DiffusionStage = getattr(blocks_mod, "DiffusionStage")
+    except Exception as exc:
+        ctx["ltx_user_lora_runtime_forward_patch"] = f"FAILED import: {type(exc).__name__}: {exc}"
+        ctx["ltx_user_lora_runtime_forward_errors"] = ctx["ltx_user_lora_runtime_forward_patch"]
+        _record_user_lora_event(ctx, "runtime_forward", ctx["ltx_user_lora_runtime_forward_patch"], torch_module, echo)
+        return
+
+    def _tensor_bytes(t: Any) -> int:
+        try:
+            if torch.is_tensor(t):
+                return int(t.numel()) * int(t.element_size())
+        except Exception:
+            pass
+        return 0
+
+    def _strip_known_prefixes(name: str) -> list[str]:
+        raw = str(name or "")
+        names = {raw}
+        for prefix in (
+            "_model.",
+            "model.",
+            "_model.velocity_model.",
+            "model.velocity_model.",
+            "velocity_model.",
+            "_orig_mod.",
+            "module.",
+        ):
+            if raw.startswith(prefix):
+                names.add(raw[len(prefix):])
+        # Also make suffix candidates from the first transformer_blocks occurrence.
+        marker = "transformer_blocks."
+        if marker in raw:
+            names.add(raw[raw.index(marker):])
+        return [n for n in names if n]
+
+    def _module_candidates(name: str) -> set[str]:
+        cands = set(_strip_known_prefixes(name))
+        more = set()
+        for n in list(cands):
+            more.add(n.replace(".0.", "."))
+        cands |= more
+        return cands
+
+    def _load_runtime_lora_pairs(loras: Any, device: Any, dtype: Any) -> tuple[dict[str, list[tuple[Any, Any, float]]], int, int, str]:
+        by_prefix: dict[str, list[tuple[Any, Any, float]]] = {}
+        total_bytes = 0
+        pair_count = 0
+        residency = "cuda"
+        lora_items = list(loras or [])
+        for item in lora_items:
+            path = str(getattr(item, "path", item))
+            strength = float(getattr(item, "strength", 1.0) or 1.0)
+            sd_ops = getattr(item, "sd_ops", None)
+            a_keys: dict[str, str] = {}
+            b_keys: dict[str, str] = {}
+            with safetensors.safe_open(path, framework="pt", device="cpu") as handle:
+                for sft_key in handle.keys():
+                    model_key = sd_ops.apply_to_key(sft_key) if sd_ops is not None else sft_key
+                    if model_key is None:
+                        continue
+                    model_key = str(model_key)
+                    if model_key.endswith(".lora_A.weight"):
+                        a_keys[model_key[:-len(".lora_A.weight")]] = sft_key
+                    elif model_key.endswith(".lora_B.weight"):
+                        b_keys[model_key[:-len(".lora_B.weight")]] = sft_key
+                prefixes = sorted(a_keys.keys() & b_keys.keys())
+                # Header estimate first, so we can decide whether CUDA residency is safe.
+                estimated = 0
+                for prefix in prefixes:
+                    try:
+                        a_slice = handle.get_slice(a_keys[prefix])
+                        b_slice = handle.get_slice(b_keys[prefix])
+                        # LoRAs are normally fp16/bf16/fp32.  Use 2 bytes unless dtype says otherwise.
+                        def _slice_bytes(s: Any) -> int:
+                            shape = s.get_shape()
+                            dt = str(s.get_dtype()).upper()
+                            item = 4 if dt in {"F32", "I32"} else 8 if dt in {"F64", "I64"} else 2
+                            n = 1
+                            for dim in shape:
+                                n *= int(dim)
+                            return int(n) * item
+                        estimated += _slice_bytes(a_slice) + _slice_bytes(b_slice)
+                    except Exception:
+                        pass
+                use_cuda = False
+                try:
+                    if torch.cuda.is_available() and device is not None and str(device).startswith("cuda"):
+                        free_bytes, _total_bytes = torch.cuda.mem_get_info(device)
+                        headroom = int(float(os.environ.get("FRAMEVISION_LTX_USER_LORA_RUNTIME_HEADROOM_GB", "0.75") or "0.75") * (1024**3))
+                        use_cuda = int(free_bytes) > int(estimated) + headroom
+                except Exception:
+                    use_cuda = False
+                if not use_cuda:
+                    residency = "cpu_unpinned"
+                for prefix in prefixes:
+                    a = handle.get_tensor(a_keys[prefix])
+                    b = handle.get_tensor(b_keys[prefix])
+                    total_bytes += _tensor_bytes(a) + _tensor_bytes(b)
+                    if use_cuda:
+                        a = a.to(device=device, dtype=dtype, non_blocking=False)
+                        b = b.to(device=device, dtype=dtype, non_blocking=False)
+                    else:
+                        # CPU fallback is intentionally normal pageable CPU, not pinned.
+                        if dtype is not None:
+                            a = a.to(dtype=dtype)
+                            b = b.to(dtype=dtype)
+                    by_prefix.setdefault(prefix, []).append((a, b, strength))
+                    pair_count += 1
+        if residency == "cuda":
+            try:
+                torch.cuda.synchronize(device)
+            except Exception:
+                pass
+        return by_prefix, pair_count, total_bytes, residency
+
+    def _attach_runtime_lora_hooks(model: Any, loras: Any, device: Any, dtype: Any) -> tuple[list[tuple[Any, Any]], dict[str, Any]]:
+        lora_items = tuple(loras or ())
+        if not lora_items:
+            return [], {"targets": 0, "pairs": 0, "bytes": 0, "residency": "none"}
+        by_prefix, pair_count, total_bytes, residency = _load_runtime_lora_pairs(lora_items, device, dtype)
+        if not by_prefix:
+            return [], {"targets": 0, "pairs": 0, "bytes": total_bytes, "residency": residency}
+
+        handles: list[tuple[Any, Any]] = []
+        targets = 0
+        import torch.nn.functional as F  # type: ignore
+        for module_name, module in model.named_modules():
+            try:
+                if not isinstance(module, torch.nn.Linear):
+                    continue
+            except Exception:
+                continue
+            candidates = _module_candidates(module_name)
+            matched_prefix = None
+            for cand in candidates:
+                if cand in by_prefix:
+                    matched_prefix = cand
+                    break
+            if matched_prefix is None:
+                # Last resort suffix match for wrappers with unknown prefixes.
+                for prefix in by_prefix:
+                    if any(cand.endswith("." + prefix) for cand in candidates):
+                        matched_prefix = prefix
+                        break
+            if matched_prefix is None:
+                continue
+
+            lora_pairs = list(by_prefix.get(matched_prefix, []))
+            if not lora_pairs:
+                continue
+            original_forward = module.forward
+
+            def _make_forward(_orig: Any, _pairs: list[tuple[Any, Any, float]]) -> Any:
+                def _fv_lora_forward(self: Any, input: Any) -> Any:
+                    out = _orig(input)
+                    try:
+                        delta = None
+                        in_device = getattr(input, "device", None)
+                        in_dtype = getattr(input, "dtype", None)
+                        for a, b, strength in _pairs:
+                            aa = a
+                            bb = b
+                            if in_device is not None and getattr(aa, "device", None) != in_device:
+                                aa = aa.to(device=in_device, non_blocking=False)
+                                bb = bb.to(device=in_device, non_blocking=False)
+                            if in_dtype is not None and getattr(aa, "dtype", None) != in_dtype:
+                                aa = aa.to(dtype=in_dtype)
+                                bb = bb.to(dtype=in_dtype)
+                            part = F.linear(F.linear(input, aa), bb) * float(strength)
+                            delta = part if delta is None else delta + part
+                        if delta is not None:
+                            out = out + delta
+                    except Exception as exc:
+                        # Fail loudly: silent no-op LoRA is worse than a clean abort.
+                        raise RuntimeError(f"FrameVision runtime LoRA forward failed in {type(self).__name__}: {type(exc).__name__}: {exc}") from exc
+                    return out
+                return _fv_lora_forward
+
+            try:
+                module.forward = _types.MethodType(_make_forward(original_forward, lora_pairs), module)
+                handles.append((module, original_forward))
+                targets += 1
+            except Exception:
+                continue
+
+        return handles, {"targets": targets, "pairs": pair_count, "bytes": total_bytes, "residency": residency}
+
+    try:
+        original_init = getattr(DiffusionStage, "_framevision_runtime_lora_original_init", None)
+        if original_init is None:
+            original_init = getattr(DiffusionStage, "__init__")
+            setattr(DiffusionStage, "_framevision_runtime_lora_original_init", original_init)
+
+            def _fv_diffusion_stage_init(self: Any, checkpoint_path: str, dtype: Any, device: Any, loras: Any = (), quantization: Any = None, registry: Any = None, torch_compile: bool = False, offload_mode: Any = None, transformer_builder: Any = None) -> None:
+                user_loras = tuple(loras or ())
+                ctx["ltx_user_lora_runtime_forward_loras"] = str(int(ctx.get("ltx_user_lora_runtime_forward_loras", "0") or "0") + len(user_loras))
+                if user_loras:
+                    _record_user_lora_event(ctx, "runtime_forward:capture", f"captured {len(user_loras)} LoRA(s) for DiffusionStage; official builder loras stripped", torch, echo)
+                original_init(
+                    self,
+                    checkpoint_path=checkpoint_path,
+                    dtype=dtype,
+                    device=device,
+                    loras=(),
+                    quantization=quantization,
+                    registry=registry,
+                    torch_compile=torch_compile,
+                    offload_mode=offload_mode,
+                    transformer_builder=transformer_builder,
+                )
+                self._framevision_runtime_loras = user_loras
+
+            setattr(DiffusionStage, "__init__", _fv_diffusion_stage_init)
+
+        original_run = getattr(DiffusionStage, "_framevision_runtime_lora_original_run", None)
+        if original_run is None:
+            original_run = getattr(DiffusionStage, "run")
+            setattr(DiffusionStage, "_framevision_runtime_lora_original_run", original_run)
+
+            def _fv_diffusion_stage_run(self: Any, transformer: Any, *run_args: Any, **run_kwargs: Any) -> Any:
+                loras = tuple(getattr(self, "_framevision_runtime_loras", ()) or ())
+                handles: list[tuple[Any, Any]] = []
+                if loras:
+                    try:
+                        device = getattr(self, "_device", None)
+                        dtype = getattr(self, "_dtype", None)
+                        handles, stats = _attach_runtime_lora_hooks(transformer, loras, device, dtype)
+                        ctx["ltx_user_lora_runtime_forward_targets"] = str(stats.get("targets", 0))
+                        ctx["ltx_user_lora_runtime_forward_pairs"] = str(stats.get("pairs", 0))
+                        ctx["ltx_user_lora_runtime_forward_bytes"] = _fmt_bytes(int(stats.get("bytes", 0) or 0))
+                        ctx["ltx_user_lora_runtime_forward_residency"] = str(stats.get("residency", "unknown"))
+                        ctx["ltx_user_lora_runtime_forward_status"] = f"attached {stats.get('targets', 0)} Linear runtime LoRA target(s)"
+                        _record_user_lora_event(
+                            ctx,
+                            "runtime_forward:attach",
+                            f"targets={stats.get('targets', 0)}; pairs={stats.get('pairs', 0)}; bytes={_fmt_bytes(int(stats.get('bytes', 0) or 0))}; residency={stats.get('residency', 'unknown')}",
+                            torch,
+                            echo,
+                        )
+                        if int(stats.get("targets", 0) or 0) <= 0:
+                            raise RuntimeError("FrameVision runtime LoRA found no matching Linear modules. Refusing to continue with silent no-op LoRA.")
+                    except Exception as exc:
+                        ctx["ltx_user_lora_runtime_forward_errors"] = f"{type(exc).__name__}: {exc}"
+                        _record_user_lora_event(ctx, "runtime_forward:error", ctx["ltx_user_lora_runtime_forward_errors"], torch, echo)
+                        raise
+                try:
+                    return original_run(self, transformer, *run_args, **run_kwargs)
+                finally:
+                    for module, original_forward in handles:
+                        try:
+                            module.forward = original_forward
+                        except Exception:
+                            pass
+                    if handles:
+                        try:
+                            torch.cuda.empty_cache()
+                        except Exception:
+                            pass
+
+            setattr(DiffusionStage, "run", _fv_diffusion_stage_run)
+
+        ctx["ltx_user_lora_runtime_forward_patch"] = "YES: DiffusionStage runtime Linear forward hooks; official builder LoRAs stripped"
+        ctx["ltx_user_lora_runtime_forward_status"] = "installed"
+        _record_user_lora_event(ctx, "runtime_forward", ctx["ltx_user_lora_runtime_forward_patch"], torch, echo)
+    except Exception as exc:
+        ctx["ltx_user_lora_runtime_forward_patch"] = f"FAILED patch: {type(exc).__name__}: {exc}"
+        ctx["ltx_user_lora_runtime_forward_errors"] = ctx["ltx_user_lora_runtime_forward_patch"]
+        _record_user_lora_event(ctx, "runtime_forward", ctx["ltx_user_lora_runtime_forward_patch"], torch, echo)
+
+
 def _install_ltx_user_lora_runtime_logger(ctx: Dict[str, Any], torch_module: Any | None = None, echo: bool = True) -> None:
     """Logs-only tracer for real user LoRA loading/application.
 
@@ -5770,6 +7370,24 @@ def _install_ltx_user_lora_runtime_logger(ctx: Dict[str, Any], torch_module: Any
                     detail = f"model={type(meta_model).__module__}.{type(meta_model).__name__}; device={device}; dtype={dtype}; loras={len(lora_tuple)}; " + " | ".join(summaries)
                     ctx["ltx_user_lora_runtime_status"] = "load_model_weights saw user LoRA"
                     _record_user_lora_event(ctx, "load_model_weights:start", detail, torch, echo)
+
+                    # Safety brake: if user LoRA reaches SingleGPUModelBuilder for the
+                    # main LTX transformer while the fast-stream path was requested,
+                    # something failed before the streaming builder took over.  Do NOT
+                    # continue into apply_loras/fuse_lora_weights, because that is the
+                    # exact NVMe/DDR storm path seen in the failed run.
+                    try:
+                        if os.environ.get("FRAMEVISION_LTX_USER_LORA_FAST_STREAM_REQUIRED", "0") == "1":
+                            model_name = f"{type(meta_model).__module__}.{type(meta_model).__name__}"
+                            if "ltx_core.model.transformer" in model_name or model_name.endswith(".LTXModel"):
+                                ctx["ltx_user_lora_runtime_status"] = "ABORTED: user LoRA reached SingleGPU full-fuse path"
+                                _record_user_lora_event(ctx, "safety_abort", "user LoRA reached SingleGPUModelBuilder for main transformer; refused apply_loras/fuse_lora_weights to protect NVMe/RAM", torch, echo)
+                                raise RuntimeError("FrameVision user LoRA fast path failed before streaming builder. Refusing official SingleGPU apply_loras/fuse_lora_weights path to avoid huge NVMe/RAM work. Check main_transformer_streaming_probe/report and upload logs.")
+                    except RuntimeError:
+                        raise
+                    except Exception:
+                        pass
+
                     t0 = time.perf_counter()
                     try:
                         return original_lmw(meta_model, model_path, loras, loader, registry, device, dtype, model_sd_ops, lora_load_device)
@@ -7616,6 +9234,26 @@ def _write_report(ctx: Dict[str, Any], report_path: Path, decision: str, next_st
     for key in [
         "selected_pipeline",
         "selected_module",
+        "ltx_user_lora_fast_stream_forced",
+        "ltx_user_lora_fast_stream_route",
+        "ltx_user_lora_budget_adjust",
+        "ltx_user_lora_budget_total_bytes",
+        "ltx_user_lora_budget_total_gb",
+        "ltx_user_lora_budget_stage1_deduction_gb",
+        "ltx_user_lora_budget_stage2_deduction_gb",
+        "ltx_user_lora_budget_original_stage1_gb",
+        "ltx_user_lora_budget_effective_stage1_gb",
+        "ltx_user_lora_budget_original_stage2_gb",
+        "ltx_user_lora_budget_effective_stage2_gb",
+        "ltx_user_lora_budget_original_hotset_budget_gb",
+        "ltx_user_lora_budget_effective_hotset_budget_gb",
+        "ltx_user_lora_budget_note",
+        "ltx_user_lora_runtime_source_patch",
+        "ltx_user_lora_runtime_source_residency",
+        "ltx_user_lora_runtime_source_bytes",
+        "ltx_user_lora_runtime_source_pairs",
+        "ltx_user_lora_runtime_source_path",
+        "ltx_user_lora_runtime_source_errors",
         "one_stage_lora_guard_status",
         "one_stage_lora_guard_removed",
         "selected_vram_lab_mode",
@@ -7716,8 +9354,16 @@ def _write_report(ctx: Dict[str, Any], report_path: Path, decision: str, next_st
         "ltx_gemma_partial_stream_gate_pinned_budget_gb",
         "ltx_gemma_partial_stream_gate_per_block",
         "ltx_gemma_partial_stream_gate_status",
+        "ltx_gemma_startup_shared_guard",
+        "ltx_gemma_startup_pin_staging",
+        "ltx_gemma_startup_shared_guard_note",
         "ltx_gemma_partial_stream_gate_main_transformer",
         "ltx_gemma_partial_stream_gate_errors",
+        "ltx_gemma_checkpoint_prefix_selected",
+        "ltx_gemma_checkpoint_prefix_candidates",
+        "ltx_gemma_checkpoint_block_indices",
+        "ltx_gemma_checkpoint_non_block_keys",
+        "ltx_gemma_checkpoint_prefix_note",
         "ltx_main_cpu_first_gate_installed",
         "ltx_main_cpu_first_gate_calls",
         "ltx_main_cpu_first_gate_built",
@@ -7731,6 +9377,8 @@ def _write_report(ctx: Dict[str, Any], report_path: Path, decision: str, next_st
         "ltx_main_direct_load_gate_forced_cpu_loads",
         "ltx_main_direct_load_gate_skipped_non_main_loads",
         "ltx_main_direct_load_gate_active_weight_model",
+        "ltx_main_direct_load_gate_checkpoint_independent",
+        "ltx_main_direct_load_gate_last_reason",
         "ltx_main_direct_load_gate_x0_to_intercepts",
         "ltx_main_direct_load_gate_ltx_to_intercepts",
         "ltx_main_direct_load_gate_left_cpu_blocks",
@@ -7815,6 +9463,20 @@ def _write_report(ctx: Dict[str, Any], report_path: Path, decision: str, next_st
         "vram_hot_block_trim_count",
         "vram_emergency_trim_count",
         "vram_policy_warning",
+        "ltx_runtime_hotset_watchdog_enabled",
+        "ltx_runtime_hotset_watchdog_threshold_gb",
+        "ltx_runtime_hotset_watchdog_hold_s",
+        "ltx_runtime_hotset_watchdog_step_gb",
+        "ltx_runtime_hotset_watchdog_hard_threshold_gb",
+        "ltx_runtime_hotset_watchdog_hard_step_gb",
+        "ltx_runtime_hotset_watchdog_min_gb",
+        "ltx_runtime_hotset_watchdog_retune_count",
+        "ltx_runtime_hotset_watchdog_status",
+        "ltx_runtime_hotset_watchdog_pressure",
+        "ltx_runtime_hotset_watchdog_last_driver_free",
+        "ltx_runtime_hotset_watchdog_last_role",
+        "ltx_runtime_hotset_watchdog_last_retune",
+        "ltx_runtime_hotset_watchdog_errors",
         "boundary_finder_enabled",
         "hook_discovery_ran",
         "hook_attachment_attempted",
@@ -7848,6 +9510,13 @@ def _write_report(ctx: Dict[str, Any], report_path: Path, decision: str, next_st
         "cuda_after_final_cleanup",
     ]:
         lines.append(f"{key.replace('_', ' ')}: {ctx.get(key, 'n/a')}")
+    hist_watchdog = ctx.get("ltx_runtime_hotset_watchdog_history")
+    if isinstance(hist_watchdog, list) and hist_watchdog:
+        lines.append("")
+        lines.append("Runtime hotset watchdog retunes")
+        lines.append("------------------------------------------------------------------------------")
+        for item in hist_watchdog[-40:]:
+            lines.append(str(item))
     lines.append("")
     lines.append("Two-stage transition / LoRA gap profiler")
     lines.append("------------------------------------------------------------------------------")
@@ -8241,6 +9910,14 @@ def main() -> int:
     except Exception:
         stable_hotset_budget_gb = 0.0
 
+    stage2_block_limit_gb, stage2_block_limit_enabled, stable_hotset_budget_gb, user_lora_budget_info = _apply_user_lora_budget_reservation(
+        args,
+        ltx_vram_profile,
+        stage2_block_limit_gb,
+        stage2_block_limit_enabled,
+        stable_hotset_budget_gb,
+    )
+
     # These are generic VRAM Lab controls, not LTX-specific behavior. The hook
     # runtime reads them when it creates its residency manager. Stage-specific
     # values are supplied by the current adapter before attaching the core hooks.
@@ -8271,10 +9948,25 @@ def main() -> int:
     ctx: Dict[str, Any] = {
         "selected_pipeline": str(args.pipeline),
         "selected_module": selected_module,
+        "ltx_fast_ic_lora_route": (
+            "YES"
+            if (str(selected_module).strip() == "ltx_pipelines.ic_lora" and not bool(getattr(args, "msr_enabled", False)))
+            else "NO"
+        ),
+        "ltx_fast_ic_lora_neutral_conditioning": (
+            "YES: tiny neutral --video-conditioning strength 0 used for fast IC-LoRA route"
+            if (str(selected_module).strip() == "ltx_pipelines.ic_lora" and not bool(getattr(args, "msr_enabled", False)))
+            else "NO"
+        ),
+        "ltx_fast_ic_lora_neutral_frames": str(int(getattr(args, "fast_iclora_neutral_frames", 17) or 17)),
+        "ltx_fast_ic_lora_neutral_max_dim": str(int(getattr(args, "fast_iclora_neutral_max_dim", 320) or 320)),
         "ltx_safe_audio_load_requested": "YES" if bool(getattr(args, "safe_ltx_audio_load", False)) else "NO",
         "ltx_safe_audio_load_status": "not triggered",
         "ltx_distilled_lora_permanent_skip": str(getattr(args, "_distilled_lora_permanent_skip", "YES: official distilled LoRA path disabled by FrameVision wrapper")),
         "ltx_distilled_lora_permanent_skip_removed": str(getattr(args, "_distilled_lora_permanent_skip_removed", "none")),
+        "ltx_user_lora_fast_stream_forced": "YES" if bool(getattr(args, "_user_lora_fast_stream_forced", False)) else "NO",
+        "ltx_user_lora_fast_stream_route": "forced main transformer block-streaming LoraSource path" if bool(getattr(args, "_user_lora_fast_stream_forced", False)) else "not needed",
+        **user_lora_budget_info,
         "one_stage_lora_guard_status": str(getattr(args, "_one_stage_lora_guard_status", "not checked")),
         "one_stage_lora_guard_removed": str(getattr(args, "_one_stage_lora_guard_removed", "none")),
         "selected_vram_lab_mode": ("off" if str(args.vram_lab).lower().strip() == "off" else "safe"),
@@ -8318,6 +10010,19 @@ def main() -> int:
         "ltx_block_churn_hot_window_mode": "default rolling hot-window",
         "ltx_block_churn_emergency_floor_gb": f"{emergency_free_vram_floor_gb:.2f}",
         "ltx_block_churn_errors": "none",
+        "ltx_runtime_hotset_watchdog_enabled": "YES: runtime-only, no saved checkpoint profile",
+        "ltx_runtime_hotset_watchdog_threshold_gb": f"{max(0.75, float(emergency_free_vram_floor_gb)):.2f}",
+        "ltx_runtime_hotset_watchdog_hold_s": "3.0",
+        "ltx_runtime_hotset_watchdog_step_gb": "0.5",
+        "ltx_runtime_hotset_watchdog_min_gb": "1.5",
+        "ltx_runtime_hotset_watchdog_retune_count": "0",
+        "ltx_runtime_hotset_watchdog_status": "watching after denoise forwards",
+        "ltx_runtime_hotset_watchdog_pressure": "none",
+        "ltx_runtime_hotset_watchdog_last_driver_free": "n/a",
+        "ltx_runtime_hotset_watchdog_last_role": "n/a",
+        "ltx_runtime_hotset_watchdog_last_retune": "none",
+        "ltx_runtime_hotset_watchdog_errors": "none",
+        "ltx_runtime_hotset_watchdog_history": [],
         "vram_profile_note": (
             str(ltx_vram_profile.get("note", "selected LTX VRAM profile"))
             if str(args.vram_lab).lower().strip() != "off" else "off"
@@ -8364,8 +10069,16 @@ def main() -> int:
         "ltx_gemma_partial_stream_gate_pinned_budget_gb": "0",
         "ltx_gemma_partial_stream_gate_per_block": "n/a",
         "ltx_gemma_partial_stream_gate_status": "not attempted",
+        "ltx_gemma_startup_shared_guard": "not attempted",
+        "ltx_gemma_startup_pin_staging": "not attempted",
+        "ltx_gemma_startup_shared_guard_note": "n/a",
         "ltx_gemma_partial_stream_gate_main_transformer": "not attempted",
         "ltx_gemma_partial_stream_gate_errors": "none",
+        "ltx_gemma_checkpoint_prefix_selected": "n/a",
+        "ltx_gemma_checkpoint_prefix_candidates": "n/a",
+        "ltx_gemma_checkpoint_block_indices": "0",
+        "ltx_gemma_checkpoint_non_block_keys": "0",
+        "ltx_gemma_checkpoint_prefix_note": "n/a",
         "ltx_main_cpu_first_gate_installed": "not attempted",
         "ltx_main_cpu_first_gate_calls": "0",
         "ltx_main_cpu_first_gate_built": "0",
@@ -8377,6 +10090,8 @@ def main() -> int:
         "ltx_main_direct_load_gate_targets": "none",
         "ltx_main_direct_load_gate_calls": "0",
         "ltx_main_direct_load_gate_forced_cpu_loads": "0",
+        "ltx_main_direct_load_gate_checkpoint_independent": "not attempted",
+        "ltx_main_direct_load_gate_last_reason": "none",
         "ltx_main_direct_load_gate_x0_to_intercepts": "0",
         "ltx_main_direct_load_gate_ltx_to_intercepts": "0",
         "ltx_main_direct_load_gate_left_cpu_blocks": "0",
@@ -8542,9 +10257,9 @@ def main() -> int:
         "ltx_video_decoder_finalize_guard_after": "none",
         "ltx_video_decoder_finalize_guard_errors": "none",
         "ltx_stage2_step_summary": "none",
-        "main_transformer_streaming_probe": "ON" if bool(getattr(args, "main_transformer_stream_probe", False)) else "OFF",
+        "main_transformer_streaming_probe": "ON" if bool(getattr(args, "main_transformer_stream_probe", False) or getattr(args, "_user_lora_fast_stream_forced", False)) else "OFF",
         "main_transformer_partial_streaming_installed": "NO",
-        "main_transformer_partial_streaming_reason": "disabled" if not bool(getattr(args, "main_transformer_stream_probe", False)) else "not attempted yet",
+        "main_transformer_partial_streaming_reason": "forced by user LoRA fast path" if bool(getattr(args, "_user_lora_fast_stream_forced", False)) else ("disabled" if not bool(getattr(args, "main_transformer_stream_probe", False)) else "not attempted yet"),
         "main_transformer_streaming_builder_reached": "NO",
         "main_transformer_streaming_builder_calls": "0",
         "main_transformer_detected_block_path": "none",
@@ -8573,6 +10288,8 @@ def main() -> int:
         "ltx_realtime_step_events": [],
         "notes": [],
     }
+
+    _configure_latent_preview_runtime(args, ctx)
 
     if ltx_auto_workflow_settings is not None:
         ctx["ltx_auto_workflow_profile_enabled"] = "YES"
@@ -8609,6 +10326,7 @@ def main() -> int:
     module_call_tracer = None
     deep_logger = None
     hooks_mod = None
+    hotset_watchdog_stop = None
     torch = None
     decision = "FAIL"
     next_step = "Wrapper failed before a usable LTX boundary report could be produced."
@@ -8696,7 +10414,13 @@ def main() -> int:
         # leaves VRAM Lab denoise hooks unchanged.
         if args.vram_lab != "off":
             _ltx_quiet_status(ctx, "Preparing VRAM Lab hooks")
-            main_stream_probe_enabled = bool(getattr(args, "main_transformer_stream_probe", False))
+            main_stream_probe_enabled = bool(getattr(args, "main_transformer_stream_probe", False) or getattr(args, "_user_lora_fast_stream_forced", False))
+            if bool(getattr(args, "_user_lora_fast_stream_forced", False)):
+                os.environ["FRAMEVISION_LTX_USER_LORA_FAST_STREAM_REQUIRED"] = "1"
+                ctx["ltx_user_lora_fast_stream_route"] = "forced main transformer block-streaming LoraSource path; SingleGPU full-fuse guarded"
+                ctx.setdefault("notes", []).append("User LoRA detected: forcing bounded main-transformer block streaming so LoRA deltas are applied via LoraSource per block instead of full apply_loras/fuse_lora_weights.")
+            else:
+                os.environ.pop("FRAMEVISION_LTX_USER_LORA_FAST_STREAM_REQUIRED", None)
             _install_ltx_block_streaming_pinned_layout_guard(ctx)
             _install_ltx_gemma_partial_streaming_gate(ctx, allow_main_transformer_streaming=main_stream_probe_enabled)
             ctx["ltx_main_cpu_first_gate_status"] = "not used in this build; replaced by direct load_state_dict gate" if not main_stream_probe_enabled else "not used: main transformer streaming probe enabled"
@@ -8787,6 +10511,12 @@ def main() -> int:
                     torch_module=torch,
                     echo=not bool(args.no_boundary_echo),
                 )
+                # In-step watchdog polling is disabled. Retuning while PyTorch is
+                # inside an active inference forward can mutate tensors/blocks at
+                # an unsafe time and caused "Inference tensors do not track version
+                # counter" failures. Keep watchdog retunes at safe boundaries only.
+                hotset_watchdog_stop = None
+                ctx["ltx_runtime_hotset_watchdog_poller"] = "DISABLED: unsafe during active forward; boundary-only watchdog active"
                 make_boundary_tracer = getattr(hooks_mod, "make_boundary_tracer")
                 make_module_call_tracer = getattr(hooks_mod, "make_module_call_tracer")
                 tracer = make_boundary_tracer(ctx=ctx, label="ltx", torch_module=torch, echo=not bool(args.no_boundary_echo))
@@ -8839,11 +10569,16 @@ def main() -> int:
         _ltx_quiet_status(ctx, "Starting LTX pipeline")
         try:
             _install_ltx_runtime_warning_filters(ctx)
+            _install_native_ltx_latent_preview_hook(ctx)
             _install_ltx_realtime_step_timer(
                 ctx,
                 expected_steps=int(getattr(args, "num_inference_steps", 0) or 0),
                 echo=True,
             )
+            if bool(getattr(args, "_user_lora_runtime_forward_hooks", False)):
+                _install_ltx_user_lora_forward_hook_patch(ctx, torch_module=torch, echo=True)
+            if bool(getattr(args, "_user_lora_fast_stream_forced", False)):
+                _install_ltx_user_lora_runtime_source_patch(ctx, torch_module=torch, echo=True)
             _install_ltx_user_lora_runtime_logger(ctx, torch_module=torch, echo=True)
             _record_user_lora_event(ctx, "module_run", f"before run_module {selected_module}", torch, True)
             _ltx_lora_module_t0 = time.perf_counter()
@@ -8857,6 +10592,12 @@ def main() -> int:
                     deep_logger.mark("ltx_module_run_finally", f"{selected_module} finished/raised; entering wrapper post-run cleanup")
                 except Exception:
                     pass
+            if hotset_watchdog_stop is not None:
+                try:
+                    hotset_watchdog_stop()
+                except Exception:
+                    pass
+                hotset_watchdog_stop = None
             if module_call_tracer is not None:
                 try:
                     module_call_tracer.stop()
@@ -8929,6 +10670,12 @@ def main() -> int:
                 next_step = "LTX completed and hook discovery ran, but no safe hook point fired yet. Use the listed candidate module class/path with block samples as the next exact LTX hook target."
         return 0
     except BaseException as exc:
+        if hotset_watchdog_stop is not None:
+            try:
+                hotset_watchdog_stop()
+            except Exception:
+                pass
+            hotset_watchdog_stop = None
         if module_call_tracer is not None:
             try:
                 module_call_tracer.stop()

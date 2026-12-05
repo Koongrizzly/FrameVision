@@ -36,6 +36,88 @@ Requires (UI python):
 
 from __future__ import annotations
 
+
+# --- FrameVision media-explorer results opener ------------------------------
+def _fv_open_results_in_media_explorer(widget, folder, preset="images") -> bool:
+    """Open/scan a results folder in FrameVision Media Explorer when embedded.
+
+    Falls back to the operating-system file explorer when the main FrameVision
+    helper is not available (for standalone tool runs).
+    """
+    try:
+        from pathlib import Path as _Path
+        _folder = _Path(folder).expanduser()
+        try:
+            _folder.mkdir(parents=True, exist_ok=True)
+        except Exception:
+            pass
+        _folder_s = str(_folder)
+    except Exception:
+        return False
+
+    def _try_main(_mw) -> bool:
+        try:
+            if _mw is not None and hasattr(_mw, "open_media_explorer_folder"):
+                try:
+                    _mw.open_media_explorer_folder(_folder_s, preset=preset, include_subfolders=False)
+                    return True
+                except TypeError:
+                    kwargs = {"include_subfolders": False}
+                    if preset == "images":
+                        kwargs.update({"want_images": True, "want_videos": False, "want_audio": False})
+                    elif preset == "videos":
+                        kwargs.update({"want_images": False, "want_videos": True, "want_audio": False})
+                    elif preset == "audio":
+                        kwargs.update({"want_images": False, "want_videos": False, "want_audio": True})
+                    _mw.open_media_explorer_folder(_folder_s, **kwargs)
+                    return True
+        except Exception:
+            pass
+        return False
+
+    try:
+        _w = widget
+        while _w is not None:
+            if _try_main(_w):
+                return True
+            try:
+                _w = _w.parent()
+            except Exception:
+                break
+    except Exception:
+        pass
+
+    try:
+        from PySide6.QtWidgets import QApplication as _QApplication
+        _app = _QApplication.instance()
+        if _app is not None:
+            for _w in _app.topLevelWidgets():
+                if _try_main(_w):
+                    return True
+    except Exception:
+        pass
+
+    try:
+        from PySide6.QtGui import QDesktopServices as _QDesktopServices
+        from PySide6.QtCore import QUrl as _QUrl
+        _QDesktopServices.openUrl(_QUrl.fromLocalFile(_folder_s))
+        return True
+    except Exception:
+        pass
+
+    try:
+        import os as _os, sys as _sys, subprocess as _subprocess
+        if _os.name == "nt":
+            _os.startfile(_folder_s)  # type: ignore[attr-defined]
+        elif _sys.platform == "darwin":
+            _subprocess.Popen(["open", _folder_s])
+        else:
+            _subprocess.Popen(["xdg-open", _folder_s])
+        return True
+    except Exception:
+        return False
+# ---------------------------------------------------------------------------
+
 import json
 import os
 import shlex
@@ -122,6 +204,25 @@ def _scan(folder: Path, exts: tuple[str, ...]) -> List[Path]:
             items.append(p)
     return sorted(items)
 
+
+
+def _shared_model_file(model_dir: str, filename: str) -> Path:
+    try:
+        root = Path(model_dir).resolve().parent
+    except Exception:
+        root = Path.cwd()
+    return root / "shared" / filename
+
+def _resolve_shared_model_file(model_dir: str, value: str) -> str:
+    value = str(value or "")
+    if value and Path(value).exists():
+        return value
+    name = Path(value).name
+    if name == "Qwen3-8B-Q5_K_M.gguf":
+        shared = _shared_model_file(model_dir, name)
+        if shared.exists():
+            return str(shared)
+    return value
 
 # -----------------------------
 # Data
@@ -404,6 +505,14 @@ class MainWindow(QtWidgets.QMainWindow):
         self._update_cmd_preview()
         self._save_settings()
 
+        # Fancy banner: shared working QLabel style and per-tab default palette.
+        try:
+            from helpers.fancy_banner import install_fancy_banner
+        except ModuleNotFoundError:
+            from fancy_banner import install_fancy_banner
+        install_fancy_banner(self, 'Flux Klein Image Editor', 'images')
+        
+
     # -------- settings --------
 
     def _settings_path(self) -> Path:
@@ -635,12 +744,13 @@ class MainWindow(QtWidgets.QMainWindow):
 
         # Output helpers
         out_row = QtWidgets.QHBoxLayout()
-        self.btn_open_out = QtWidgets.QPushButton("Open output folder")
+        self.btn_open_out = QtWidgets.QPushButton("View results")
         self.btn_save_copy = QtWidgets.QPushButton("Save copy…")
         self.btn_copy_path = QtWidgets.QPushButton("Copy output path")
         self.chk_use_queue = QtWidgets.QCheckBox("Use queue")
         self.chk_use_queue.setChecked(True)
-        out_row.addWidget(self.btn_open_out)
+        # Keep View results in the sticky footer with Generate.
+        # Save/copy helpers stay in the scrolled output-helper row.
         out_row.addWidget(self.btn_save_copy)
         out_row.addWidget(self.btn_copy_path)
         out_row.addStretch(1)
@@ -698,7 +808,13 @@ class MainWindow(QtWidgets.QMainWindow):
         bottom_layout = QtWidgets.QHBoxLayout(bottom)
         bottom_layout.setContentsMargins(0, 0, 0, 0)
         bottom_layout.setSpacing(8)
+        self.btn_open_out.setMinimumHeight(42)
+        try:
+            self.btn_open_out.setMinimumWidth(160)
+        except Exception:
+            pass
         bottom_layout.addWidget(self.btn_run, 1)
+        bottom_layout.addWidget(self.btn_open_out, 0)
         outer.addWidget(bottom, 0)
 
         # Signals
@@ -721,7 +837,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.btn_lora.clicked.connect(lambda: self._browse_and_set_combo(self.lora_combo, "LoRA adapter", "LoRA (*.safetensors *.ckpt *.pt);;All files (*.*)"))
 
         self.btn_run.clicked.connect(self._run)
-        self.btn_open_out.clicked.connect(self._open_output_folder)
+        self.btn_open_out.clicked.connect(self._view_results)
         self.btn_save_copy.clicked.connect(self._save_copy)
         self.btn_copy_path.clicked.connect(self._copy_output_path)
         self.btn_fit.clicked.connect(lambda: self.preview.fitInView(self.preview.sceneRect(), QtCore.Qt.AspectRatioMode.KeepAspectRatio))
@@ -867,9 +983,13 @@ class MainWindow(QtWidgets.QMainWindow):
                     elif "flux" in name_l and "vae" not in name_l:
                         loras_fallback.append(p)
 
+        shared_qwen8 = _shared_model_file(str(base), "Qwen3-8B-Q5_K_M.gguf")
+        if shared_qwen8.exists() and shared_qwen8 not in ggufs:
+            ggufs.insert(0, shared_qwen8)
+
         # Build lists
         flux = [p for p in ggufs if "flux" in p.name.lower() and "klein" in p.name.lower()]
-        llm = [p for p in ggufs if "qwen" in p.name.lower() and "4b" in p.name.lower()]
+        llm = [p for p in ggufs if "qwen" in p.name.lower() and (("4b" in p.name.lower()) or ("8b" in p.name.lower()))]
         vae = [p for p in safes if "vae" in p.name.lower() and ("flux2" in p.name.lower() or "flux" in p.name.lower())]
 
         loras = loras_strict if loras_strict else loras_fallback
@@ -889,7 +1009,14 @@ class MainWindow(QtWidgets.QMainWindow):
             # preferred first
             items_sorted = sorted(items, key=lambda x: (0 if preferred and preferred in x.name.lower() else 1, x.name.lower()))
             for pth in items_sorted:
-                rel = str(pth.relative_to(base)) if base.exists() else pth.name
+                try:
+                    rel = str(pth.relative_to(base)) if base.exists() else pth.name
+                except Exception:
+                    # Shared text encoders live outside klein4b_gguf, so show a clean label instead of crashing.
+                    try:
+                        rel = str(pth.relative_to(Path(self.paths.root) / "models"))
+                    except Exception:
+                        rel = pth.name
                 combo.addItem(rel, str(pth))
             combo.blockSignals(False)
             # restore selection
@@ -901,7 +1028,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 combo.setCurrentIndex(0)
 
         refill(self.flux_combo, flux, "q4_k_m", getattr(self.models, "diffusion_model", ""))
-        refill(self.llm_combo, llm, "q4_k_m", getattr(self.models, "llm_model", ""))
+        refill(self.llm_combo, llm, "q4_k_m", _resolve_shared_model_file(str(base), getattr(self.models, "llm_model", "")))
         # prefer flux2_ae
         preferred_vae = "flux2_ae"
         refill(self.vae_combo, vae, preferred_vae, getattr(self.models, "vae_file", ""))
@@ -1072,6 +1199,9 @@ class MainWindow(QtWidgets.QMainWindow):
             self._set_size(w, h)
         except Exception as e:
             QtWidgets.QMessageBox.warning(self, "Failed", str(e))
+
+    def _view_results(self):
+        _fv_open_results_in_media_explorer(self, Path(self.paths.out_dir), preset="images")
 
     def _open_output_folder(self):
         out_dir = Path(self.paths.out_dir)
@@ -1382,3 +1512,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

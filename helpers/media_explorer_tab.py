@@ -1823,6 +1823,14 @@ class MediaExplorerTab(QtWidgets.QWidget):
         self._clip_paths: List[str] = []
         self._pending_paste: Optional[Dict[str, Any]] = None
 
+        # Fancy banner: shared working QLabel style and per-tab default palette.
+        try:
+            from helpers.fancy_banner import install_fancy_banner
+        except ModuleNotFoundError:
+            from fancy_banner import install_fancy_banner
+        install_fancy_banner(self, 'Media & JSON Explorer', 'explorer')
+        
+
     # ---------- UI ----------
 
     def _build_ui(self) -> None:

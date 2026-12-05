@@ -133,8 +133,10 @@ def enqueue(job_type, input_path=None, out_dir=None, factor=None, model=None, fm
                     cmd_txt = cmd.lower()
             except Exception:
                 cmd_txt = ''
-            if eng == 'seedvr2' or ('seedvr2' in cmd_txt) or ('inference_cli.py' in cmd_txt and 'seedvr2' in cmd_txt):
+            if eng.startswith('seedvr2') or ('seedvr2_community_runner.py' in cmd_txt) or ('seedvr2_official_runner.py' in cmd_txt) or ('seedvr2' in cmd_txt) or ('inference_cli.py' in cmd_txt and 'seedvr2' in cmd_txt):
                 return enqueue_seedvr2(job)
+            if eng == 'hypir' or ('hypir_runner.py' in cmd_txt) or ('hypir_queue_chain.py' in cmd_txt):
+                return enqueue_hypir(job)
         except Exception:
             pass
         # Default: treat as external command job
@@ -264,6 +266,59 @@ def enqueue_tool_job(job_type: str, input_path: str, out_dir: str, args: dict, p
     d = jobs_dirs()
     args = _fv_fix_hunyuan15_args(args or {})
     return make_job_json(job_type, input_path, out_dir, args or {}, str(d['pending']), priority=int(priority))
+
+def enqueue_ostris_lora_training(config_path: str, job_name: str, output_dir: str, priority: int = 450):
+    """Queue an Ostris AI Toolkit LoRA training run in FrameVision's main queue."""
+    from pathlib import Path as _P
+    root = _P(__file__).resolve().parents[1]
+    cfg = _P(str(config_path)).resolve()
+    repo = root / "models" / "ostris" / "ai-toolkit"
+    env = root / "environments" / ".ostris"
+    py = env / ("python.exe" if os.name == "nt" else "bin/python")
+    if not cfg.is_file():
+        raise FileNotFoundError(f"AI Toolkit config not found: {cfg}")
+    if not (repo / "run.py").is_file():
+        raise FileNotFoundError(f"AI Toolkit backend not found: {repo / 'run.py'}")
+    if not py.is_file():
+        raise FileNotFoundError(f"Ostris Python environment not found: {py}")
+    out = _P(str(output_dir)).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    safe_name = str(job_name or cfg.stem).strip() or cfg.stem
+    log_file = root / "logs" / f"ostris_queue_{safe_name}.log"
+    args = {
+        "cmd": [str(py), "run.py", str(cfg)],
+        "cwd": str(repo),
+        "log_file": str(log_file),
+        "label": f"LoRA Train - {safe_name}",
+        "title": f"LoRA Train - {safe_name}",
+        "engine": "ostris_lora",
+        "queue_family": "ostris_lora",
+        "config_path": str(cfg),
+        "job_name": safe_name,
+    }
+    return enqueue_tool_job("ostris_lora_train", str(cfg), str(out), args, priority=int(priority))
+
+
+def enqueue_musicclip_tool_job(input_path: str, out_dir: str, args: dict, priority: int = 560):
+    """Queue a Music Clip Creator helper command with metadata for footer mirroring.
+
+    It still uses the proven tools_ffmpeg worker path, but marks the job so
+    Music Clip Creator can find the matching queue JSON/log reliably and keep
+    showing progress in its sticky footer.
+    """
+    data = dict(args or {})
+    data.setdefault("queue_family", "musicclip")
+    data.setdefault("engine", "musicclip")
+    data.setdefault("progress_owner", "Music Clip Creator")
+    return enqueue_tool_job("tools_ffmpeg", input_path, out_dir, data, priority=priority)
+
+def enqueue_musicclip_ltx_tool_job(input_path: str, out_dir: str, args: dict, priority: int = 570):
+    """Queue a Music Clip Creator LTX full-run helper with metadata for UI progress."""
+    data = dict(args or {})
+    data.setdefault("queue_family", "musicclip_ltx")
+    data.setdefault("engine", "musicclip_ltx")
+    data.setdefault("progress_owner", "Music Clip Creator LTX")
+    return enqueue_tool_job("tools_ffmpeg", input_path, out_dir, data, priority=priority)
 def _fv_first_existing_python(env_dir: Path) -> Path | None:
     """Return the first Python executable inside a portable FrameVision env."""
     try:
@@ -360,6 +415,8 @@ def enqueue_chroma_generate(settings: dict, priority: int = 610):
         "offload_cpu": offload_cpu,
         "env_python": str(py),
         "cli_py": str(helper),
+        "assistant_origin": data.get("assistant_origin", ""),
+        "assistant_chat_only": bool(data.get("assistant_chat_only", False)),
     }
     return enqueue_tool_job("chroma_generate", "", str(out_dir), args, priority=int(priority))
 def default_ideogram4_outdir():
@@ -432,8 +489,262 @@ def enqueue_ideogram4_generate(settings: dict, priority: int = 610):
         'output_dir': str(out_dir),
         'out_file': out_file,
         'outfile': out_file,
+        'assistant_origin': str(getattr(inner, 'assistant_origin', '') or getattr(getattr(inner, 'cfg', None), 'assistant_origin', '') or ''),
+        'assistant_chat_only': bool(getattr(inner, 'assistant_chat_only', False) or getattr(getattr(inner, 'cfg', None), 'assistant_chat_only', False)),
     }
     return enqueue_tool_job('ideogram4_generate', '', str(out_dir), args, priority=int(priority))
+
+def default_krea2_outdir():
+    base = _base_root()
+    d = base / 'output' / 'images' / 'krea2'
+    d.mkdir(parents=True, exist_ok=True)
+    return str(d)
+
+
+def enqueue_krea2_generate(settings: dict, priority: int = 610):
+    """Queue one Krea 2 GGUF image generation job for the FrameVision worker."""
+    root = _base_root()
+    data = dict(settings or {})
+
+    def _text(key: str, default: str = '') -> str:
+        try:
+            return str(data.get(key, default) or '')
+        except Exception:
+            return default
+
+    def _int(key: str, default: int) -> int:
+        try:
+            return int(data.get(key, default))
+        except Exception:
+            try:
+                return int(float(data.get(key, default)))
+            except Exception:
+                return int(default)
+
+    prompt = _text('prompt').strip()
+    if not prompt:
+        raise RuntimeError('Prompt is empty.')
+
+    out_dir = Path(_text('output_dir') or default_krea2_outdir())
+    if not out_dir.is_absolute():
+        out_dir = root / out_dir
+    out_dir = out_dir.resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    cmd = data.get('cmd') or data.get('ffmpeg_cmd')
+    out_file = _text('out_file') or _text('outfile') or _text('output_path')
+    if not out_file:
+        stamp = _time.strftime('%Y%m%d_%H%M%S') + f"_{int((_time.time() % 1.0) * 1000):03d}"
+        out_file = str(out_dir / f'krea2_gguf_{stamp}.png')
+
+    if not cmd:
+        sdcli = _text('sdcli') or str(root / 'presets' / 'bin' / ('sd-cli.exe' if os.name == 'nt' else 'sd-cli'))
+        model = _text('model')
+        llm = _text('llm')
+        vae = _text('vae')
+        def _abs(p: str) -> str:
+            pp = Path(str(p).strip().strip('"'))
+            if not pp.is_absolute():
+                pp = root / pp
+            return str(pp)
+        cmd = [
+            _abs(sdcli),
+            '--diffusion-model', _abs(model),
+            '--llm', _abs(llm),
+            '--vae', _abs(vae),
+            '-p', prompt,
+            '--steps', str(_int('steps', 8)),
+            '--cfg-scale', str(data.get('cfg', 1.0)),
+            '--guidance', str(data.get('guidance', 3.5)),
+            '--width', str(_int('width', 1024)),
+            '--height', str(_int('height', 1024)),
+            '--seed', str(_int('seed', -1)),
+            '--batch-count', str(_int('batch', 1)),
+            '--output', str(out_file),
+        ]
+        negative = _text('negative')
+        if negative:
+            cmd += ['--negative-prompt', negative]
+        try:
+            flow = float(data.get('flow_shift', 1.15))
+            if flow >= 0:
+                cmd += ['--flow-shift', str(flow)]
+        except Exception:
+            pass
+        init_img = _text('init_img')
+        if init_img:
+            cmd += ['--init-img', _abs(init_img), '--strength', str(data.get('strength', 0.75))]
+        if bool(data.get('diffusion_fa', True)):
+            cmd.append('--diffusion-fa')
+        if bool(data.get('offload', False)):
+            cmd.append('--offload-to-cpu')
+        if bool(data.get('vae_tiling', False)):
+            cmd.append('--vae-tiling')
+        if bool(data.get('disable_metadata', False)):
+            cmd.append('--disable-image-metadata')
+        if bool(data.get('verbose', True)):
+            cmd.append('-v')
+        backend = _text('backend')
+        if backend:
+            cmd += ['--backend', backend]
+        params_backend = _text('params_backend')
+        if params_backend:
+            cmd += ['--params-backend', params_backend]
+        sampler = _text('sampler')
+        if sampler and sampler != 'auto':
+            cmd += ['--sampling-method', sampler]
+        scheduler = _text('scheduler')
+        if scheduler and scheduler != 'auto':
+            cmd += ['--scheduler', scheduler]
+        extra = _text('extra_args')
+        if extra:
+            try:
+                import shlex as _shlex
+                cmd += _shlex.split(extra)
+            except Exception:
+                cmd += extra.split()
+
+    preview = prompt.replace('\n', ' ').strip()[:80] or 'Krea 2 GGUF'
+    label = _text('label') or ('Krea 2 GGUF: ' + preview)
+    args = {
+        'label': label,
+        'engine': 'krea2_gguf',
+        'ffmpeg_cmd': list(cmd) if isinstance(cmd, (list, tuple)) else cmd,
+        'cmd': list(cmd) if isinstance(cmd, (list, tuple)) else cmd,
+        'cwd': _text('cwd') or str(root),
+        'outfile': str(out_file),
+        'out_file': str(out_file),
+        'output_path': str(out_file),
+        'scan_dir': _text('scan_dir') or str(out_dir),
+        'scan_ext': _text('scan_ext') or '.png',
+        'prompt': prompt,
+        'negative': _text('negative'),
+        'width': _int('width', 1024),
+        'height': _int('height', 1024),
+        'steps': _int('steps', 8),
+        'seed': _int('seed', -1),
+        'batch': _int('batch', 1),
+        'model': _text('model'),
+        'llm': _text('llm'),
+        'vae': _text('vae'),
+    }
+    return enqueue_tool_job('krea2_generate', '', str(out_dir), args, priority=int(priority))
+
+def default_boogu_outdir(mode: str = 'normal'):
+    base = _base_root()
+    if str(mode or '').lower() == 'edit':
+        d = base / 'output' / 'edits' / 'boogu'
+    else:
+        d = base / 'output' / 'images' / 'boogu'
+    d.mkdir(parents=True, exist_ok=True)
+    return str(d)
+
+
+def enqueue_boogu_generate(settings: dict, priority: int = 610):
+    """Queue one Boogu Image sd-cli job for the FrameVision worker."""
+    root = _base_root()
+    data = dict(settings or {})
+
+    def _text(key: str, default: str = '') -> str:
+        try:
+            return str(data.get(key, default) or '')
+        except Exception:
+            return default
+
+    def _int(key: str, default: int) -> int:
+        try:
+            return int(data.get(key, default))
+        except Exception:
+            try:
+                return int(float(data.get(key, default)))
+            except Exception:
+                return int(default)
+
+    mode = _text('mode', 'normal').strip().lower() or 'normal'
+    prompt = _text('prompt').strip()
+    out_dir = Path(_text('output_dir') or default_boogu_outdir(mode))
+    if not out_dir.is_absolute():
+        out_dir = root / out_dir
+    out_dir = out_dir.resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    cmd = data.get('cmd') or data.get('ffmpeg_cmd')
+    if not cmd:
+        raise RuntimeError('Boogu queue job is missing cmd/ffmpeg_cmd.')
+
+    preview = prompt.replace('\n', ' ').strip()[:80] or ('Boogu Image ' + mode)
+    label = _text('label') or ('Boogu Image: ' + preview)
+    if label.lower() in ('boogu image create', 'boogu image edit') and preview:
+        label = label + ' — ' + preview
+
+    args = {
+        'label': label,
+        'engine': 'boogu_image',
+        'mode': mode,
+        'ffmpeg_cmd': list(cmd) if isinstance(cmd, (list, tuple)) else cmd,
+        'cmd': list(cmd) if isinstance(cmd, (list, tuple)) else cmd,
+        'cwd': _text('cwd') or str(root),
+        'scan_dir': _text('scan_dir') or str(out_dir),
+        'scan_ext': _text('scan_ext') or '.png',
+        'prompt': prompt,
+        'width': _int('width', 1024),
+        'height': _int('height', 1024),
+        'steps': _int('steps', 4 if mode == 'normal' else 20),
+        'seed': _int('seed', -1),
+    }
+    return enqueue_tool_job('boogu_generate', '', str(out_dir), args, priority=int(priority))
+
+
+def default_mage_outdir():
+    base = _base_root()
+    d = base / 'output' / 'images' / 'mage'
+    d.mkdir(parents=True, exist_ok=True)
+    return str(d)
+
+
+def enqueue_mage_generate(settings: dict, priority: int = 610):
+    """Queue one Mage Image helper generation job for the FrameVision worker."""
+    root = _base_root()
+    data = dict(settings or {})
+
+    def _text(key: str, default: str = '') -> str:
+        try:
+            return str(data.get(key, default) or '')
+        except Exception:
+            return default
+
+    def _int(key: str, default: int) -> int:
+        try:
+            return int(data.get(key, default))
+        except Exception:
+            try:
+                return int(float(data.get(key, default)))
+            except Exception:
+                return int(default)
+
+    prompt = _text('prompt').strip()
+    out_dir = Path(_text('output_dir') or default_mage_outdir())
+    if not out_dir.is_absolute():
+        out_dir = root / out_dir
+    out_dir = out_dir.resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cmd = data.get('cmd') or data.get('ffmpeg_cmd')
+    if not cmd:
+        raise RuntimeError('Mage queue job is missing cmd/ffmpeg_cmd.')
+    preview = prompt.replace('\n', ' ').strip()[:80] or 'Mage Image'
+    label = _text('label') or ('Mage Image: ' + preview)
+    args = {
+        'label': label, 'engine': 'mage_image', 'queue_family': 'mage', 'progress_owner': 'Mage Image',
+        'ffmpeg_cmd': list(cmd) if isinstance(cmd, (list, tuple)) else cmd,
+        'cmd': list(cmd) if isinstance(cmd, (list, tuple)) else cmd,
+        'cwd': _text('cwd') or str(root), 'env': data.get('env') if isinstance(data.get('env'), dict) else {},
+        'scan_dir': _text('scan_dir') or str(out_dir), 'scan_ext': _text('scan_ext') or '.png',
+        'prompt': prompt, 'width': _int('width', 1024), 'height': _int('height', 1024),
+        'steps': _int('steps', 4), 'seed': _int('seed', -1), 'request_path': _text('request_path'),
+    }
+    return enqueue_tool_job('mage_generate', '', str(out_dir), args, priority=int(priority))
+
+
 def enqueue_ace_step15(cfg_path: str, out_dir: str, env_python: str, cli_py: str, project_root: str, label: str="Ace-Step 1.5", hide_console: bool=True, priority: int=620):
     """Convenience wrapper to enqueue an Ace-Step 1.5 job.
     The Ace-Step 1.5 UI writes a TOML config first, then enqueues the job so it is
@@ -960,21 +1271,39 @@ def add_job(input_path: str, out_dir: str, factor: int, model: str):
 def _infer_seedvr2_input_from_cmd(cmd):
     try:
         if isinstance(cmd, (list, tuple)):
-            parts=list(cmd)
+            parts = list(cmd)
         elif isinstance(cmd, str):
             import shlex
-            parts=shlex.split(cmd)
+            parts = shlex.split(cmd)
         else:
             return ''
-        # heuristic: input is first argument after inference_cli.py
+
+        # Current FrameVision launches SeedVR2 through seedvr2_community_runner.py
+        # or seedvr2_official_runner.py and supplies the real media as an explicit
+        # --input argument. Resolve
+        # that FIRST.  Looking immediately after inference_cli.py would return
+        # the literal token '--input' from the wrapper command.
+        for i, part in enumerate(parts):
+            if str(part) == '--input' and i + 1 < len(parts):
+                return str(parts[i + 1])
+            if isinstance(part, str) and part.startswith('--input='):
+                return str(part).split('=', 1)[1]
+
+        # Direct inference_cli.py invocation: first non-option positional token
+        # after the script is the input media.
         for i, part in enumerate(parts):
             if isinstance(part, str) and part.lower().endswith('inference_cli.py'):
-                if i+1 < len(parts):
-                    return str(parts[i+1])
-        # fallback: first existing file path in args
+                for nxt in parts[i + 1:]:
+                    s = str(nxt)
+                    if s and not s.startswith('-'):
+                        return s
+                break
+
+        # Last fallback: prefer an existing media file rather than python/script paths.
         import os
+        media_exts = ('.mp4','.mov','.mkv','.avi','.webm','.m4v','.mpg','.mpeg','.wmv','.png','.jpg','.jpeg','.webp')
         for part in parts:
-            if isinstance(part, str) and os.path.exists(part):
+            if isinstance(part, str) and part.lower().endswith(media_exts) and os.path.exists(part):
                 return part
     except Exception:
         pass
@@ -1005,13 +1334,50 @@ def enqueue_seedvr2(job: dict):
         # SeedVR2 is mostly video; default to video upscale folder
         out_dir = default_outdir(True, 'upscale')
     # Ensure UI and worker have the fields they expect
-    args.setdefault('engine', 'seedvr2')
+    # Keep SeedVR2 as a first-class external command. Do not turn it into an
+    # upscale_video/upscale_photo job: those worker paths perform their own
+    # extraction, FPS selection and delivery encode.
+    args['engine'] = 'seedvr2'
+    args.setdefault('label', str(job.get('label') or job.get('name') or 'SeedVR2'))
     args.setdefault('outfile', out_file)
     args.setdefault('output', out_file)
     args.setdefault('cwd', job.get('cwd'))
     if job.get('env') is not None:
         args['env'] = job.get('env')
     return make_job_json('seedvr2', inp, out_dir, args, str(d['pending']), priority=500)
+def enqueue_hypir(job: dict):
+    """Enqueue HYPIR as a first-class visible queue entry using tools_ffmpeg.
+
+    Preserves the exact HYPIR command instead of converting it into the generic
+    Real-ESRGAN upscale_photo/upscale_video signature.  Existing source media is
+    kept as job input so the Queue UI can show the real file/thumbnail.
+    """
+    from helpers.job_helper import make_job_json
+    import os as _os
+    d = jobs_dirs()
+    args = dict(job) if isinstance(job, dict) else {'job': job}
+    cmd = args.get('cmd') or args.get('command') or args.get('ffmpeg_cmd')
+    if not cmd:
+        raise RuntimeError('enqueue_hypir: missing job["cmd"]')
+    inp = str(args.get('input') or '').strip()
+    out_file = str(args.get('output') or args.get('outfile') or args.get('out_file') or '').strip()
+    out_dir = str(args.get('out_dir') or '').strip()
+    if not out_dir and out_file:
+        out_dir = _os.path.dirname(out_file)
+    if not out_dir:
+        out_dir = default_outdir(bool(str(inp).lower().endswith(('.mp4','.mov','.avi','.mkv','.webm','.m4v','.mpg','.mpeg','.wmv','.gif'))), 'upscale')
+    args.setdefault('engine', 'hypir')
+    args.setdefault('label', 'Upscale (HYPIR)')
+    args.setdefault('outfile', out_file)
+    args.setdefault('output', out_file)
+    args.setdefault('cwd', job.get('cwd'))
+    if job.get('env') is not None:
+        args['env'] = job.get('env')
+    # Avoid copying top-level routing fields redundantly.
+    args.pop('input', None)
+    args.pop('out_dir', None)
+    return make_job_json('tools_ffmpeg', inp, out_dir, args, str(d['pending']), priority=500)
+
 def enqueue_external(job: dict):
     """Enqueue a single external command job via tools_ffmpeg.
     Expected job keys include:
@@ -1200,6 +1566,76 @@ def enqueue_ltx23_generate(job: dict):
     args = dict(job or {})
     args.setdefault("engine", "ltx23")
     return enqueue_external(args)
+
+
+def enqueue_planner_generate(job: dict, out_dir: str = '', title: str = '', slug: str = '', priority: int = 120):
+    """Enqueue a real Planner pipeline job for the FrameVision worker.
+
+    This is different from the old Planner "queue lock" job.  The worker owns
+    the actual Planner pipeline now; the UI only writes the job payload into
+    jobs/pending and can be closed/restarted without pretending to run locally.
+    """
+    try:
+        from helpers.job_helper import make_job_json
+    except Exception:
+        from job_helper import make_job_json
+    try:
+        import json as _json
+        import time as _time
+        d = jobs_dirs()
+        payload = dict(job or {})
+        out_dir = str(out_dir or payload.get('out_dir') or default_outdir(True, 'planner')).strip()
+        if not out_dir:
+            out_dir = default_outdir(True, 'planner')
+        od = Path(out_dir)
+        od.mkdir(parents=True, exist_ok=True)
+        job_id = str(payload.get('job_id') or payload.get('id') or '').strip()
+        title = str(title or payload.get('title') or '').strip()
+        slug = str(slug or payload.get('slug') or '').strip()
+        label_base = title or payload.get('prompt') or job_id or 'Planner job'
+        label = 'Planner: ' + str(label_base).replace('\n', ' ').strip()[:90]
+
+        marker = od / '_planner_queue_job.txt'
+        try:
+            marker.write_text(
+                f"label={label}\n"
+                f"planner_job_id={job_id}\n"
+                f"created_at={_time.strftime('%Y-%m-%d %H:%M:%S')}\n",
+                encoding='utf-8',
+            )
+        except Exception:
+            pass
+
+        args = {
+            'planner_job': payload,
+            'out_dir': str(od),
+            'title': title,
+            'slug': slug,
+            'label': label,
+            'engine': 'planner',
+            'worker_mode': 'real_planner_pipeline',
+        }
+        qid = make_job_json('planner_generate', str(marker), str(od), args, str(d['pending']), priority=int(priority))
+        try:
+            # Add the real FrameVision queue id to the marker so Planner can later
+            # count pending/running/done status without using a fake done flag.
+            prev = marker.read_text(encoding='utf-8', errors='replace') if marker.exists() else ''
+            marker.write_text(
+                prev
+                + f"fv_job_id={qid}\n"
+                + f"pending_dir={d.get('pending')}\n"
+                + f"out_dir={od}\n",
+                encoding='utf-8',
+            )
+        except Exception:
+            pass
+        return qid
+    except Exception as e:
+        try:
+            print('[queue] enqueue_planner_generate failed:', e)
+        except Exception:
+            pass
+        return False
 # -----------------------------------------------------------------------------
 def enqueue_resize_job(input_path: str, out_dir: str, cmd, outfile: str = '', label: str = 'Resize') -> bool:
     """Enqueue a resize/convert FFmpeg job using the generic external runner.
@@ -1217,8 +1653,15 @@ def enqueue_resize_job(input_path: str, out_dir: str, cmd, outfile: str = '', la
             'cmd': list(cmd) if isinstance(cmd, (list, tuple)) else cmd,
             'label': str(label or 'Resize').strip() or 'Resize',
             'outfile': str(outfile or '').strip(),
+            'engine': 'resize',
         }
         inp = str(input_path or '').strip()
+        try:
+            _ip = Path(inp)
+            if _ip.name.startswith('resize_current_') and _ip.parent.name.lower() == 'temp':
+                args['cleanup_input_after_success'] = True
+        except Exception:
+            pass
         if not inp:
             inp = str((Path(out_dir) / '_resize_job.txt').resolve())
             try:
@@ -1257,17 +1700,26 @@ def enqueue_txt2img(job: dict) -> bool:
             "lora_path","lora_scale","lora2_path","lora2_scale",
             "attn_slicing","vae_device","gpu_index","threads",
             "format","filename_template","hires_helper","fit_check",
-            "vram_profile","engine"
+            "vram_profile","engine",
+            # Z-Image GGUF selective edit / img2img
+            "selective_edit","source_image","mask_image","init_image_enabled","init_image",
+            "img2img_strength","strength","gguf_model_path","gguf_instruct_path","gguf_vae_path",
+            "sd_cli_path","temp_job_dir","keep_temp","model_name","model","backend",
+            "assistant_origin","assistant_chat_only"
         ]
         base = {k: job.get(k) for k in keys if k in job}
         base["label"] = preview
         # Avoid SDXL model name bleeding into Z-Image queue rows
         try:
             ek = str(job.get('engine') or '').lower().strip()
-            if ek == 'zimage':
+            if ek in ('zimage', 'zimage_gguf'):
                 base.pop('model_path', None)
-                base.setdefault('model_name', 'Z-Image-Turbo')
-                base.setdefault('model', 'Z-Image-Turbo')
+                if ek == 'zimage_gguf' and base.get('selective_edit'):
+                    base.setdefault('model_name', 'Z-Image-Turbo GGUF Selective Edit')
+                    base.setdefault('model', 'Z-Image-Turbo GGUF Selective Edit')
+                else:
+                    base.setdefault('model_name', 'Z-Image-Turbo')
+                    base.setdefault('model', 'Z-Image-Turbo')
         except Exception:
             pass
         # seeds fan-out
@@ -1430,185 +1882,224 @@ def enqueue_hidream_from_widget(inner, mode: str = "create"):
         'outfile': out_path,
         'out_dir': out_dir,
         'hidream_ref_count': len(refs),
+        'assistant_origin': str(getattr(inner, 'assistant_origin', '') or ''),
+        'assistant_chat_only': bool(getattr(inner, 'assistant_chat_only', False)),
     }
     input_path = refs[0] if refs else ''
     return make_job_json('hidream_generate', input_path, out_dir, args, str(d['pending']), priority=500)
 def enqueue_wan22_from_widget(inner) -> bool:
-    """Read fields from Wan22Pane and enqueue a Wan 2.2 text/image-to-video job.
-    This mirrors the direct-run settings in helpers/wan22.py but sends them
-    to the worker queue instead of launching generate.py in-process.
+    """Queue Wan 2.2 by using the exact command built by helpers/wan22.py.
+
+    Older code tried to reconstruct all Wan settings in queue_adapter and then
+    asked worker.py to rebuild the command again. That easily drifts from the
+    direct-run path. Direct run works, so queue now stores and runs that same
+    command via the generic tools_ffmpeg runner.
     """
     try:
-        # Resolve mode from combo box; fall back to text2video
-        try:
-            mode = str(inner.cmb_mode.currentText()).strip().lower()
-        except Exception:
-            mode = "text2video"
-        # Turbo is now a real engine selection, not a checkbox-only mode.
-        try:
-            engine_key = str(inner._wan_engine_key()).strip().lower()
-        except Exception:
+        from pathlib import Path as _P
+        import time as _time
+        import os as _os
+
+        if not hasattr(inner, "_build_command") or not callable(getattr(inner, "_build_command")):
+            raise RuntimeError("Wan22 UI does not expose _build_command().")
+
+        py, cmd_args, cwd = inner._build_command()
+        cmd = [str(py)] + [str(x) for x in (cmd_args or [])]
+
+        # Find the output path from the direct command. Normal Wan uses --save_file;
+        # Turbo uses --output_path. Fall back to _last_run_out_path when available.
+        def _arg_after(flag: str) -> str:
             try:
-                engine_key = str(inner.cmb_engine.currentData() or inner.cmb_engine.currentText()).strip().lower()
+                parts = list(cmd_args or [])
+                if flag in parts:
+                    i = parts.index(flag)
+                    if i + 1 < len(parts):
+                        return str(parts[i + 1])
             except Exception:
-                engine_key = "wan22"
+                pass
+            return ""
+
+        out_file = _arg_after("--save_file") or _arg_after("--output_path")
+        if not out_file:
+            try:
+                out_file = str(getattr(inner, "_last_run_out_path", "") or "")
+            except Exception:
+                out_file = ""
+        out_path = _P(out_file).expanduser() if out_file else _P(default_outdir(True, "wan22")) / f"wan22_{int(_time.time())}.mp4"
+        if not out_path.is_absolute():
+            try:
+                out_path = (_P(str(cwd)).resolve() / out_path).resolve()
+            except Exception:
+                out_path = out_path.resolve()
+        try:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+        except Exception:
+            pass
+
+        # Input path for the queue row.
+        input_path = ""
+        try:
+            mode_txt = str(inner.cmb_mode.currentText()).strip().lower()
+        except Exception:
+            mode_txt = ""
+        try:
+            img = str(inner.ed_image.text()).strip()
+        except Exception:
+            img = ""
+        if "image" in mode_txt and img:
+            input_path = img
+        else:
+            try:
+                prompt = str(inner.ed_prompt.toPlainText()).strip()
+            except Exception:
+                prompt = ""
+            sidecar = out_path.parent / f".wan22_prompt_{int(_time.time())}.txt"
+            try:
+                sidecar.write_text((prompt or "Wan2.2 text2video job")[:2000], encoding="utf-8")
+                input_path = str(sidecar)
+            except Exception:
+                input_path = ""
+
+        # Label + metadata for the Queue UI.
+        try:
+            prompt_preview = str(inner.ed_prompt.toPlainText()).replace("\n", " ").strip()
+        except Exception:
+            prompt_preview = ""
         try:
             turbo_enabled = bool(inner._wan_turbo_enabled())
         except Exception:
-            turbo_enabled = engine_key in ("wan22_turbo", "wan 2.2 turbo")
-        if turbo_enabled:
-            job_type = "wan22_turbo_image2video" if "image" in mode else "wan22_turbo_text2video"
-        else:
-            job_type = "wan22_image2video" if "image" in mode else "wan22_text2video"
-        # Prompt & image
+            turbo_enabled = False
+        label = ("Wan2.2 Turbo: " if turbo_enabled else "Wan2.2: ") + (prompt_preview[:80] or ("image2video" if input_path and not input_path.endswith(".txt") else "text2video"))
+
+        # Match direct QProcess environment flags.
+        env = {
+            "PYTHONIOENCODING": "utf-8",
+            "PYTHONUTF8": "1",
+        }
         try:
-            prompt = str(inner.ed_prompt.toPlainText()).strip()
+            if hasattr(inner, "_wan_flash_attention_enabled") and (not bool(inner._wan_flash_attention_enabled())):
+                env["FV_WAN_DISABLE_FLASH_ATTENTION"] = "1"
         except Exception:
-            prompt = ""
-        try:
-            image = str(inner.ed_image.text()).strip()
-        except Exception:
-            image = ""
-        if job_type in ("wan22_image2video", "wan22_turbo_image2video") and not image:
-            raise RuntimeError("Start image is required for image2video / Turbo TI2V mode.")
-        # Core numeric settings
-        try:
-            size_str = str(inner.cmb_size.currentText()).strip()
-        except Exception:
-            size_str = "1280*704"
-        try:
-            steps = int(inner.spn_steps.value())
-        except Exception:
-            steps = 30
-        try:
-            guidance = float(inner.spn_guidance.value())
-        except Exception:
-            guidance = 7.0
-        try:
-            frames = int(inner.spn_frames.value())
-        except Exception:
-            frames = 121
-        if turbo_enabled:
-            # Turbo/few-step path is fixed at 4 steps and does not use normal CFG.
-            steps = 4
-            guidance = 0.0
-        # FPS (best-effort)
-        try:
-            fps = int(inner.spn_fps.value())
-        except Exception:
-            fps = 24
-        try:
-            seed = int(inner.spn_seed.value())
-        except Exception:
-            seed = 42
-        try:
-            random_seed = bool(inner.chk_random_seed.isChecked())
-        except Exception:
-            random_seed = False
-        # Output hint / directory
-        try:
-            out_hint = str(inner.ed_out.text()).strip()
-        except Exception:
-            out_hint = ""
-        out_dir = ""
-        save_file = ""
-        if out_hint:
-            p = Path(out_hint)
-            if not p.suffix:
-                p = p.with_suffix(".mp4")
-            if p.is_absolute():
-                out_dir = str(p.parent)
-                save_file = p.name
-            else:
-                # Treat as relative file name inside default Wan22 folder
-                out_dir = default_outdir(True, "wan22")
-                save_file = p.name
-        else:
-            out_dir = default_outdir(True, "wan22")
-            save_file = ""
-        # Human-friendly label for the queue row
-        label = (prompt[:80] or (("Wan2.2 Turbo " if turbo_enabled else "Wan2.2 ") + ("image2video" if job_type in ("wan22_image2video", "wan22_turbo_image2video") else "text2video")))
-        # Wan VRAM Lab / worker options. These must be stored in the queue job
-        # because the worker runs in a separate process and cannot read the UI.
-        try:
-            vram_lab = str(inner._vram_lab_mode()).strip().lower()
-        except Exception:
-            vram_lab = "off"
-        try:
-            vram_profile = str(inner._vram_lab_profile()).strip()
-        except Exception:
-            vram_profile = "24"
-        try:
-            offload_model = bool(getattr(inner, "chk_offload_model", None) and inner.chk_offload_model.isChecked())
-        except Exception:
-            offload_model = False
-        try:
-            t5_cpu = bool(getattr(inner, "chk_t5_cpu", None) and inner.chk_t5_cpu.isChecked())
-        except Exception:
-            t5_cpu = False
-        try:
-            if hasattr(inner, "_wan_flash_attention_enabled"):
-                flash_attention = bool(inner._wan_flash_attention_enabled())
-            else:
-                flash_attention = bool(getattr(inner, "chk_flash_attention", None) and inner.chk_flash_attention.isChecked())
-        except Exception:
-            flash_attention = True
+            pass
         try:
             if hasattr(inner, "_wan_crawl_guard_enabled"):
-                crawl_guard = bool(inner._wan_crawl_guard_enabled())
-            else:
-                crawl_guard = bool(getattr(inner, "chk_crawl_guard", None) and inner.chk_crawl_guard.isChecked())
+                env["FV_WAN_SHARED_MEM_GUARD"] = "1" if bool(inner._wan_crawl_guard_enabled()) else "0"
         except Exception:
-            crawl_guard = False
+            pass
+
         args = {
-            "prompt": prompt,
-            "engine": "wan22_turbo" if turbo_enabled else "wan22",
-            "turbo_model": bool(turbo_enabled),
-            "mode": "image2video" if job_type in ("wan22_image2video", "wan22_turbo_image2video") else "text2video",
-            "image": image if job_type in ("wan22_image2video", "wan22_turbo_image2video") else "",
-            "size": size_str or "1280*704",
-            "steps": int(steps),
-            "guidance": float(guidance),
-            "frames": int(frames),
-            "fps": int(fps),
-            "seed": int(seed),
-            "random_seed": bool(random_seed),
-            "save_file": save_file,
             "label": label,
-            "vram_lab": ("safe" if str(vram_lab or "off").lower() != "off" else "off"),
-            "vram_profile": (str(vram_profile) if str(vram_profile) in ("12", "16", "24") else "24"),
-            "offload_model": bool(offload_model),
-            "t5_cpu": bool(t5_cpu),
-            "flash_attention": bool(flash_attention),
-            "crawl_guard": bool(crawl_guard),
+            "engine": "wan22_turbo" if turbo_enabled else "wan22",
+            "cmd": cmd,
+            "cwd": str(cwd),
+            "outfile": str(out_path),
+            "out_file": str(out_path),
+            "env": env,
+            "prompt": prompt_preview,
+            "runner": "direct_command",
         }
-        # For image2video, also store the start image as the job's input.
-        # For pure text2video jobs, the queue UI expects some input path,
-        # so we create a small text file containing the prompt.
-        if job_type in ("wan22_image2video", "wan22_turbo_image2video"):
-            input_path = image
-        else:
-            from pathlib import Path as _Path
-            try:
-                base_dir = _Path(out_dir) if out_dir else _Path(".").resolve()
-            except Exception:
-                base_dir = _Path(".").resolve()
-            dummy = base_dir / "wan22_text_prompt.txt"
-            try:
-                if not dummy.exists():
-                    dummy.parent.mkdir(parents=True, exist_ok=True)
-                    snippet = (prompt or label or "Wan2.2 text2video job")[:160]
-                    dummy.write_text(snippet, encoding="utf-8")
-                input_path = str(dummy)
-            except Exception:
-                input_path = ""
-        return bool(enqueue_tool_job(job_type, input_path, out_dir, args, priority=550))
+        try:
+            args["steps"] = int(getattr(inner, "spn_steps").value())
+        except Exception:
+            pass
+        try:
+            args["frames"] = int(getattr(inner, "spn_frames").value())
+        except Exception:
+            pass
+        try:
+            args["seed"] = int(getattr(inner, "spn_seed").value())
+        except Exception:
+            pass
+
+        # Use generic command runner so the worker cannot drift from the direct Wan UI.
+        return bool(enqueue_tool_job("tools_ffmpeg", str(input_path or ""), str(out_path.parent), args, priority=550))
     except Exception as e:
         try:
             print("[queue] enqueue_wan22_from_widget failed:", e)
         except Exception:
             pass
         return False
+
+def enqueue_minimax_h3_job(minimax_job: dict):
+    """Enqueue the complete job already built by the MiniMax H3 GUI.
+
+    MiniMax owns argument construction.  FrameVision stores that exact command and
+    only resolves a queued Continue-last-result dependency when the worker runs it.
+    """
+    try:
+        from helpers.job_helper import make_job_json
+    except Exception:
+        from job_helper import make_job_json
+    d = jobs_dirs()
+    src = dict(minimax_job or {})
+    base_args = [str(x) for x in (src.get('args') or [])]
+    if not base_args:
+        raise RuntimeError('MiniMax job has no inference arguments.')
+    root = _base_root()
+    py = root / 'environments' / '.minimax_h3_int4' / 'python.exe'
+    if not py.is_file():
+        raise RuntimeError(f'MiniMax Python environment not found: {py}')
+    out_file = str(src.get('output') or '').strip()
+    if not out_file:
+        raise RuntimeError('MiniMax job has no output path.')
+    prompt = str(src.get('prompt') or '').strip()
+    mode_name = str(src.get('mode_name') or 'MiniMax H3').strip()
+    label = 'MiniMax H3: ' + (prompt.replace('\n',' ')[:80] or mode_name)
+    marker = Path(out_file).parent / f".minimax_h3_job_{src.get('id') or int(_time.time())}.txt"
+    try:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text((prompt or mode_name)[:2000], encoding='utf-8')
+        input_path = str(marker)
+    except Exception:
+        input_path = ''
+    args = {
+        'label': label,
+        'engine': 'minimax_h3',
+        'cmd': [str(py)] + base_args,
+        # MiniMax must run in its own isolated runtime even though the job is
+        # executed by FrameVision's worker process.  worker.py uses this flag
+        # to scrub inherited Python/Conda/DLL environment state before launch.
+        'clean_python_env': True,
+        'cmd': [str(py)] + base_args,
+        'cwd': str(root),
+        'outfile': out_file,
+        'out_file': out_file,
+        'prompt': prompt,
+        'seed': src.get('seed'),
+        'frames': src.get('frames'),
+        'steps': src.get('steps'),
+        'resolution': src.get('resolution'),
+        'mode': src.get('mode'),
+        'mode_name': mode_name,
+        'model_label': src.get('model_label'),
+        'minimax_source_job_id': src.get('id'),
+        'continue_last_result': bool(src.get('continue_last_result')),
+        'continue_from_job_id': src.get('continue_from_job_id'),
+        'continue_from_job_number': src.get('continue_from_job_number'),
+        'manual_continue_video': str(src.get('manual_continue_video') or ''),
+        'continue_context_frames': src.get('continue_context_frames'),
+        'glue_results': bool(src.get('glue_results')),
+        'continue_audio_memory': bool(src.get('continue_audio_memory')),
+        'lanczos_scale_2x': bool(src.get('lanczos_scale_2x')),
+        # Music Clip metadata is consumed by worker.py. In particular, a shot can
+        # retry once in-place with a new random seed so queue ordering is preserved
+        # and the assembly job behind it cannot run too early.
+        'music_clip_job': bool(src.get('music_clip_job')),
+        'music_shot_index': src.get('music_shot_index'),
+        'music_retry_once': bool(src.get('music_retry_once')),
+        'music_project_output': src.get('music_project_output'),
+        'music_prompt_file': src.get('music_prompt_file'),
+        'music_recreated_to_new_name': bool(src.get('music_recreated_to_new_name')),
+        'music_assembly': bool(src.get('music_assembly')),
+        'runner': 'minimax_h3_exact_command',
+        'env': {'PYTHONIOENCODING':'utf-8','PYTHONUTF8':'1'},
+    }
+    # Keep the original MiniMax id as the FrameVision id so chained jobs can point
+    # at the exact source before it has finished. make_job_json is expected to
+    # return the queue id; the source id is retained separately regardless.
+    qid = make_job_json('minimax_h3_generate', input_path, str(Path(out_file).parent), args, str(d['pending']), priority=550)
+    return qid
+
 def default_ace_outdir() -> str:
     from pathlib import Path
     base = Path('.').resolve()
@@ -1858,6 +2349,69 @@ def default_qwentts_outdir() -> str:
     d = base / 'output' / 'audio' / 'qwen3tts'
     d.mkdir(parents=True, exist_ok=True)
     return str(d)
+
+def default_dotstts_outdir():
+    from pathlib import Path
+    base = _base_root()
+    d = base / 'output' / 'dots_tts'
+    d.mkdir(parents=True, exist_ok=True)
+    return str(d)
+
+
+def enqueue_dotstts_from_widget(inner) -> str:
+    """Read the FrameVision dots.tts helper and enqueue it via the generic tools_ffmpeg runner."""
+    try:
+        from pathlib import Path as _P
+        import time as _time
+        exe, args, env, workdir = inner._build_command()
+        out_path = _P(str(inner._output_path())).resolve()
+        try:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+        except Exception:
+            pass
+
+        text = ''
+        try:
+            text = str(inner.text_edit.toPlainText()).replace('\n', ' ').strip()
+        except Exception:
+            text = ''
+        preview = text[:80].rstrip() + ('...' if len(text) > 80 else '')
+        label = 'dots.tts' + (f' — {preview}' if preview else '')
+
+        prompt_audio = ''
+        try:
+            prompt_audio = str(inner.prompt_audio_edit.text()).strip()
+        except Exception:
+            prompt_audio = ''
+
+        cmd = [str(exe)] + [str(x) for x in (args or [])]
+        job_args = {
+            'engine': 'dots_tts',
+            'label': label,
+            'cmd': cmd,
+            'cwd': str(workdir),
+            'outfile': str(out_path),
+            'out_file': str(out_path),
+            'env': dict(env or {}),
+            'prompt': text,
+            'prompt_audio': prompt_audio,
+            'steps': int(getattr(inner, 'steps_spin').value()) if hasattr(inner, 'steps_spin') else None,
+        }
+        # Use a real audio reference as queue input when available; otherwise create a tiny sidecar
+        # so the queue row still has a stable input path.
+        input_path = prompt_audio
+        if not input_path:
+            sidecar = out_path.parent / f".dots_tts_{int(_time.time())}.txt"
+            try:
+                sidecar.write_text(text[:1000], encoding='utf-8')
+                input_path = str(sidecar)
+            except Exception:
+                input_path = ''
+        return enqueue_tool_job('tools_ffmpeg', str(input_path or ''), str(out_path.parent), job_args, priority=610)
+    except Exception as e:
+        raise RuntimeError(f'Could not enqueue dots.tts job: {e}')
+
+
 def enqueue_qwentts_from_widget(inner) -> bool:
     """Read fields from QwenTTSUI and enqueue a queued Qwen TTS generation job."""
     try:
@@ -1961,3 +2515,241 @@ def enqueue_lens_turbo_u4(job: dict) -> bool:
         except Exception:
             pass
         return False
+
+# ---------------------------------------------------------------------------
+# Qwen 2511 Nunchaku queue integration
+# Uses FrameVision's existing tools_ffmpeg/external-command worker route.
+# This avoids requiring a custom worker.py job handler.
+# ---------------------------------------------------------------------------
+def enqueue_qwen2511_int4_request(request: dict, root=None):
+    import json as _json
+    import uuid as _uuid
+    from pathlib import Path as _P
+
+    if not isinstance(request, dict):
+        raise RuntimeError("Qwen 2511 request is invalid.")
+
+    base = _P(root).expanduser().resolve() if root else _base_root().resolve()
+    env_python = base / "environments" / ".qwen2511_int" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    helper_script = base / "helpers" / "qwen2511_int.py"
+    if not env_python.is_file():
+        raise RuntimeError("Qwen 2511 environment Python not found: " + str(env_python))
+    if not helper_script.is_file():
+        raise RuntimeError("Qwen 2511 helper not found: " + str(helper_script))
+
+    prompt = str(request.get("prompt") or "").strip()
+    references = [str(x).strip() for x in (request.get("references") or []) if str(x).strip()]
+    model = str(request.get("model") or "").strip()
+    if not prompt:
+        raise RuntimeError("Enter an edit instruction before queueing.")
+    if not references:
+        raise RuntimeError("Add at least one reference image before queueing.")
+    for ref in references:
+        if not _P(ref).expanduser().is_file():
+            raise RuntimeError("Reference image not found: " + ref)
+    if not model:
+        raise RuntimeError("No Qwen 2511 model profile is selected.")
+
+    output = dict(request.get("output") or {})
+    out_dir = _P(str(output.get("folder") or (base / "output" / "edits"))).expanduser().resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    output["folder"] = str(out_dir)
+
+    request_copy = dict(request)
+    request_copy["command"] = "generate"
+    request_copy["references"] = references
+    request_copy["output"] = output
+
+    request_dir = base / "temp" / "qwen2511_int_queue"
+    request_dir.mkdir(parents=True, exist_ok=True)
+    request_path = request_dir / ("qwen2511_" + _uuid.uuid4().hex + ".json")
+    request_path.write_text(_json.dumps(request_copy, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    cmd = [
+        str(env_python), "-u", str(helper_script),
+        "--queue-job", str(request_path),
+        "--root", str(base),
+    ]
+    fmt = str(output.get("format") or "png").lower().lstrip(".")
+    if fmt not in {"png", "jpg", "jpeg", "webp"}:
+        fmt = "png"
+    preview = " ".join(prompt.split())[:80]
+    label = "Qwen 2511 INT4: " + (preview or "image edit")
+    args = {
+        "label": label,
+        "engine": "qwen2511_int4",
+        "backend": "qwen2511_int4",
+        "model": model,
+        "ffmpeg_cmd": cmd,
+        "cwd": str(base),
+        "scan_dir": str(out_dir),
+        "scan_ext": "." + ("jpg" if fmt == "jpeg" else fmt),
+        "queue_family": "qwen2511_int4",
+        "request_file": str(request_path),
+        "env_python": str(env_python),
+        "helper_script": str(helper_script),
+    }
+    return enqueue_tool_job("tools_ffmpeg", references[0], str(out_dir), args, priority=500)
+
+
+def enqueue_qwen2511_int4_from_widget(inner):
+    if inner is None or not hasattr(inner, "build_request"):
+        raise RuntimeError("Qwen 2511 widget is unavailable.")
+    return enqueue_qwen2511_int4_request(inner.build_request(), root=getattr(inner, "root", None))
+
+
+
+# --- Mage Edit queue integration ---------------------------------------------
+def enqueue_mage_edit_request(request: dict, root=None, priority: int = 610):
+    import json as _json
+    import uuid as _uuid
+    root_path = Path(root).resolve() if root else _base_root()
+    request_dir = root_path / "temp" / "mage_edit_queue"
+    request_dir.mkdir(parents=True, exist_ok=True)
+    request_path = request_dir / ("request_" + _uuid.uuid4().hex + ".json")
+    request_path.write_text(_json.dumps(dict(request), indent=2, ensure_ascii=False), encoding="utf-8")
+    env_dir = root_path / "environments" / ".mage_edit"
+    py = env_dir / "python.exe"
+    if not py.exists():
+        py = env_dir / "Scripts" / "python.exe"
+    helper = root_path / "helpers" / "mage_edit.py"
+    out_cfg = dict(request.get("output") or {})
+    out_dir = str(out_cfg.get("folder") or (root_path / "output" / "edits"))
+    refs = list(request.get("references") or [])
+    prompt = str(request.get("prompt") or "").strip()
+    cmd = [str(py), "-u", str(helper), "--queue-request", str(request_path), "--root", str(root_path)]
+    env = {
+        "PYTHONNOUSERSITE": "1", "PYTHONUTF8": "1", "PYTHONUNBUFFERED": "1",
+        "VF_HF_ATTN_IMPL": "flash_attention_2",
+        "HF_HOME": str(root_path / "temp" / "mage_edit" / "cache" / "huggingface"),
+        "TORCH_HOME": str(root_path / "temp" / "mage_edit" / "cache" / "torch"),
+        "TEMP": str(root_path / "temp" / "mage_edit"),
+        "TMP": str(root_path / "temp" / "mage_edit"),
+    }
+    job = {
+        "cmd": cmd, "cwd": str(root_path), "env": env, "out_dir": out_dir,
+        "outfile": out_dir, "prompt": prompt,
+        "label": "Mage Edit: " + (prompt.replace("\n", " ")[:80] or "image edit"),
+        "engine": "mage_edit", "backend": "mage_edit",
+        "references": refs, "ref_images": refs, "request_file": str(request_path),
+    }
+    path = enqueue_external(job)
+    try:
+        data = _json.loads(Path(path).read_text(encoding="utf-8"))
+        data["type"] = "mage_edit_generate"
+        data["engine"] = "mage_edit"
+        data["backend"] = "mage_edit"
+        Path(path).write_text(_json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
+    return path
+# -----------------------------------------------------------------------------
+
+
+# Qwen Image 2.1 (sd-cli): queue via existing FrameVision external-command runner.
+def enqueue_qwen_image_2_1_from_widget(widget):
+    from pathlib import Path as _Path
+    if widget is None or not hasattr(widget, "build_command"):
+        raise RuntimeError("Qwen Image 2.1 GUI is unavailable")
+    cli, argv, output_path = widget.build_command()
+    cli_path = _Path(cli).expanduser()
+    if not cli_path.is_file():
+        raise FileNotFoundError(f"sd-cli not found: {cli_path}")
+    out_path = _Path(output_path).expanduser().resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    refs = list(getattr(widget, "references", []) or [])
+    prompt = widget.prompt.toPlainText().strip()
+    label = "Qwen Image 2.1: " + (" ".join(prompt.split())[:72] or "image generation")
+    args = {
+        "label": label,
+        "title": label,
+        "engine": "qwen_image_2_1",
+        "queue_family": "qwen_image_2_1",
+        "ffmpeg_cmd": [str(cli_path), *[str(x) for x in argv]],
+        "cwd": str(cli_path.resolve().parent),
+        "outfile": str(out_path),
+        "out_file": str(out_path),
+        "scan_dir": str(out_path.parent),
+        "scan_ext": ".png",
+        "prompt": prompt,
+        "reference_images": refs,
+    }
+    return enqueue_tool_job("tools_ffmpeg", refs[0] if refs else "", str(out_path.parent), args, priority=600)
+
+
+# --- MiniMax H3 Image queue integration --------------------------------------
+def enqueue_h3_image_request(request: dict, root=None, priority: int = 600):
+    import json as _json
+    import uuid as _uuid
+    root_path = Path(root).resolve() if root else _base_root()
+    request_dir = root_path / 'temp' / 'h3_image_queue'
+    request_dir.mkdir(parents=True, exist_ok=True)
+    request_path = request_dir / ('request_' + _uuid.uuid4().hex + '.json')
+    clean = dict(request or {})
+    request_path.write_text(_json.dumps(clean, indent=2, ensure_ascii=False), encoding='utf-8')
+
+    env_dir = root_path / 'environments' / 'h3_image_gui'
+    py = env_dir / 'Scripts' / 'python.exe'
+    if not py.exists():
+        py = env_dir / 'python.exe'
+    if not py.exists():
+        for alt in (
+            root_path / 'environments' / 'venv' / 'Scripts' / 'python.exe',
+            root_path / 'environments' / 'venv' / 'python.exe',
+            root_path / 'venv' / 'Scripts' / 'python.exe',
+            root_path / 'venv' / 'python.exe',
+        ):
+            if alt.exists():
+                py = alt
+                break
+    if not py.exists():
+        raise FileNotFoundError(f'H3 image launcher environment not found: {env_dir}')
+
+    helper = root_path / 'runtime' / 'h3_image' / 'queue_worker.py'
+    if not helper.exists():
+        raise FileNotFoundError(f'H3 image queue worker not found: {helper}')
+
+    out_dir = str(clean.get('output_dir') or (root_path / 'output' / 'images'))
+    Path(out_dir).mkdir(parents=True, exist_ok=True)
+    refs = list(clean.get('references') or [])
+    prompt = str(clean.get('prompt') or '').strip()
+    mode = str(clean.get('mode') or 'Generate').strip() or 'Generate'
+    label = 'MiniMax H3 Image: ' + (' '.join(prompt.split())[:72] or mode)
+    cmd = [str(py), '-u', str(helper), '--queue-request', str(request_path), '--root', str(root_path)]
+    env = {
+        'PYTHONNOUSERSITE': '1', 'PYTHONUTF8': '1', 'PYTHONUNBUFFERED': '1',
+        'HF_HOME': str(root_path / 'models' / 'minimax_h3_image' / 'hf_cache'),
+        'TORCH_HOME': str(root_path / 'models' / 'minimax_h3_image' / 'torch_cache'),
+        'TEMP': str(root_path / 'temp'),
+        'TMP': str(root_path / 'temp'),
+    }
+    job = {
+        'cmd': cmd,
+        'cwd': str(root_path),
+        'env': env,
+        'out_dir': out_dir,
+        'scan_dir': out_dir,
+        'scan_ext': '.png',
+        'prompt': prompt,
+        'label': label,
+        'title': label,
+        'engine': 'h3_image',
+        'backend': 'h3_image',
+        'references': refs,
+        'ref_images': refs,
+        'request_file': str(request_path),
+        'mode': mode,
+        'seed': clean.get('seed'),
+        'steps': clean.get('steps'),
+        'resolution': f"{clean.get('width')}x{clean.get('height')}",
+    }
+    path = enqueue_external(job)
+    try:
+        data = _json.loads(Path(path).read_text(encoding='utf-8'))
+        data['engine'] = 'h3_image'
+        data['backend'] = 'h3_image'
+        Path(path).write_text(_json.dumps(data, indent=2, ensure_ascii=False), encoding='utf-8')
+    except Exception:
+        pass
+    return path
+# -----------------------------------------------------------------------------

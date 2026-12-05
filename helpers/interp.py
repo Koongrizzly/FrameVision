@@ -1,6 +1,16 @@
 
 # -*- coding: utf-8 -*-
 from __future__ import annotations
+
+try:
+    from runtime.tool_preferences import tool_preferences
+except ModuleNotFoundError:
+    # Also support launching this helper directly from its own directory.
+    import sys as _tool_pref_sys
+    from pathlib import Path as _ToolPrefPath
+    _tool_pref_sys.path.insert(0, str(_ToolPrefPath(__file__).resolve().parents[1]))
+    from runtime.tool_preferences import tool_preferences
+
 import os, json, datetime, shutil, zipfile, time, re
 from pathlib import Path
 from pathlib import Path as _P_INT
@@ -429,8 +439,9 @@ class Collapsible(QWidget):
 class InterpPane(QWidget):
     def __init__(self, main, paths: dict, parent=None):
         super().__init__(parent)
+        self.setProperty("_fv_own_settings", True)
         self.main = main; self.ROOT = Path(paths.get('ROOT') or '.').resolve()
-        self.settings = QSettings("FrameVision","FrameVision")
+        self.settings = tool_preferences('rife')
         self._last_job_id = None; self._last_expected_output = None
         self._watch_timer = QTimer(self); self._watch_timer.setInterval(500); self._watch_timer.timeout.connect(self._check_job_done)
         self._ffmpeg_timer = QTimer(self); self._ffmpeg_timer.setInterval(400); self._ffmpeg_timer.timeout.connect(self._poll_ffmpeg_progress)
@@ -464,6 +475,14 @@ class InterpPane(QWidget):
 
         self._build_ui(); self._restore_state(); self._on_slider_changed(self.slider.value())
         self._refresh_recent()
+
+        # Fancy banner: shared working QLabel style and per-tab default palette.
+        try:
+            from helpers.fancy_banner import install_fancy_banner
+        except ModuleNotFoundError:
+            from fancy_banner import install_fancy_banner
+        install_fancy_banner(self, 'RIFE Interpolation', 'video')
+        
 
     def _build_ui(self):
         # Wrap everything in a scroll area so controls never go out of sight
@@ -635,55 +654,14 @@ class InterpPane(QWidget):
         lay.addSpacing(8)
 
 
-                # ---- Recent results gallery (NEW) ----
-        self.recent = Collapsible("Recent results", start_open=False)
-        root.addWidget(self.recent)
-        rlay = self.recent.body_layout()
-
-        # Recent sort row
-        sort_row = QHBoxLayout()
-        try:
-            lbl_recent_sort = QLabel("Sort:", self)
-        except Exception:
-            lbl_recent_sort = None
-        try:
-            self.combo_recent_sort = QComboBox(self)
-            self.combo_recent_sort.addItem("Newest first", "newest")
-            self.combo_recent_sort.addItem("Oldest first", "oldest")
-            self.combo_recent_sort.addItem("Alphabetical (A-Z)", "az")
-            self.combo_recent_sort.addItem("Alphabetical (Z-A)", "za")
-            self.combo_recent_sort.addItem("Size (smallest first)", "size_small")
-            self.combo_recent_sort.addItem("Size (largest first)", "size_large")
-        except Exception:
-            self.combo_recent_sort = None
-
-        try:
-            if lbl_recent_sort is not None:
-                sort_row.addWidget(lbl_recent_sort)
-        except Exception:
-            pass
-        try:
-            if self.combo_recent_sort is not None:
-                sort_row.addWidget(self.combo_recent_sort)
-        except Exception:
-            pass
-        sort_row.addStretch(1)
-        rlay.addLayout(sort_row)
-
-        self.recent_area = QScrollArea()
-        self.recent_area.setWidgetResizable(True)
-        self.recent_area.setFrameShape(QFrame.NoFrame)
-        self.recent_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.recent_area.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-        self.recent_area.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
-
-        self.recent_container = QWidget()
-        self.recent_container.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
-        self.recent_flow = FlowLayout(self.recent_container, hSpacing=8, vSpacing=8)
-        self.recent_container.setLayout(self.recent_flow)
-
-        self.recent_area.setWidget(self.recent_container)
-        rlay.addWidget(self.recent_area)
+        # ---- Recent results gallery disabled ----
+        # The old "Recent results" / "Last results" gallery is intentionally
+        # not constructed anymore.  Keep the compatibility attributes so older
+        # saved settings and harmless refresh calls can safely no-op.
+        self.recent = None
+        self.combo_recent_sort = None
+        self.recent_area = None
+        self.recent_container = None
 
 
 
@@ -2124,7 +2102,7 @@ def _interp_write_kv(self, data: dict):
 
 def _interp_persist(self):
     try:
-        s = getattr(self, 'settings', QSettings('FrameVision', 'FrameVision'))
+        s = getattr(self, 'settings', tool_preferences('rife'))
     except Exception:
         s = None
     data = _interp_read_kv(self)
@@ -2163,7 +2141,7 @@ def _interp_persist(self):
 
 def _interp_restore(self):
     try:
-        s = getattr(self, 'settings', QSettings('FrameVision', 'FrameVision'))
+        s = getattr(self, 'settings', tool_preferences('rife'))
     except Exception:
         s = None
     data = _interp_read_kv(self)

@@ -24,6 +24,7 @@ from __future__ import annotations
 import os
 import shutil
 import json
+import math
 import importlib.util
 import time
 import datetime
@@ -42,6 +43,7 @@ import queue
 import socket
 import urllib.request
 import urllib.error
+import pathlib
 from pathlib import Path
 from dataclasses import dataclass, asdict
 from typing import Dict, List, Optional, Any, Callable, Tuple
@@ -72,6 +74,159 @@ def _abspath_from_root(p: str) -> str:
 
 def _qwen_model_dir() -> str:
     return str((_root() / "models" / "describe" / "default" / "qwen3vl2b").resolve())
+
+
+def _h3_prompt_builder_app_js_path() -> Path:
+    """Shared source of truth for MiniMax H3 visual-style presets."""
+    return (_root() / "h3_prompt_builder" / "public" / "local" / "app.js").resolve()
+
+
+def _h3_prompt_builder_index_path() -> Path:
+    return (_root() / "h3_prompt_builder" / "public" / "local" / "index.html").resolve()
+
+
+def _load_h3_prompt_builder_style_profiles() -> Dict[str, str]:
+    """Read STYLE_PROFILES directly from the root-level H3 Prompt Builder.
+
+    Planner intentionally does not keep a second copy of these descriptions: changing
+    the Prompt Builder preset text automatically changes the Planner's hard style lock.
+    """
+    path = _h3_prompt_builder_app_js_path()
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+        m = re.search(r"const\s+STYLE_PROFILES\s*=\s*\{([\s\S]*?)\n\};", text)
+        if not m:
+            return {}
+        body = m.group(1)
+        out: Dict[str, str] = {}
+        for mm in re.finditer(r'"((?:\\.|[^"\\])+)"\s*:\s*"((?:\\.|[^"\\])*)"\s*,?', body):
+            try:
+                name = json.loads('"' + mm.group(1) + '"')
+                value = json.loads('"' + mm.group(2) + '"')
+            except Exception:
+                name = mm.group(1)
+                value = mm.group(2)
+            if str(name).strip() and str(value).strip():
+                out[str(name).strip()] = str(value).strip()
+        return out
+    except Exception:
+        return {}
+
+
+def _load_h3_prompt_builder_preset_groups() -> List[Tuple[str, List[str]]]:
+    """Read the Prompt Builder's visible optgroups so the Planner popup stays in sync."""
+    profiles = _load_h3_prompt_builder_style_profiles()
+    path = _h3_prompt_builder_index_path()
+    groups: List[Tuple[str, List[str]]] = []
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+        for gm in re.finditer(r'<optgroup\s+label="([^"]+)"[^>]*>([\s\S]*?)</optgroup>', text, re.I):
+            label = re.sub(r"\s+", " ", gm.group(1)).strip()
+            names = [re.sub(r"<[^>]+>", "", x).strip() for x in re.findall(r'<option[^>]*>([\s\S]*?)</option>', gm.group(2), re.I)]
+            names = [x for x in names if x in profiles]
+            if names:
+                groups.append((label, names))
+    except Exception:
+        groups = []
+    if groups:
+        return groups
+    return [("H3 Prompt Builder presets", list(profiles.keys()))] if profiles else []
+
+
+def _h3_genre_story_guidance(style_name: str) -> str:
+    """Small narrative grammar only; never feed the large visual lock to story-writing calls."""
+    name = str(style_name or "").strip()
+    low = name.lower()
+    if not name:
+        return ""
+    if name in ("Action blockbuster", "Disaster spectacle", "Pulp adventure"):
+        return "Favor active decisions, escalating physical obstacles, readable cause-and-effect set pieces, meaningful setbacks and a decisive climax; keep the resolution short and avoid passive filler."
+    if name in ("Psychological thriller", "Neo-noir crime", "Supernatural mystery"):
+        return "Build uncertainty through concrete evidence, reversals and escalating risk; each scene should change what the characters know or must do, with reveals earned rather than repeated suspense poses."
+    if name in ("Visceral cinematic horror", "Cosmic horror", "Gothic whimsy", "Dark fairy tale"):
+        return "Escalate threat and consequence progressively, alternate anticipation with irreversible events, and make each scene change safety, knowledge or options instead of repeating atmospheric scares."
+    if name in ("Stand-up comedy", "TV comedy", "Sitcom", "Slapstick comedy", "Sketch comedy", "Dark comedy", "Parody", "Surreal comedy"):
+        return "Build clear setup, complication, escalation and payoff; every scene needs a new comic turn or consequence and must not repeat the same gag or reaction merely from another angle."
+    if name == "Romantic fantasy":
+        return "Let relationship choices and emotional reversals cause visible changes in the situation; build toward a meaningful decision or sacrifice instead of a sequence of decorative romantic moments."
+    if name in ("Dystopian future", "Retro science fiction", "Game cinematic", "Gameplay / first-person"):
+        return "Use the world as pressure on character goals: introduce concrete obstacles, choices and consequences, escalating toward a changed situation rather than relying on worldbuilding shots alone."
+    return f"Use '{name}' as the selected story/genre tone while preserving a causal story: concrete goals, obstacles, decisions, consequences and a real ending; do not turn the story into a sequence of style-only showcase shots."
+
+
+def _h3_automatic_camera_lock(style_name: str) -> str:
+    """Mirror the Prompt Builder's automaticCamera() style branches."""
+    name = str(style_name or "").strip()
+    if name in ("Action blockbuster", "Disaster spectacle", "Pulp adventure"):
+        return "Use action-motivated camera positions that alternate wide geography, low tracking, close impact detail, point of view and reaction shots. Preserve screen direction and spatial continuity while increasing speed and scale."
+    if name in ("Psychological thriller", "Neo-noir crime", "Supernatural mystery"):
+        return "Begin with controlled observational framing, then move progressively closer through slow push-ins, obstructed angles, reflections and subjective reaction shots as certainty erodes."
+    if name in ("Visceral cinematic horror", "Cosmic horror", "Gothic whimsy", "Dark fairy tale"):
+        return "Use negative space, withheld point of view, unsettling detail inserts and reaction shots to imply the threat before a carefully staged reveal; contrast creeping movement with abrupt stillness."
+    if name == "Stand-up comedy":
+        return "Anchor the comedian to the stage and microphone. Favor medium and close performer coverage with occasional wider room views and selective audience reactions, preserving stage direction and allowing pauses and delivery timing to register."
+    if name in ("Sitcom", "TV comedy"):
+        return "Use clean conversational coverage: readable two-shots and medium shots, doorway or entrance angles when motivated, restrained close-ups for key lines, and listener reaction cuts. Preserve eyelines, room geography and who is speaking at every moment."
+    if name == "Slapstick comedy":
+        return "Keep the main physical gag readable in wider framing, then cut to impact or prop details and clear reactions. Preserve cause and effect, screen direction and body geography as the physical complication escalates."
+    if name == "Sketch comedy":
+        return "Use concise setup, escalation and punchline coverage with clearly differentiated angles. Cut only when the gag advances, favor reaction shots at turning points and hold long enough for the final punchline to land."
+    if name == "Dark comedy":
+        return "Use restrained, grounded coverage with controlled compositions, dry reaction close-ups and deliberate pauses. Let the serious visual treatment contrast with the absurd or uncomfortable situation rather than signaling the joke with exaggerated camera work."
+    if name == "Parody":
+        return "Adopt the camera grammar of the genre being spoofed and execute it convincingly, then heighten selected conventions for comic payoff. Preserve readable geography and reaction timing so the parody remains specific rather than random."
+    if name == "Surreal comedy":
+        return "Frame impossible events with calm, coherent camera logic. Preserve subject identity and geography, use composed reactions and motivated reveals, and let each absurd escalation remain visually understandable."
+    return "Begin with a strong establishing composition, vary shot scale as the story develops, move closer for the decisive action and hold long enough for the final emotional reaction to land."
+
+
+def _h3_selected_visual_style_lock(style_name: str) -> str:
+    profiles = _load_h3_prompt_builder_style_profiles()
+    name = str(style_name or "").strip()
+    profile = str(profiles.get(name) or "").strip()
+    if not name or not profile:
+        return ""
+    return f"SELECTED VISUAL STYLE LOCK — {name}: {profile} Maintain this exact medium and art direction throughout; do not silently substitute a different visual medium or genre."
+
+
+def _h3_final_quality_lock(style_name: str, *, silent: bool = False) -> str:
+    name = str(style_name or "").strip()
+    if not name:
+        return ""
+    camera = _h3_automatic_camera_lock(name)
+    audio = "complete silence" if bool(silent) else "native stereo ambience, tactile close-up effects and reactions synchronized exactly to their visible source"
+    return (
+        f"FINAL QUALITY LOCK: {camera} Preserve subject identity, wardrobe, environment geography, screen direction, lighting logic and story progression throughout the entire clip. "
+        f"Use believable weight, inertia, contact, occlusion and cause-and-effect motion. Sound treatment: {audio}. "
+        "No continuity jumps, duplicated anatomy, accidental extra subjects, unreadable action or generic filler imagery."
+    )
+
+
+def _h3_wrap_with_selected_style_lock(prompt: str, style_name: str, *, silent: bool = False) -> str:
+    """Deterministically wrap a finished H3 prompt; no LLM is allowed to rewrite the locks."""
+    body = str(prompt or "").strip()
+    prefix = _h3_selected_visual_style_lock(style_name)
+    suffix = _h3_final_quality_lock(style_name, silent=silent)
+    if not prefix or not suffix:
+        return body
+    # Avoid stacking the same selected lock if a resumed/reprocessed job passes here twice.
+    body = re.sub(r'^SELECTED VISUAL STYLE LOCK\s*—[^\n]*\n+', '', body, flags=re.I).strip()
+    body = re.sub(r'\n*FINAL QUALITY LOCK:\s*[\s\S]*$', '', body, flags=re.I).strip()
+    return "\n\n".join(x for x in (prefix, body, suffix) if x).strip()
+
+
+_ADVISED_LLAMA_REPO_ID = "DavidAU/Llama-3.2-8X3B-MOE-Dark-Champion-Instruct-uncensored-abliterated-18.4B-GGUF"
+_ADVISED_LLAMA_FILENAME = "L3.2-8X3B-MOE-Dark-Champion-Inst-18.4B-uncen-ablit_D_AU-Q4_k_m.gguf"
+_ADVISED_LLAMA_FOLDER = "L3.2-8X3B-MOE-Dark-Champion-Inst-18.4B-uncen-ablit_D_AU-Q4_k_m"
+_ADVISED_LLAMA_URL = f"https://huggingface.co/{_ADVISED_LLAMA_REPO_ID}/resolve/main/{_ADVISED_LLAMA_FILENAME}?download=true"
+
+
+def _planner_advised_llama_folder() -> Path:
+    return (_root() / "models" / "llama" / _ADVISED_LLAMA_FOLDER).resolve()
+
+
+def _planner_advised_llama_path() -> Path:
+    return (_planner_advised_llama_folder() / _ADVISED_LLAMA_FILENAME).resolve()
 
 
 def _planner_default_llama_runner() -> str:
@@ -194,18 +349,51 @@ def _planner_llama_effective_template(model_path: str, template_kind: str, templ
     return (kind, value)
 
 
+def _planner_story_auto_context_floor(duration_sec: float = 0.0, shot_count: int = 0) -> int:
+    """Automatic llama.cpp context floor for Planner story work.
+
+    This is deliberately a floor, not the final context.  Every structured call is
+    still measured from its actual prompt + requested output and may grow beyond it.
+    Duration/shot count simply give long-form stories more working room up front.
+    """
+    try:
+        duration = max(0.0, float(duration_sec or 0.0))
+    except Exception:
+        duration = 0.0
+    try:
+        shots = max(0, int(shot_count or 0))
+    except Exception:
+        shots = 0
+    # Either signal may drive the floor.  This also remains useful for models where
+    # the final clip count differs slightly from the nominal duration estimate.
+    scale = max(duration / 60.0, shots / 12.0)
+    if scale <= 2.0:
+        return 8192
+    if scale <= 5.0:
+        return 12288
+    if scale <= 10.0:
+        return 16384
+    if scale <= 20.0:
+        return 24576
+    return 32768
+
+
 def _planner_llama_settings(snapshot: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     src = snapshot if isinstance(snapshot, dict) else (_load_planner_settings() or {})
     runner = str(src.get('own_llama_runner_path') or '').strip()
     if not runner:
         runner = _planner_default_llama_runner()
+    auto_ctx = _planner_story_auto_context_floor(
+        src.get('_auto_story_duration_sec', 0.0),
+        src.get('_auto_story_shot_count', 0),
+    )
     return {
         'enabled': bool(src.get('own_llama_enabled', False)),
         'runner_path': runner,
         'model_path': str(src.get('own_llama_model_path') or '').strip(),
         'template_kind': str(src.get('own_llama_template_kind') or 'smart').strip() or 'smart',
         'template_value': str(src.get('own_llama_template_value') or '').strip(),
-        'ctx_size': int(src.get('own_llama_ctx_size', 8192) or 8192),
+        'ctx_size': int(auto_ctx),
         'top_p': float(src.get('own_llama_top_p', 0.9) or 0.9),
     }
 
@@ -213,6 +401,31 @@ def _planner_llama_settings(snapshot: Optional[Dict[str, Any]] = None) -> Dict[s
 def _planner_llama_is_enabled(snapshot: Optional[Dict[str, Any]] = None) -> bool:
     cfg = _planner_llama_settings(snapshot)
     return bool(cfg.get('enabled'))
+
+
+def _planner_llama_auto_context_size(system_prompt: str, user_prompt: str, max_new_tokens: int, configured_ctx: int) -> int:
+    """Return a safe llama.cpp context size for the current structured call.
+
+    The user's configured context remains the floor. Longer story calls may raise it
+    automatically so input + requested output cannot collide with an 8K default.
+    The estimate is intentionally conservative for JSON / code-like prompts.
+    """
+    configured = max(1024, int(configured_ctx or 8192))
+    chars = len(str(system_prompt or '')) + len(str(user_prompt or ''))
+    # JSON, IDs and punctuation tokenize less efficiently than plain prose.
+    estimated_input_tokens = max(256, int((chars / 3.2) + 0.999))
+    requested_output = max(256, int(max_new_tokens or 0))
+    required = estimated_input_tokens + requested_output + 1024
+    # llama.cpp context values do not need powers of two; use a 1024-token step.
+    required = int(((required + 1023) // 1024) * 1024)
+    effective = max(configured, required)
+    hard_cap = 131072
+    if effective > hard_cap:
+        raise RuntimeError(
+            f'Planner story call needs about {required} context tokens, above the supported {hard_cap}. '
+            'Reduce the story input/attachments or split the job.'
+        )
+    return effective
 
 def _planner_story_creativity_profile(snapshot: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Return planner creativity settings. Own llama gets a looser storytelling path.
@@ -224,11 +437,11 @@ def _planner_story_creativity_profile(snapshot: Optional[Dict[str, Any]] = None)
     if use_own:
         return {
             'use_own_llama': True,
-            'plan_temperature': 0.78,
+            'plan_temperature': 0.55,
             'plan_max_new_tokens': 5200,
-            'shots_temperature': 0.88,
+            'shots_temperature': 0.45,
             'shots_max_new_tokens': 6200,
-            'retry_temperature': 0.7,
+            'retry_temperature': 0.25,
         }
     return {
         'use_own_llama': False,
@@ -289,10 +502,108 @@ def _planner_extract_message_text(message: Any) -> str:
     return str(content or '').strip()
 
 
-def _planner_run_llama_text(*, system_prompt: str, user_prompt: str, temperature: float = 0.3, max_new_tokens: int = 1024, planner_llama_settings: Optional[Dict[str, Any]] = None) -> str:
+def _planner_strip_llm_protocol_artifacts(text: str) -> str:
+    """Remove reasoning/protocol chatter that some own-llama models leak into output."""
+    try:
+        s = str(text or "")
+    except Exception:
+        return ""
+    if not s:
+        return ""
+
+    # Common reasoning blocks.
+    s = re.sub(r"(?is)<think\b[^>]*>.*?</think>", "", s)
+    s = re.sub(r"(?is)<\|(?:channel|start_header_id)\|>\s*(?:analysis|thought|reasoning)\s*(?:<\|channel\|>|<\|end_header_id\|>)?.*?(?=<\|(?:channel|start_header_id)\|>\s*(?:final|assistant|response)\b|$)", "", s)
+
+    # Header/protocol tokens that can survive llama.cpp templates.
+    s = re.sub(r"(?i)<\|/?(?:begin_of_text|end_of_text|eot_id|im_start|im_end|start_header_id|end_header_id|channel|message|assistant|user|system|final|analysis|thought|reasoning)[^>]*\|?>", "", s)
+    s = re.sub(r"(?im)^\s*(?:analysis|thought|reasoning)\s*[:：]\s*$.*?(?=^\s*(?:final|answer|response)\s*[:：]\s*$|\Z)", "", s, flags=re.DOTALL)
+    s = re.sub(r"(?im)^\s*(?:final|answer|response)\s*[:：]\s*", "", s)
+    return s.replace("\r\n", "\n").replace("\r", "\n").strip()
+
+
+def _planner_is_prompt_heading_or_meta(text: str) -> bool:
+    """Return True for LLM headings/workflow labels that must never become image prompts."""
+    try:
+        s = str(text or "").strip()
+    except Exception:
+        return True
+    if not s:
+        return True
+    s = _planner_strip_llm_protocol_artifacts(s).strip()
+    s0 = re.sub(r"^\s*(?:#{1,6}\s*)+", "", s)
+    s0 = re.sub(r"^\s*(?:[-*•]\s*)+", "", s0)
+    s0 = s0.strip("`*_ \t\r\n")
+    low = re.sub(r"\s+", " ", s0).strip().lower().strip(":;.-–—")
+    if not low:
+        return True
+
+    bad_exact = {
+        "map beats to prompts",
+        "map beat to prompt",
+        "beats to prompts",
+        "beat to prompt",
+        "prompt list",
+        "prompts",
+        "image prompts",
+        "text-to-image prompts",
+        "text to image prompts",
+        "t2i prompts",
+        "shot prompts",
+        "story beats",
+        "beats",
+        "character bible",
+        "object bible",
+        "negative prompt",
+        "negative prompts",
+        "json",
+        "output",
+        "result",
+        "here are the prompts",
+        "here are the image prompts",
+        "below are the prompts",
+    }
+    if low in bad_exact:
+        return True
+    if low.startswith(("here are", "sure,", "of course", "certainly", "i will", "i can", "note:", "rules:", "task:", "instruction:", "instructions:", "section:", "step ")):
+        return True
+    if s0.endswith(":") and len(low.split()) <= 7:
+        return True
+    if re.match(r"^\*\*[^*]{1,80}:\*\*$", s.strip()):
+        return True
+    if re.match(r"^(?:#+\s*)?(?:map|convert|rewrite|create|generate|return|output)\b.{0,90}:?$", low):
+        return True
+    return False
+
+
+def _planner_clean_generated_prompt_line(text: str) -> str:
+    """Clean one generated prompt and drop workflow headings/commentary."""
+    try:
+        s = str(text or "")
+    except Exception:
+        return ""
+    s = _planner_strip_llm_protocol_artifacts(s)
+    s = s.replace("\r", " ").replace("\n", " ")
+    s = " ".join(s.split()).strip()
+    s = re.sub(r"^\s*(?:#{1,6}\s*)+", "", s).strip()
+    s = re.sub(r"^\s*(?:\d{1,3}\s*[\.)\]:-]|\[[Ss]?\d{1,3}\]\s*[:\-]?|[-*•])\s*", "", s).strip()
+    s = re.sub(r"(?i)^\s*(?:prompt|image prompt|text-to-image prompt|t2i prompt|subject|context)\s*[:：]\s*", "", s).strip()
+    s = s.strip("`*_ \t")
+    if _planner_is_prompt_heading_or_meta(s):
+        return ""
+    return s
+
+
+def _planner_run_llama_text(*, system_prompt: str, user_prompt: str, temperature: float = 0.3, max_new_tokens: int = 1024, planner_llama_settings: Optional[Dict[str, Any]] = None, json_mode: bool = False) -> str:
     cfg = _planner_llama_settings(planner_llama_settings)
     if not bool(cfg.get('enabled')):
         raise RuntimeError('Own llama is not enabled.')
+    # Long-story safety: 8192 is only the UI/default floor. Raise context per call
+    # from the actual prompt size + requested completion budget when necessary.
+    cfg = dict(cfg)
+    cfg['ctx_size'] = _planner_llama_auto_context_size(
+        system_prompt, user_prompt, int(max_new_tokens), int(cfg.get('ctx_size') or 8192)
+    )
     runner = _planner_resolve_llama_server_executable(str(cfg.get('runner_path') or ''))
     model = os.path.abspath(str(cfg.get('model_path') or '').strip())
     if not runner or not os.path.isfile(runner):
@@ -422,11 +733,21 @@ def _planner_run_llama_text(*, system_prompt: str, user_prompt: str, temperature
                 hint = ' The selected GGUF is being treated like a multimodal model during startup. Planner own-llama text mode should not use mmproj; update planner.py to the latest patch.'
             raise RuntimeError(f'Local llama-server exited before becoming ready (exit code {last_exit if last_exit is not None else 1}). Check runner/model/template settings or open logs/planner_own_llama_server.log.{hint}{extra}')
 
+        _sys = str(system_prompt or '')
+        _usr = str(user_prompt or '')
+        if json_mode:
+            _sys = (
+                'DIRECT STRUCTURED OUTPUT MODE. Do not reveal reasoning or analysis. '
+                'Do not emit <think> tags. Start the response with { and return only the requested JSON object. '
+                + _sys
+            )
+            # Qwen3-family templates understand /no_think; other models simply treat it as a direct-output instruction.
+            _usr = _usr.rstrip() + '\n\n/no_think'
         payload = {
             'model': 'local-model',
             'messages': [
-                {'role': 'system', 'content': str(system_prompt or '')},
-                {'role': 'user', 'content': str(user_prompt or '')},
+                {'role': 'system', 'content': _sys},
+                {'role': 'user', 'content': _usr},
             ],
             'stream': False,
             'max_tokens': int(max_new_tokens),
@@ -434,7 +755,19 @@ def _planner_run_llama_text(*, system_prompt: str, user_prompt: str, temperature
             'top_p': float(cfg.get('top_p') or 0.9),
             'reasoning_format': 'none',
         }
-        code, data = _planner_http_post_json(f'{base_url}/v1/chat/completions', payload, timeout=360.0)
+        if json_mode:
+            payload['chat_template_kwargs'] = {'enable_thinking': False}
+            payload['response_format'] = {'type': 'json_object'}
+        # Large structured outputs (notably long-story continuity bibles) can take
+        # several minutes on local GGUFs. Scale timeout with the requested output.
+        _story_http_timeout = float(max(360.0, min(1800.0, 180.0 + (int(max_new_tokens) * 0.08))))
+        code, data = _planner_http_post_json(f'{base_url}/v1/chat/completions', payload, timeout=_story_http_timeout)
+        if code >= 400 and json_mode:
+            # Older llama.cpp builds may not understand the optional structured-output fields.
+            # Keep /no_think + direct-output system instruction, but retry without those API extensions.
+            payload.pop('chat_template_kwargs', None)
+            payload.pop('response_format', None)
+            code, data = _planner_http_post_json(f'{base_url}/v1/chat/completions', payload, timeout=_story_http_timeout)
         if code >= 400:
             msg = ((data or {}).get('error') or {}).get('message') or f'HTTP {code}'
             raise RuntimeError(str(msg))
@@ -442,7 +775,7 @@ def _planner_run_llama_text(*, system_prompt: str, user_prompt: str, temperature
         if not choices:
             raise RuntimeError('No choices returned by the local llama server.')
         message = choices[0].get('message') or {}
-        content = _planner_extract_message_text(message)
+        content = _planner_strip_llm_protocol_artifacts(_planner_extract_message_text(message))
         return str(content or '').strip()
     finally:
         if proc is not None:
@@ -498,6 +831,62 @@ def _planner_load_offline_storyline_backend() -> Tuple[Optional[Any], Optional[A
     return _OFFLINE_STORYLINE_BACKEND_CACHE
 
 
+class _PlannerStoryLLMClient:
+    """Single story-engine transport for both built-in Qwen and optional own GGUF.
+
+    Story architecture must not fork based on which text model is selected.  Only
+    transport changes; the StorylineGenerator receives the same contract either way.
+    """
+    def __init__(self, *, encoding: Optional[Dict[str, Any]], story_dir: str, prompts_used_path: str = "", log_callback: Optional[Callable[[str], None]] = None):
+        self.encoding = dict(encoding or {})
+        self.story_dir = str(story_dir or "")
+        self.prompts_used_path = str(prompts_used_path or "")
+        self.log_callback = log_callback
+        self.counter = 0
+
+    def _log(self, msg: str) -> None:
+        if callable(self.log_callback):
+            try:
+                self.log_callback(str(msg))
+            except Exception:
+                pass
+
+    def start(self) -> None:
+        return
+
+    def stop(self) -> None:
+        return
+
+    def generate(self, system_prompt: str, user_prompt: str, *, temperature: float = 0.55, max_tokens: int = 4096, json_mode: bool = False) -> str:
+        self.counter += 1
+        if self.prompts_used_path:
+            try:
+                _append_prompt_used(self.prompts_used_path, f"Story stage {self.counter}", system_prompt, user_prompt)
+            except Exception:
+                pass
+        if _planner_llama_is_enabled(self.encoding):
+            self._log(f"[story] LLM stage {self.counter}: own GGUF")
+            return _planner_run_llama_text(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                temperature=float(temperature),
+                max_new_tokens=int(max_tokens),
+                planner_llama_settings=self.encoding,
+                json_mode=bool(json_mode),
+            )
+        self._log(f"[story] LLM stage {self.counter}: built-in Qwen3-VL")
+        log_path = os.path.join(self.story_dir, f"story_llm_{self.counter:02d}.txt")
+        return _qwen_text_call(
+            step_name=f"Story stage {self.counter}",
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            log_path=log_path,
+            temperature=float(temperature),
+            max_new_tokens=int(max_tokens),
+            planner_llama_settings=None,
+        )
+
+
 def _planner_action_safe_camera_text(text: Any) -> str:
     try:
         s = str(text or '').strip()
@@ -536,7 +925,7 @@ def _planner_append_camera_effect_suffix(prompt: Any, camera_hint: Any = '', dyn
         return base
     if move.lower() in base.lower():
         return base
-    return base.rstrip(' .') + ', ' + move + '.'
+    return base.rstrip(' .') + '. ' + move.rstrip(' .') + '.'
 
 def _pick_flux_klein_models_highest(force_klein_b: int = 0) -> Dict[str, str]:
     """Auto-pick FLUX.2 Klein GGUF wiring for stable-diffusion.cpp sd-cli.
@@ -708,8 +1097,18 @@ def _pick_flux_klein_models_highest(force_klein_b: int = 0) -> Dict[str, str]:
 
 
 # HiDream (text-to-image) helpers for Planner
-# Priority: FP8 Dev -> BF16 Dev -> FP8 Base -> BF16 Base.
+# Priority: Dev FP8 -> Dev BF16 -> Dev 2604 BF16 -> FP8 Base -> BF16 Base.
 _HIDREAM_MODEL_INFO = {
+    "dev_2604_bf16": {
+        "label": "Dev 2604 BF16",
+        "folder": "HiDream-O1-Image-Dev-2604-BF16",
+        "variant": "dev",
+        "steps": 28,
+        "guidance_scale": 0.0,
+        "shift": 1.0,
+        "scheduler_name": "flash",
+        "timesteps": "dev",
+    },
     "dev_fp8": {
         "label": "Dev FP8",
         "folder": "HiDream-O1-Image-Dev-FP8",
@@ -771,7 +1170,7 @@ def _hidream_model_installed(model_key: str) -> bool:
 
 
 def _pick_hidream_model_key() -> str:
-    for key in ("dev_fp8", "dev", "base_fp8", "base"):
+    for key in ("dev_fp8", "dev", "dev_2604_bf16", "base_fp8", "base"):
         if _hidream_model_installed(key):
             return key
     return ""
@@ -824,7 +1223,7 @@ def _hidream_defaults_for_key(model_key: str) -> Dict[str, Any]:
 
 
 def _hidream_missing_message() -> str:
-    searched = [str(_hidream_model_dir(k)) for k in ("dev_fp8", "dev", "base_fp8", "base")]
+    searched = [str(_hidream_model_dir(k)) for k in ("dev_fp8", "dev", "dev_2604_bf16", "base_fp8", "base")]
     return "HiDream selected but no installed model was found. Expected one of:\n" + "\n".join(searched)
 
 
@@ -851,6 +1250,309 @@ def _run_hidream_planner_image(*, t2i_job: Dict[str, Any], images_dir: str, sid:
         )
     except Exception as e:
         raise RuntimeError(f"HiDream isolated Planner CLI failed: {e}")
+
+
+
+# Qwen Edit 2511 Nunchaku INT4 helpers for Planner
+_QWEN2511_INT4_QUALITY_ORDER = (
+    "fidelity",
+    "best-low-step",
+    "recommended",
+    "fastest",
+)
+
+
+def _qwen2511_int4_install_paths() -> Dict[str, Path]:
+    root = _root()
+    return {
+        "env_python": (root / "environments" / ".qwen2511_int" / "Scripts" / "python.exe").resolve(),
+        "helper": (root / "helpers" / "qwen2511_int.py").resolve(),
+        "model_root": (root / "models" / "qwen2511_int").resolve(),
+        "profiles": (root / "models" / "qwen2511_int" / "model_profiles.json").resolve(),
+        "base": (root / "models" / "qwen2511_int" / "base" / "Qwen-Image-Edit-2511").resolve(),
+    }
+
+
+def _qwen2511_int4_best_installed() -> Optional[Dict[str, Any]]:
+    """Return the highest-quality installed INT4 profile or None."""
+    paths = _qwen2511_int4_install_paths()
+    if not paths["env_python"].is_file() or not paths["helper"].is_file():
+        return None
+    base = paths["base"]
+    required = (
+        base / "model_index.json",
+        base / "vae" / "config.json",
+        base / "text_encoder" / "config.json",
+        base / "tokenizer" / "tokenizer_config.json",
+        base / "processor" / "preprocessor_config.json",
+    )
+    if not all(path.is_file() and path.stat().st_size > 0 for path in required):
+        return None
+    try:
+        payload = json.loads(paths["profiles"].read_text(encoding="utf-8"))
+        models = payload.get("models") or {}
+    except Exception:
+        return None
+    for key in _QWEN2511_INT4_QUALITY_ORDER:
+        profile = models.get(key)
+        if not isinstance(profile, dict):
+            continue
+        rel = str(profile.get("relative_path") or "").strip()
+        filename = str(profile.get("filename") or "").strip()
+        checkpoint = paths["model_root"] / (rel or ("int4/" + filename))
+        try:
+            if checkpoint.is_file() and checkpoint.stat().st_size > 1024 * 1024:
+                return {
+                    "key": key,
+                    "label": str(profile.get("label") or key),
+                    "steps": int(profile.get("steps") or (8 if key == "fidelity" else 4)),
+                    "checkpoint": str(checkpoint),
+                }
+        except Exception:
+            continue
+    return None
+
+
+class _Qwen2511Int4PlannerSession:
+    """Persistent helper backend for normal Planner image batches and review retries."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = Path(root)
+        self.proc = None
+
+    def _ensure_started(self, log_func: Optional[Callable[[str], None]] = None) -> None:
+        if self.proc is not None and self.proc.poll() is None:
+            return
+        paths = _qwen2511_int4_install_paths()
+        py = paths["env_python"]
+        helper = paths["helper"]
+        if not py.is_file():
+            raise RuntimeError(f"Qwen2511 INT4 environment Python not found: {py}")
+        if not helper.is_file():
+            raise RuntimeError(f"Qwen2511 INT4 helper not found: {helper}")
+        env = os.environ.copy()
+        env.update({
+            "PYTHONUNBUFFERED": "1",
+            "PYTHONUTF8": "1",
+            "HF_HUB_OFFLINE": "1",
+            "TRANSFORMERS_OFFLINE": "1",
+            "FRAMEVISION_ROOT": str(self.root),
+        })
+        if log_func:
+            log_func(f"[Qwen2511 INT4] Starting resident backend: {py}")
+        self.proc = subprocess.Popen(
+            [str(py), "-u", str(helper), "--server", "--root", str(self.root)],
+            cwd=str(self.root),
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+        )
+        while True:
+            line = self.proc.stdout.readline() if self.proc.stdout is not None else ""
+            if line == "":
+                raise RuntimeError(
+                    f"Qwen2511 INT4 backend stopped during startup (exit code {self.proc.poll()})."
+                )
+            line = line.rstrip("\r\n")
+            if line.startswith("FVQWEN_EVENT "):
+                event = json.loads(line[len("FVQWEN_EVENT "):])
+                if str(event.get("event") or "") == "ready":
+                    return
+            elif line and log_func:
+                log_func(f"[Qwen2511 INT4] {line}")
+
+    def generate(
+        self,
+        *,
+        profile: Dict[str, Any],
+        prompt: str,
+        negative: str,
+        references: List[str],
+        output_path: str,
+        width: int,
+        height: int,
+        seed: int,
+        lora_path: str = "",
+        log_func: Optional[Callable[[str], None]] = None,
+    ) -> Dict[str, Any]:
+        self._ensure_started(log_func=log_func)
+        if self.proc is None or self.proc.stdin is None or self.proc.stdout is None:
+            raise RuntimeError("Qwen2511 INT4 backend is unavailable.")
+
+        refs = [str(Path(p).resolve()) for p in references if p and Path(p).is_file()]
+        if not refs:
+            raise RuntimeError("Qwen2511 INT4 needs at least one valid reference image.")
+        target = Path(output_path).resolve()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        loras = []
+        if lora_path and Path(lora_path).is_file():
+            loras.append({"enabled": True, "path": str(Path(lora_path).resolve()), "strength": 1.0})
+
+        request = {
+            "command": "generate",
+            "prompt": str(prompt or "").strip(),
+            "negative_prompt": str(negative or ""),
+            "references": refs,
+            "loras": loras,
+            "model": str(profile["key"]),
+            "width": int(width),
+            "height": int(height),
+            "seed": int(seed),
+            "count": 1,
+            "true_cfg_scale": 1.0,
+            "steps": int(profile.get("steps") or 4),
+            "max_sequence_length": 512,
+            "offload": "auto",
+            "blocks_on_gpu": 1,
+            "pin_memory": False,
+            "cleanup_between": False,
+            "output": {
+                "folder": str(target.parent),
+                "format": "png",
+                "jpeg_quality": 95,
+                "auto_name": False,
+                "manual_name": target.stem,
+            },
+        }
+        self.proc.stdin.write(json.dumps(request, ensure_ascii=False) + "\n")
+        self.proc.stdin.flush()
+
+        result = None
+        while True:
+            line = self.proc.stdout.readline()
+            if line == "":
+                raise RuntimeError(
+                    f"Qwen2511 INT4 backend exited before returning an image (exit code {self.proc.poll()})."
+                )
+            line = line.rstrip("\r\n")
+            if not line.startswith("FVQWEN_EVENT "):
+                if line and log_func:
+                    log_func(f"[Qwen2511 INT4] {line}")
+                continue
+            event = json.loads(line[len("FVQWEN_EVENT "):])
+            event_name = str(event.get("event") or "")
+            if event_name == "status" and log_func:
+                log_func(f"[Qwen2511 INT4] {event.get('message') or ''}")
+            elif event_name == "model_loaded" and log_func:
+                log_func(
+                    f"[Qwen2511 INT4] Loaded {event.get('model_label') or profile.get('label')} "
+                    f"· offload={event.get('offload') or 'auto'}"
+                )
+            elif event_name == "error":
+                raise RuntimeError(str(event.get("message") or "Qwen2511 INT4 failed."))
+            elif event_name == "result":
+                result = event
+                break
+
+        outputs = [Path(str(p)).resolve() for p in list((result or {}).get("outputs") or [])]
+        if not outputs or not outputs[0].is_file():
+            raise RuntimeError("Qwen2511 INT4 returned no output image.")
+        generated = outputs[0]
+        if generated != target:
+            if target.exists():
+                target.unlink()
+            try:
+                shutil.move(str(generated), str(target))
+            except Exception:
+                shutil.copy2(str(generated), str(target))
+                try:
+                    generated.unlink()
+                except Exception:
+                    pass
+        if not target.is_file() or target.stat().st_size < 1024:
+            raise RuntimeError("Qwen2511 INT4 returned an empty output image.")
+        return {
+            "ok": True,
+            "files": [str(target)],
+            "out_file": str(target),
+            "rc": 0,
+            "backend": "qwen2511_int4",
+            "model": str(profile["key"]),
+            "steps": int(profile.get("steps") or 4),
+        }
+
+    def close(self, tag: str = "") -> None:
+        proc = self.proc
+        self.proc = None
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None and proc.stdin is not None:
+                proc.stdin.write(json.dumps({"command": "quit"}) + "\n")
+                proc.stdin.flush()
+                try:
+                    proc.wait(timeout=20)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    proc.kill()
+        except Exception:
+            pass
+        for stream in (getattr(proc, "stdin", None), getattr(proc, "stdout", None)):
+            try:
+                if stream:
+                    stream.close()
+            except Exception:
+                pass
+
+
+_QWEN2511_INT4_PLANNER_SESSION: Optional[_Qwen2511Int4PlannerSession] = None
+_QWEN2511_INT4_PLANNER_FIXED_SEED = 582027446
+
+
+def _run_qwen2511_int4_planner_image(
+    *,
+    profile: Dict[str, Any],
+    prompt: str,
+    negative: str,
+    references: List[str],
+    output_path: str,
+    width: int,
+    height: int,
+    seed: int,
+    lora_path: str = "",
+    log_func: Optional[Callable[[str], None]] = None,
+) -> Dict[str, Any]:
+    global _QWEN2511_INT4_PLANNER_SESSION
+    if _QWEN2511_INT4_PLANNER_SESSION is None:
+        _QWEN2511_INT4_PLANNER_SESSION = _Qwen2511Int4PlannerSession(_root())
+    return _QWEN2511_INT4_PLANNER_SESSION.generate(
+        profile=profile,
+        prompt=prompt,
+        negative=negative,
+        references=references,
+        output_path=output_path,
+        width=width,
+        height=height,
+        # The caller decides the seed. Fresh Planner creation passes the fixed
+        # seed, while review/recreate may pass a user-requested new seed.
+        seed=int(seed),
+        lora_path=lora_path,
+        log_func=log_func,
+    )
+
+
+def _release_qwen2511_int4_planner_model(tag: str = "") -> None:
+    global _QWEN2511_INT4_PLANNER_SESSION
+    session = _QWEN2511_INT4_PLANNER_SESSION
+    _QWEN2511_INT4_PLANNER_SESSION = None
+    if session is not None:
+        try:
+            session.close(tag=tag)
+        except Exception:
+            pass
 
 
 # Lens Image (Lens Turbo U4) helpers for Planner
@@ -1187,6 +1889,372 @@ def _run_lens_planner_image(*, t2i_job: Dict[str, Any], images_dir: str, sid: st
     return {"ok": True, "files": [out_path], "out_file": out_path, "rc": 0, "backend": "lens", "model": "Lens Image", "lens_aspect_ratio": aspect}
 
 
+# Krea 2 GGUF helpers for Planner
+# Runs directly through stable-diffusion.cpp / sd-cli.exe using the same model folder
+# as the standalone Krea 2 helper. Planner keeps only the opinionated defaults here.
+def _krea2_root() -> Path:
+    return (_root() / "models" / "krea2").resolve()
+
+
+def _krea2_settings_path() -> Path:
+    return (_root() / "presets" / "setsave" / "krea2.json").resolve()
+
+
+def _krea2_resolve_path(value: str) -> str:
+    try:
+        raw = str(value or '').strip().strip('"')
+    except Exception:
+        raw = ''
+    if not raw:
+        return ''
+    try:
+        pp = Path(raw)
+        if not pp.is_absolute():
+            pp = (_root() / pp)
+        return str(pp.resolve())
+    except Exception:
+        return raw
+
+
+def _krea2_read_saved_settings() -> Dict[str, Any]:
+    sp = _krea2_settings_path()
+    try:
+        if sp.exists() and sp.is_file():
+            data = json.loads(sp.read_text(encoding='utf-8'))
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return {}
+
+
+def _krea2_effective_settings() -> Dict[str, Any]:
+    s = _krea2_read_saved_settings()
+    cfg: Dict[str, Any] = {}
+    cfg['sdcli'] = _krea2_resolve_path(str(s.get('sdcli') or _krea2_sdcli_path() or ''))
+    cfg['model'] = _krea2_resolve_path(str(s.get('model') or _krea2_pick_diffusion_gguf() or ''))
+    cfg['llm'] = _krea2_resolve_path(str(s.get('llm') or _krea2_pick_llm_gguf() or ''))
+    cfg['vae'] = _krea2_resolve_path(str(s.get('vae') or _krea2_pick_vae() or ''))
+    cfg['sampler'] = str(s.get('sampler', 'auto') or 'auto').strip().lower() or 'auto'
+    cfg['scheduler'] = str(s.get('scheduler', 'auto') or 'auto').strip().lower() or 'auto'
+    try:
+        cfg['steps'] = int(s.get('steps', 8) or 8)
+    except Exception:
+        cfg['steps'] = 8
+    try:
+        cfg['cfg'] = float(s.get('cfg', 1.0) or 1.0)
+    except Exception:
+        cfg['cfg'] = 1.0
+    try:
+        cfg['guidance'] = float(s.get('guidance', 3.5) or 3.5)
+    except Exception:
+        cfg['guidance'] = 3.5
+    try:
+        cfg['flow_shift'] = float(s.get('flow_shift', 1.15) or 1.15)
+    except Exception:
+        cfg['flow_shift'] = 1.15
+    cfg['offload'] = bool(s.get('offload', False))
+    cfg['diffusion_fa'] = bool(s.get('diffusion_fa', True))
+    cfg['vae_tiling'] = bool(s.get('vae_tiling', False))
+    cfg['verbose'] = bool(s.get('verbose', True))
+    cfg['disable_metadata'] = bool(s.get('disable_metadata', False))
+    cfg['backend'] = str(s.get('backend') or '').strip()
+    cfg['params_backend'] = str(s.get('params_backend') or '').strip()
+    cfg['extra_args'] = str(s.get('extra_args') or '').strip()
+    return cfg
+
+
+def _krea2_sdcli_path() -> str:
+    for cand in [
+        (_root() / "presets" / "bin" / "sd-cli.exe").resolve(),
+        (_root() / "presets" / "bin" / "sd-cli").resolve(),
+    ]:
+        try:
+            if cand.exists() and cand.is_file():
+                return str(cand)
+        except Exception:
+            pass
+    return ""
+
+
+def _krea2_pick_diffusion_gguf() -> str:
+    root = _krea2_root()
+    if not root.exists():
+        return ""
+    ranked: List[Tuple[int, int, int, str, str]] = []
+    for p in root.rglob("*.gguf"):
+        try:
+            if not p.is_file():
+                continue
+            name = p.name.lower()
+            if "krea" not in name:
+                continue
+            if "qwen" in name or "vision" in name or "vl" in name or "mmproj" in name:
+                continue
+            is_turbo = ("turbo" in name)
+            m = re.search(r"(?:^|[^a-z0-9])q(\d+)(?:$|[^a-z0-9])", name, flags=re.IGNORECASE)
+            qn = int(m.group(1)) if m else 999
+            try:
+                sz = int(p.stat().st_size)
+            except Exception:
+                sz = 0
+            # Prefer Turbo Q4 first, then any Turbo GGUF, then any other Krea GGUF.
+            pri = 0 if (is_turbo and qn == 4) else 1 if is_turbo else 2
+            ranked.append((pri, qn, -sz, name, str(p.resolve())))
+        except Exception:
+            continue
+    if not ranked:
+        return ""
+    ranked.sort()
+    return ranked[0][4]
+
+
+def _krea2_pick_llm_gguf() -> str:
+    root = _krea2_root()
+    if not root.exists():
+        return ""
+    ranked: List[Tuple[int, int, int, str, str]] = []
+    for p in root.rglob("*.gguf"):
+        try:
+            if not p.is_file():
+                continue
+            name = p.name.lower()
+            if "qwen" not in name:
+                continue
+            if not ("vl" in name or "vision" in name):
+                continue
+            if "mmproj" in name:
+                continue
+            m = re.search(r"(?:^|[^a-z0-9])q(\d+)(?:$|[^a-z0-9])", name, flags=re.IGNORECASE)
+            qn = int(m.group(1)) if m else 999
+            try:
+                sz = int(p.stat().st_size)
+            except Exception:
+                sz = 0
+            pri = 0 if qn == 4 else 1
+            ranked.append((pri, qn, -sz, name, str(p.resolve())))
+        except Exception:
+            continue
+    if not ranked:
+        return ""
+    ranked.sort()
+    return ranked[0][4]
+
+
+def _krea2_pick_vae() -> str:
+    root = _krea2_root()
+    candidates: List[Path] = []
+    for cand in [
+        (root / "wan_2.1_vae.safetensors"),
+        (_root() / "models" / "krea2" / "wan_2.1_vae.safetensors"),
+    ]:
+        try:
+            if cand.exists() and cand.is_file():
+                return str(cand.resolve())
+        except Exception:
+            pass
+    try:
+        candidates = [p.resolve() for p in root.rglob("*.safetensors") if p.is_file()]
+    except Exception:
+        candidates = []
+    ranked: List[Tuple[int, str]] = []
+    for p in candidates:
+        name = p.name.lower()
+        pri = 0 if name == "wan_2.1_vae.safetensors" else 1 if "vae" in name else 2
+        ranked.append((pri, str(p)))
+    if not ranked:
+        return ""
+    ranked.sort()
+    return ranked[0][1]
+
+
+def _krea2_runtime_ready() -> bool:
+    cfg = _krea2_effective_settings()
+    return bool(cfg.get('sdcli') and cfg.get('model') and cfg.get('llm') and cfg.get('vae'))
+
+
+def _run_krea2_planner_image(*, t2i_job: Dict[str, Any], images_dir: str, sid: str, aspect_mode: str = "landscape", log_func: Optional[Callable[[str], None]] = None, stop_check: Optional[Callable[[], bool]] = None) -> Dict[str, Any]:
+    _ks = _krea2_effective_settings()
+    sdcli_path = str(t2i_job.get("krea2_sdcli") or _ks.get("sdcli") or _krea2_sdcli_path())
+    model = str(t2i_job.get("krea2_model") or _ks.get("model") or _krea2_pick_diffusion_gguf())
+    llm = str(t2i_job.get("krea2_llm") or _ks.get("llm") or _krea2_pick_llm_gguf())
+    vae = str(t2i_job.get("krea2_vae") or _ks.get("vae") or _krea2_pick_vae())
+
+    missing = []
+    if (not sdcli_path) or (not os.path.exists(sdcli_path)):
+        missing.append("sd-cli.exe in presets/bin")
+    if (not model) or (not os.path.exists(model)):
+        missing.append("Krea 2 diffusion GGUF in models/krea2 (preferably a Turbo Q4)")
+    if (not llm) or (not os.path.exists(llm)):
+        missing.append("Qwen3VL GGUF in models/krea2")
+    if (not vae) or (not os.path.exists(vae)):
+        missing.append("wan_2.1_vae.safetensors in models/krea2")
+    if missing:
+        raise RuntimeError("Krea 2 selected but required files are missing:\n- " + "\n- ".join(missing))
+
+    out_path = str(t2i_job.get("out_file") or t2i_job.get("target") or "").strip()
+    if (not out_path) or ("{" in out_path) or ("}" in out_path):
+        out_path = os.path.join(images_dir, f"{sid}.png")
+    if not os.path.splitext(out_path)[1]:
+        out_path = out_path + ".png"
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    try:
+        if os.path.exists(out_path):
+            os.remove(out_path)
+    except Exception:
+        pass
+
+    try:
+        width = int(t2i_job.get("width") or 1376)
+    except Exception:
+        width = 1376
+    try:
+        height = int(t2i_job.get("height") or 768)
+    except Exception:
+        height = 768
+    # Krea must not inherit old Planner image defaults such as 25 steps.
+    # Use the standalone Krea settings/defaults as the source of truth for quality knobs.
+    try:
+        steps = int(_ks.get("steps") or 8)
+    except Exception:
+        steps = 8
+    try:
+        seed = int(t2i_job.get("seed") if (t2i_job.get("seed") is not None) else -1)
+    except Exception:
+        seed = -1
+    try:
+        cfg = float(_ks.get("cfg") or 1.0)
+    except Exception:
+        cfg = 1.0
+    try:
+        guidance = float(_ks.get("guidance") or 3.5)
+    except Exception:
+        guidance = 3.5
+    try:
+        shift = float(_ks.get("flow_shift") or 1.15)
+    except Exception:
+        shift = 1.15
+
+    sampler = str(t2i_job.get("sampling_method") or t2i_job.get("sampler") or _ks.get("sampler") or "auto").strip().lower() or "auto"
+    scheduler = str(t2i_job.get("scheduler") or t2i_job.get("scheduler_name") or _ks.get("scheduler") or "auto").strip().lower() or "auto"
+    prompt = str(t2i_job.get("prompt") or "").strip()
+    negative = str(t2i_job.get("negative_prompt") or t2i_job.get("negative") or t2i_job.get("neg_prompt") or "").strip()
+    use_diff_fa = bool(t2i_job.get("diffusion_fa", _ks.get("diffusion_fa", True)) or t2i_job.get("use_diffusion_fa", False))
+    use_offload = bool(t2i_job.get("offload", _ks.get("offload", False)) or t2i_job.get("offload_to_cpu", False))
+    use_vae_tiling = bool(t2i_job.get("vae_tiling", _ks.get("vae_tiling", False)))
+    use_disable_metadata = bool(t2i_job.get("disable_image_metadata", _ks.get("disable_metadata", False)) or t2i_job.get("disable_metadata", False))
+    use_verbose = bool(t2i_job.get("verbose", _ks.get("verbose", True)))
+    backend = str(t2i_job.get("backend") or _ks.get("backend") or '').strip()
+    params_backend = str(t2i_job.get("params_backend") or _ks.get("params_backend") or '').strip()
+    extra_args = str(t2i_job.get("extra_args") or _ks.get("extra_args") or '').strip()
+
+    cmd = [
+        sdcli_path,
+        "--diffusion-model", model,
+        "--llm", llm,
+        "--vae", vae,
+        "-p", prompt,
+        "--steps", str(steps),
+        "--cfg-scale", str(cfg),
+        "--guidance", str(guidance),
+        "--width", str(width),
+        "--height", str(height),
+        "--seed", str(seed),
+        "--batch-count", "1",
+        "--output", out_path,
+    ]
+    if negative:
+        cmd += ["--negative-prompt", negative]
+    if sampler and sampler != "auto":
+        cmd += ["--sampling-method", sampler]
+    if shift >= 0:
+        cmd += ["--flow-shift", str(shift)]
+    if scheduler and scheduler != "auto":
+        cmd += ["--scheduler", scheduler]
+    if use_diff_fa:
+        cmd += ["--diffusion-fa"]
+    if use_offload:
+        cmd += ["--offload-to-cpu"]
+    if use_vae_tiling:
+        cmd += ["--vae-tiling"]
+    if use_disable_metadata:
+        cmd += ["--disable-image-metadata"]
+    if backend:
+        cmd += ["--backend", backend]
+    if params_backend:
+        cmd += ["--params-backend", params_backend]
+    if extra_args:
+        try:
+            cmd += extra_args.split()
+        except Exception:
+            pass
+    if use_verbose:
+        cmd += ["-v"]
+
+    if log_func:
+        try:
+            log_func(f"[Krea 2] model: {model}")
+            log_func(f"[Krea 2] llm: {llm}")
+            log_func(f"[Krea 2] vae: {vae}")
+            log_func(f"[Krea 2] sampler/scheduler: {sampler} / {scheduler}")
+            log_func(f"[Krea 2] steps/cfg/guidance/shift: {steps} / {cfg} / {guidance} / {shift}")
+            log_func(f"[Krea 2] diffusion-fa/offload/tiling: {use_diff_fa} / {use_offload} / {use_vae_tiling}")
+        except Exception:
+            pass
+
+    rc = 1
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(_root()),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            bufsize=1,
+        )
+        if proc.stdout:
+            for raw in proc.stdout:
+                if stop_check and stop_check():
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                    raise RuntimeError("Cancelled by user.")
+                try:
+                    line = raw.decode("utf-8", errors="replace").rstrip()
+                except Exception:
+                    line = str(raw).rstrip()
+                if line and log_func:
+                    try:
+                        log_func(line)
+                    except Exception:
+                        pass
+        rc = int(proc.wait() or 0)
+    except Exception as e:
+        raise RuntimeError(f"Krea 2 sd-cli run failed: {e}")
+
+    if rc != 0:
+        raise RuntimeError(f"Krea 2 sd-cli failed (exit code {rc}). See log for details.")
+    if (not os.path.exists(out_path)) or (os.path.getsize(out_path) < 1024):
+        raise RuntimeError("Krea 2 failed or returned an empty output image.")
+
+    return {
+        "ok": True,
+        "files": [out_path],
+        "out_file": out_path,
+        "rc": int(rc),
+        "backend": "krea2",
+        "model": "Krea 2",
+        "krea2_model": model,
+        "krea2_llm": llm,
+        "krea2_vae": vae,
+        "krea2_sampler": sampler,
+        "krea2_scheduler": scheduler,
+        "krea2_offload": use_offload,
+        "krea2_diffusion_fa": use_diff_fa,
+        "krea2_vae_tiling": use_vae_tiling,
+    }
+
+
 def _firered_settings_paths() -> List[str]:
     base = _root() / "presets" / "setsave"
     return [
@@ -1428,6 +2496,13 @@ def _vram_release(tag: str = "") -> None:
         pass
 
     try:
+        f = globals().get("_release_qwen2511_int4_planner_model")
+        if callable(f):
+            f(tag=tag)
+    except Exception:
+        pass
+
+    try:
         gc.collect()
     except Exception:
         pass
@@ -1490,7 +2565,7 @@ _PLANNER_SETTINGS_PATH = _root() / "presets" / "setsave" / "planner_settings.jso
 _PLANNER_UPSCALE_JSON_NAME = "planner_upscale.json"
 
 # Planner image-to-video prompt schema version
-_PLANNER_I2V_SCHEMA_VERSION = 5
+_PLANNER_I2V_SCHEMA_VERSION = 6
 
 
 def _load_planner_settings() -> Dict[str, Any]:
@@ -1504,12 +2579,24 @@ def _load_planner_settings() -> Dict[str, Any]:
     return {}
 
 def _save_planner_settings(obj: Dict[str, Any]) -> None:
+    """Persist Planner settings atomically so a forced app close cannot corrupt them."""
+    tmp_path = _PLANNER_SETTINGS_PATH.with_name(_PLANNER_SETTINGS_PATH.name + ".tmp")
     try:
         _PLANNER_SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
-        with open(_PLANNER_SETTINGS_PATH, "w", encoding="utf-8") as f:
+        with open(tmp_path, "w", encoding="utf-8") as f:
             json.dump(obj, f, indent=2, ensure_ascii=False)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except Exception:
+                pass
+        os.replace(str(tmp_path), str(_PLANNER_SETTINGS_PATH))
     except Exception:
-        pass
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except Exception:
+            pass
 
 
 def _planner_last_frame_chain_enabled(enc: Optional[Dict[str, Any]]) -> bool:
@@ -2215,12 +3302,95 @@ def _planner_get_own_character_entries(enc: Optional[Dict[str, Any]]) -> List[Di
     return out
 
 
+def _normalize_t2i_prompt_text(text: str) -> str:
+    try:
+        s = str(text or '')
+    except Exception:
+        s = ''
+    s = s.replace("\r", " ").replace("\n", " ")
+    s = re.sub(r"\s+", " ", s)
+    s = re.sub(r"\s+,", ",", s)
+    s = re.sub(r",\s*,+", ", ", s)
+    s = re.sub(r"\s+([.;:!?])", r"\1", s)
+    return s.strip()
+
+
+def _collapse_repeated_parenthetical_chunks(text: str) -> str:
+    out = _normalize_t2i_prompt_text(text)
+    if not out:
+        return out
+    for _ in range(8):
+        prev = out
+        out = re.sub(r"\(([^()]{8,500})\)\s*,?\s*\(\1\)", r"(\1)", out, flags=re.IGNORECASE)
+        out = re.sub(r"\b([^,.;:!?()]{2,120}?)\s*\(([^()]{8,500})\)\s*,?\s*\1\s*\(\2\)", r"\1 (\2)", out, flags=re.IGNORECASE)
+        out = re.sub(
+            r"\b([^,.;:!?()]{2,120}?)\s*\(([^()]{8,500})\)\s*\1\s*\(([^()]{8,500})\)",
+            lambda m: f"{m.group(1)} ({m.group(2)})" if m.group(2).strip().lower() == m.group(3).strip().lower() else m.group(0),
+            out,
+            flags=re.IGNORECASE,
+        )
+        if out == prev:
+            break
+    out = re.sub(r"\s{2,}", " ", out).strip(" ,")
+    return out
+
+
+def _cleanup_own_character_prompt_before_t2i(prompt_text: str, enc: Optional[Dict[str, Any]]) -> str:
+    out = _collapse_repeated_parenthetical_chunks(prompt_text)
+    try:
+        entries = _planner_get_own_character_entries(enc)
+    except Exception:
+        entries = []
+    if not entries:
+        return out
+    try:
+        entries = sorted(entries, key=lambda d: len(str(d.get('codeword') or '')), reverse=True)
+    except Exception:
+        pass
+    for rec in entries:
+        try:
+            codeword = str(rec.get('codeword') or '').strip()
+            repl = str(rec.get('prompt') or '').strip()
+        except Exception:
+            codeword, repl = '', ''
+        if not codeword or not repl:
+            continue
+
+        exact = re.compile(re.escape(repl), re.IGNORECASE)
+        first = True
+        def _exact_repl(match):
+            nonlocal first
+            if first:
+                first = False
+                return repl
+            return codeword
+        out = exact.sub(_exact_repl, out)
+
+        inline = re.compile(re.escape(f"{codeword} ({repl})") + r",?", re.IGNORECASE)
+        first_inline = True
+        def _inline_repl(match):
+            nonlocal first_inline
+            if first_inline:
+                first_inline = False
+                return f"{codeword} ({repl})"
+            return codeword
+        out = inline.sub(_inline_repl, out)
+        out = _collapse_repeated_parenthetical_chunks(out)
+
+    out = _normalize_t2i_prompt_text(out)
+    return out
+
+
 def _apply_own_character_codeword_replacements(prompt_text: str, enc: Optional[Dict[str, Any]]) -> str:
     """Replace manual character codewords with the corresponding character bible text.
 
+    Behavior:
     - Only entries with BOTH prompt and codeword are applied.
     - Case-insensitive whole-word/phrase matching.
-    - No codeword => no injection (prevents global prompt pollution).
+    - Replace only the first occurrence of each codeword per prompt.
+    - Later mentions stay short, so the same full character bible is not repeated.
+    - Placeholders are used during replacement so matches inside an already inserted
+      character prompt cannot recursively expand again.
     """
     try:
         text = str(prompt_text or '')
@@ -2236,14 +3406,14 @@ def _apply_own_character_codeword_replacements(prompt_text: str, enc: Optional[D
     if not entries:
         return text
 
-    # Longest phrase first to avoid partial collisions (e.g. "Alien" vs "The alien").
     try:
         entries = sorted(entries, key=lambda d: len(str(d.get('codeword') or '')), reverse=True)
     except Exception:
         pass
 
     out = text
-    for rec in entries:
+    placeholders: Dict[str, str] = {}
+    for idx, rec in enumerate(entries, start=1):
         try:
             codeword = str(rec.get("codeword") or '').strip()
             repl = str(rec.get("prompt") or '').strip()
@@ -2253,10 +3423,22 @@ def _apply_own_character_codeword_replacements(prompt_text: str, enc: Optional[D
             continue
         try:
             pat = re.compile(rf"(?<!\w){re.escape(codeword)}(?!\w)", re.IGNORECASE)
-            out = pat.sub(repl, out)
+            token = f"__FV_OWN_CHAR_{idx}__"
+            used = False
+            def _pat_repl(match):
+                nonlocal used
+                if not used:
+                    used = True
+                    placeholders[token] = repl
+                    return token
+                return codeword
+            out = pat.sub(_pat_repl, out)
         except Exception:
             continue
-    return out
+
+    for token, repl in placeholders.items():
+        out = out.replace(token, repl)
+    return _cleanup_own_character_prompt_before_t2i(out, enc)
 
 # info: Chunk 10 side quest — Own storyline prompt parser (Step 2: preview only)
 # Splits the user-pasted storyline into a list of prompts.
@@ -2278,6 +3460,57 @@ def _parse_own_storyline_prompts(text: str) -> Tuple[List[Dict[str, Any]], str]:
     #   [01] ... , (01) ... , [prompt 01] ... , (prompt 01) ...
     # Also accepts common variants that users paste:
     #   [S01] ... (or [s01] ...) and double-open brackets like [[01] ...
+    # MiniMax H3 official timestamped-shot mode:
+    #   [Shot 1] At 00:00.000, ...
+    # Keep the global Ref2VA sections attached to every parsed shot so each
+    # standalone clip retains subject definitions, soundscape and music context.
+    shot_ts_re = re.compile(
+        r"^\s*\[\s*shot\s+(\d{1,3})\s*\]\s*at\s+(\d{1,2}):(\d{2})(?:[\.:](\d{1,3}))?\s*[,;:\-–—]?\s*(.*)$",
+        re.IGNORECASE,
+    )
+    _ts_hits = []
+    for _li, _ln in enumerate(lines):
+        _m = shot_ts_re.match(_ln)
+        if _m:
+            try:
+                _ms = int((_m.group(4) or '0').ljust(3, '0')[:3])
+                _sec = int(_m.group(2)) * 60 + int(_m.group(3)) + (_ms / 1000.0)
+            except Exception:
+                _sec = 0.0
+            _ts_hits.append((_li, int(_m.group(1)), float(_sec), str(_m.group(5) or '').strip()))
+    if len(_ts_hits) >= 2:
+        # Everything before the first [Shot N] line is global context. Remove a
+        # trailing detailed_description: header because the individual shot body
+        # is reintroduced below for each clip.
+        _global = "\n".join(lines[:_ts_hits[0][0]]).strip()
+        _global = re.sub(r"(?is)\n?\s*detailed_description\s*:\s*$", "", _global).strip()
+        _tail_start = len(lines)
+        # Find global sections that follow the final shot.
+        for _j in range(_ts_hits[-1][0] + 1, len(lines)):
+            if re.match(r"^\s*(?:overall_soundscape|non_diegetic_music)\s*:\s*", lines[_j], flags=re.I):
+                _tail_start = _j
+                break
+        _tail = "\n".join(lines[_tail_start:]).strip() if _tail_start < len(lines) else ""
+        _out = []
+        for _k, (_li, _num, _sec, _first) in enumerate(_ts_hits):
+            _end = _ts_hits[_k + 1][0] if _k + 1 < len(_ts_hits) else _tail_start
+            _body_lines = []
+            if _first:
+                _body_lines.append(_first)
+            _body_lines.extend(lines[_li + 1:_end])
+            _body = "\n".join(_body_lines).strip()
+            _full = []
+            if _global:
+                _full.append(_global)
+            _full.append(f"detailed_description:\n[Shot {_num}] At {int(_sec)//60:02d}:{(_sec%60):06.3f}, {_body}".rstrip())
+            if _tail:
+                _full.append(_tail)
+            _item = {"index": int(_num), "text": "\n".join(_full).strip(), "timestamp_sec": float(_sec)}
+            if _k + 1 < len(_ts_hits):
+                _item["duration_sec"] = max(0.01, float(_ts_hits[_k + 1][2] - _sec))
+            _out.append(_item)
+        return _out, "minimax_timestamped"
+
     marker_re = re.compile(
         r"^\s*[\[\(]{1,2}\s*(?:prompt\s*)?(?:s\s*)?(\d{1,3})\s*[\]\)]\s*[:\-–—]?\s*(.*)$",
         re.IGNORECASE,
@@ -2726,6 +3959,183 @@ _WAN22_PRESETS = {
 }
 
 
+_LTX25_PRESETS = {
+    # LTX 2.5 is a separate backend. Do not copy LTX 2.3 sampler/LoRA jargon here.
+    # Planner quality controls resolution only for now; runtime defaults come from ltx25_helper.py.
+    "low": {"model":"ltx25", "engine":"framevision_ltx25", "quality":"low", "res":"832x448",
+            "res_landscape":"832x448", "res_portrait":"448x832", "res_square":"448x448",
+            "fps":24, "min_sec":3.0, "max_sec":15.0, "max_frames":361, "label":"480p"},
+    "medium": {"model":"ltx25", "engine":"framevision_ltx25", "quality":"medium", "res":"1280x704",
+            "res_landscape":"1280x704", "res_portrait":"704x1280", "res_square":"704x704",
+            "fps":24, "min_sec":3.0, "max_sec":15.0, "max_frames":361, "label":"704p"},
+    "high": {"model":"ltx25", "engine":"framevision_ltx25", "quality":"high", "res":"1920x1088",
+            "res_landscape":"1920x1088", "res_portrait":"1088x1920", "res_square":"1088x1088",
+            "fps":24, "min_sec":3.0, "max_sec":15.0, "max_frames":361, "label":"1088p"},
+}
+
+_MINIMAX_H3_PRESETS = {
+    # MiniMax H3 has its own quality ladder; do not reuse the three-tier LTX mapping.
+    "low": {"model":"minimax_h3", "engine":"framevision_minimax_h3", "quality":"low",
+            "res":"832x480", "res_landscape":"832x480", "res_portrait":"480x832", "res_square":"480x480",
+            "fps":24, "steps":15, "min_sec":5.0, "max_sec":60.0, "max_frames":1433, "label":"480p"},
+    "default": {"model":"minimax_h3", "engine":"framevision_minimax_h3", "quality":"default",
+            "res":"960x544", "res_landscape":"960x544", "res_portrait":"544x960", "res_square":"544x544",
+            "fps":24, "steps":15, "min_sec":5.0, "max_sec":60.0, "max_frames":1433, "label":"Default 960x544"},
+    "medium": {"model":"minimax_h3", "engine":"framevision_minimax_h3", "quality":"medium",
+            "res":"1280x704", "res_landscape":"1280x704", "res_portrait":"704x1280", "res_square":"704x704",
+            "fps":24, "steps":15, "min_sec":5.0, "max_sec":60.0, "max_frames":1433, "label":"704p"},
+    "high": {"model":"minimax_h3", "engine":"framevision_minimax_h3", "quality":"high",
+            "res":"1344x768", "res_landscape":"1344x768", "res_portrait":"768x1344", "res_square":"768x768",
+            "fps":24, "steps":15, "min_sec":5.0, "max_sec":60.0, "max_frames":1433, "label":"High 1344x768"},
+    "ultra": {"model":"minimax_h3", "engine":"framevision_minimax_h3", "quality":"ultra",
+            "res":"1920x1088", "res_landscape":"1920x1088", "res_portrait":"1088x1920", "res_square":"1088x1088",
+            "fps":24, "steps":15, "min_sec":5.0, "max_sec":60.0, "max_frames":1433, "label":"Ultra 1088p"},
+}
+
+def _planner_native_h3_frames(frames: int, max_frames: int = 1433) -> int:
+    # MiniMax H3 uses its own native frame ladder. 124 frames is the first
+    # usable size (the UI can still call this 5 seconds); longer sizes advance
+    # in 17-frame increments. Keep 480 as an accepted GUI-compatible size.
+    vals = sorted(set(list(range(124, min(1433, int(max_frames or 1433)) + 1, 17)) + ([480] if int(max_frames or 1433) >= 480 else [])))
+    if not vals:
+        return 124
+    try:
+        n = int(frames)
+    except Exception:
+        n = 124
+    return int(min(vals, key=lambda x: abs(x - n)))
+
+def _planner_fit_minimax_continuous_native_durations(shots: List[Dict[str, Any]], target_total_sec: float, max_frames: int = 1433) -> None:
+    """Snap MiniMax continuation-shot durations to H3's real frame ladder.
+
+    For a last-frame/native-continuation chain we must never ask assembly to cut
+    a source clip back to the pre-quantized story duration: the end of that clip
+    is the transition into the next one.  Choose one native H3 frame count per
+    shot and, across the whole story, bias the sum to the smallest duration that
+    is at least the requested project length.  In normal cases the overrun is
+    therefore less than one 17-frame H3 step (~0.71 s), rather than accumulating
+    one rounding error per clip.
+    """
+    if not shots:
+        return
+    try:
+        mx = max(124, min(1433, int(max_frames or 1433)))
+    except Exception:
+        mx = 1433
+    allowed = sorted(set(list(range(124, mx + 1, 17)) + ([480] if mx >= 480 else [])))
+    if not allowed:
+        return
+
+    def _nearest_idx(n: int) -> int:
+        return min(range(len(allowed)), key=lambda i: abs(int(allowed[i]) - int(n)))
+
+    idxs: List[int] = []
+    wanted: List[int] = []
+    for sh in shots:
+        try:
+            sec = max(0.0, float((sh or {}).get("duration_sec") or 0.0))
+        except Exception:
+            sec = 0.0
+        n = int(round(sec * 24.0)) if sec > 0.0 else 124
+        wanted.append(n)
+        idxs.append(_nearest_idx(n))
+
+    try:
+        target_frames = max(1, int(round(float(target_total_sec or 0.0) * 24.0)))
+    except Exception:
+        target_frames = 0
+    if target_frames <= 0:
+        target_frames = sum(allowed[i] for i in idxs)
+
+    def _total() -> int:
+        return int(sum(allowed[i] for i in idxs))
+
+    # If nearest-per-shot rounding undershoots, add native steps where doing so
+    # distorts the requested per-shot durations least.
+    guard = 0
+    while _total() < target_frames and guard < 10000:
+        guard += 1
+        choices = []
+        for j, i in enumerate(idxs):
+            if i + 1 >= len(allowed):
+                continue
+            cur = allowed[i]
+            nxt = allowed[i + 1]
+            penalty = abs(nxt - wanted[j]) - abs(cur - wanted[j])
+            choices.append((penalty, nxt - cur, j))
+        if not choices:
+            break
+        _, _, j = min(choices)
+        idxs[j] += 1
+
+    # If nearest-per-shot rounding overshoots, remove native steps only while the
+    # total remains >= target.  This makes the final duration the closest safe
+    # non-short result, so no chained transition has to be cut to hit a clock.
+    guard = 0
+    while guard < 10000:
+        guard += 1
+        cur_total = _total()
+        choices = []
+        for j, i in enumerate(idxs):
+            if i <= 0:
+                continue
+            cur = allowed[i]
+            prv = allowed[i - 1]
+            new_total = cur_total - (cur - prv)
+            if new_total < target_frames:
+                continue
+            penalty = abs(prv - wanted[j]) - abs(cur - wanted[j])
+            choices.append((penalty, cur - prv, j))
+        if not choices:
+            break
+        _, _, j = min(choices)
+        idxs[j] -= 1
+
+    for sh, i in zip(shots, idxs):
+        frames = int(allowed[i])
+        sh["duration_sec"] = round(frames / 24.0, 6)
+        sh["minimax_native_frames"] = frames
+
+def _planner_ltx25_frames(frames: int, max_frames: int = 241) -> int:
+    try:
+        n = max(9, min(int(max_frames or 241), int(frames)))
+    except Exception:
+        n = 121
+    return int(max(9, n - ((n - 1) % 8)))
+
+def _planner_ltx25_valid_resolution(width: int, height: int) -> tuple[int, int]:
+    """Return a nearby LTX 2.5 two-stage resolution with both axes divisible by 64.
+
+    Prefer preserving aspect ratio over independently rounding each axis, because
+    independently snapping a 16:9-ish request can noticeably change framing.
+    Exact valid dimensions are returned unchanged.
+    """
+    try:
+        w = max(64, int(width))
+        h = max(64, int(height))
+    except Exception:
+        return 832, 448
+    if (w % 64) == 0 and (h % 64) == 0:
+        return w, h
+    target_ratio = float(w) / float(h)
+    target_area = float(w * h)
+    wc = sorted(set(max(64, 64 * n) for n in range(max(1, round(w / 64) - 2), round(w / 64) + 3)))
+    hc = sorted(set(max(64, 64 * n) for n in range(max(1, round(h / 64) - 2), round(h / 64) + 3)))
+    candidates = []
+    for cw in wc:
+        for ch in hc:
+            ratio_err = abs((float(cw) / float(ch)) - target_ratio) / target_ratio
+            area_err = abs(float(cw * ch) - target_area) / target_area
+            dim_err = (abs(cw - w) / float(w)) + (abs(ch - h) / float(h))
+            # Aspect ratio is the strongest constraint; then stay near requested size.
+            undershoot = (max(0, w - cw) / float(w)) + (max(0, h - ch) / float(h))
+            score = (ratio_err * 8.0) + area_err + (dim_err * 0.35) + (undershoot * 0.20)
+            candidates.append((score, ratio_err, dim_err, -cw * ch, cw, ch))
+    if not candidates:
+        return 832, 448
+    _score, _ratio_err, _dim_err, _neg_area, cw, ch = min(candidates)
+    return int(cw), int(ch)
+
 _LTX23_PRESETS = {
     # Public FrameVision-native LTX 2.3 presets.
     # Quality tiers only change resolution for this backend. Runtime settings stay the same:
@@ -2752,6 +4162,26 @@ _LTX23_PRESETS = {
         "max_batch_size": 2, "distilled_lora_strength": 0.5, "vram_lab": "safe", "vram_profile": "auto", "label": "1088p",
     },
 }
+
+def _ltx23_planner_frame_count(frames: int, max_frames: int = 241) -> int:
+    """Planner UI/duration math can naturally produce 240 at 10s*24fps.
+    LTX wants the final maximum clip to be 241 frames, so bump only the max-edge case.
+    """
+    try:
+        n = int(frames)
+    except Exception:
+        n = 121
+    try:
+        mx = int(max_frames or 241)
+    except Exception:
+        mx = 241
+    # Public LTX max is 241. Some UI paths still clamp to 240, so normalize the edge.
+    if n >= 240 and mx in (240, 241):
+        return 241
+    if n == mx - 1 and mx >= 13:
+        return int(mx)
+    return int(max(12, min(max(13, mx), n)))
+
 
 def _normalize_key(s: str) -> str:
     s0 = (s or '').strip().lower()
@@ -2982,7 +4412,7 @@ def _load_shots_list(shots_json_path: str) -> List[Dict[str, Any]]:
 # -----------------------------
 
 def _plan_characters(plan_obj: Any) -> List[Dict[str, Any]]:
-    """Extract a best-effort character list from plan.json."""
+    """Extract normalized character records from plan.json without discarding taxonomy."""
     out: List[Dict[str, Any]] = []
     if isinstance(plan_obj, dict):
         chars = plan_obj.get("characters")
@@ -2992,10 +4422,62 @@ def _plan_characters(plan_obj: Any) -> List[Dict[str, Any]]:
                     name = str(c.get("name") or c.get("id") or '').strip()
                     role = str(c.get("role") or c.get("type") or '').strip()
                     if name:
-                        out.append({"name": name, "role": role})
+                        item = dict(c)
+                        item["name"] = name
+                        item["role"] = role
+                        taxonomy = str(item.get("taxonomy") or "human").strip().lower()
+                        item["taxonomy"] = taxonomy if taxonomy in ("human", "animal", "creature") else "human"
+                        out.append(item)
                 elif isinstance(c, str) and c.strip():
-                    out.append({"name": c.strip(), "role": ""})
+                    out.append({"name": c.strip(), "role": "", "taxonomy": "human"})
     return out
+
+
+def _planner_sanitize_plan_characters(plan_obj: Any, default_taxonomy: str, source_text: Any) -> Dict[str, Any]:
+    """Remove contradictory taxonomy/species fields before they reach shot generation."""
+    plan = dict(plan_obj or {}) if isinstance(plan_obj, dict) else {}
+    chars = plan.get("characters")
+    if not isinstance(chars, list):
+        return plan
+    default_tax = str(default_taxonomy or "human").strip().lower()
+    if default_tax not in ("human", "animal", "creature"):
+        default_tax = "human"
+    source_low = str(source_text or '').lower()
+    nonhuman_terms = (
+        'animal', 'creature', 'monster', 'alien', 'dragon', 'dog', 'cat', 'wolf', 'fox',
+        'owl', 'bird', 'bear', 'rabbit', 'horse', 'tiger', 'lion', 'robot', 'android',
+    )
+    source_explicit_nonhuman = any(re.search(r'\b' + re.escape(term) + r'\b', source_low) for term in nonhuman_terms)
+    cleaned: List[Any] = []
+    for raw in chars:
+        if not isinstance(raw, dict):
+            cleaned.append(raw)
+            continue
+        item = dict(raw)
+        taxonomy = str(item.get('taxonomy') or default_tax or 'human').strip().lower()
+        if taxonomy not in ('human', 'animal', 'creature'):
+            taxonomy = default_tax
+        # Human prompts sometimes receive symbolic animal species from the LLM.
+        # If the source did not explicitly ask for a non-human subject, normalize it.
+        if default_tax == 'human' and not source_explicit_nonhuman:
+            taxonomy = 'human'
+        item['taxonomy'] = taxonomy
+        if taxonomy == 'human':
+            item.pop('species', None)
+            item.pop('base_anatomy', None)
+        else:
+            species = str(item.get('species') or '').strip()
+            if species:
+                # Keep a species only when that species is supported by the source prompt
+                # or the overall default taxonomy is already non-human.
+                species_token = species.lower()
+                species_supported = default_tax != 'human' or any(tok and tok in source_low for tok in re.findall(r'[a-z]+', species_token))
+                if not species_supported:
+                    item.pop('species', None)
+        cleaned.append(item)
+    plan['characters'] = cleaned
+    return plan
+
 
 def _normalize_no_item(s: str) -> str:
     s = (s or '').strip()
@@ -3192,6 +4674,7 @@ def _ensure_character_bible(manifest: Dict[str, Any], plan_obj: Any) -> List[Dic
                 "name": str(c.get("name") or '').strip() or "Character",
                 "role": str(c.get("role") or '').strip(),
                 "taxonomy": "human",
+                "age": str(c.get("age") or c.get("age_description") or '').strip(),
                 "face_traits": [str(x).strip() for x in (c.get("face_traits") or []) if str(x).strip()],
                 "hair": str(c.get("hair") or '').strip(),
                 "outfit": str(c.get("outfit") or '').strip(),
@@ -3312,233 +4795,200 @@ def _planner_sentence_chunks(text: Any) -> List[str]:
     return out
 
 
-_PLANNER_I2V_CAMERA_USE_RATE_DYNAMIC = 0.60
-_PLANNER_I2V_CAMERA_USE_RATE_SLOW = 0.35
-_PLANNER_I2V_CAMERA_RECENT_LIMIT = 3
+_PLANNER_I2V_CAMERA_USE_RATE_DYNAMIC = 0.45
+_PLANNER_I2V_CAMERA_USE_RATE_SLOW = 0.30
+_PLANNER_I2V_CAMERA_RECENT_LIMIT = 4
 _PLANNER_I2V_CAMERA_RECENT: List[str] = []
 _PLANNER_I2V_CAMERA_RECENT_FAMILIES: List[str] = []
 
+# These camera moves are deliberately direct and conservative. LTX INT4 follows
+# camera wording very literally, so every move keeps the existing subjects and
+# setting readable instead of asking for reveals, drops, whip moves, or reframes.
 _PLANNER_I2V_CAMERA_VARIANTS: List[Dict[str, Any]] = [
     {
-        'id': 'close_breath',
-        'family': 'close',
-        'weight': 1.0,
-        'buckets': ('close',),
-        'text': 'slight push-in or breathing handheld drift that keeps the shot alive',
-    },
-    {
-        'id': 'wide_reveal',
-        'family': 'wide',
-        'weight': 1.0,
-        'buckets': ('wide',),
-        'text': 'slow dolly or pan that reveals depth through the scene',
-    },
-    {
-        'id': 'overhead_glide',
-        'family': 'overhead',
-        'weight': 1.0,
-        'buckets': ('overhead',),
-        'text': 'gentle overhead glide across the scene',
-    },
-    {
-        'id': 'angle_drift',
-        'family': 'angle',
-        'weight': 1.0,
-        'buckets': ('angle',),
-        'text': 'subtle perspective drift that carries the angle forward',
-    },
-    {
-        'id': 'handheld_float',
-        'family': 'handheld',
-        'weight': 1.0,
-        'buckets': ('handheld',),
-        'text': 'soft handheld float with controlled micro-movement',
-    },
-    {
-        'id': 'general_drift',
-        'family': 'general',
-        'weight': 1.0,
-        'buckets': ('general', 'close', 'wide', 'angle', 'handheld'),
-        'text': 'slow controlled camera drift',
-    },
-    {
-        'id': 'general_push_lateral',
-        'family': 'general',
-        'weight': 1.0,
-        'buckets': ('general', 'close', 'wide', 'angle'),
-        'text': 'slow push or lateral drift that carries the shot forward',
-    },
-    {
-        'id': 'close_snap_push',
+        'id': 'small_push',
         'family': 'push',
-        'weight': 0.95,
-        'buckets': ('close', 'angle', 'general'),
-        'text': 'short snap push-in that lands on the subject and settles',
+        'weight': 1.0,
+        'buckets': ('general', 'close', 'angle'),
+        'text': 'The camera moves slightly closer and keeps every visible subject fully inside the frame',
     },
     {
-        'id': 'wide_track_left',
+        'id': 'small_pull',
+        'family': 'pull',
+        'weight': 0.9,
+        'buckets': ('general', 'wide', 'angle'),
+        'text': 'The camera moves slightly backward while keeping the same visible subjects in frame',
+    },
+    {
+        'id': 'track_left',
         'family': 'track',
         'weight': 0.95,
-        'buckets': ('wide', 'general'),
-        'text': 'smooth lateral track from left to right through the scene',
+        'buckets': ('general', 'wide', 'angle'),
+        'text': 'The camera tracks a short distance from left to right and keeps the subjects centered',
     },
     {
-        'id': 'wide_track_right',
+        'id': 'track_right',
         'family': 'track',
         'weight': 0.95,
-        'buckets': ('wide', 'general'),
-        'text': 'smooth lateral track from right to left through the scene',
+        'buckets': ('general', 'wide', 'angle'),
+        'text': 'The camera tracks a short distance from right to left and keeps the subjects centered',
     },
     {
-        'id': 'angle_arc_left',
-        'family': 'arc',
+        'id': 'follow_back',
+        'family': 'follow',
+        'weight': 1.0,
+        'buckets': ('general', 'wide', 'close'),
+        "text": "The camera moves backward at the subjects' pace and keeps every visible person in frame",
+    },
+    {
+        'id': 'follow_side',
+        'family': 'follow',
         'weight': 0.9,
-        'buckets': ('angle', 'wide', 'general'),
-        'text': 'short arcing move around the subject from the left with brisk cinematic energy',
+        'buckets': ('general', 'wide', 'angle'),
+        'text': 'The camera follows beside the moving subject at the same speed',
     },
     {
-        'id': 'angle_arc_right',
-        'family': 'arc',
-        'weight': 0.9,
-        'buckets': ('angle', 'wide', 'general'),
-        'text': 'short arcing move around the subject from the right with a clean finish',
-    },
-    {
-        'id': 'tilt_rise',
-        'family': 'tilt',
+        'id': 'pan_left',
+        'family': 'pan',
         'weight': 0.85,
         'buckets': ('general', 'wide', 'angle'),
-        'text': 'controlled upward tilt that catches the subject and settles',
+        'text': 'The camera pans a small distance to the left while keeping the subjects visible',
     },
     {
-        'id': 'tilt_drop',
-        'family': 'tilt',
+        'id': 'pan_right',
+        'family': 'pan',
         'weight': 0.85,
         'buckets': ('general', 'wide', 'angle'),
-        'text': 'controlled downward tilt that lands on the subject and settles',
+        'text': 'The camera pans a small distance to the right while keeping the subjects visible',
     },
     {
-        'id': 'pedestal_up',
-        'family': 'pedestal',
-        'weight': 0.8,
-        'buckets': ('general', 'wide', 'angle'),
-        'text': 'brief pedestal rise that adds vertical energy',
+        'id': 'shallow_arc_left',
+        'family': 'arc',
+        'weight': 0.7,
+        'buckets': ('general', 'angle', 'wide'),
+        'text': 'The camera makes a shallow side arc from the left and keeps the existing background in view',
     },
     {
-        'id': 'pedestal_down',
-        'family': 'pedestal',
-        'weight': 0.8,
-        'buckets': ('general', 'wide', 'angle'),
-        'text': 'brief pedestal drop that lands into the frame and settles',
+        'id': 'shallow_arc_right',
+        'family': 'arc',
+        'weight': 0.7,
+        'buckets': ('general', 'angle', 'wide'),
+        'text': 'The camera makes a shallow side arc from the right and keeps the existing background in view',
     },
     {
-        'id': 'diagonal_creep',
-        'family': 'diagonal',
-        'weight': 0.75,
-        'buckets': ('general', 'wide', 'angle', 'close'),
-        'text': 'diagonal camera creep with slight foreground parallax',
-    },
-    {
-        'id': 'profile_slide',
-        'family': 'profile',
-        'weight': 0.9,
-        'buckets': ('angle', 'general'),
-        'text': 'profile-side slide as the camera glides past with intent',
-    },
-    {
-        'id': 'pull_back_reveal',
-        'family': 'pullback',
-        'weight': 0.8,
-        'buckets': ('wide', 'general'),
-        'text': 'short pull-back reveal that opens the frame before the next beat',
-    },
-    {
-        'id': 'handheld_surge',
+        'id': 'micro_handheld',
         'family': 'handheld',
-        'weight': 0.85,
+        'weight': 0.8,
         'buckets': ('handheld', 'general', 'close'),
-        'text': 'loose handheld surge toward the subject with music-video energy',
+        'text': 'The camera has small controlled handheld movement and keeps the framing readable',
     },
     {
-        'id': 'low_angle_surge',
-        'family': 'angle',
+        'id': 'profile_follow',
+        'family': 'profile',
         'weight': 0.8,
         'buckets': ('angle', 'general'),
-        'text': 'low-angle surge forward that makes the subject feel larger',
+        'text': 'The camera follows from the side and keeps the full visible action in frame',
     },
     {
-        'id': 'high_angle_drop',
-        'family': 'angle',
-        'weight': 0.8,
-        'buckets': ('angle', 'general', 'overhead'),
-        'text': 'high-angle drop into the shot that tightens the frame',
-    },
-    {
-        'id': 'whip_settle',
-        'family': 'whip',
+        'id': 'tilt_up_small',
+        'family': 'tilt',
         'weight': 0.65,
         'buckets': ('general', 'wide', 'angle'),
-        'text': 'quick whip-like lateral move that snaps into place fast',
+        'text': 'The camera tilts upward only slightly and keeps the subjects visible',
     },
     {
-        'id': 'shock_zoom',
-        'family': 'impact',
-        'weight': 0.35,
-        'buckets': ('general', 'close', 'angle', 'wide'),
-        'text': 'sudden shock zoom toward the subject with impact',
+        'id': 'tilt_down_small',
+        'family': 'tilt',
+        'weight': 0.65,
+        'buckets': ('general', 'wide', 'angle'),
+        'text': 'The camera tilts downward only slightly and keeps the subjects visible',
     },
     {
-        'id': 'impact_punch',
-        'family': 'impact',
-        'weight': 0.35,
-        'buckets': ('general', 'close', 'angle'),
-        'text': 'fast punch-in toward the subject with a tiny recoil tremor',
+        'id': 'diagonal_left',
+        'family': 'diagonal',
+        'weight': 0.7,
+        'buckets': ('general', 'wide', 'angle'),
+        'text': 'The camera moves diagonally a short distance to the left while holding the subjects in frame',
+    },
+    {
+        'id': 'diagonal_right',
+        'family': 'diagonal',
+        'weight': 0.7,
+        'buckets': ('general', 'wide', 'angle'),
+        'text': 'The camera moves diagonally a short distance to the right while holding the subjects in frame',
+    },
+    {
+        'id': 'foreground_slide_left',
+        'family': 'foreground',
+        'weight': 0.65,
+        'buckets': ('general', 'wide', 'angle'),
+        'text': 'The camera slides left a short distance with mild foreground parallax and keeps the existing view',
+    },
+    {
+        'id': 'foreground_slide_right',
+        'family': 'foreground',
+        'weight': 0.65,
+        'buckets': ('general', 'wide', 'angle'),
+        'text': 'The camera slides right a short distance with mild foreground parallax and keeps the existing view',
+    },
+    {
+        'id': 'close_hold',
+        'family': 'close',
+        'weight': 0.75,
+        'buckets': ('close', 'general'),
+        'text': 'The camera holds the current close framing with only a small natural movement',
+    },
+    {
+        'id': 'wide_hold',
+        'family': 'wide',
+        'weight': 0.75,
+        'buckets': ('wide', 'general'),
+        'text': 'The camera holds the current wide framing while the visible action continues',
     },
 ]
 
-
 _PLANNER_I2V_CAMERA_VARIANTS_SLOW: List[Dict[str, Any]] = [
     {
-        'id': 'slow_push_in',
+        'id': 'slow_small_push',
         'family': 'slow_push',
         'weight': 1.0,
         'buckets': ('general', 'close', 'angle'),
-        'text': 'very slow cinematic push-in that gently tightens the frame',
+        'text': 'The camera moves very slightly closer and keeps every visible subject in frame',
     },
     {
-        'id': 'slow_pull_back',
+        'id': 'slow_small_pull',
         'family': 'slow_pull',
         'weight': 0.9,
         'buckets': ('general', 'wide', 'angle'),
-        'text': 'very slow cinematic pull-back that opens the frame a little',
+        'text': 'The camera moves very slightly backward and keeps the same subjects visible',
     },
     {
         'id': 'slow_pan_left',
         'family': 'slow_pan',
         'weight': 0.85,
         'buckets': ('general', 'wide', 'angle'),
-        'text': 'slow cinematic pan from right to left',
+        'text': 'The camera pans gently to the left and keeps the existing scene in view',
     },
     {
         'id': 'slow_pan_right',
         'family': 'slow_pan',
         'weight': 0.85,
         'buckets': ('general', 'wide', 'angle'),
-        'text': 'slow cinematic pan from left to right',
+        'text': 'The camera pans gently to the right and keeps the existing scene in view',
     },
     {
-        'id': 'slow_close_breath',
-        'family': 'slow_close',
+        'id': 'slow_follow',
+        'family': 'slow_follow',
         'weight': 0.8,
-        'buckets': ('close', 'general'),
-        'text': 'close framing with a tiny cinematic breathing motion',
+        'buckets': ('general', 'wide', 'close'),
+        'text': 'The camera follows the visible movement at the same pace and keeps the subjects in frame',
     },
     {
-        'id': 'slow_overhead_glide',
-        'family': 'slow_overhead',
-        'weight': 0.75,
-        'buckets': ('overhead', 'general', 'wide'),
-        'text': 'slow overhead glide with very gentle cinematic drift',
+        'id': 'slow_hold',
+        'family': 'slow_hold',
+        'weight': 0.8,
+        'buckets': ('general', 'close', 'wide', 'angle', 'overhead'),
+        'text': 'The camera keeps the current framing with a small natural movement',
     },
 ]
 
@@ -3561,7 +5011,7 @@ def _planner_camera_bucket_from_hint(camera_hint: Any) -> str:
         return 'overhead'
     if any(k in c for k in ('handheld', 'shaky')):
         return 'handheld'
-    if any(k in c for k in ('low angle', 'high angle', 'profile', 'side', 'side view', 'profile view', 'three-quarter', '3/4')):
+    if any(k in c for k in ('low angle', 'high angle', 'profile', 'side', 'three-quarter', '3/4')):
         return 'angle'
     return 'general'
 
@@ -3571,16 +5021,17 @@ def _planner_camera_motion_from_hint(camera_hint: Any, dynamic_mode: bool = True
 
     use_rate = float(_PLANNER_I2V_CAMERA_USE_RATE_DYNAMIC if bool(dynamic_mode) else _PLANNER_I2V_CAMERA_USE_RATE_SLOW)
     variant_pool = _PLANNER_I2V_CAMERA_VARIANTS if bool(dynamic_mode) else _PLANNER_I2V_CAMERA_VARIANTS_SLOW
-
+    if bool(dynamic_mode):
+        # Literal/quantized LTX models can turn arcs, pedestal/tilt moves, diagonal
+        # moves, and parallax slides into a reframe or location change. Keep the
+        # camera-effects option, but use only moves that preserve the current shot.
+        safe_families = {'push', 'pull', 'track', 'follow', 'pan', 'handheld', 'profile', 'close', 'wide'}
+        variant_pool = [item for item in variant_pool if str(item.get('family') or '') in safe_families]
     if random.random() > use_rate:
         return ''
 
     bucket = _planner_camera_bucket_from_hint(camera_hint)
-    candidates = [
-        dict(item)
-        for item in variant_pool
-        if bucket in tuple(item.get('buckets') or ())
-    ]
+    candidates = [dict(item) for item in variant_pool if bucket in tuple(item.get('buckets') or ())]
     if not candidates:
         candidates = [dict(item) for item in variant_pool if 'general' in tuple(item.get('buckets') or ())]
     if not candidates:
@@ -3588,7 +5039,6 @@ def _planner_camera_motion_from_hint(camera_hint: Any, dynamic_mode: bool = True
 
     recent_ids = list(_PLANNER_I2V_CAMERA_RECENT[-int(_PLANNER_I2V_CAMERA_RECENT_LIMIT):])
     recent_families = list(_PLANNER_I2V_CAMERA_RECENT_FAMILIES[-2:])
-
     filtered = [
         item for item in candidates
         if str(item.get('id') or '') not in recent_ids and str(item.get('family') or '') not in recent_families
@@ -3604,7 +5054,6 @@ def _planner_camera_motion_from_hint(camera_hint: Any, dynamic_mode: bool = True
         if bucket != 'general' and bucket in tuple(item.get('buckets') or ()):
             weight *= 1.15
         weights.append(max(0.05, weight))
-
     try:
         picked = random.choices(filtered, weights=weights, k=1)[0]
     except Exception:
@@ -3618,41 +5067,19 @@ def _planner_camera_motion_from_hint(camera_hint: Any, dynamic_mode: bool = True
     if family:
         _PLANNER_I2V_CAMERA_RECENT_FAMILIES.append(family)
         _PLANNER_I2V_CAMERA_RECENT_FAMILIES = _PLANNER_I2V_CAMERA_RECENT_FAMILIES[-int(_PLANNER_I2V_CAMERA_RECENT_LIMIT):]
-
     return str(picked.get('text') or '').strip()
 
 
 def _planner_i2v_end_state_hint(phase: Any, notes: Any, next_text: Any) -> str:
-    ph = str(phase or '').strip().lower()
-    nt = _planner_compact_text(next_text, 180)
-    base = 'finish the shot with a small readable progression of the same action, landing in a pose that can cut cleanly to the next shot'
-    if ph in ('hook', 'intro', 'setup', 'opening'):
-        base = 'end with the subject slightly deeper into the moment, as if the scene has just started to come alive'
-    elif ph in ('build', 'middle', 'obstacle', 'escalation'):
-        base = 'end with the action clearly advanced but still controlled, preserving the same location and staging'
-    elif ph in ('climax', 'payoff', 'twist'):
-        base = 'end on the strongest readable beat of the action without breaking identity, layout, or scene logic'
-    elif ph in ('ending', 'resolve', 'resolution', 'outro'):
-        base = 'end in a settled resolved pose with the energy gently landing, ready for a final cut or hold'
-    try:
-        n = str(notes or '').strip().lower()
-    except Exception:
-        n = ''
-    if 'loop' in n:
-        base = 'end in a pose and framing that can loop cleanly back into the opening moment without a visible jump'
-    if nt:
-        base += f'; bridge naturally toward the next beat: {nt}'
-    return base
+    # Retained for schema compatibility only. The final prompt no longer tells LTX
+    # to prepare the next shot because INT4 interprets that as a scene transformation.
+    _ = phase, notes, next_text
+    return ''
 
 
 def _planner_character_lock_lines(manifest: Dict[str, Any], shot_text: Any, enc: Optional[Dict[str, Any]] = None, own_active: bool = False) -> List[str]:
     locks: List[str] = []
-
-    # Own Character Bible is a txt2img codeword-replacement feature only.
-    # Do NOT convert manual own-character entries into i2v continuity or identity-anchor locks.
     _ = enc, own_active
-
-    # Also add normalized Character Bible locks when available.
     try:
         bible = (manifest.get('project') or {}).get('character_bible')
         bible = [x for x in (bible or []) if isinstance(x, dict)] if isinstance(bible, list) else []
@@ -3692,14 +5119,10 @@ def _planner_character_lock_lines(manifest: Dict[str, Any], shot_text: Any, enc:
                 bits.append(_planner_compact_text(c.get('outfit') or '', 80))
             bits.extend([_planner_compact_text(x, 40) for x in (c.get('do_not_change') or [])[:2]])
             bits = [b for b in bits if b]
-            if bits:
-                locks.append(f'{nm}: ' + '; '.join(bits[:4]))
-            else:
-                locks.append(f'{nm}: keep identity unchanged')
+            locks.append(f'{nm}: ' + '; '.join(bits[:4]) if bits else f'{nm}: keep identity unchanged')
         except Exception:
             continue
 
-    # De-duplicate while keeping order.
     seen = set()
     out: List[str] = []
     for item in locks:
@@ -3711,36 +5134,359 @@ def _planner_character_lock_lines(manifest: Dict[str, Any], shot_text: Any, enc:
     return out[:4]
 
 
+_PLANNER_I2V_META_PATTERNS = (
+    r'\bintroduce\b', r'\btransition\b', r'\bpayoff\b', r'\bbuild tension\b',
+    r'\bforce a decision\b', r'\breveal (?:new info|a clue|clue)\b', r'\bshow obstacle\b',
+    r'\bwho wants what\b', r'\bwhat changed\b', r'\bwhat got harder\b',
+    r'\bwhat has become harder\b', r'\bprepared? next\b', r'\bnext beat\b',
+    r'\bbridge naturally\b', r'\bstory beat\b', r'\bstory progression\b',
+    r'\bdecisive move\b', r'\bhighest-pressure moment\b', r'\bcentral action\b',
+    r'\bgoal can actually be won\b', r'\bthe scene has just started to come alive\b',
+)
+
+_PLANNER_I2V_ACTION_RX = re.compile(
+    r'\b(?:walk(?:s|ed|ing)?|run(?:s|ning|ran)?|step(?:s|ped|ping)?|enter(?:s|ed|ing)?|'
+    r'leave(?:s|d|ing)?|turn(?:s|ed|ing)?|look(?:s|ed|ing)?|glance(?:s|d|ing)?|watch(?:es|ed|ing)?|'
+    r'notice(?:s|d|ing)?|reach(?:es|ed|ing)?|touch(?:es|ed|ing)?|hold(?:s|ing)?|held|'
+    r'grab(?:s|bed|bing)?|raise(?:s|d|ing)?|lower(?:s|ed|ing)?|open(?:s|ed|ing)?|close(?:s|d|ing)?|'
+    r'dance(?:s|d|ing)?|sway(?:s|ed|ing)?|spin(?:s|ning|spun)?|jump(?:s|ed|ing)?|lean(?:s|ed|ing)?|'
+    r'nod(?:s|ded|ding)?|smile(?:s|d|ing)?|laugh(?:s|ed|ing)?|speak(?:s|ing|spoke)?|talk(?:s|ed|ing)?|'
+    r'move(?:s|d|ing)?|approach(?:es|ed|ing)?|pull(?:s|ed|ing)?|push(?:es|ed|ing)?|lift(?:s|ed|ing)?|'
+    r'drop(?:s|ped|ping)?|throw(?:s|ing|threw|thrown)?|catch(?:es|ing|caught)?|drive(?:s|d|driving|drove)?|'
+    r'fly(?:s|ing|flew|flown)?|bank(?:s|ed|ing)?|roll(?:s|ed|ing)?|fight(?:s|ing|fought)?|'
+    r'strike(?:s|striking|struck)?|kick(?:s|ed|ing)?|wave(?:s|d|ing)?|point(?:s|ed|ing)?|'
+    r'sit(?:s|ting|sat)?|stand(?:s|ing|stood)?|kneel(?:s|ed|ing)?|brush(?:es|ed|ing)?|'
+    r'follow(?:s|ed|ing)?|cross(?:es|ed|ing)?|climb(?:s|ed|ing)?|descend(?:s|ed|ing)?|'
+    r'rise(?:s|rising|rose|risen)?|fall(?:s|ing|fell|fallen)?|pass(?:es|ed|ing)?|pause(?:s|d|ing)?|'
+    r'stop(?:s|ped|ping)?|continue(?:s|d|ing)?|toss(?:es|ed|ing)?|sip(?:s|ped|ping)?|drink(?:s|ing|drank)?|'
+    r'blink(?:s|ed|ing)?|breathe(?:s|d)?|gesture(?:s|d)?|moving|driving|breathing|gesturing)\b',
+    re.IGNORECASE,
+)
+
+
 def _planner_sanitize_i2v_text(text: Any, max_len: int = 260) -> str:
     try:
         s = str(text or '')
     except Exception:
         s = ''
     s = s.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
-    repls = [
-        (r"\bwhile keeping\b", "while"),
-        (r"\bkeep(?:ing)? the same\b", "stay in"),
-        (r"\bkeep(?:ing)? continuity with\b", "follow on from"),
-        (r"\bkeep(?:ing)? continuity\b", "match continuity"),
-        (r"\bkeep(?:ing)? the subject framed almost exactly the same\b", "stay centered on the subject"),
-        (r"\bnear-static\b", "barely moving"),
-        (r"\bstatic\b", "still"),
-        (r"\bstable framing\b", "clean framing"),
-        (r"\bcomposition stable\b", "composition clean"),
-        (r"\bholds? the frame steady\b", "settles into the frame"),
-        (r"\bmatch the source image exactly\b", "start from the uploaded image with no reset"),
-        (r"\bframe 1 must match the source image exactly\b", "start from the uploaded image with no reset"),
-        (r"\buse the image as the hard visual anchor\b", "use the uploaded image as the visual anchor"),
-        (r"\bpreserve the same setting and layout from the input image\b", "stay in the same setting and layout as the uploaded image"),
-        (r"\bhold the same mood\b", "stay in the same mood"),
-        (r"\bkeep the same lighting feel\b", "stay in the same lighting feel"),
-        (r"\bdo not\b", "avoid"),
+    s = re.sub(r'\s*[;:]+\s*', '; ', s)
+    s = re.sub(r'\s{2,}', ' ', s).strip(" \t\n-–—,;:")
+    if len(s) > int(max(32, max_len)):
+        cut = s[: int(max(32, max_len))]
+        for sep in ('. ', ', ', '; '):
+            if sep in cut:
+                candidate = cut.rsplit(sep, 1)[0].strip()
+                if len(candidate) >= 40:
+                    cut = candidate
+                    break
+        if len(cut) > int(max(32, max_len)):
+            cut = cut.rsplit(' ', 1)[0].strip()
+        s = cut.strip(' ,.;:-')
+    return s
+
+
+def _planner_i2v_has_meta_text(text: Any) -> bool:
+    s = str(text or '').strip()
+    if not s:
+        return False
+    return any(re.search(pat, s, flags=re.IGNORECASE) for pat in _PLANNER_I2V_META_PATTERNS)
+
+
+def _planner_i2v_clean_action_candidate(text: Any, max_len: int = 220) -> str:
+    s = _planner_sanitize_i2v_text(text, max(320, int(max_len) + 80))
+    if not s:
+        return ''
+    # A truncated T2I sentence is worse than a shorter complete action.
+    if '…' in s:
+        s = s.split('…', 1)[0].strip(' ,.;:-')
+    s = re.sub(r'\.{3,}.*$', '', s).strip(' ,.;:-')
+    # Strip local fallback/writer-language tails without touching the visible action before them.
+    tail_markers = [
+        r',\s*looking toward the destination that matters most.*$',
+        r',\s*pausing before the next move.*$',
+        r',\s*committing to the decisive move.*$',
+        r',\s*driving straight into the highest-pressure moment.*$',
+        r',\s*moving through the aftermath of what just changed.*$',
+        r',\s*taking in the visible result of the final choice.*$',
+        r',\s*and the feeling shifts toward.*$',
+        r',\s*the feeling shifts toward.*$',
+        r',\s*who wants what.*$',
+        r',\s*whether the goal can actually be won.*$',
     ]
-    for pat, rep in repls:
-        s = re.sub(pat, rep, s, flags=re.IGNORECASE)
-    s = re.sub(r"\s*[;:]+\s*", "; ", s)
-    s = re.sub(r"\s{2,}", " ", s).strip(" \t\n-–—,;:")
-    return _planner_compact_text(s, max_len)
+    for pat in tail_markers:
+        s = re.sub(pat, '', s, flags=re.IGNORECASE).strip(' ,.;:-')
+    s = re.sub(r'\b(?:focus on this beat|end by|camera move|identity anchors)\s*[:;]\s*', '', s, flags=re.IGNORECASE)
+    s = re.sub(
+        r'^(?:(?:extreme\s+wide|wide|medium|close(?:-up)?|overhead|high\s+angle|low\s+angle|over-the-shoulder|insert\s+detail|pov|dutch\s+angle)\s+shot\s*,\s*)',
+        '', s, flags=re.IGNORECASE,
+    )
+    s = re.sub(r'^(?:cinematic|natural|dramatic|soft|neon|warm|cool)\s+lighting\s*,\s*', '', s, flags=re.IGNORECASE)
+    s = re.sub(r'^(?:curious|urgent|resolved|neutral|tense|calm|romantic|mysterious)\s*,\s*', '', s, flags=re.IGNORECASE)
+    s = _planner_sanitize_i2v_text(s, max_len)
+    return s.strip(' ,.;:-')
+
+
+def _planner_i2v_subject_label(manifest: Dict[str, Any], shot: Dict[str, Any], rec: Dict[str, Any], source_text: str) -> str:
+    tokens: List[str] = []
+    subs = shot.get('subjects')
+    if isinstance(subs, list):
+        for item in subs[:3]:
+            if isinstance(item, dict):
+                label = _planner_compact_text(item.get('name') or item.get('label') or item.get('id') or '', 60)
+            else:
+                label = _planner_compact_text(item, 60)
+            if label:
+                tokens.append(label)
+    if tokens:
+        return ' and '.join(tokens[:3])
+
+    text = str(source_text or '')
+    low = text.lower()
+    if re.search(r'\b(?:without (?:needing )?(?:the )?(?:main )?(?:character|subject|person) in frame|environment[- ]only|no (?:character|subject|person) in frame)\b', low):
+        return ''
+    generic_patterns = [
+        (r'\b(?:the\s+)?two women\b', 'the two women'),
+        (r'\b(?:the\s+)?two men\b', 'the two men'),
+        (r'\b(?:the\s+)?two girls\b', 'the two girls'),
+        (r'\b(?:the\s+)?two boys\b', 'the two boys'),
+        (r'\b(?:the\s+)?two people\b', 'the two people'),
+        (r'\b(?:the\s+)?couple\b', 'the couple'),
+        (r'\b(?:the\s+|a\s+)?woman\b', 'the woman'),
+        (r'\b(?:the\s+|a\s+)?man\b', 'the man'),
+        (r'\b(?:the\s+|a\s+)?girl\b', 'the girl'),
+        (r'\b(?:the\s+|a\s+)?boy\b', 'the boy'),
+        (r'\b(?:the\s+|a\s+)?child\b', 'the child'),
+        (r'\b(?:the\s+|a\s+)?dog\b', 'the dog'),
+        (r'\b(?:the\s+|a\s+)?cat\b', 'the cat'),
+        (r'\b(?:the\s+|a\s+)?animal\b', 'the animal'),
+        (r'\b(?:the\s+|a\s+)?creature\b', 'the creature'),
+        (r'\b(?:the\s+|a\s+)?vehicle\b', 'the vehicle'),
+        (r'\b(?:the\s+|a\s+)?car\b', 'the car'),
+        (r'\b(?:the\s+|a\s+)?aircraft\b', 'the aircraft'),
+        (r'\b(?:the\s+|a\s+)?jet\b', 'the jet'),
+    ]
+    for pat, label in generic_patterns:
+        if re.search(pat, low, flags=re.IGNORECASE):
+            return label
+    if re.search(r'\bwomen\b', low):
+        return 'the women'
+    if re.search(r'\bmen\b', low):
+        return 'the men'
+    if re.search(r'\bwoman\b', low):
+        return 'the woman'
+    if re.search(r'\bman\b', low):
+        return 'the man'
+
+    # Names from a normalized plan or character bible are useful only when they
+    # are actually present in this shot text.
+    names: List[str] = []
+    try:
+        for item in ((manifest.get('project') or {}).get('character_bible') or []):
+            if isinstance(item, dict):
+                nm = str(item.get('name') or '').strip()
+                if nm and re.search(r'(?<![A-Za-z0-9_])' + re.escape(nm) + r'(?![A-Za-z0-9_])', text, flags=re.IGNORECASE):
+                    names.append(nm)
+    except Exception:
+        names = []
+    if names:
+        return ' and '.join(names[:3])
+    if not re.search(r'\b(?:person|people|woman|women|man|men|girl|girls|boy|boys|child|children|dog|cat|animal|creature|car|vehicle|jet|aircraft|subject|character|they|their|both)\b', low):
+        return ''
+    return 'the visible subject'
+
+
+def _planner_i2v_explicit_subject(text: Any, subject_label: str = '') -> bool:
+    s = str(text or '').strip()
+    if not s:
+        return False
+    if subject_label:
+        core = re.sub(r'^the\s+', '', str(subject_label), flags=re.IGNORECASE).strip()
+        if core and re.search(r'(?<![A-Za-z0-9_])' + re.escape(core) + r'(?![A-Za-z0-9_])', s, flags=re.IGNORECASE):
+            return True
+    return bool(re.search(
+        r'\b(?:they|their|both|together|she|her|he|his|woman|women|man|men|person|people|girl|girls|boy|boys|'
+        r'child|children|dog|cat|animal|creature|car|vehicle|jet|aircraft|subject|character)\b',
+        s, flags=re.IGNORECASE,
+    ))
+
+
+def _planner_i2v_environment_fragment(text: Any) -> bool:
+    s = str(text or '').strip()
+    if not s:
+        return False
+    return bool(re.match(
+        r'^(?:with\b|more than\b|each sip\b|the setting\b|the surroundings\b|the aftermath\b|a route\b|the route\b|'
+        r'the path\b|open foreground\b|layered midground\b|a clear landmark\b|clear lines\b|reflective materials\b|'
+        r'enough empty space\b|high visual energy\b|a readable center\b|sharp environmental stakes\b|'
+        r'the most concentrated version\b|a dominant landmark\b|atmosphere that\b|light that\b)',
+        s, flags=re.IGNORECASE,
+    ))
+
+
+def _planner_i2v_finalize_action(candidate: str, subject_label: str) -> str:
+    text = _planner_i2v_clean_action_candidate(candidate, 220)
+    if not text or _planner_i2v_environment_fragment(text):
+        return ''
+    label = str(subject_label or '').strip()
+    label_cap = label[:1].upper() + label[1:] if label else ''
+    plural = bool(re.search(r'\b(?:two|women|men|people|girls|boys|they|both|couple)\b', label, flags=re.IGNORECASE) or ' and ' in label.lower())
+
+    # Remove metaphors that a direct video model may render literally.
+    text = re.sub(r',\s*sparks? flying(?: between them)?\b.*$', '', text, flags=re.IGNORECASE).strip(' ,.;:-')
+    text = re.sub(r'\bthey notice each other(?:\'s|’s) unique style\b', 'They turn toward each other and exchange a brief look', text, flags=re.IGNORECASE)
+
+    # Remove abstract interpretation after a visible action.
+    text = re.sub(
+        r'\s+and\s+(?:(?:start|begin)(?:s|ning)?\s+to\s+)?(?:understand|realize|feel|know|remember)\b.*$',
+        '', text, flags=re.IGNORECASE,
+    ).strip(' ,.;:-')
+
+    # "A spark forms when they touch" is writer language. Keep only the action.
+    when_action = re.search(
+        r'\bwhen\s+((?:they|both|she|he|the\s+(?:woman|women|man|men|person|people|girl|girls|boy|boys|couple))\s+'
+        r'(?:walk|run|step|enter|leave|turn|look|glance|watch|notice|reach|touch|hold|grab|dance|sway|brush|toss|move)\w*\b.*)$',
+        text, flags=re.IGNORECASE,
+    )
+    if when_action:
+        text = when_action.group(1).strip(' ,.;:-')
+        text = text[:1].upper() + text[1:]
+
+    # Convert descriptive eye-motion fragments into a direct instruction.
+    eye_match = re.match(r'^(?:her|his|their)\s+eyes\s+(?:catching|watching|following|tracking)\b(?:\s+(.*))?$', text, flags=re.IGNORECASE)
+    if eye_match and label:
+        target = str(eye_match.group(1) or '').strip(' ,.;:-')
+        if len(target) < 5 or target.lower() in {'ev', 'eve', 'every'}:
+            target = 'the stage'
+        verb = 'watch' if plural else 'watches'
+        follow_verb = 'follow' if plural else 'follows'
+        text = f'{label_cap} {verb} {target} and {follow_verb} it with natural eye movement'
+        return _planner_sanitize_i2v_text(text, 220)
+
+    # A bare participle has no actor. Attach it to the known visible subject.
+    gerund = re.match(
+        r'^(?:her|his|their)?\s*(walking|running|stepping|entering|leaving|turning|looking|glancing|watching|noticing|'
+        r'reaching|touching|holding|grabbing|raising|lowering|opening|closing|dancing|swaying|spinning|jumping|leaning|'
+        r'nodding|smiling|laughing|speaking|talking|moving|approaching|pulling|pushing|lifting|dropping|throwing|catching|'
+        r'driving|flying|banking|rolling|fighting|striking|kicking|waving|pointing|sitting|standing|kneeling|brushing|'
+        r'following|crossing|climbing|descending|rising|falling|passing|pausing|stopping|tossing|sipping|drinking|'
+        r'blinking|breathing|gesturing)\b(.*)$',
+        text, flags=re.IGNORECASE,
+    )
+    if label and gerund:
+        aux = 'are' if plural else 'is'
+        text = f'{label_cap} {aux} {gerund.group(1).lower()}{gerund.group(2)}'
+    elif label and not _planner_i2v_explicit_subject(text, label):
+        text = f'{label_cap} {text[:1].lower() + text[1:]}'
+
+    # Pure mental or abstract statements are not useful motion instructions.
+    if re.search(r'\b(?:feels?|understands?|realizes?|wants?|hopes?|remembers?|tension begins|connection forms|spark forms)\b', text, flags=re.IGNORECASE) and not _PLANNER_I2V_ACTION_RX.search(text):
+        return ''
+    return _planner_sanitize_i2v_text(text, 220)
+
+
+def _planner_i2v_extract_visible_action(shot: Dict[str, Any], rec: Dict[str, Any], subject_label: str) -> str:
+    stage = shot.get('stage_directions') if isinstance(shot.get('stage_directions'), dict) else {}
+    explicit_values = [
+        shot.get('i2v_action'), shot.get('motion_prompt'), shot.get('action'), shot.get('subject_motion'),
+        stage.get('action'), rec.get('i2v_action'), rec.get('motion_prompt'),
+    ]
+    for value in explicit_values:
+        candidate = _planner_i2v_finalize_action(str(value or ''), subject_label)
+        if candidate and _PLANNER_I2V_ACTION_RX.search(candidate) and not _planner_i2v_has_meta_text(candidate):
+            return candidate
+
+    sources = [
+        shot.get('visual_description'), shot.get('seed'),
+        rec.get('prompt_user_override'), rec.get('prompt_compiled'), rec.get('prompt_used'), rec.get('prompt_spec'),
+    ]
+    candidates: List[Tuple[int, int, int, str]] = []
+    order = 0
+    for src in sources:
+        for sentence in _planner_sentence_chunks(src):
+            pieces: List[Tuple[str, bool]] = [(sentence, False)]
+            if ',' in sentence:
+                pieces.extend((x.strip(), True) for x in sentence.split(',') if len(x.strip()) >= 10)
+            for piece, is_clause in pieces:
+                order += 1
+                candidate = _planner_i2v_clean_action_candidate(piece, 220)
+                if not candidate or _planner_i2v_environment_fragment(candidate):
+                    continue
+                has_action = bool(_PLANNER_I2V_ACTION_RX.search(candidate))
+                explicit_subject = _planner_i2v_explicit_subject(candidate, subject_label)
+                if not has_action:
+                    continue
+                # With no known subject, never turn scenery wording such as "open foreground"
+                # into a literal action request.
+                if not subject_label and not explicit_subject:
+                    continue
+
+                score = 10
+                action_count = len(_PLANNER_I2V_ACTION_RX.findall(candidate))
+                if action_count > 1 and not is_clause:
+                    score += min(5, (action_count - 1) * 3)
+                if explicit_subject:
+                    score += 4
+                if is_clause:
+                    score += 2
+                if re.match(r'^(?:her|his|their)\s+eyes\b', candidate, flags=re.IGNORECASE):
+                    score += 5
+                if re.match(r'^(?:her|his|their)?\s*(?:walking|running|stepping|entering|leaving|turning|looking|glancing|watching|noticing|reaching|touching|holding|dancing|swaying|tossing|brushing)\b', candidate, flags=re.IGNORECASE):
+                    score += 3
+                if re.search(r'\b(?:skirt|dress|shirt|jacket|hair|blonde|dark-haired|darker-haired|decollet|wearing|dressed|sleek|bold red|appearance)\b', candidate, flags=re.IGNORECASE):
+                    score -= 7
+                if _planner_i2v_has_meta_text(candidate):
+                    score -= 20
+                # Prefer a precise action clause over a long T2I description.
+                score -= max(0, (len(candidate) - 120) // 20)
+                candidates.append((score, 1 if is_clause else 0, -order, candidate))
+    if candidates:
+        candidates.sort(reverse=True)
+        candidate = _planner_i2v_finalize_action(candidates[0][3], subject_label)
+        if candidate and _PLANNER_I2V_ACTION_RX.search(candidate):
+            return candidate
+
+    label = str(subject_label or '').strip()
+    if not label:
+        return ''
+    if label == 'the visible subject':
+        return 'The visible subject makes one clear natural movement that continues the current action'
+    label_cap = label[:1].upper() + label[1:]
+    plural = bool(re.search(r'\b(?:two|women|men|people|girls|boys|they|both|couple)\b', label, flags=re.IGNORECASE))
+    verb = 'continue' if plural else 'continues'
+    return f'{label_cap} {verb} the current visible action with one clear natural movement'
+
+
+def _planner_i2v_environment_motion(source_text: Any, action_text: Any) -> str:
+    src = str(source_text or '')
+    low = src.lower()
+    action_low = str(action_text or '').lower()
+    if any(k in low for k in ('nightclub', 'dance floor', 'dancefloor', 'club lights', 'techno club', 'concert', 'stage lights')):
+        if not ('lights pulse' in action_low or 'crowd' in action_low):
+            return 'Club lights pulse while the background crowd moves to the beat'
+    if any(k in low for k in ('forest', 'woods', 'jungle', 'trees')):
+        return 'Leaves and small branches move naturally in the background'
+    if any(k in low for k in ('ocean', 'sea', 'lake', 'river', 'water')):
+        return 'The visible water ripples naturally'
+    if any(k in low for k in ('rain', 'storm', 'snow')):
+        return 'The visible weather continues moving naturally through the scene'
+    if any(k in low for k in ('smoke', 'fog', 'mist', 'steam')):
+        return 'The visible smoke or mist drifts naturally'
+    if any(k in low for k in ('fire', 'flame', 'campfire')):
+        return 'The visible flames flicker naturally'
+    if any(k in low for k in ('street', 'city', 'traffic', 'crowd')):
+        return 'Background people and traffic continue their natural movement'
+    return ''
+
+
+def _planner_i2v_visibility_line(subject_label: str, camera_line: str) -> str:
+    low = str(subject_label or '').lower()
+    plural = bool(re.search(r'\b(?:two|three|four|people|women|men|girls|boys|couple)\b', low) or ' and ' in low)
+    if not plural:
+        return ''
+    if camera_line:
+        return ''
+    return 'The framing keeps every visible subject in view throughout the shot'
 
 
 def _planner_build_i2v_schema(
@@ -3752,116 +5498,73 @@ def _planner_build_i2v_schema(
     enc: Optional[Dict[str, Any]] = None,
     own_active: bool = False,
 ) -> Dict[str, Any]:
+    _ = prev_shot, next_shot
     stage = shot.get('stage_directions') if isinstance(shot.get('stage_directions'), dict) else {}
-    camera = _planner_compact_text(stage.get('camera') or shot.get('camera') or '', 120)
-    purpose = _planner_compact_text(stage.get('purpose') or shot.get('notes') or shot.get('purpose') or '', 180)
-    mood = _planner_compact_text(stage.get('mood') or shot.get('mood') or '', 80)
-    lighting = _planner_compact_text(stage.get('lighting') or shot.get('lighting') or '', 80)
-
-    visual = _planner_compact_text(shot.get('visual_description') or shot.get('seed') or '', 280)
+    camera_hint = _planner_compact_text(stage.get('camera') or shot.get('camera') or '', 100)
+    visual = _planner_compact_text(shot.get('visual_description') or shot.get('seed') or '', 420)
     compiled = _planner_compact_text(
-        rec.get('prompt_user_override')
-        or rec.get('prompt_compiled')
-        or rec.get('prompt_used')
-        or rec.get('prompt_spec')
-        or visual,
-        320,
+        rec.get('prompt_user_override') or rec.get('prompt_compiled') or rec.get('prompt_used') or rec.get('prompt_spec') or visual,
+        420,
     )
-
-    prev_text = _planner_compact_text((prev_shot or {}).get('visual_description') or (prev_shot or {}).get('seed') or '', 160)
-    next_text = _planner_compact_text((next_shot or {}).get('visual_description') or (next_shot or {}).get('seed') or '', 160)
-
-    subject_tokens: List[str] = []
-    subs = shot.get('subjects')
-    if isinstance(subs, list):
-        for s in subs[:3]:
-            if isinstance(s, dict):
-                label = _planner_compact_text(s.get('name') or s.get('label') or s.get('id') or '', 60)
-            else:
-                label = _planner_compact_text(s, 60)
-            if label:
-                subject_tokens.append(label)
-
-    subject_label = ', '.join(subject_tokens[:3]).strip()
-    if not subject_label:
-        subject_label = 'the main subject from the uploaded image'
-
-    sent_visual = _planner_sentence_chunks(visual)
-    sent_compiled = _planner_sentence_chunks(compiled)
-    scene_anchor = sent_visual[0] if sent_visual else (sent_compiled[0] if sent_compiled else visual or compiled)
-
-    if purpose:
-        subject_motion = f'{subject_label} continues the shot with visible motion; {purpose.lower()}'
-    else:
-        subject_motion = f'{subject_label} continues the moment already shown in the uploaded image with one clear natural action'
-
-    environment_bits: List[str] = []
-    if scene_anchor:
-        environment_bits.append(f'stay in the same setting and layout; {scene_anchor}')
-    if mood:
-        environment_bits.append(f'stay in the same mood; {mood}')
-    if lighting:
-        environment_bits.append(f'stay in the same lighting feel; {lighting}')
-    environment_bits.append('let the location breathe with natural motion such as atmosphere drift, cloth or hair movement, reflections, crowd motion, weather, dust, smoke, or passing background activity when it fits the scene')
-    environment_motion = '; '.join([b for b in environment_bits if b])
+    source_text = ' '.join([x for x in (visual, compiled) if x]).strip()
+    subject_label = _planner_i2v_subject_label(manifest, shot, rec, source_text)
+    subject_motion = _planner_i2v_extract_visible_action(shot, rec, subject_label)
+    environment_motion = _planner_i2v_environment_motion(source_text, subject_motion)
 
     use_dynamic_camera = bool((enc or {}).get('use_20_camera_effects', True))
-    camera_motion = _planner_camera_motion_from_hint(camera, dynamic_mode=use_dynamic_camera)
-    shot_intent = purpose or (f'play the {str(shot.get("phase") or "current").strip()} beat clearly with visible movement' if str(shot.get('phase') or '').strip() else 'continue the image as a moving shot without inventing a new location or subject')
+    camera_motion = _planner_camera_motion_from_hint(camera_hint, dynamic_mode=use_dynamic_camera)
+    # Environment-only shots should not receive a random follow/arc/track command.
+    # Ambient motion is enough and avoids turning a location insert into a scene change.
+    if not subject_label:
+        camera_motion = ''
+    if camera_motion and re.search(r'\b(?:two|three|four|people|women|men|girls|boys|couple)\b', subject_label.lower()):
+        if 'visible' not in camera_motion.lower() and 'subjects' not in camera_motion.lower():
+            camera_motion = camera_motion.rstrip(' .') + '. Keep every visible subject in frame'
+    visibility_line = _planner_i2v_visibility_line(subject_label, camera_motion)
 
-    start_parts = ['start from the uploaded image with no reset or reframe']
-    if compiled:
-        start_parts.append(f'use this as the visual anchor; {compiled}')
-    if prev_text:
-        start_parts.append(f'follow on naturally from the previous beat; {prev_text}')
-    start_state = '; '.join(start_parts)
-
-    end_state = _planner_i2v_end_state_hint(shot.get('phase') or purpose, shot.get('notes') or purpose, next_text)
-
-    continuity_locks: List[str] = []
-    continuity_locks.extend(_planner_character_lock_lines(manifest, ' '.join([visual, compiled, scene_anchor]), enc=enc, own_active=own_active))
-
-    _seen = set()
-    continuity_locks = [x for x in continuity_locks if x and not (x.lower() in _seen or _seen.add(x.lower()))]
+    continuity_locks = _planner_character_lock_lines(manifest, source_text, enc=enc, own_active=own_active)
+    seen = set()
+    continuity_locks = [x for x in continuity_locks if x and not (x.lower() in seen or seen.add(x.lower()))]
 
     return {
         'schema_version': int(_PLANNER_I2V_SCHEMA_VERSION),
-        'subject_motion': _planner_sanitize_i2v_text(subject_motion, 260),
-        'environment_motion': _planner_sanitize_i2v_text(environment_motion, 320),
-        'camera_motion': _planner_sanitize_i2v_text(camera_motion, 220),
-        'shot_intent': _planner_sanitize_i2v_text(shot_intent, 220),
-        'start_state': _planner_sanitize_i2v_text(start_state, 360),
-        'end_state': _planner_sanitize_i2v_text(end_state, 280),
+        'mode': 'direct_visible_motion_v6',
+        'subject_label': _planner_sanitize_i2v_text(subject_label, 80),
+        'subject_motion': _planner_sanitize_i2v_text(subject_motion, 220),
+        'environment_motion': _planner_sanitize_i2v_text(environment_motion, 160),
+        'camera_motion': _planner_sanitize_i2v_text(camera_motion, 180),
+        'visibility': _planner_sanitize_i2v_text(visibility_line, 140),
+        # Kept as empty compatibility fields for older inspector/UI code.
+        'shot_intent': '',
+        'start_state': '',
+        'end_state': '',
         'continuity_locks': [_planner_sanitize_i2v_text(x, 120) for x in continuity_locks[:4]],
     }
 
 
 def _planner_format_i2v_prompt(schema: Dict[str, Any]) -> str:
-    locks = schema.get('continuity_locks') if isinstance(schema.get('continuity_locks'), list) else []
-    lock_text = '; '.join([_planner_sanitize_i2v_text(x, 90) for x in locks if _planner_sanitize_i2v_text(x, 90)])
-    subject_motion = _planner_sanitize_i2v_text(schema.get('subject_motion') or '', 260)
-    environment_motion = _planner_sanitize_i2v_text(schema.get('environment_motion') or '', 300)
-    camera_line = _planner_sanitize_i2v_text(schema.get('camera_motion') or '', 180)
-    shot_intent = _planner_sanitize_i2v_text(schema.get('shot_intent') or '', 180)
-    start_state = _planner_sanitize_i2v_text(schema.get('start_state') or '', 220)
-    end_state = _planner_sanitize_i2v_text(schema.get('end_state') or '', 220)
-
     parts: List[str] = []
-    if start_state:
-        parts.append(start_state)
-    if subject_motion:
-        parts.append(subject_motion)
-    if camera_line:
-        parts.append(f'Camera move; {camera_line}')
-    if environment_motion:
-        parts.append(environment_motion)
-    if shot_intent:
-        parts.append(f'Focus on this beat; {shot_intent}')
-    if end_state:
-        parts.append(f'End by; {end_state}')
-    if lock_text:
-        parts.append(f'Identity anchors; {lock_text}')
-    return '. '.join([p.strip().rstrip('. ') for p in parts if p and p.strip()]).strip() + '.'
+    for key in ('subject_motion', 'environment_motion', 'camera_motion', 'visibility'):
+        value = _planner_sanitize_i2v_text(schema.get(key) or '', 240)
+        if not value:
+            continue
+        if _planner_i2v_has_meta_text(value):
+            continue
+        value = value.strip().rstrip('. ')
+        if value:
+            parts.append(value)
+    # De-duplicate repeated sentences while preserving order.
+    seen = set()
+    clean_parts: List[str] = []
+    for item in parts:
+        k = re.sub(r'\s+', ' ', item).strip().lower()
+        if not k or k in seen:
+            continue
+        seen.add(k)
+        clean_parts.append(item)
+    if not clean_parts:
+        clean_parts = ['The visible action continues with one clear natural movement']
+    return '. '.join(clean_parts).strip() + '.'
 
 
 def _planner_i2v_prompts_are_current(path: str) -> bool:
@@ -3877,7 +5580,11 @@ def _planner_i2v_prompts_are_current(path: str) -> bool:
         first = shots[0] if isinstance(shots[0], dict) else {}
         prompt = str(first.get('prompt') or '').strip()
         schema = first.get('schema') if isinstance(first.get('schema'), dict) else {}
-        return bool(prompt) and bool(schema)
+        mode = str(schema.get('mode') or '')
+        return bool(prompt) and bool(schema) and (
+            mode.startswith('direct_visible_motion')
+            or mode.startswith('agent_story_authoritative')
+        )
     except Exception:
         return False
 
@@ -4151,7 +5858,13 @@ def _auto_cb_v2_validate(payload: Any, shots: List[Dict[str, Any]]) -> Tuple[boo
     return True, ""
 
 def _auto_cb_v2_normalize(payload: Dict[str, Any], shots: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """Normalize Qwen output into {characters:[], shot_bindings:{sid:[C..]}}"""
+    """Normalize LLM output into {characters:[], shot_bindings:{sid:[C..]}}.
+
+    Do not post-filter appearance details here. The Character Bible prompt is
+    responsible for avoiding invented random markings, while tattoos, clown
+    makeup, scars, freckles, piercings, etc. explicitly requested by the user
+    must pass through unchanged.
+    """
     out: Dict[str, Any] = {"characters": [], "shot_bindings": {}}
     chars = payload.get("characters") if isinstance(payload.get("characters"), list) else []
     out["characters"] = [c for c in chars if isinstance(c, dict)]
@@ -4282,10 +5995,23 @@ def _drift_prevention_negatives(chars: List[Dict[str, Any]]) -> List[str]:
         "duplicate", "cloned",
         ]
     for c in chars:
+        taxonomy = str(c.get("taxonomy") or '').strip().lower()
         for item in (c.get("do_not_change") or []):
-            tok = _normalize_no_item(str(item))
-            if tok:
-                out.append(tok)
+            raw = re.sub(r'\s+', ' ', str(item or '')).strip()
+            low = raw.lower()
+            # Some Character Bible entries are instructions, not negative-prompt tokens.
+            # Never turn "do not invent outfits; keep clothing..." into nonsense negatives.
+            if not raw or low.startswith(("keep ", "preserve ", "immutable", "natural appearance", "do not invent ", "don't invent ")):
+                continue
+            tok = _normalize_no_item(raw)
+            if not tok:
+                continue
+            # "no clothing" is useful for animals/creatures, destructive for humans.
+            if taxonomy == "human" and tok.lower() in {"clothing", "clothes", "outfit", "outfits"}:
+                continue
+            if len(tok.split()) > 8 or ';' in tok:
+                continue
+            out.append(tok)
     # de-dupe preserving order
     seen = set()
     dedup = []
@@ -5034,24 +6760,394 @@ def _parse_story_shot_lines(blob: str, n_shots: int, plan_obj: Any, duration_sec
     return out
 
 
+def _story_beat_text(item: Any) -> str:
+    if isinstance(item, str):
+        return _sanitize_visual_description(item).strip()
+    if isinstance(item, dict):
+        for key in ('text', 'moment', 'beat', 'action', 'description', 'summary', 'event'):
+            value = item.get(key)
+            if value:
+                return _sanitize_visual_description(str(value)).strip()
+    return ''
+
+
+def _story_event_candidates(plan_obj: Any, user_prompt: str, extra_info: str = '') -> List[str]:
+    """Build ordered visible events from the user's narrative and plan beats."""
+    candidates: List[str] = []
+
+    def _add(raw: Any) -> None:
+        text = str(raw or '').replace('\r\n', '\n').replace('\r', '\n').strip()
+        if not text:
+            return
+        # Semicolons and line breaks can mark separate events. Em dashes are kept
+        # inside their sentence because their trailing fragment is often commentary
+        # (for example "more than just dancing"), not a new visible action.
+        chunks: List[str] = []
+        for sent in _planner_sentence_chunks(text):
+            split_parts = re.split(r'\s*;\s*', sent)
+            chunks.extend([p for p in split_parts if p.strip()])
+        if not chunks:
+            chunks = [text]
+        for chunk in chunks:
+            clean = _sanitize_visual_description(chunk)
+            clean = re.sub(r'\s+', ' ', clean).strip(' ,.;:-')
+            if '…' in clean:
+                clean = clean.split('…', 1)[0].strip(' ,.;:-')
+            clean = re.sub(r'\b(?:who wants what|what has become harder|what was revealed|what payoff is being prepared next)\b.*$', '', clean, flags=re.IGNORECASE).strip(' ,.;:-')
+            if len(clean) < 12 or _planner_i2v_environment_fragment(clean):
+                continue
+            has_action = bool(_PLANNER_I2V_ACTION_RX.search(clean))
+            has_subject = _planner_i2v_explicit_subject(clean)
+            # Keep only filmable events. Internal feelings, abstract tension, and
+            # writer metadata must not become LTX instructions.
+            if not has_action or not has_subject:
+                continue
+            if _planner_i2v_has_meta_text(clean):
+                continue
+            if re.search(r'\b(?:feels?|understands?|realizes?|wants?|hopes?|remembers?|promise of connection|tension begins to build|something shift)\b', clean, flags=re.IGNORECASE) and not re.search(r'\b(?:walk|run|step|enter|turn|look|glance|watch|notice|reach|touch|hold|dance|sway|brush|toss|move)\w*\b', clean, flags=re.IGNORECASE):
+                continue
+            if any(_story_prompt_texts_overlap(clean, old) for old in candidates):
+                continue
+            candidates.append(clean)
+
+    # The user's narrative normally contains the most faithful order and details.
+    _add(user_prompt)
+    if isinstance(plan_obj, dict):
+        for beat in (plan_obj.get('beats') or []):
+            _add(_story_beat_text(beat))
+        # Use the logline only as a last source of missing visible action.
+        if len(candidates) < 2:
+            _add(plan_obj.get('logline') or '')
+    if len(candidates) < 2:
+        _add(extra_info)
+    return candidates
+
+
+def _story_subjects_for_event(plan_obj: Any, event_text: Any) -> List[Dict[str, Any]]:
+    text = str(event_text or '')
+    low = text.lower()
+    out: List[Dict[str, Any]] = []
+    for char in _plan_characters(plan_obj):
+        name = str(char.get('name') or '').strip()
+        if name and re.search(r'(?<![A-Za-z0-9_])' + re.escape(name) + r'(?![A-Za-z0-9_])', text, flags=re.IGNORECASE):
+            out.append({'name': name, 'taxonomy': str(char.get('taxonomy') or 'human')})
+    if out:
+        return out[:3]
+    generic = [
+        (r'\btwo women\b', 'the two women'), (r'\btwo men\b', 'the two men'),
+        (r'\btwo girls\b', 'the two girls'), (r'\btwo boys\b', 'the two boys'),
+        (r'\btwo people\b', 'the two people'), (r'\bthe couple\b', 'the couple'),
+        (r'\b(?:a|the) woman\b', 'the woman'), (r'\b(?:a|the) man\b', 'the man'),
+        (r'\b(?:a|the) girl\b', 'the girl'), (r'\b(?:a|the) boy\b', 'the boy'),
+        (r'\b(?:a|the) dog\b', 'the dog'), (r'\b(?:a|the) cat\b', 'the cat'),
+        (r'\b(?:a|the) creature\b', 'the creature'), (r'\b(?:a|the) animal\b', 'the animal'),
+        (r'\b(?:a|the) car\b', 'the car'), (r'\b(?:a|the) jet\b', 'the jet'),
+    ]
+    for pat, label in generic:
+        if re.search(pat, low, flags=re.IGNORECASE):
+            return [{'name': label}]
+    if re.search(r'\bwomen\b', low):
+        return [{'name': 'the women'}]
+    if re.search(r'\bmen\b', low):
+        return [{'name': 'the men'}]
+    if re.search(r'\bwoman\b', low):
+        return [{'name': 'the woman'}]
+    if re.search(r'\bman\b', low):
+        return [{'name': 'the man'}]
+    if re.search(r'\b(?:they|their|both|together)\b', low):
+        chars = _plan_characters(plan_obj)
+        if chars:
+            return [{'name': str(c.get('name') or '').strip(), 'taxonomy': str(c.get('taxonomy') or 'human')} for c in chars[:2] if str(c.get('name') or '').strip()]
+    return []
+
+
+def _story_plan_character_map(plan_obj: Any) -> Dict[str, Dict[str, str]]:
+    """Return stable semantic identities from plan characters.
+
+    Names are useful to the planner, but arbitrary names alone mean nothing to a
+    txt2img model.  Keep the name while carrying the semantic type/species when
+    the plan knows it.  This is generic (person/animal/creature/role), not tied
+    to any particular story.
+    """
+    out: Dict[str, Dict[str, str]] = {}
+    for c in _plan_characters(plan_obj):
+        if not isinstance(c, dict):
+            continue
+        name = re.sub(r'\s+', ' ', str(c.get('name') or '')).strip()
+        if not name:
+            continue
+        taxonomy = re.sub(r'\s+', ' ', str(c.get('taxonomy') or '')).strip().lower()
+        species = re.sub(r'\s+', ' ', str(c.get('species') or c.get('role') or '')).strip()
+        out[name.lower()] = {'name': name, 'taxonomy': taxonomy, 'species': species}
+    return out
+
+
+def _story_character_semantic_label(char: Dict[str, str]) -> str:
+    name = str(char.get('name') or '').strip()
+    taxonomy = str(char.get('taxonomy') or '').strip().lower()
+    species = str(char.get('species') or '').strip()
+    if not name:
+        return ''
+    # Human names normally need no type suffix.  Non-human taxonomy/species is
+    # critical because image models cannot infer it from an invented name.
+    if species and (taxonomy in {'animal', 'creature'} or species.lower() not in {'human', 'person'}):
+        article = 'an' if species[:1].lower() in 'aeiou' else 'a'
+        return f"{name}, {article} {species}"
+    if taxonomy in {'animal', 'creature'}:
+        article = 'an' if taxonomy[:1].lower() in 'aeiou' else 'a'
+        return f"{name}, {article} {taxonomy}"
+    return name
+
+
+def _story_expand_character_semantics(text: Any, plan_obj: Any) -> str:
+    """Expand the first mention of known named subjects with their semantic type."""
+    out = str(text or '')
+    if not out.strip():
+        return out
+    for char in _story_plan_character_map(plan_obj).values():
+        name = char.get('name') or ''
+        label = _story_character_semantic_label(char)
+        if not name or not label or label.lower() == name.lower():
+            continue
+        # Do not duplicate an identity that is already present right after name.
+        pat = re.compile(r'(?<![A-Za-z0-9_])' + re.escape(name) + r'(?![A-Za-z0-9_])', re.I)
+        m = pat.search(out)
+        if not m:
+            continue
+        tail = out[m.end():m.end()+80].lower()
+        semantic_terms = [x for x in (char.get('species'), char.get('taxonomy')) if x]
+        if any(re.search(r'\b' + re.escape(str(term).lower()) + r'\b', tail) for term in semantic_terms):
+            continue
+        out = out[:m.start()] + label + out[m.end():]
+    return re.sub(r'\s+', ' ', out).strip()
+
+
+def _story_resolve_leading_pronouns(events: List[str], plan_obj: Any) -> List[str]:
+    """Resolve leading standalone pronouns into named subjects for independent renders.
+
+    Story prose can safely say "she" or "they" because the reader remembers the
+    previous sentence.  A txt2img render does not.  Track the most recent explicit
+    named subject set; when no such set exists, use exactly-two project characters
+    only for plural pronouns.  Never guess a plural group from 3+ characters.
+    """
+    cmap = _story_plan_character_map(plan_obj)
+    all_names = [str(c.get('name') or '').strip() for c in cmap.values() if str(c.get('name') or '').strip()]
+    last_names: List[str] = []
+    out: List[str] = []
+    for raw in events or []:
+        text = re.sub(r'\s+', ' ', str(raw or '')).strip()
+        if not text:
+            continue
+        explicit: List[str] = []
+        for c in cmap.values():
+            nm = c.get('name') or ''
+            if nm and re.search(r'(?<![A-Za-z0-9_])' + re.escape(nm) + r'(?![A-Za-z0-9_])', text, re.I):
+                explicit.append(nm)
+        if explicit:
+            last_names = explicit[:3]
+        else:
+            # Singular prose continuation.
+            if len(last_names) == 1:
+                nm = last_names[0]
+                text = re.sub(r'^\s*(?:she|he|it)\b', nm, text, count=1, flags=re.I)
+                text = re.sub(r'^\s*(?:her|his|its)\b', nm + "'s", text, count=1, flags=re.I)
+            # Plural prose continuation. Prefer the most recently established pair;
+            # if the whole project has exactly two characters, that pair is unambiguous.
+            plural_names = last_names[:2] if len(last_names) >= 2 else (all_names[:2] if len(all_names) == 2 else [])
+            if len(plural_names) == 2:
+                pair = f"{plural_names[0]} and {plural_names[1]}"
+                text = re.sub(r'^\s*(?:they|both)\b', pair, text, count=1, flags=re.I)
+                text = re.sub(r'^\s*their\b', pair + "'s", text, count=1, flags=re.I)
+                text = re.sub(r'^\s*together\b', pair + ' together', text, count=1, flags=re.I)
+        out.append(text)
+    return out
+
+
+def _story_assigned_events(plan_obj: Any, user_prompt: str, extra_info: str, n_shots: int) -> List[str]:
+    """Choose one authoritative visible event for every requested shot.
+
+    Prefer PLAN_JSON beats.  The shot-list pass may stage/enrich these events,
+    but must not become a second story writer.
+    """
+    beats: List[str] = []
+    if isinstance(plan_obj, dict):
+        for beat in (plan_obj.get('beats') or []):
+            bt = _story_beat_text(beat)
+            if bt:
+                beats.append(bt)
+    if not beats:
+        beats = _story_event_candidates(plan_obj, user_prompt, extra_info)
+    beats = _story_resolve_leading_pronouns(beats, plan_obj)
+    fitted = _story_fit_events_to_shots(beats, int(max(1, n_shots))) if beats else []
+    return [_story_expand_character_semantics(x, plan_obj) for x in fitted]
+
+
+def _story_visual_style_lock(plan_obj: Any, user_prompt: str, extra_info: str) -> str:
+    """Return one compact rendering-style anchor shared by all story images."""
+    if isinstance(plan_obj, dict):
+        for key in ('visual_style', 'render_style', 'art_style'):
+            val = re.sub(r'\s+', ' ', str(plan_obj.get(key) or '')).strip(' ,.;:-')
+            if val:
+                return val[:180]
+    source = f"{extra_info or ''} {user_prompt or ''}".lower()
+    patterns = (
+        r'\b3d[- ]animated[^,.;]*', r'\b3d animation[^,.;]*', r'\bphotorealistic\b',
+        r'\bphoto[- ]realistic\b', r'\brealistic cinematic[^,.;]*', r'\banime(?: style)?\b',
+        r'\bcartoon(?: style)?\b', r'\bcomic(?: book)? style\b', r'\bwatercolou?r(?: style)?\b',
+        r'\boil painting(?: style)?\b', r'\bclaymation(?: style)?\b', r'\bstop[- ]motion(?: style)?\b',
+        r'\bpixar(?:[- ]style| animated style| animation style)?\b'
+    )
+    for pat in patterns:
+        m = re.search(pat, source, re.I)
+        if m:
+            return re.sub(r'\s+', ' ', m.group(0)).strip()
+    # If the user did not choose a medium, choose one once rather than letting
+    # every image independently wander between illustration/anime/photo styles.
+    return 'consistent cinematic realistic style'
+
+
+def _story_project_setting_anchor(plan_obj: Any) -> str:
+    if not isinstance(plan_obj, dict):
+        return ''
+    setting = re.sub(r'\s+', ' ', str(plan_obj.get('setting') or '')).strip(' ,.;:-')
+    return setting[:260]
+
+
+def _story_persistent_visual_anchor(plan_obj: Any) -> str:
+    if not isinstance(plan_obj, dict):
+        return ''
+    raw = plan_obj.get('persistent_visual_anchors') or []
+    if isinstance(raw, str):
+        raw = [raw]
+    vals: List[str] = []
+    if isinstance(raw, list):
+        for x in raw:
+            if isinstance(x, dict):
+                x = x.get('description') or x.get('anchor') or x.get('name') or ''
+            t = re.sub(r'\s+', ' ', str(x or '')).strip(' ,.;:-')
+            if t and len(t.split()) <= 28:
+                vals.append(t)
+            if len(vals) >= 5:
+                break
+    return '; '.join(vals)[:420]
+
+
+def _story_t2i_stage_for_event(event: Any, fallback_camera: Any = '') -> Dict[str, str]:
+    """Choose still-image framing/light/mood from what happens, not a random palette.
+
+    This is intentionally broad and genre-agnostic. It prevents contradictions like
+    'bright/relieved' on a blackout or 'calm' on a crash while preserving variety only
+    when it helps communicate the event.
+    """
+    text = re.sub(r'\s+', ' ', str(event or '')).strip()
+    low = text.lower()
+    camera = _t2i_static_camera_hint(fallback_camera) or 'medium shot'
+
+    # Event-readable framing. Prefer geography for obstacles/arrivals and tighter frames
+    # only for reactions or object-detail actions.
+    if re.search(r'\b(arriv|enter|exit|approach|cross|city|street|road|alley|tunnel|platform|hospital|building|crowd|blocked|blocks|collapse|vehicle|truck|train|ship|stage|battlefield)\w*\b', low):
+        camera = 'wide shot'
+    if re.search(r'\b(two|three|both|group|team|pair|together|carry|push|pull|fight|chase|run|ride|drive|dance|perform)\b', low):
+        camera = 'medium-wide shot'
+    if re.search(r'\b(grab|pick up|retrieve|touch|press|hold|open|key|case|phone|letter|ring|button|object|hands?)\b', low):
+        camera = 'medium shot'
+    if re.search(r'\b(face|expression|eyes|react|realiz|stare|smile|cry|shock|fear|surpris)\w*\b', low):
+        camera = 'close-up'
+
+    # Lighting comes from explicit scene conditions. Otherwise use neutral natural
+    # continuity lighting instead of inventing golden/bright/even moods per shot.
+    if re.search(r'\b(night|dark|blackout|lights? (?:go|goes|went) out|plung\w* into darkness)\b', low):
+        lighting = 'low-key night lighting'
+    elif re.search(r'\b(storm|rain|thunder|flood|overcast)\w*\b', low):
+        lighting = 'overcast storm lighting'
+    elif re.search(r'\b(lightning|electric|sparks?|explosion|fire)\b', low):
+        lighting = 'dark ambient light with a strong practical flash'
+    elif re.search(r'\b(sunset|dusk|golden hour)\b', low):
+        lighting = 'natural dusk lighting'
+    elif re.search(r'\b(sunrise|dawn)\b', low):
+        lighting = 'natural dawn lighting'
+    elif re.search(r'\b(interior|inside|room|corridor|tunnel|warehouse|station|hospital)\b', low):
+        lighting = 'scene-consistent interior lighting'
+    else:
+        lighting = 'scene-consistent natural lighting'
+
+    if re.search(r'\b(crash|fall|blocked|danger|chase|fight|attack|storm|flood|explode|lightning|escape|rush|knock|drop|swept|break|broken)\w*\b', low):
+        mood = 'tense'
+    elif re.search(r'\b(arriv|success|safe|win|celebrat|relief|finally|deliver)\w*\b', low):
+        mood = 'relieved'
+    elif re.search(r'\b(discover|find|notice|reveal|mystery|strange|curious)\w*\b', low):
+        mood = 'curious'
+    elif re.search(r'\b(dance|perform|concert|race|energetic|party)\w*\b', low):
+        mood = 'energetic'
+    else:
+        mood = 'focused'
+    return {'camera': camera, 'lighting': lighting, 'mood': mood}
+
+
+def _t2i_static_camera_hint(camera: Any) -> str:
+    """Convert shot-list camera language into still-image framing only."""
+    c = re.sub(r'\s+', ' ', str(camera or '')).strip(' ,.;:-')
+    if not c:
+        return ''
+    low = c.lower()
+    static_markers = ('close-up', 'close up', 'extreme close', 'wide shot', 'full shot', 'full-body', 'full body',
+                      'medium shot', 'over-the-shoulder', 'over the shoulder', 'low-angle', 'low angle',
+                      'high-angle', 'high angle', 'overhead', 'bird', 'profile', 'two-shot', 'two shot')
+    if any(x in low for x in static_markers):
+        # Strip motion words while retaining framing/angle words.
+        c = re.sub(r'(?i)\b(?:tracking|track|panning|pan|dolly|dolly-in|dolly-out|push-in|push in|pull-back|pull back|orbit|arc|following|follow|tilting|tilt)\b(?:\s+(?:left|right|in|out|up|down|forward|backward))?', '', c)
+        c = re.sub(r'\s+', ' ', c).strip(' ,.;:-')
+        if c:
+            return c
+    if re.search(r'(?i)\b(?:pan|track|tracking|dolly|push|pull|orbit|arc|follow|tilt)\b', low):
+        return 'medium shot'
+    return c
+
+
+def _story_fit_events_to_shots(events: List[str], n_shots: int) -> List[str]:
+    vals = [str(x or '').strip() for x in (events or []) if str(x or '').strip()]
+    if not vals:
+        return []
+    if n_shots <= 1:
+        return [vals[0]]
+    if len(vals) == n_shots:
+        return vals[:]
+    if len(vals) > n_shots:
+        # Even sampling preserves the beginning and ending while avoiding a dump
+        # of nearly identical early sentences.
+        picked: List[str] = []
+        for i in range(n_shots):
+            idx = int(round((i * (len(vals) - 1)) / float(max(1, n_shots - 1))))
+            picked.append(vals[max(0, min(len(vals) - 1, idx))])
+        return picked
+    out: List[str] = []
+    for i in range(n_shots):
+        idx = int(round((i * (len(vals) - 1)) / float(max(1, n_shots - 1))))
+        out.append(vals[max(0, min(len(vals) - 1, idx))])
+    return out
+
+
 def _build_local_story_fallback_shots(plan_obj: Any, user_prompt: str, extra_info: str, n_shots: int, duration_sec: float = 0.0) -> List[Dict[str, Any]]:
     try:
         n_shots = max(1, int(n_shots or 0))
     except Exception:
         n_shots = 1
     plan = _normalize_story_arc(plan_obj, duration_sec, n_shots)
-    sections = [s for s in (plan.get("arc_sections") or []) if isinstance(s, dict)]
+    sections = [s for s in (plan.get('arc_sections') or []) if isinstance(s, dict)]
     if not sections:
-        sections = [{"index": 1, "key": "setup", "label": "Setup", "job": "introduce the world", "change": "reveal new info", "emotion_shift": "curiosity becomes focus", "start_shot": 1, "end_shot": n_shots}]
+        sections = [{'index': 1, 'key': 'setup', 'label': 'Setup', 'job': 'introduce the world', 'change': 'reveal new info', 'emotion_shift': '', 'start_shot': 1, 'end_shot': n_shots}]
 
-    base_prompt = _compact_story_text(user_prompt or plan.get("prompt") or ((plan.get("story_engine") or {}).get("who_wants_what") if isinstance(plan.get("story_engine"), dict) else "") or "the main subject is in motion", 220).strip(" .")
-    extra = _compact_story_text(extra_info or plan.get("extra_info") or "", 140).strip(" .")
+    events = _story_event_candidates(plan, user_prompt, extra_info)
+    if not events:
+        fallback = _sanitize_visual_description(user_prompt or plan.get('logline') or 'The visible subject continues the current action')
+        events = [fallback]
+    fitted_events = _story_fit_events_to_shots(events, n_shots)
 
     def _section_for_shot(i: int) -> Dict[str, Any]:
         for sec in sections:
             try:
-                st = int(sec.get("start_shot") or 1)
-                en = int(sec.get("end_shot") or st)
+                st = int(sec.get('start_shot') or 1)
+                en = int(sec.get('end_shot') or st)
             except Exception:
                 st, en = 1, n_shots
             if st <= i <= en:
@@ -5061,77 +7157,40 @@ def _build_local_story_fallback_shots(plan_obj: Any, user_prompt: str, extra_inf
     out: List[Dict[str, Any]] = []
     for i in range(1, n_shots + 1):
         sec = _section_for_shot(i)
-        sec_key = _story_section_key(sec.get("key"))
+        sec_key = _story_section_key(sec.get('key'))
         defaults = _story_section_defaults(sec_key)
-        st = int(sec.get("start_shot") or i)
-        en = int(sec.get("end_shot") or i)
+        st = int(sec.get('start_shot') or i)
+        en = int(sec.get('end_shot') or i)
         idx_in_sec = max(1, i - st + 1)
         sec_len = max(1, en - st + 1)
-        purpose = _normalize_shot_purpose("", sec_key, idx_in_sec, sec_len)
+        purpose = _normalize_shot_purpose('', sec_key, idx_in_sec, sec_len)
         progression = _progression_defaults_for_section(sec_key)
-        cues = _STORY_FALLBACK_VISUAL_CUES.get(sec_key, _STORY_FALLBACK_VISUAL_CUES["setup"])
-        seed_base = f"{base_prompt}|{sec_key}|{purpose}|{i}/{n_shots}"
-        action = _story_fallback_pick(cues.get("actions") or [], seed_base + "|action") or "moving through the next readable beat"
-        location = _story_fallback_pick(cues.get("locations") or [], seed_base + "|location") or "in the active part of the setting"
-        details = _story_fallback_pick(cues.get("details") or [], seed_base + "|details") or "layered surroundings, readable depth, a clear landmark, and atmosphere that supports the action"
-        emotion = _compact_story_text(sec.get("emotion_shift") or defaults.get("emotion") or "", 80)
-        reveal = _compact_story_text(progression.get("revealed_now") or progression.get("different_now") or "", 100)
-        harder = _compact_story_text(progression.get("harder_now") or progression.get("prepares_payoff") or "", 100)
-
-        scenic_cutaway = bool((i == 1 and n_shots >= 4) or (purpose in ("transition", "reveal clue", "show obstacle", "payoff") and (i % 4 == 0)))
-        world = _story_world_phrase(plan_obj, user_prompt, extra_info)
-
-        if scenic_cutaway:
-            if purpose == "introduce":
-                sentence1 = f"The setting around {world} opens up {location}, with {details}."
-                sentence2 = f"A clear route deeper into the scene and a strong landmark make {reveal or 'the world itself'} easy to read."
-            elif purpose == "reveal clue":
-                sentence1 = f"A new clue stands out {location} in {world}, with {details}."
-                sentence2 = f"The surroundings make {reveal or 'the next step'} feel newly important while the path ahead stays open."
-            elif purpose == "show obstacle":
-                sentence1 = f"The path ahead {location} in {world} now feels blocked, with {details}."
-                sentence2 = f"Compressed space, visual pressure, and signs of disruption show how {harder or 'the situation'} has become harder."
-            elif purpose == "payoff":
-                sentence1 = f"The aftermath settles {location} in {world}, with {details}."
-                sentence2 = f"The changed atmosphere and visible traces of the previous action make {reveal or 'the outcome'} easy to read."
-            else:
-                sentence1 = f"A route deeper into {world} comes into focus {location}, with {details}."
-                sentence2 = f"The surroundings quietly prepare {reveal or harder or 'the next beat'} without needing the main character in frame."
-        else:
-            sentence1 = f"{base_prompt}, {action} {location}.".strip()
-            if extra and not _story_prompt_texts_overlap(sentence1, extra):
-                sentence1 = f"{sentence1[:-1]} while {extra}." if sentence1.endswith('.') else f"{sentence1} while {extra}."
-            sentence2 = f"{details}."
-            if emotion or reveal or harder:
-                tail_parts = []
-                if emotion:
-                    tail_parts.append(f"the feeling shifts toward {emotion}")
-                if reveal:
-                    tail_parts.append(reveal)
-                elif harder:
-                    tail_parts.append(harder)
-                if tail_parts:
-                    sentence2 = f"{details}, and {', '.join(tail_parts)}."
-
-        visual = _sanitize_visual_description(f"{sentence1} {sentence2}")
-        stage = _story_stage_defaults(sec_key, purpose, f"parse|{i}|{visual}")
+        visual = _sanitize_visual_description(fitted_events[i - 1] if i - 1 < len(fitted_events) else events[-1])
+        visual = re.sub(r'\s+', ' ', visual).strip(' ,.;:-')
+        if not visual:
+            visual = 'The visible subject continues the current action'
+        if not re.search(r'[.!?]$', visual):
+            visual += '.'
+        subjects = _story_subjects_for_event(plan, visual)
+        stage = _story_stage_defaults(sec_key, purpose, f'fallback|{i}|{visual}')
         out.append({
-            "id": f"S{i:02d}",
-            "stage_directions": stage,
-            "visual_description": visual,
-            "subjects": [],
-            "seed": visual,
-            "camera": stage.get("camera") or "medium shot",
-            "lighting": stage.get("lighting") or "cinematic lighting",
-            "mood": stage.get("mood") or "neutral",
-            "notes": f"{purpose}; {str(sec.get('job') or defaults.get('job') or '').strip()}".strip(" ;"),
-            "story_section": str(sec.get("label") or defaults.get("label") or sec_key.title()).strip(),
-            "section_change": str(sec.get("change") or defaults.get("change") or "reveal new info").strip(),
-            "shot_purpose": purpose,
-            "story_progression": progression,
+            'id': f'S{i:02d}',
+            'stage_directions': stage,
+            'visual_description': visual,
+            'subjects': subjects,
+            'seed': visual,
+            'camera': stage.get('camera') or 'medium shot',
+            'lighting': stage.get('lighting') or 'cinematic lighting',
+            'mood': stage.get('mood') or 'neutral',
+            # Purpose remains metadata for the inspector; it is no longer sent to LTX.
+            'notes': str(purpose or '').strip(),
+            'story_section': str(sec.get('label') or defaults.get('label') or sec_key.title()).strip(),
+            'section_change': str(sec.get('change') or defaults.get('change') or 'reveal new info').strip(),
+            'shot_purpose': purpose,
+            'story_progression': progression,
+            'story_role': str(purpose or '').strip(),
         })
     return out
-
 
 
 def _character_names_from_bible(bible: List[Dict[str, Any]]) -> List[str]:
@@ -5291,6 +7350,28 @@ def _story_shots_overfocus_character(shots: List[Dict[str, Any]], plan_obj: Any)
 
 
 def _rebalance_auto_story_presence(shots: List[Dict[str, Any]], plan_obj: Any, user_prompt: str, extra_info: str) -> int:
+    # Do not manufacture empty-location cutaways just because most shots contain
+    # the recurring cast. Only rebalance when the authored plan explicitly asks
+    # for a location/object/aftermath shot without the main subjects.
+    explicit_cutaway = False
+    try:
+        beat_texts = [_story_beat_text(x) for x in ((plan_obj or {}).get('beats') or [])] if isinstance(plan_obj, dict) else []
+        for bt in beat_texts:
+            low = str(bt or '').lower()
+            if not low:
+                continue
+            asks_environment = any(k in low for k in (
+                'empty room', 'empty street', 'location alone', 'environment only', 'without the character',
+                'without the characters', 'aftermath', 'abandoned', 'the setting changes', 'the path is blocked',
+                'an object reveals', 'a clue appears',
+            ))
+            if asks_environment and not _shot_has_people_hint(low):
+                explicit_cutaway = True
+                break
+    except Exception:
+        explicit_cutaway = False
+    if not explicit_cutaway:
+        return 0
     if not _story_shots_overfocus_character(shots, plan_obj):
         return 0
     n = len(shots or [])
@@ -5591,15 +7672,14 @@ def _cb_compact_identity_phrase(c: Dict[str, Any]) -> str:
         if outfit:
             parts.append(outfit)
     else:
-        if role:
-            lead = role
-        elif age:
-            lead = age
-        elif name and name.lower() not in ("character", "person", "man", "woman"):
-            lead = name
+        # Keep invented names tied to a visible semantic identity. "a Leo" is bad
+        # prompt grammar and tells the image model nothing about age/role.
+        semantic = " ".join(x for x in (age, role) if x).strip()
+        if name and name.lower() not in ("character", "person", "man", "woman"):
+            lead = name + (f", {semantic}" if semantic else ", person")
         else:
-            lead = "person"
-        parts.append(f"a {lead}".strip())
+            lead = semantic or "person"
+        parts.append(lead)
         if face:
             parts.append(", ".join(face[:2]))
         if hair:
@@ -6422,7 +8502,8 @@ def _assemble_shot_prompt(
     # Shot visual seed (already generated upstream)
     visual_raw = str(shot.get("visual_description") or '').strip()
     visual_raw = _sanitize_visual_description(visual_raw) if visual_raw else ""
-    seed_txt = (visual_raw or str(shot.get("seed") or '').strip())
+    assigned_raw = str(shot.get('assigned_event') or '').strip()
+    seed_txt = (visual_raw or assigned_raw or str(shot.get("seed") or '').strip())
     seed_txt = re.sub(r'(?i)(?:\s*[—–-]\s*|\s+)?moment\s+\d+\s+of\s+\d+\.?\s*$', '', seed_txt).strip(' ,.;:-')
     seed_txt = _strip_nonvisual_markers(seed_txt)
 
@@ -6441,10 +8522,13 @@ def _assemble_shot_prompt(
     if _is_animal_shot:
         notes = _strip_human_language_from_prompt(notes)
 
-    # Camera / lighting / mood as lightweight tags (avoid spec formatting)
-    camera = str(stage_raw.get("camera") or shot.get("camera") or "medium shot").strip()
-    lighting = str(stage_raw.get("lighting") or shot.get("lighting") or "cinematic lighting").strip()
-    mood = str(stage_raw.get("mood") or shot.get("mood") or "neutral").strip()
+    # Derive framing/light/mood from the actual event. Random stage metadata can make
+    # the prompt contradict itself (e.g. bright/relieved during a blackout).
+    _event_for_stage = assigned_raw or seed_txt
+    _derived_stage = _story_t2i_stage_for_event(_event_for_stage, stage_raw.get("camera") or shot.get("camera") or "medium shot")
+    camera = _derived_stage.get("camera") or "medium shot"
+    lighting = _derived_stage.get("lighting") or "scene-consistent natural lighting"
+    mood = _derived_stage.get("mood") or "focused"
 
     # User start prompt & extra box (style/details)
     up = _strip_nonvisual_markers(str(user_prompt or '').strip())
@@ -6470,7 +8554,31 @@ def _assemble_shot_prompt(
     _ = own_character_prompts  # kept for call-site compatibility
 
     # Character Bible (auto): pick relevant characters and build a compact, positive-only identity clause.
+    # First use literal name mentions, then honor the shot's explicit/inferred subject list.
+    # This is important for standalone prompts whose visible action is phrased as
+    # "they/their/both": the outfit/identity lock must still be repeated every time.
     chars = _pick_relevant_characters(bible, f"{seed_txt}\n{notes}\n{up}\n{ex}")
+    try:
+        _picked_names = {str(c.get("name") or "").strip().lower() for c in chars if isinstance(c, dict)}
+        _subject_names: List[str] = []
+        for _sub in (shot.get("subjects") or []):
+            if isinstance(_sub, dict):
+                _nm = str(_sub.get("name") or _sub.get("label") or "").strip()
+            else:
+                _nm = str(_sub or "").strip()
+            if _nm:
+                _subject_names.append(_nm)
+        for _nm in _subject_names:
+            for _bc in bible or []:
+                if not isinstance(_bc, dict):
+                    continue
+                _bn = str(_bc.get("name") or "").strip()
+                if _bn and _bn.lower() == _nm.lower() and _bn.lower() not in _picked_names:
+                    chars.append(_bc)
+                    _picked_names.add(_bn.lower())
+                    break
+    except Exception:
+        pass
     people_clause = _people_policy_clause(chars, f"{up}\n{seed_txt}\n{notes}\n{ex}")
 
     # Build positive prompt as a single render-friendly paragraph.
@@ -6488,7 +8596,10 @@ def _assemble_shot_prompt(
 
     # Core intent: prefer the shot-specific visual seed and notes.
     # The raw user start prompt is fallback context only; otherwise it floods every shot prompt.
-    core_bits = [seed_txt, notes]
+    # Narrative purpose/producer notes must never enter the image prompt.
+    # Words such as 'introduce', 'build tension', 'reveal clue' and 'payoff'
+    # are useful planner metadata but are not visible image content.
+    core_bits = [seed_txt]
     if not seed_txt:
         core_bits.insert(0, up)
     for b in core_bits:
@@ -6497,6 +8608,16 @@ def _assemble_shot_prompt(
         if any(_story_prompt_texts_overlap(b, prev) for prev in bits):
             continue
         bits.append(b)
+
+    # Compact persistent project state. Keep this deliberately short: the event stays
+    # dominant, but independent image generations still know which world and recurring
+    # visual anchors belong to the sequence.
+    _setting_anchor = _normalize_t2i_prompt_text(str(shot.get('project_setting_anchor') or '').strip()) if shot.get('project_setting_anchor') else ''
+    if _setting_anchor and not any(_story_prompt_texts_overlap(_setting_anchor, prev) for prev in bits):
+        bits.append("Setting continuity: " + _setting_anchor + ".")
+    _persistent_anchor = _normalize_t2i_prompt_text(str(shot.get('persistent_visual_anchor') or '').strip()) if shot.get('persistent_visual_anchor') else ''
+    if _persistent_anchor and not any(_story_prompt_texts_overlap(_persistent_anchor, prev) for prev in bits):
+        bits.append("Recurring visual anchors when relevant: " + _persistent_anchor + ".")
 
     # Auto character/subject anchors: include compact identity phrases (plain prose, no IDs/labels).
     # This helps models that ignore negatives stay on the intended subjects.
@@ -6509,11 +8630,12 @@ def _assemble_shot_prompt(
         except Exception:
             pass
 
+    style_lock = _normalize_t2i_prompt_text(str(shot.get('visual_style_lock') or '').strip()) if shot.get('visual_style_lock') else ''
+    if style_lock and not any(_story_prompt_texts_overlap(style_lock, prev) for prev in bits):
+        bits.append(style_lock)
+
     if ex and not any(_story_prompt_texts_overlap(ex, prev) for prev in bits):
         bits.append(ex)
-
-    # Add a small quality/style tail (positive-only)
-    bits.append("cinematic, high detail, sharp focus, clean composition")
 
     final_prompt = ", ".join([b.strip().strip(",") for b in bits if b and b.strip()]).strip()
     final_prompt = _sanitize_prompt_text(final_prompt)
@@ -6560,6 +8682,10 @@ def _assemble_shot_prompt(
 
 def _video_model_key(label: str) -> str:
     l = (label or '').lower()
+    if "ltx" in l and "2.5" in l:
+        return "ltx25"
+    if "minimax" in l and ("h3" in l or "video" in l):
+        return "minimax_h3"
     if "ltx" in l and "2.3" in l:
         return "ltx23"
     if "wan" in l and "2.2" in l:
@@ -6587,6 +8713,45 @@ def _resolve_generation_profile(video_model_label: str, gen_quality_label: str, 
         if gk not in _WAN22_PRESETS:
             gk = "low"
         return dict(_WAN22_PRESETS[gk])
+    if mk == "ltx25":
+        if gk not in _LTX25_PRESETS:
+            gk = "medium"
+        prof = dict(_LTX25_PRESETS[gk])
+        try:
+            src = planner_upscale_settings if isinstance(planner_upscale_settings, dict) else {}
+            override = src.get("ltx25_clip_length_sec", None)
+            if override is not None:
+                sec = float(override)
+                min_sec = float(prof.get("min_sec") or 3.0)
+                hard_max_sec = float(_LTX25_PRESETS.get(gk, {}).get("max_sec") or 15.0)
+                sec = max(min_sec, min(hard_max_sec, sec))
+                fps = max(1, int(prof.get("fps") or 24))
+                hard_max_frames = int(_LTX25_PRESETS.get(gk, {}).get("max_frames") or 361)
+                native_frames = _planner_ltx25_frames(int(round(sec * fps)) + 1, hard_max_frames)
+                prof["max_sec"] = float(sec)
+                prof["max_frames"] = int(native_frames)
+                prof["video_length"] = int(native_frames)
+        except Exception:
+            pass
+        return prof
+    if mk == "minimax_h3":
+        if gk not in _MINIMAX_H3_PRESETS:
+            gk = "default"
+        prof = dict(_MINIMAX_H3_PRESETS[gk])
+        try:
+            src = planner_upscale_settings if isinstance(planner_upscale_settings, dict) else {}
+            override = src.get("minimax_h3_clip_length_sec", None)
+            if override is not None:
+                sec = max(5.0, min(60.0, float(override)))
+                fps = max(1, int(prof.get("fps") or 24))
+                hard_max_frames = int(_MINIMAX_H3_PRESETS.get(gk, {}).get("max_frames") or 1433)
+                native_frames = _planner_native_h3_frames(int(round(sec * fps)), hard_max_frames)
+                prof["max_sec"] = float(sec)
+                prof["max_frames"] = int(native_frames)
+                prof["video_length"] = int(native_frames)
+        except Exception:
+            pass
+        return prof
     if mk == "ltx23":
         if gk not in _LTX23_PRESETS:
             gk = "medium"
@@ -6642,8 +8807,13 @@ def _planner_preferred_clip_seconds(gen_profile: Optional[Dict[str, Any]]) -> fl
         max_sec = 5.0
     avg_sec = (float(min_sec) + float(max_sec)) / 2.0
     model_key = str(prof.get("model") or prof.get("model_key") or '').strip().lower()
-    if model_key == "ltx23":
-        # Prefer the upper end of the LTX range so short jobs stay compact.
+    if model_key == "ltx25":
+        # LTX 2.5: the user-selected clip length is a planning target as well as a hard cap.
+        # This prevents the midpoint rule (3..15s -> ~9s) from over-splitting stories.
+        # Example: a 60s project with a 15s clip limit now naturally targets 4 shots.
+        avg_sec = float(max_sec)
+    elif model_key == "ltx23":
+        # Prefer the upper end of the LTX 2.3 range so short jobs stay compact.
         avg_sec = max(avg_sec, min(max_sec, max(min_sec, max_sec * 0.85)))
     return max(float(min_sec), min(float(max_sec), float(avg_sec)))
 
@@ -6771,6 +8941,109 @@ def _planner_ltx23_append_extra_lora_args(args: List[str], extra_loras: Optional
             continue
         args += ["--extra-lora-file", path, "--extra-lora-multiplier", str(max(0.5, min(1.5, mult)))]
 
+def _planner_minimax_h3_extra_loras_from_encoding(enc: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    src = enc or {}
+    out: List[Dict[str, Any]] = []
+    seen = set()
+    for slot in (1, 2):
+        try:
+            enabled = bool(src.get(f"minimax_h3_extra_lora{slot}_enabled", False))
+            path = str(src.get(f"minimax_h3_extra_lora{slot}_path") or "").strip()
+            strength = float(src.get(f"minimax_h3_extra_lora{slot}_strength", 1.0) or 0.0)
+        except Exception:
+            continue
+        if not enabled or not path or strength == 0.0:
+            continue
+        try:
+            rp = str(Path(path).resolve())
+        except Exception:
+            rp = path
+        key = os.path.normcase(rp)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({"slot": slot, "path": rp, "strength": max(-10.0, min(10.0, strength))})
+    return out[:2]
+
+def _planner_minimax_h3_append_extra_lora_args(args: List[str], enc: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    selected = _planner_minimax_h3_extra_loras_from_encoding(enc)
+    for item in selected:
+        path = str(item.get("path") or "")
+        if not os.path.isfile(path):
+            raise RuntimeError(f"Selected MiniMax H3 extra LoRA was not found: {path}")
+        args += ["--lora", path, "--lora-strength", str(float(item.get("strength") or 0.0))]
+    return selected
+
+def _planner_minimax_h3_custom_model_args(args: List[str], enc: Optional[Dict[str, Any]]) -> str:
+    """Apply the Planner's optional one-file MiniMax model override.
+
+    Hybrid/experimental checkpoints are intentionally sent to both FL2VA and Ref2VA.
+    The MiniMax backend performs the authoritative compatibility test for the active mode.
+    """
+    src = enc if isinstance(enc, dict) else {}
+    if not bool(src.get("minimax_h3_use_own_model_variant", False)):
+        return ""
+    path = str(src.get("minimax_h3_own_model_variant_path") or "").strip()
+    if not path:
+        raise RuntimeError("MiniMax H3 'Use own model variant' is enabled but no model file is selected.")
+    try:
+        path = str(Path(path).resolve())
+    except Exception:
+        pass
+    if not os.path.isfile(path):
+        raise RuntimeError(f"Selected MiniMax H3 model variant was not found: {path}")
+    args += ["--fl2va-checkpoint", path, "--ref2va-checkpoint", path]
+    return path
+
+def _planner_minimax_h3_is_4step_ema_lora_name(path_or_name: str) -> bool:
+    try:
+        name = Path(str(path_or_name or "")).name.lower()
+    except Exception:
+        name = str(path_or_name or "").lower()
+    if not name or "ema" not in name:
+        return False
+    # Covers 4step / 4-step / 4_step / v4_step600 style names used by H3 speed LoRAs.
+    return bool(re.search(r"(?:^|[^0-9])4[ _-]*steps?(?:[^0-9]|$)", name) or re.search(r"v4[ _-]*step", name) or "4step" in name)
+
+def _planner_minimax_h3_find_4step_ema_lora() -> str:
+    """Find the automatic H3 EMA four-step speed LoRA, if installed."""
+    roots = [
+        _root() / "models" / "minimax_h3" / "loras",
+        _root() / "models" / "loras" / "minimax_h3",
+    ]
+    found: List[Path] = []
+    for base in roots:
+        try:
+            if not base.exists():
+                continue
+            for cand in base.rglob("*.safetensors"):
+                if cand.is_file() and _planner_minimax_h3_is_4step_ema_lora_name(cand.name):
+                    found.append(cand)
+        except Exception:
+            continue
+    if not found:
+        return ""
+    # Prefer explicitly turbo-named files, then newest file.
+    try:
+        found.sort(key=lambda q: (("turbo" in q.name.lower()), q.stat().st_mtime), reverse=True)
+    except Exception:
+        found.sort(key=lambda q: q.name.lower())
+    return str(found[0].resolve())
+
+def _planner_minimax_h3_append_ema_speed_defaults(args: List[str], enc: Optional[Dict[str, Any]]) -> str:
+    """Use the new Planner defaults when the automatic 4-step EMA LoRA is available.
+
+    The speed LoRA itself remains selected/loaded by the existing MiniMax CLI. Planner only
+    locks the matching generation defaults here: 10 steps, SLA + Spectrum ON, Sage/Sol OFF.
+    """
+    ema_lora = _planner_minimax_h3_find_4step_ema_lora()
+    if not ema_lora:
+        return ""
+    # argparse store_true flags have no explicit OFF counterpart for Sage/Sol, so simply do
+    # not pass those flags. These explicit values override older CLI defaults where applicable.
+    args += ["--steps", "10", "--scheduler", "beta", "--spectrum", "--sla-attention"]
+    return ema_lora
+
 from PySide6.QtCore import Qt, QObject, Signal, Slot, QThread, QSize, QTimer, qInstallMessageHandler, QtMsgType
 from PySide6.QtGui import QFont, QAction, QPixmap, QIcon, QStandardItemModel, QStandardItem, QColor, QPainter, QBrush
 from PySide6.QtWidgets import (
@@ -6793,6 +9066,7 @@ from PySide6.QtWidgets import (
     QSlider,
     QComboBox,
     QSpinBox,
+    QDoubleSpinBox,
     QFileDialog,
     QListWidget,
     QListWidgetItem,
@@ -6814,6 +9088,15 @@ from PySide6.QtWidgets import (
     QFrame,
     QGraphicsDropShadowEffect,
 )
+
+
+class _PlannerNoWheelDoubleSpinBox(QDoubleSpinBox):
+    """Ignore accidental wheel changes unless the user explicitly focused the control."""
+    def wheelEvent(self, event):
+        if not self.hasFocus():
+            event.ignore()
+            return
+        super().wheelEvent(event)
 
 
 
@@ -7103,6 +9386,12 @@ class PlannerJob:
 
     # Internal: derived encoding targets 
     encoding: Dict[str, Any]
+
+    # Optional LTX audio-conditioned narration. Defaults keep older job.json files compatible.
+    lipsync_enabled: bool = False
+    lipsync_source: str = "generated"  # generated | uploaded
+    lipsync_transcript_path: str = ""
+    lipsync_tail_sec: float = 0.30
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), indent=2, ensure_ascii=False)
@@ -7487,7 +9776,7 @@ def _qwen_json_call(step_name: str, system_prompt: str, user_prompt: str, raw_pa
                 max_new_tokens=int(max_new_tokens),
                 planner_llama_settings=planner_llama_settings,
             )
-            raw_text = (raw_text or '').strip()
+            raw_text = _planner_strip_llm_protocol_artifacts(raw_text or '').strip()
             _safe_write_text(raw_path, raw_text + ("\n" if raw_text else ""))
             if not raw_text:
                 raise RuntimeError(f"{step_name}: local llama returned empty output.")
@@ -7633,6 +9922,30 @@ class PipelineWorker(QThread):
     def request_stop(self) -> None:
         self._stop_requested = True
 
+    def _external_cancel_requested(self) -> bool:
+        """Consume a Telegram/queue cancellation request at a safe Planner checkpoint.
+
+        This intentionally does not participate in backend stop_check callbacks,
+        so an image/video already being generated is allowed to finish just like
+        the Planner's normal Cancel job behavior.
+        """
+        try:
+            marker = os.path.join(str(self.out_dir or ''), '_telegram_cancel_after_current.flag')
+            if marker and os.path.isfile(marker):
+                try:
+                    os.remove(marker)
+                except Exception:
+                    pass
+                self._stop_requested = True
+                try:
+                    self.signals.log.emit('[CANCEL] Remote cancel requested — stopping after the current image/clip.')
+                except Exception:
+                    pass
+                return True
+        except Exception:
+            pass
+        return False
+
 
 
     def post_review_command(self, cmd: Dict[str, Any]) -> None:
@@ -7671,7 +9984,7 @@ class PipelineWorker(QThread):
 
         # Command loop: CONTINUE / CANCEL / REGEN
         while True:
-            if self._stop_requested:
+            if self._external_cancel_requested() or self._stop_requested:
                 raise RuntimeError("Cancelled by user.")
             try:
                 cmd = self._review_cmd_q.get(timeout=0.25)
@@ -7754,7 +10067,7 @@ class PipelineWorker(QThread):
 
         # Command loop: CONTINUE / CANCEL / CLIP_REGEN / MARK_REVIEWED
         while True:
-            if self._stop_requested:
+            if self._external_cancel_requested() or self._stop_requested:
                 raise RuntimeError("Cancelled by user.")
             try:
                 cmd = self._review_cmd_q.get(timeout=0.25)
@@ -7993,7 +10306,7 @@ class PipelineWorker(QThread):
             images_dir=images_dir,
         )
 
-        if _planner_last_frame_chain_enabled(getattr(self.job, "encoding", {})) and shots_path:
+        if mk_pre != "minimax_h3" and _planner_last_frame_chain_enabled(getattr(self.job, "encoding", {})) and shots_path:
             try:
                 _shots_all = _load_shots_list(shots_path) or []
             except Exception:
@@ -8023,9 +10336,9 @@ class PipelineWorker(QThread):
                     raise RuntimeError(f"[CHAIN] {sid}: could not refresh start image from previous clip.")
                 img_path = _forced_chain_img
 
-        if not img_path or not os.path.isfile(img_path):
+        if mk_pre != "minimax_h3" and (not img_path or not os.path.isfile(img_path)):
             raise RuntimeError(f"Missing start image for {sid}: {img_path}")
-        if _planner_last_frame_chain_enabled(getattr(self.job, "encoding", {})) and _planner_chain_image_still_placeholder(
+        if mk_pre != "minimax_h3" and _planner_last_frame_chain_enabled(getattr(self.job, "encoding", {})) and _planner_chain_image_still_placeholder(
             sid=sid,
             img_path=img_path,
             shot_map=shot_map,
@@ -8038,7 +10351,10 @@ class PipelineWorker(QThread):
         negative = str(rec.get("i2v_negative") or '').strip()
         prompt = (prompt_override or str(rec.get("i2v_prompt") or '').strip())
         if not prompt:
-            prompt = "Slow camera move, subtle parallax, keep subject stable. Match the image exactly."
+            if mk_pre == "minimax_h3":
+                prompt = str(rec.get("prompt") or self.job.prompt or "Cinematic continuation of the current story beat.").strip()
+            else:
+                prompt = "Slow camera move, subtle parallax, keep subject stable. Match the image exactly."
         if prompt_override:
             # Persist prompt override into the shot record for debugging and future reruns
             try:
@@ -8161,11 +10477,29 @@ class PipelineWorker(QThread):
                 mk = "hunyuan"
 
         import subprocess
+        _regen_ltx_backend = ""
         # VRAM guard: make sure no old CUDA context (e.g., Qwen3-VL) is eating VRAM before regen
         _vram_release("before clip regen")
 
         if mk == "hunyuan":
-            py = _root() / ".hunyuan15_env" / "Scripts" / "python.exe"
+            def _hunyuan15_env_python_regen() -> Path:
+                # Current portable installer location: <root>/environments/.hunyuan15_official/
+                # Keep the old root-level folder as a fallback only for older installs.
+                candidates = [
+                    _root() / "environments" / ".hunyuan15_official" / "Scripts" / "python.exe",
+                    _root() / "environments" / ".hunyuan15_official" / "python.exe",
+                    _root() / "environments" / ".hunyuan15_env" / "Scripts" / "python.exe",
+                    _root() / ".hunyuan15_env" / "Scripts" / "python.exe",
+                ]
+                for cand in candidates:
+                    try:
+                        if cand.exists():
+                            return cand
+                    except Exception:
+                        pass
+                return candidates[0]
+
+            py = _hunyuan15_env_python_regen()
             if not py.exists():
                 raise RuntimeError(
                     f"HunyuanVideo 1.5 environment not found: {py}\n"
@@ -8229,13 +10563,14 @@ class PipelineWorker(QThread):
                 log_path=log_file,
             )
         elif mk == "ltx23":
-            bridge = _ltx23_bridge_config_global()
-            wangp_root = str(bridge.get("wangp_root") or '').strip()
-            if not wangp_root or not os.path.isdir(wangp_root):
-                raise RuntimeError(
-                    "WanGP root for LTX 2.3 was not found. Expected one of: "
-                    r"FRAMEVISION_LTX23_WANGP_ROOT, C:\WanGP\Wan2GP, or a nearby Wan2GP folder."
-                )
+            # Public FrameVision LTX review/recreate must use the same native VRAM Lab path
+            # as the normal Planner run. The old Wan2GP bridge is allowed only for the
+            # hidden Wan2GP LTX workflow.
+            try:
+                _hidden_wangp_ltx = bool(self._is_ltx23_wangp_video_model_selected())
+            except Exception:
+                _hidden_wangp_ltx = False
+
             _clip_resolution = str((clip_entry or {}).get("resolution") or '').strip()
             if _clip_resolution:
                 resolution = _clip_resolution
@@ -8246,6 +10581,7 @@ class PipelineWorker(QThread):
                     or "landscape"
                 )
                 resolution = _profile_resolution_for_aspect(prof, _aspect_mode)
+
             _ltx_use_end_images = bool(_planner_use_end_images_enabled(getattr(self.job, "encoding", {})))
             end_image_path = _planner_get_end_image_for_shot(
                 sid=sid,
@@ -8255,84 +10591,535 @@ class PipelineWorker(QThread):
                 out_dir=self.out_dir,
                 attachments=(self.job.attachments or {}),
                 enabled=_ltx_use_end_images,
-            ) if mk == "ltx23" else ""
+            )
+
+            _regen_lipsync_item: Dict[str, Any] = {}
+            _regen_lipsync_audio = ""
+            try:
+                _lip_plan_path = str((manifest.get("paths") or {}).get("lipsync_plan_json") or os.path.join(self.out_dir, "audio", "lipsync_plan.json"))
+                if os.path.isfile(_lip_plan_path):
+                    try:
+                        from helpers import planner_lipsync as _planner_lipsync  # type: ignore
+                    except Exception:
+                        import planner_lipsync as _planner_lipsync  # type: ignore
+                    _regen_lipsync_item = _planner_lipsync.load_shot_map(_lip_plan_path).get(sid, {})
+                    _regen_lipsync_audio = str((_regen_lipsync_item or {}).get("audio_file") or '').strip()
+                    if _regen_lipsync_audio and os.path.isfile(_regen_lipsync_audio):
+                        try:
+                            _regen_audio_duration = float((_regen_lipsync_item or {}).get("duration_sec") or (_regen_lipsync_item or {}).get("audio_condition_duration_sec") or 0.0)
+                        except Exception:
+                            _regen_audio_duration = 0.0
+                        if _regen_audio_duration > 0.05:
+                            frames = _ltx23_planner_frame_count(
+                                max(12, min(int(max_frames or 241), int(round(_regen_audio_duration * float(max(1, fps)))))),
+                                int(max_frames or 241),
+                            )
+                        # Hidden Wan2GP recreation does not expose the proven audio-conditioned CLI route.
+                        # Use the same native FrameVision VRAM-Lab path as the original lip-sync run.
+                        _hidden_wangp_ltx = False
+                    else:
+                        _regen_lipsync_audio = ""
+            except Exception:
+                _regen_lipsync_item = {}
+                _regen_lipsync_audio = ""
 
             try:
                 _saved_settings = _load_planner_settings() or {}
             except Exception:
                 _saved_settings = {}
-            _enc_lora = None
-            for _src in (
-                (clip_entry or {}).get("use_transition_lora", None),
-                rec.get("use_transition_lora", None),
-                ((manifest.get("settings") or {}).get("use_transition_lora", None) if isinstance(manifest.get("settings"), dict) else None),
-                (self.job.encoding or {}).get("use_transition_lora", None),
-                _saved_settings.get("use_transition_lora", None),
-            ):
-                if _src is not None:
-                    _enc_lora = _src
-                    break
-            try:
-                _ui_lora_widget = getattr(self, "chk_use_transition_lora", None)
-                _ui_lora = bool(_ui_lora_widget.isChecked()) if _ui_lora_widget is not None else None
-            except Exception:
-                _ui_lora = None
-            try:
-                _allow_ltx_loras = bool(self._is_ltx23_wangp_video_model_selected())
-            except Exception:
-                _allow_ltx_loras = False
-            if not _allow_ltx_loras:
-                use_transition_lora = False
-            elif _enc_lora is None:
-                use_transition_lora = True if _ui_lora is None else bool(_ui_lora)
+
+            if _hidden_wangp_ltx:
+                _regen_ltx_backend = "wangp"
+                bridge = _ltx23_bridge_config_global()
+                wangp_root = str(bridge.get("wangp_root") or '').strip()
+                if not wangp_root or not os.path.isdir(wangp_root):
+                    raise RuntimeError(
+                        "WanGP root for hidden LTX workflow was not found. Expected one of: "
+                        r"FRAMEVISION_LTX23_WANGP_ROOT, C:\WanGP\Wan2GP, or a nearby Wan2GP folder."
+                    )
+
+                _enc_lora = None
+                for _src in (
+                    (clip_entry or {}).get("use_transition_lora", None),
+                    rec.get("use_transition_lora", None),
+                    ((manifest.get("settings") or {}).get("use_transition_lora", None) if isinstance(manifest.get("settings"), dict) else None),
+                    (self.job.encoding or {}).get("use_transition_lora", None),
+                    _saved_settings.get("use_transition_lora", None),
+                ):
+                    if _src is not None:
+                        _enc_lora = _src
+                        break
+                try:
+                    _ui_lora_widget = getattr(self, "chk_use_transition_lora", None)
+                    _ui_lora = bool(_ui_lora_widget.isChecked()) if _ui_lora_widget is not None else None
+                except Exception:
+                    _ui_lora = None
+                if _enc_lora is None:
+                    use_transition_lora = True if _ui_lora is None else bool(_ui_lora)
+                else:
+                    use_transition_lora = bool(_enc_lora)
+                extra_loras = _planner_ltx23_normalize_extra_loras((self.job.encoding or {}), _saved_settings)
+                frames = max(12, min(int(max_frames or 384), int(frames)))
+
+                args = [
+                    str(sys.executable),
+                    str(_root() / "helpers" / "ltx23_cli.py"),
+                    "generate",
+                    "--wangp-root", str(wangp_root),
+                    "--prompt", str(prompt or ''),
+                    "--negative", str(negative or ''),
+                    "--image", str(img_path),
+                    "--output", str(out_file),
+                    "--fps", str(int(fps)),
+                    "--frames", str(int(frames)),
+                    "--steps", str(int(steps)),
+                    "--resolution", str(resolution),
+                    "--flow-shift", str(float(prof.get("flow_shift") or 5.0)),
+                    "--sliding-window-size", str(int(prof.get("sliding_window_size") or 481)),
+                    "--sliding-window-overlap", str(int(prof.get("sliding_window_overlap") or 17)),
+                    "--guidance-phases", str(int(prof.get("guidance_phases") or 1)),
+                    "--denoising-strength", str(float(prof.get("denoising_strength") or 1.0)),
+                    "--lora-multiplier", str(float(prof.get("lora_multiplier") or 1.0)),
+                ]
+                if seed is not None:
+                    args += ["--seed", str(int(seed))]
+                if str(end_image_path or '').strip():
+                    args += ["--image-end", str(end_image_path).strip()]
+                if str(bridge.get("wgp_py") or '').strip() and os.path.isfile(str(bridge.get("wgp_py") or '')):
+                    args += ["--wgp-py", str(bridge.get("wgp_py") or '')]
+                if bool(use_transition_lora):
+                    _lf = str(bridge.get("lora_file") or '').strip()
+                    _lj = str(bridge.get("lora_json") or '').strip()
+                    if _lf:
+                        args += ["--lora-file", _lf]
+                    if _lj:
+                        args += ["--lora-json", _lj]
+                _planner_ltx23_append_extra_lora_args(args, extra_loras)
+
+                log_file = os.path.join(clips_dir, f"{sid}.ltx23.log.txt")
+                Path(log_file).parent.mkdir(parents=True, exist_ok=True)
+                with open(log_file, "a", encoding="utf-8", errors="ignore") as lf:
+                    lf.write(f"[planner] hidden Wan2GP LTX regen settings: frames={frames} fps={fps} resolution={resolution} use_transition_lora={use_transition_lora} extra_loras={_planner_ltx23_extra_loras_fingerprint(extra_loras)} end_image={end_image_path or '<none>'}\n")
+                    lf.write("[planner] hidden Wan2GP LTX regen cmd:\n")
+                    lf.write(" ".join([str(x) for x in args]) + "\n\n")
+                    lf.flush()
+                    subprocess.run(args, cwd=str(_root()), stdout=lf, stderr=lf, check=True)
+
             else:
-                use_transition_lora = bool(_enc_lora)
-            extra_loras = _planner_ltx23_normalize_extra_loras((self.job.encoding or {}), _saved_settings) if _allow_ltx_loras else []
-            frames = max(12, min(int(max_frames or 384), int(frames)))
-            args = [
-                str(sys.executable),
-                str(_root() / "helpers" / "ltx23_cli.py"),
-                "generate",
-                "--wangp-root", str(wangp_root),
-                "--prompt", str(prompt or ''),
-                "--negative", str(negative or ''),
-                "--image", str(img_path),
-                "--output", str(out_file),
-                "--fps", str(int(fps)),
-                "--frames", str(int(frames)),
-                "--steps", str(int(steps)),
-                "--resolution", str(resolution),
-                "--flow-shift", str(float(prof.get("flow_shift") or 5.0)),
-                "--sliding-window-size", str(int(prof.get("sliding_window_size") or 481)),
-                "--sliding-window-overlap", str(int(prof.get("sliding_window_overlap") or 17)),
-                "--guidance-phases", str(int(prof.get("guidance_phases") or 1)),
-                "--denoising-strength", str(float(prof.get("denoising_strength") or 1.0)),
-                "--lora-multiplier", str(float(prof.get("lora_multiplier") or 1.0)),
-            ]
-            if seed is not None:
-                args += ["--seed", str(int(seed))]
-            if str(end_image_path or '').strip():
-                args += ["--image-end", str(end_image_path).strip()]
-            if str(bridge.get("wgp_py") or '').strip() and os.path.isfile(str(bridge.get("wgp_py") or '')):
-                args += ["--wgp-py", str(bridge.get("wgp_py") or '')]
-            if bool(use_transition_lora):
-                _lf = str(bridge.get("lora_file") or '').strip()
-                _lj = str(bridge.get("lora_json") or '').strip()
-                if _lf:
-                    args += ["--lora-file", _lf]
-                if _lj:
-                    args += ["--lora-json", _lj]
-            _planner_ltx23_append_extra_lora_args(args, extra_loras)
-            log_file = os.path.join(clips_dir, f"{sid}.ltx23.log.txt")
-            Path(log_file).parent.mkdir(parents=True, exist_ok=True)
-            with open(log_file, "a", encoding="utf-8", errors="ignore") as lf:
-                lf.write(f"[planner] ltx23 regen settings: frames={frames} fps={fps} resolution={resolution} use_transition_lora={use_transition_lora} extra_loras={_planner_ltx23_extra_loras_fingerprint(extra_loras)} end_image={end_image_path or '<none>'}\n")
-                lf.write("[planner] ltx23 regen cmd:\n")
-                lf.write(" ".join([str(x) for x in args]) + "\n\n")
-                lf.flush()
-                subprocess.run(args, cwd=str(_root()), stdout=lf, stderr=lf, check=True)
+                use_transition_lora = False
+                extra_loras = []
+
+                def _review_ltx23_native_root_candidates() -> List[Path]:
+                    candidates: List[Path] = []
+                    for env_name in ("FRAMEVISION_LTX23_ROOT", "FRAMEVISION_LTX_ROOT"):
+                        try:
+                            raw = str(os.environ.get(env_name) or "").strip()
+                        except Exception:
+                            raw = ""
+                        if raw:
+                            candidates.append(Path(raw))
+                    try:
+                        candidates.append(_root())
+                    except Exception:
+                        pass
+                    if os.name == "nt":
+                        candidates += [Path(r"F:\ltx23"), Path(r"C:\ltx23")]
+                    out: List[Path] = []
+                    seen = set()
+                    for c in candidates:
+                        try:
+                            key = str(c.resolve()).lower()
+                        except Exception:
+                            key = str(c).lower()
+                        if key not in seen:
+                            seen.add(key)
+                            out.append(c)
+                    return out
+
+                def _review_ltx23_native_find_file(relative_parts: List[str], env_var: str = "") -> str:
+                    try:
+                        if env_var:
+                            raw = str(os.environ.get(env_var) or "").strip()
+                            if raw and os.path.exists(raw):
+                                return raw
+                    except Exception:
+                        pass
+                    for root_dir in _review_ltx23_native_root_candidates():
+                        try:
+                            p = root_dir.joinpath(*relative_parts)
+                            if p.exists():
+                                return str(p.resolve())
+                        except Exception:
+                            continue
+                    try:
+                        return str(_review_ltx23_native_root_candidates()[0].joinpath(*relative_parts))
+                    except Exception:
+                        return str(Path(*relative_parts))
+
+                def _review_ltx23_native_python() -> str:
+                    try:
+                        raw = str(os.environ.get("FRAMEVISION_LTX23_PYTHON") or os.environ.get("FRAMEVISION_LTX_PYTHON") or "").strip()
+                        if raw and os.path.isfile(raw):
+                            return raw
+                    except Exception:
+                        pass
+                    rels = [
+                        ["environments", ".ltx23", "python.exe"],
+                        ["environments", ".ltx23", "Scripts", "python.exe"],
+                        ["environments", ".ltx23_native", "python.exe"],
+                        ["environments", ".ltx23_native", "Scripts", "python.exe"],
+                    ]
+                    for root_dir in _review_ltx23_native_root_candidates():
+                        for rel in rels:
+                            try:
+                                p = root_dir.joinpath(*rel)
+                                if p.exists():
+                                    return str(p.resolve())
+                            except Exception:
+                                pass
+                    return sys.executable
+
+                def _review_ltx23_resolution_dims(resolution_text: str, orientation_hint: str = "") -> tuple[int, int]:
+                    raw = str(resolution_text or "1280x704").strip().lower().replace("*", "x")
+                    if raw.endswith("p"):
+                        raw = "1280x704"
+                    try:
+                        w_s, h_s = raw.split("x", 1)
+                        w, h = int(float(w_s)), int(float(h_s))
+                    except Exception:
+                        w, h = 1280, 704
+                    if "portrait" in str(orientation_hint or "").lower() and w > h:
+                        w, h = h, w
+                    return max(32, w), max(32, h)
+
+                cli = _root() / "helpers" / "ltx23_vram_lab_cli.py"
+                if not cli.exists():
+                    raise RuntimeError(f"Missing native FrameVision LTX CLI: {cli}")
+
+                py_exe = _review_ltx23_native_python()
+                if not py_exe or not os.path.isfile(py_exe):
+                    raise RuntimeError(
+                        "LTX 2.3 Python environment not found. Expected FRAMEVISION_LTX23_PYTHON "
+                        "or app-local environments/.ltx23/python.exe."
+                    )
+
+                def _review_ltx23_root_from_python(py_path: str) -> str:
+                    try:
+                        pp = Path(py_path).resolve()
+                        parts = list(pp.parents)
+                        for i, parent in enumerate(parts):
+                            if parent.name.lower() == "environments" and (i + 1) < len(parts):
+                                return str(parts[i + 1])
+                    except Exception:
+                        pass
+                    try:
+                        return str(_review_ltx23_native_root_candidates()[0])
+                    except Exception:
+                        return str(_root())
+
+                ltx_root = _review_ltx23_root_from_python(py_exe)
+                checkpoint = _review_ltx23_native_find_file(["models", "ltx23", "distilled-1.1", "ltx-2.3-22b-distilled-1.1.safetensors"], "FRAMEVISION_LTX23_CHECKPOINT")
+                gemma_root = _review_ltx23_native_find_file(["models", "ltx23", "text_encoder", "lightricks_gemma_original"], "FRAMEVISION_LTX23_GEMMA_ROOT")
+                spatial_upsampler = _review_ltx23_native_find_file(["models", "ltx23", "spatial_upsampler", "ltx-2.3-spatial-upscaler-x2-1.1.safetensors"], "FRAMEVISION_LTX23_SPATIAL_UPSAMPLER")
+                width, height = _review_ltx23_resolution_dims(resolution)
+
+                try:
+                    frames = _ltx23_planner_frame_count(int(frames), int(max_frames or 241))
+                except Exception:
+                    frames = 241 if int(frames) >= 240 else max(12, min(241, int(frames)))
+
+                _regen_lipsync_audio = str(_regen_lipsync_audio or '').strip()
+                use_audio_conditioning = bool(_regen_lipsync_audio and os.path.isfile(_regen_lipsync_audio))
+                args = [
+                    str(py_exe),
+                    str(cli),
+                    "--pipeline", "a2vid_two_stage" if use_audio_conditioning else "two_stages",
+                    "--vram-lab", "safe",
+                    "--vram-profile", "auto",
+                    "--checkpoint-path", str(checkpoint),
+                    "--gemma-root", str(gemma_root),
+                    "--prompt", str(prompt or ''),
+                    "--output-path", str(out_file),
+                    "--height", str(int(height)),
+                    "--width", str(int(width)),
+                    "--num-frames", str(min(241, int(frames))),
+                    "--frame-rate", str(int(fps)),
+                    "--num-inference-steps", str(int(steps)),
+                    "--shift", "5",
+                    "--attention-backend", "auto",
+                    "--no-boundary-echo",
+                    "--spatial-upsampler-path", str(spatial_upsampler),
+                    "--i2v-image", str(img_path),
+                    "--i2v-image-frame", "0",
+                    "--i2v-image-strength", "1.0",
+                    "--i2v-image-crf", "0",
+                ]
+                if use_audio_conditioning:
+                    try:
+                        _regen_audio_max_duration = float((_regen_lipsync_item or {}).get("audio_condition_duration_sec") or 0.0)
+                    except Exception:
+                        _regen_audio_max_duration = 0.0
+                    if _regen_audio_max_duration <= 0.0:
+                        _regen_audio_max_duration = float(frames) / float(max(1, int(fps)))
+                    args += [
+                        "--audio-path", _regen_lipsync_audio,
+                        "--audio-start-time", "0",
+                        "--audio-max-duration", f"{_regen_audio_max_duration:.4f}",
+                    ]
+                args += [
+                    "--ltx-root", str(ltx_root),
+                    "--report-path", str(_root() / "tools" / "vram_lab" / "ltx_vram_lab_integration_report.txt"),
+                ]
+                if seed is not None:
+                    args += ["--seed", str(int(seed))]
+                else:
+                    args += ["--seed", "1234"]
+
+                native_extra_args = [
+                    "--video-cfg-guidance-scale", "3",
+                    "--video-stg-guidance-scale", "0",
+                    "--video-rescale-scale", "0.7",
+                    "--audio-cfg-guidance-scale", "1",
+                    "--audio-stg-guidance-scale", "0",
+                    "--audio-rescale-scale", "0",
+                    "--a2v-guidance-scale", "1.1",
+                    "--v2a-guidance-scale", "1",
+                    "--video-skip-step", "0",
+                    "--audio-skip-step", "0",
+                    "--max-batch-size", "2",
+                ]
+                int4_extra_args = list(native_extra_args)
+                if str(end_image_path or '').strip():
+                    native_extra_args += ["--image", str(end_image_path).strip(), str(max(0, min(240, int(frames) - 1))), "1.0"]
+                if native_extra_args:
+                    args.append("--extra")
+                    args.extend(native_extra_args)
+
+                _preferred_backend = "auto"
+                for _backend_source in (
+                    (clip_entry or {}).get("ltx23_backend"),
+                    rec.get("ltx23_backend"),
+                    ((manifest.get("settings") or {}).get("ltx23_backend") if isinstance(manifest.get("settings"), dict) else None),
+                ):
+                    _backend_text = str(_backend_source or "").strip().lower()
+                    if _backend_text in {"int4", "native"}:
+                        _preferred_backend = _backend_text
+                        break
+                try:
+                    try:
+                        from helpers import planner_ltx_int4 as _planner_ltx_int4  # type: ignore
+                    except Exception:
+                        import planner_ltx_int4 as _planner_ltx_int4  # type: ignore
+                    _selection = _planner_ltx_int4.build_auto_planner_command(
+                        app_root=_root(),
+                        native_command=args,
+                        prompt=str(prompt or ''),
+                        negative_prompt=str(negative or ''),
+                        output_path=str(out_file),
+                        width=int(width),
+                        height=int(height),
+                        num_frames=min(241, int(frames)),
+                        frame_rate=float(fps),
+                        num_inference_steps=int(steps),
+                        seed=int(seed) if seed is not None else 1234,
+                        shift=5.0,
+                        start_image=str(img_path or ''),
+                        end_image=str(end_image_path or ''),
+                        loras=[],
+                        audio_path=_regen_lipsync_audio if use_audio_conditioning else "",
+                        audio_start_time=0.0,
+                        audio_max_duration=_regen_audio_max_duration if use_audio_conditioning else 0.0,
+                        spatial_upsampler_path=str(spatial_upsampler),
+                        extra_args=int4_extra_args,
+                        preferred_backend=_preferred_backend,
+                    )
+                    args = list(_selection.get("command") or args)
+                    _regen_ltx_backend = str(_selection.get("backend") or "native")
+                    _regen_backend_reason = str(_selection.get("reason") or "")
+                except Exception as _select_exc:
+                    # Resume/recreate must stay usable when INT4 was removed or
+                    # temporarily renamed. The already-built native command is
+                    # always the safe fallback, even when older metadata says
+                    # this clip previously used INT4.
+                    _regen_ltx_backend = "native"
+                    _regen_backend_reason = f"INT4 selection failed; automatic native fallback: {type(_select_exc).__name__}: {_select_exc}"
+
+                log_file = os.path.join(clips_dir, f"{sid}.ltx23.log.txt")
+                Path(log_file).parent.mkdir(parents=True, exist_ok=True)
+                with open(log_file, "a", encoding="utf-8", errors="ignore") as lf:
+                    lf.write(f"[planner] FrameVision LTX regen backend={_regen_ltx_backend} reason={_regen_backend_reason}\n")
+                    lf.write(f"[planner] FrameVision LTX regen settings: frames={frames} fps={fps} resolution={resolution} end_image={end_image_path or '<none>'} audio={_regen_lipsync_audio or '<none>'}\n")
+                    lf.write("[planner] FrameVision LTX regen cmd:\n")
+                    lf.write(" ".join([str(x) for x in args]) + "\n\n")
+                    lf.flush()
+                    subprocess.run(args, cwd=str(_root()), stdout=lf, stderr=lf, check=True)
+        elif mk == "minimax_h3":
+            # MiniMax H3 direct-video recreate: no Planner start image is required.
+            cli = (_root() / "helpers" / "planner_minimax_h3_cli.py").resolve()
+            if not cli.is_file():
+                raise RuntimeError(f"Missing MiniMax H3 planner CLI: {cli}")
+
+            try:
+                _mm_quality = str((self.job.encoding or {}).get("gen_quality_preset") or (manifest.get("settings") or {}).get("gen_quality_preset") or prof.get("quality") or "default")
+                _mm_prof = _resolve_generation_profile("minimax_h3", _mm_quality, (self.job.encoding or {}).get("planner_upscale"))
+            except Exception:
+                _mm_prof = prof if isinstance(prof, dict) else {}
+            try:
+                _mm_w, _mm_h = _planner_profile_wh(_mm_prof)
+            except Exception:
+                _mm_w, _mm_h = 960, 544
+            try:
+                _saved_res = str((clip_entry or {}).get("resolution") or "")
+                _rm = re.match(r"^\s*(\d+)\s*[xX]\s*(\d+)\s*$", _saved_res)
+                if _rm:
+                    _mm_w, _mm_h = int(_rm.group(1)), int(_rm.group(2))
+            except Exception:
+                pass
+            fps = 24
+            try:
+                frames = _planner_native_h3_frames(int((clip_entry or {}).get("frames") or frames or 192), int(_mm_prof.get("max_frames") or 1433))
+            except Exception:
+                frames = _planner_native_h3_frames(int(frames or 192), 1433)
+            steps = 4
+            if seed is None:
+                seed = _planner_direct_video_seed(sid, rec)
+
+            _mm_pool = []
+            try:
+                _srcs = list((((manifest.get("project") or {}).get("references") or {}).get("copied_files") or []))[:9]
+                _mm_pool = [str(x) for x in _srcs if x and os.path.isfile(str(x))]
+            except Exception:
+                _mm_pool = []
+            if not _mm_pool:
+                try:
+                    _srcs = list((self.job.attachments or {}).get("minimax_video_refs") or [])[:9]
+                    _mm_pool = [str(x) for x in _srcs if x and os.path.isfile(str(x))]
+                except Exception:
+                    _mm_pool = []
+            if not _mm_pool:
+                try:
+                    _srcs = list((self.job.encoding or {}).get("minimax_video_refs") or [])[:9]
+                    _mm_pool = [str(x) for x in _srcs if x and os.path.isfile(str(x))]
+                except Exception:
+                    _mm_pool = []
+
+            _mm_refs = []
+            for _src in ((clip_entry or {}).get("reference_images") or [], rec.get("reference_images") or []):
+                if isinstance(_src, (list, tuple)):
+                    for _rp in _src:
+                        _rp = str(_rp or "")
+                        if _rp and os.path.isfile(_rp) and _rp not in _mm_refs:
+                            _mm_refs.append(_rp)
+                if _mm_refs:
+                    break
+
+            if not _mm_refs:
+                try:
+                    _idxs = list(rec.get("minimax_ref_indices") or (clip_entry or {}).get("minimax_ref_indices") or [])
+                except Exception:
+                    _idxs = []
+                for _n in _idxs[:3]:
+                    try:
+                        _ix = int(_n) - 1
+                    except Exception:
+                        continue
+                    if 0 <= _ix < len(_mm_pool):
+                        _rp = _mm_pool[_ix]
+                        if os.path.isfile(_rp) and _rp not in _mm_refs:
+                            _mm_refs.append(_rp)
+
+            _forced_indices = []
+            try:
+                for _m in re.finditer(r"<\s*picture\s+(\d+)\s*>", str(prompt or ""), re.I):
+                    _n = int(_m.group(1))
+                    if _n > 0 and _n not in _forced_indices:
+                        _forced_indices.append(_n)
+                if not _forced_indices:
+                    for _m in re.finditer(r"<\s*Subject\s+(\d+)\s*>", str(prompt or ""), re.I):
+                        _n = int(_m.group(1))
+                        if _n > 0 and _n not in _forced_indices:
+                            _forced_indices.append(_n)
+            except Exception:
+                _forced_indices = []
+            if _forced_indices and _mm_pool:
+                _forced_refs = []
+                for _n in _forced_indices[:3]:
+                    _ix = _n - 1
+                    if 0 <= _ix < len(_mm_pool) and os.path.isfile(_mm_pool[_ix]) and _mm_pool[_ix] not in _forced_refs:
+                        _forced_refs.append(_mm_pool[_ix])
+                if _forced_refs:
+                    _mm_refs = _forced_refs
+
+            _continue_video = ""
+            _cont_mode = str((clip_entry or {}).get("continuation_mode") or rec.get("continuation_mode") or "").strip().lower()
+            if _cont_mode == "native_video" and shots_path:
+                try:
+                    _all_shots = _load_shots_list(shots_path) or []
+                    _pos = next((i for i, _sh in enumerate(_all_shots) if isinstance(_sh, dict) and str(_sh.get("id") or "").strip() == sid), -1)
+                    if _pos > 0:
+                        _prev_sid = str((_all_shots[_pos - 1] or {}).get("id") or "").strip()
+                        for _ce in clips_list:
+                            if isinstance(_ce, dict) and str(_ce.get("id") or "").strip() == _prev_sid:
+                                _pc = str(_ce.get("file") or "")
+                                if _pc and os.path.isfile(_pc):
+                                    _continue_video = _pc
+                                    break
+                except Exception:
+                    _continue_video = ""
+
+            # Windows media players can keep the existing MP4 open.  If the earlier
+            # backup-to-_takes move could not remove it, never ask MiniMax/ffmpeg to
+            # overwrite the locked file in place.  Generate a new unique current take
+            # and let the manifest point at it instead.
+            if take_path and not os.path.isfile(take_path):
+                take_path = ""
+            if os.path.isfile(out_file):
+                _locked_base = os.path.splitext(os.path.basename(out_file))[0]
+                _locked_ext = os.path.splitext(out_file)[1] or ".mp4"
+                _n = 1
+                while True:
+                    _cand = os.path.join(clips_dir, f"{_locked_base}_recreate{_n:02d}{_locked_ext}")
+                    if not os.path.exists(_cand):
+                        break
+                    _n += 1
+                try:
+                    self.signals.log.emit(
+                        f"[minimax-h3] {sid}: original clip is still present/busy; "
+                        f"writing recreated clip as {os.path.basename(_cand)} instead"
+                    )
+                except Exception:
+                    pass
+                out_file = _cand
+
+            args = [sys.executable, str(cli), "--prompt", str(prompt or ""), "--output", str(out_file),
+                    "--width", str(int(_mm_w)), "--height", str(int(_mm_h)),
+                    "--frames", str(int(frames)), "--seed", str(int(seed if seed is not None else -1))]
+            _mm_recreate_custom_model = _planner_minimax_h3_custom_model_args(args, self.job.encoding or {})
+            _mm_recreate_ema_lora = _planner_minimax_h3_append_ema_speed_defaults(args, self.job.encoding or {})
+            _mm_recreate_extra_loras = _planner_minimax_h3_append_extra_lora_args(args, self.job.encoding or {})
+            if _continue_video:
+                args += ["--continue-video", _continue_video]
+            else:
+                for _rp in _mm_refs[:3]:
+                    args += ["--ref-image", str(_rp)]
+
+            _ref_names = ", ".join(Path(x).name for x in _mm_refs) if _mm_refs else "none"
+            _regen_lora_note = ", ".join(f"{Path(str(x.get('path') or '')).name}@{float(x.get('strength') or 0):.2f}" for x in (_mm_recreate_extra_loras or [])) or "none"
+            _regen_model_note = Path(_mm_recreate_custom_model).name if _mm_recreate_custom_model else "automatic hybrid preference"
+            _regen_speed_note = (f"EMA 4-step defaults steps=10 SLA=ON Spectrum=ON Sage=OFF Sol=OFF ({Path(_mm_recreate_ema_lora).name})" if _mm_recreate_ema_lora else "standard MiniMax defaults")
+            self.signals.log.emit(f"[minimax-h3] recreate {sid}: {_mm_w}x{_mm_h}, {frames} frames @ 24fps, refs={len(_mm_refs)} [{_ref_names}], continuation={bool(_continue_video)}, model={_regen_model_note}, {_regen_speed_note}, extra_loras=[{_regen_lora_note}]")
+            subprocess.run(args, cwd=str(_root()), check=True)
+            rec["reference_images"] = list(_mm_refs)
+            rec["video_model"] = "minimax_h3"
+            rec["model_key"] = "minimax_h3"
+            if clip_entry is not None:
+                clip_entry["reference_images"] = list(_mm_refs)
+                clip_entry["video_model"] = "minimax_h3"
+                clip_entry["model_key"] = "minimax_h3"
+                clip_entry["resolution"] = f"{int(_mm_w)}x{int(_mm_h)}"
+
         else:
-            raise RuntimeError("Clip regeneration is only supported for HunyuanVideo 1.5, WAN 2.2 Turbo, and LTX 2.3 in the current build.")
+            raise RuntimeError("Clip regeneration is supported for HunyuanVideo 1.5, WAN 2.2 Turbo, LTX 2.3, and MiniMax H3 in the current build.")
 
         if not os.path.isfile(out_file) or os.path.getsize(out_file) < 1024:
             raise RuntimeError(f"Clip output missing/too small for {sid}: {out_file}")
@@ -8384,9 +11171,18 @@ class PipelineWorker(QThread):
             clip_entry["model_key"] = str(mk or model_key)
             clip_entry["video_model"] = str(mk or model_key)
             if mk == "ltx23":
+                if _regen_ltx_backend:
+                    rec["ltx23_backend"] = str(_regen_ltx_backend)
+                    clip_entry["ltx23_backend"] = str(_regen_ltx_backend)
                 clip_entry["use_transition_lora"] = bool(use_transition_lora)
                 if end_image_path:
                     clip_entry["end_image_file"] = str(end_image_path)
+                if _regen_lipsync_audio:
+                    _regen_lipsync_text = str((_regen_lipsync_item or {}).get("text") or '')
+                    rec["lipsync_audio_file"] = str(_regen_lipsync_audio)
+                    rec["lipsync_text"] = _regen_lipsync_text
+                    clip_entry["lipsync_audio_file"] = str(_regen_lipsync_audio)
+                    clip_entry["lipsync_text"] = _regen_lipsync_text
             try:
                 clip_entry["duration_sec"] = round(float(frames) / float(max(1, fps)), 2)
             except Exception:
@@ -8403,6 +11199,8 @@ class PipelineWorker(QThread):
             manifest["paths"]["clips"] = clips_list
             if mk == "ltx23":
                 manifest.setdefault("settings", {})["use_transition_lora"] = bool(use_transition_lora)
+                if _regen_ltx_backend:
+                    manifest["settings"]["ltx23_backend"] = str(_regen_ltx_backend)
             _safe_write_json(manifest_path, manifest)
         except Exception:
             pass
@@ -8573,6 +11371,24 @@ class PipelineWorker(QThread):
                 seed_int = int(seed_override)
             except Exception:
                 seed_int = int(seed_int or 0)
+
+        # Restore Qwen reference files for review/resume. Prefer the exact refs
+        # saved with this shot, then fall back to the current job attachments.
+        ref_files = []
+        try:
+            _saved_qwen_refs = rec.get("refs_used") or rec.get("ref_images") or []
+            if isinstance(_saved_qwen_refs, list):
+                ref_files = [str(x) for x in _saved_qwen_refs if str(x or '').strip()]
+        except Exception:
+            ref_files = []
+        if not ref_files:
+            try:
+                _qwen_at = self.job.attachments or {}
+                _qwen_refs = (_qwen_at.get("ref_images") or []) or (_qwen_at.get("images") or [])
+                if isinstance(_qwen_refs, list):
+                    ref_files = [str(x) for x in _qwen_refs if str(x or '').strip()]
+            except Exception:
+                ref_files = []
 
         # Determine if this shot used qwen2511 ref-strategy
         use_qwen2511 = False
@@ -8752,6 +11568,10 @@ class PipelineWorker(QThread):
                 new_prompt = _apply_own_character_codeword_replacements(str(new_prompt or ''), getattr(self.job, "encoding", {}))
         except Exception:
             pass
+        try:
+            new_prompt = _cleanup_own_character_prompt_before_t2i(str(new_prompt or ''), getattr(self.job, "encoding", {}))
+        except Exception:
+            pass
 
         # Auto Character Bible v2: identity anchors are appended per-shot at dispatch-time in the main render loop.
         # (Do NOT inject here; regen should only respect Own Character Bible when enabled.)
@@ -8780,11 +11600,13 @@ class PipelineWorker(QThread):
         _eng = str(t2i_job.get("engine") or manifest.get("settings", {}).get("image_engine") or '').lower().strip()
         _sel = (image_model_sel or '').lower().strip()
         if _sel.startswith("auto"):
-            pass
+            _eng = "krea2" if _krea2_runtime_ready() else "zimage_gguf"
         elif "z-image" in _sel and "low" in _sel:
             _eng = "zimage_gguf"
         elif "z-image" in _sel:
             _eng = "zimage"
+        elif ("krea 2" in _sel) or ("krea2" in _sel) or (_sel.startswith("krea")):
+            _eng = "krea2"
         elif "qwen" in _sel:
             _eng = "qwen2512"
         elif "sdxl" in _sel:
@@ -8798,7 +11620,7 @@ class PipelineWorker(QThread):
         elif "flux klein" in _sel or ("flux" in _sel and "klein" in _sel):
             _eng = "flux_klein"
         if not _eng:
-            _eng = "zimage_gguf"
+            _eng = "krea2" if _krea2_runtime_ready() else "zimage_gguf"
         # Reference-edit workflows can override the normal image model during review.
         if bool(use_hidream_ref_edit):
             _eng = "hidream"
@@ -8808,8 +11630,8 @@ class PipelineWorker(QThread):
             t2i_job["ref_strategy"] = "hidream_ref_edit"
             t2i_job["keep_original_aspect"] = bool(len(hidream_ref_edit_refs) == 1)
             if len(hidream_ref_edit_refs) > 1:
-                t2i_job["width"] = 1920
-                t2i_job["height"] = 1088
+                t2i_job["width"] = 1600
+                t2i_job["height"] = 896
 
         t2i_job["engine"] = _eng
 
@@ -8837,6 +11659,36 @@ class PipelineWorker(QThread):
                 else:
                     raise RuntimeError("Z-image Low VRAM selected but no diffusion .gguf was found in models/Z-Image-Turbo GGUF")
 
+        elif str(_eng).lower().strip() == "krea2":
+            # Krea 2 GGUF: use Turbo Q4 when available, otherwise any Turbo model, keeping Planner aspect choices.
+            bw, bh = 1376, 768
+            ww, hh = _apply_aspect_to_size(bw, bh, aspect_mode)
+            t2i_job["width"] = int(ww)
+            t2i_job["height"] = int(hh)
+            t2i_job["sampler"] = "auto"
+            t2i_job["sampling_method"] = "auto"
+            t2i_job["scheduler"] = "auto"
+            t2i_job["scheduler_name"] = "auto"
+            _kcfg = _krea2_effective_settings()
+            t2i_job["steps"] = int(_kcfg.get("steps") or 8)
+            t2i_job["cfg_scale"] = float(_kcfg.get("cfg") or 1.0)
+            t2i_job["cfg"] = float(_kcfg.get("cfg") or 1.0)
+            t2i_job["guidance"] = float(_kcfg.get("guidance") or 3.5)
+            t2i_job["guidance_scale"] = float(_kcfg.get("guidance") or 3.5)
+            t2i_job["shift"] = float(_kcfg.get("flow_shift") or 1.15)
+            t2i_job["flow_shift"] = float(_kcfg.get("flow_shift") or 1.15)
+            _kcfg = _krea2_effective_settings()
+            t2i_job["diffusion_fa"] = bool(t2i_job.get("diffusion_fa", _kcfg.get("diffusion_fa", True)))
+            t2i_job["offload"] = bool(t2i_job.get("offload", _kcfg.get("offload", False)))
+            t2i_job["vae_tiling"] = bool(t2i_job.get("vae_tiling", _kcfg.get("vae_tiling", False)))
+            t2i_job["verbose"] = bool(t2i_job.get("verbose", _kcfg.get("verbose", True)))
+            t2i_job["backend"] = str(t2i_job.get("backend") or _kcfg.get("backend") or '')
+            t2i_job["params_backend"] = str(t2i_job.get("params_backend") or _kcfg.get("params_backend") or '')
+            t2i_job["extra_args"] = str(t2i_job.get("extra_args") or _kcfg.get("extra_args") or '')
+            t2i_job["krea2_model"] = str(t2i_job.get("krea2_model") or _kcfg.get("model") or '')
+            t2i_job["krea2_llm"] = str(t2i_job.get("krea2_llm") or _kcfg.get("llm") or '')
+            t2i_job["krea2_vae"] = str(t2i_job.get("krea2_vae") or _kcfg.get("vae") or '')
+
         elif str(_eng).lower().strip() == "hidream":
             # HiDream text-to-image: auto-select installed model, then apply its UI defaults.
             _hk = _pick_hidream_model_key()
@@ -8846,10 +11698,10 @@ class PipelineWorker(QThread):
             _hidream_ref_count = len(list(t2i_job.get("ref_images") or t2i_job.get("refs") or []))
             t2i_job["hidream_model_key"] = _hk
             if str(t2i_job.get("ref_strategy") or '').strip().lower() == "hidream_ref_edit" and _hidream_ref_count > 1:
-                t2i_job["width"] = 1920
-                t2i_job["height"] = 1088
+                t2i_job["width"] = 1600
+                t2i_job["height"] = 896
             else:
-                bw, bh = 1280, 704
+                bw, bh = 1600, 896
                 ww, hh = _apply_aspect_to_size(bw, bh, aspect_mode)
                 t2i_job["width"] = int(ww)
                 t2i_job["height"] = int(hh)
@@ -8927,177 +11779,206 @@ class PipelineWorker(QThread):
         res = None
 
         if use_qwen2511:
-            try:
-                from helpers import qwen2511 as _q2511  # type: ignore
-            except Exception:
-                import qwen2511 as _q2511  # type: ignore
+            _int4_profile = _qwen2511_int4_best_installed()
+            if _int4_profile is not None:
+                aspect_mode = str(self.job.encoding.get("aspect_mode") or '')
+                _hq = bool(self.job.encoding.get("qwen2511_high_quality") or False)
+                bw, bh = (1280, 720) if _hq else (1024, 576)
+                qw, qh = _apply_aspect_to_size(bw, bh, aspect_mode)
+                self.signals.log.emit(f"[IMG] regen {sid} [Qwen2511 INT4: {_int4_profile.get('label')}]")
+                res = _run_qwen2511_int4_planner_image(
+                    profile=_int4_profile,
+                    prompt=str(new_prompt).strip(),
+                    negative=str(negative or ''),
+                    references=list(ref_files[:2]),
+                    output_path=str(target),
+                    width=int(qw),
+                    height=int(qh),
+                    seed=int(seed_int),
+                    log_func=lambda m: self.signals.log.emit(str(m)),
+                )
+                out_file = target if os.path.exists(target) else None
+                try:
+                    rec2 = manifest.setdefault("shots", {}).get(sid) or {}
+                    rec2["ref_strategy"] = "qwen2511_best"
+                    rec2["qwen2511_backend"] = "int4"
+                    rec2["qwen2511_int4_model"] = str(_int4_profile.get("key") or '')
+                    manifest.setdefault("shots", {})[sid] = rec2
+                    _safe_write_json(manifest_path, manifest)
+                except Exception:
+                    pass
+            else:
+                try:
+                    from helpers import qwen2511 as _q2511  # type: ignore
+                except Exception:
+                    import qwen2511 as _q2511  # type: ignore
 
-            try:
-                at = self.job.attachments or {}
-            except Exception:
-                at = {}
-            try:
-                ref_files = (at.get("ref_images") or []) or (at.get("images") or [])
-            except Exception:
-                ref_files = []
-            refs = list(ref_files[:2])
+                try:
+                    at = self.job.attachments or {}
+                except Exception:
+                    at = {}
+                try:
+                    ref_files = (at.get("ref_images") or []) or (at.get("images") or [])
+                except Exception:
+                    ref_files = []
+                refs = list(ref_files[:2])
 
-            aspect_mode = str(self.job.encoding.get("aspect_mode") or '')
-            _hq = bool(self.job.encoding.get("qwen2511_high_quality") or False)
+                aspect_mode = str(self.job.encoding.get("aspect_mode") or '')
+                _hq = bool(self.job.encoding.get("qwen2511_high_quality") or False)
 
-            bw, bh = (1280, 720) if _hq else (1024, 576)
+                bw, bh = (1280, 720) if _hq else (1024, 576)
 
-            qw, qh = _apply_aspect_to_size(bw, bh, aspect_mode)
-            q_job = {
-                "prompt": str(new_prompt).strip(),
-                "negative_prompt": negative,
-                "negative": negative,
-                "seed": seed_int,
-                "width": int(qw),
-                "height": int(qh),
-                "vae_device": "cpu",
-                "vae_on_cpu": True,
-                "vae_cpu": True,
-                "use_vae_on_cpu": True,
-                "refs": refs,
-                "ref_images": refs,
-                "batch": 1,
-                "out_file": target,
-            }
+                qw, qh = _apply_aspect_to_size(bw, bh, aspect_mode)
+                q_job = {
+                    "prompt": str(new_prompt).strip(),
+                    "negative_prompt": negative,
+                    "negative": negative,
+                    "seed": seed_int,
+                    "width": int(qw),
+                    "height": int(qh),
+                    "vae_device": "cpu",
+                    "vae_on_cpu": True,
+                    "vae_cpu": True,
+                    "use_vae_on_cpu": True,
+                    "refs": refs,
+                    "ref_images": refs,
+                    "batch": 1,
+                    "out_file": target,
+                }
 
-            try:
-                if hasattr(_q2511, "build_sdcli_cmd") and hasattr(_q2511, "detect_sdcli_caps"):
-                    sdcli_path = getattr(_q2511, "DEFAULT_SDCLI", "sd-cli.exe")
-                    try:
-                        sp = getattr(_q2511, "SETSAVE_PATH", "")
-                        if sp and hasattr(_q2511, "_read_jsonish"):
-                            _s = _q2511._read_jsonish(sp)
-                            if isinstance(_s, dict) and _s.get("sdcli_path"):
-                                sdcli_path = str(_s.get("sdcli_path"))
-                    except Exception:
-                        pass
-
-                    caps = _q2511.detect_sdcli_caps(sdcli_path)
-                    try:
-                        d = _q2511.default_model_paths() if hasattr(_q2511, "default_model_paths") else {}
-                    except Exception:
-                        d = {}
-                    unet_path = str(d.get("unet") or '')
-                    llm_path = str(d.get("llm") or '')
-                    mmproj_path = str(d.get("mmproj") or '')
-                    vae_path = str(d.get("vae") or '')
-                    # Qwen Edit 2511 UNet GGUF auto-pick (prefer Q5, then Q4, then any).
-                    # Models are expected under: <root>/models/qwen2511gguf/unet/*.gguf
-                    try:
-                        _unet_dir = _root() / "models" / "qwen2511gguf" / "unet"
-                        _ggufs = []
+                try:
+                    if hasattr(_q2511, "build_sdcli_cmd") and hasattr(_q2511, "detect_sdcli_caps"):
+                        sdcli_path = getattr(_q2511, "DEFAULT_SDCLI", "sd-cli.exe")
                         try:
-                            if _unet_dir.exists():
-                                _ggufs = [str(x) for x in _unet_dir.glob("*.gguf") if x.is_file()]
+                            sp = getattr(_q2511, "SETSAVE_PATH", "")
+                            if sp and hasattr(_q2511, "_read_jsonish"):
+                                _s = _q2511._read_jsonish(sp)
+                                if isinstance(_s, dict) and _s.get("sdcli_path"):
+                                    sdcli_path = str(_s.get("sdcli_path"))
                         except Exception:
+                            pass
+
+                        caps = _q2511.detect_sdcli_caps(sdcli_path)
+                        try:
+                            d = _q2511.default_model_paths() if hasattr(_q2511, "default_model_paths") else {}
+                        except Exception:
+                            d = {}
+                        unet_path = str(d.get("unet") or '')
+                        llm_path = str(d.get("llm") or '')
+                        mmproj_path = str(d.get("mmproj") or '')
+                        vae_path = str(d.get("vae") or '')
+                        # Qwen Edit 2511 UNet GGUF auto-pick (prefer Q5, then Q4, then any).
+                        # Models are expected under: <root>/models/qwen2511gguf/unet/*.gguf
+                        try:
+                            _unet_dir = _root() / "models" / "qwen2511gguf" / "unet"
                             _ggufs = []
-                        if _ggufs:
-                            def _qwen2511_prio(_p: str):
-                                _n = os.path.basename(_p).lower()
-                                # Common names: ...-Q5_K_M.gguf / ...-Q4_K_M.gguf
-                                if re.search(r"(?:^|[-_\s])q5(?:$|[-_\s])", _n) or ("q5" in _n):
-                                    return (0, _n)
-                                if re.search(r"(?:^|[-_\s])q4(?:$|[-_\s])", _n) or ("q4" in _n):
-                                    return (1, _n)
-                                return (2, _n)
-                            _ggufs = sorted(_ggufs, key=_qwen2511_prio)
-                            unet_path = str(_ggufs[0])
-                        else:
-                            # If helper defaults didn't provide a valid UNet either, hard fail with a clear popup.
-                            if not (unet_path and os.path.exists(unet_path)):
-                                QMessageBox.warning(
-                                    self,
-                                    "Qwen Edit 2511 missing model",
-                                    "Qwen Edit 2511 cannot run because no UNet GGUF was found.\n\n"
-                                    "Please download at least one model to:\n"
-                                    "models/qwen2511gguf/unet/\n\n"
-                                    "Recommended: qwen-image-edit-2511-Q5_K_M.gguf"
-                                )
-                                raise RuntimeError("Qwen2511: no UNet GGUF found in models/qwen2511gguf/unet")
-                    except Exception:
-                        # Let the caller decide whether to fall back; we only guarantee we don't crash here.
-                        pass
+                            try:
+                                if _unet_dir.exists():
+                                    _ggufs = [str(x) for x in _unet_dir.glob("*.gguf") if x.is_file()]
+                            except Exception:
+                                _ggufs = []
+                            if _ggufs:
+                                def _qwen2511_prio(_p: str):
+                                    _n = os.path.basename(_p).lower()
+                                    # Common names: ...-Q5_K_M.gguf / ...-Q4_K_M.gguf
+                                    if re.search(r"(?:^|[-_\s])q5(?:$|[-_\s])", _n) or ("q5" in _n):
+                                        return (0, _n)
+                                    if re.search(r"(?:^|[-_\s])q4(?:$|[-_\s])", _n) or ("q4" in _n):
+                                        return (1, _n)
+                                    return (2, _n)
+                                _ggufs = sorted(_ggufs, key=_qwen2511_prio)
+                                unet_path = str(_ggufs[0])
+                            else:
+                                # If helper defaults didn't provide a valid UNet either, hard fail with a clear popup.
+                                if not (unet_path and os.path.exists(unet_path)):
+                                    QMessageBox.warning(
+                                        self,
+                                        "Qwen Edit 2511 missing model",
+                                        "Qwen Edit 2511 cannot run because no UNet GGUF was found.\n\n"
+                                        "Please download at least one model to:\n"
+                                        "models/qwen2511gguf/unet/\n\n"
+                                        "Recommended: qwen-image-edit-2511-Q5_K_M.gguf"
+                                    )
+                                    raise RuntimeError("Qwen2511: no UNet GGUF found in models/qwen2511gguf/unet")
+                        except Exception:
+                            # Let the caller decide whether to fall back; we only guarantee we don't crash here.
+                            pass
 
-                    tmp_blank = os.path.join(images_dir, f"_blank_{self.job.job_id}_{sid}_{int(time.time()*1000)}.png")
+                        tmp_blank = os.path.join(images_dir, f"_blank_{self.job.job_id}_{sid}_{int(time.time()*1000)}.png")
 
-                    try:
-                        if hasattr(_q2511, "_write_blank_png"):
-                                            _q2511._write_blank_png(tmp_blank, int(q_job.get("width") or 1024), int(q_job.get("height") or 576))
-                    except Exception:
-                        tmp_blank = ""
+                        try:
+                            if hasattr(_q2511, "_write_blank_png"):
+                                                _q2511._write_blank_png(tmp_blank, int(q_job.get("width") or 1024), int(q_job.get("height") or 576))
+                        except Exception:
+                            tmp_blank = ""
 
-                    cmd = _q2511.build_sdcli_cmd(
-                        sdcli_path=sdcli_path,
-                        caps=caps,
-                        init_img=tmp_blank,
-                        mask_path="",
-                        ref_images=refs,
-                        use_increase_ref_index=True,
-                        disable_auto_resize_ref_images=False,
-                        prompt=str(q_job.get("prompt") or ''),
-                        negative=str(q_job.get("negative_prompt") or q_job.get("negative") or ''),
-                        unet_path=unet_path,
-                        llm_path=llm_path,
-                        mmproj_path=mmproj_path,
-                        vae_path=vae_path,
-                        steps=int(q_job.get("steps") or 20),
-                        cfg=float(q_job.get("cfg") or 4.0),
-                        seed=int(q_job.get("seed") or 0),
-                        width=int(q_job.get("width") or 1024),
+                        cmd = _q2511.build_sdcli_cmd(
+                            sdcli_path=sdcli_path,
+                            caps=caps,
+                            init_img=tmp_blank,
+                            mask_path="",
+                            ref_images=refs,
+                            use_increase_ref_index=True,
+                            disable_auto_resize_ref_images=False,
+                            prompt=str(q_job.get("prompt") or ''),
+                            negative=str(q_job.get("negative_prompt") or q_job.get("negative") or ''),
+                            unet_path=unet_path,
+                            llm_path=llm_path,
+                            mmproj_path=mmproj_path,
+                            vae_path=vae_path,
+                            steps=int(q_job.get("steps") or 20),
+                            cfg=float(q_job.get("cfg") or 4.0),
+                            seed=int(q_job.get("seed") or 0),
+                            width=int(q_job.get("width") or 1024),
 
-                                        height=int(q_job.get("height") or 576),
-                        strength=1.0,
-                        sampling_method="euler",
-                        shift=2.3,
-                        out_file=str(q_job.get("out_file") or ''),
-                        use_vae_tiling=False,
-                        vae_tile_size="",
-                        vae_tile_overlap=0.0,
-                        use_offload=False,
-                        use_mmap=False,
-                        use_vae_on_cpu=True,
-                        use_clip_on_cpu=False,
-                        use_diffusion_fa=True,
-                        lora_model_dir="",
-                        lora_name=str(q_job.get("lora") or q_job.get("lora_path") or ''),
-                        lora_strength=float(q_job.get("lora_strength") or q_job.get("lora_scale") or 1.0),
-                    )
+                                            height=int(q_job.get("height") or 576),
+                            strength=1.0,
+                            sampling_method="euler",
+                            shift=2.3,
+                            out_file=str(q_job.get("out_file") or ''),
+                            use_vae_tiling=False,
+                            vae_tile_size="",
+                            vae_tile_overlap=0.0,
+                            use_offload=False,
+                            use_mmap=False,
+                            use_vae_on_cpu=True,
+                            use_clip_on_cpu=False,
+                            use_diffusion_fa=True,
+                            lora_model_dir="",
+                            lora_name=str(q_job.get("lora") or q_job.get("lora_path") or ''),
+                            lora_strength=float(q_job.get("lora_strength") or q_job.get("lora_scale") or 1.0),
+                        )
 
-                    rc = 1
-                    try:
-                        if hasattr(_q2511, "_run_capture"):
-                            rc, _out_text = _q2511._run_capture(cmd)
-                        else:
-                            rc = os.system(" ".join([str(x) for x in cmd]))
-                    except Exception:
                         rc = 1
+                        try:
+                            if hasattr(_q2511, "_run_capture"):
+                                rc, _out_text = _q2511._run_capture(cmd)
+                            else:
+                                rc = os.system(" ".join([str(x) for x in cmd]))
+                        except Exception:
+                            rc = 1
 
-                    ok = (rc == 0 and os.path.exists(target))
-                    res = {"ok": bool(ok), "files": ([target] if ok else []), "out_file": target, "rc": int(rc)}
+                        ok = (rc == 0 and os.path.exists(target))
+                        res = {"ok": bool(ok), "files": ([target] if ok else []), "out_file": target, "rc": int(rc)}
 
-                    try:
-                        if tmp_blank and os.path.exists(tmp_blank):
-                            os.remove(tmp_blank)
-                    except Exception:
-                        pass
-                else:
-                    raise RuntimeError("sd-cli builder not available")
-            except Exception:
-                if hasattr(_q2511, "generate_one_from_job"):
-                    res = _q2511.generate_one_from_job(q_job, images_dir)
-                elif hasattr(_q2511, "run_job"):
-                    res = _q2511.run_job(q_job, images_dir)
-                elif hasattr(_q2511, "run"):
-                    res = _q2511.run(q_job, images_dir)
-                else:
-                    raise RuntimeError("qwen2511 entrypoint not found")
+                        try:
+                            if tmp_blank and os.path.exists(tmp_blank):
+                                os.remove(tmp_blank)
+                        except Exception:
+                            pass
+                    else:
+                        raise RuntimeError("sd-cli builder not available")
+                except Exception:
+                    if hasattr(_q2511, "generate_one_from_job"):
+                        res = _q2511.generate_one_from_job(q_job, images_dir)
+                    elif hasattr(_q2511, "run_job"):
+                        res = _q2511.run_job(q_job, images_dir)
+                    elif hasattr(_q2511, "run"):
+                        res = _q2511.run(q_job, images_dir)
+                    else:
+                        raise RuntimeError("qwen2511 entrypoint not found")
 
-            out_file = target if os.path.exists(target) else None
+                out_file = target if os.path.exists(target) else None
 
         else:
             # FireRed Edit regen path (sd-cli). Must NOT fall through to txt2img backend.
@@ -9188,7 +12069,7 @@ class PipelineWorker(QThread):
                     )
                     if p.stdout:
                         for _raw in p.stdout:
-                            if self._stop_requested:
+                            if self._external_cancel_requested() or self._stop_requested:
                                 try:
                                     p.kill()
                                 except Exception:
@@ -9221,6 +12102,31 @@ class PipelineWorker(QThread):
                         rec2 = {}
                     rec2["ref_strategy"] = "fireedit"
                     rec2["refs_used"] = list(fireedit_refs)
+                    shots_map[sid] = rec2
+                    manifest["shots"] = shots_map
+                except Exception:
+                    pass
+
+            # Krea 2 regen path (sd-cli). Must NOT fall through to txt2img backend.
+            elif str(t2i_job.get("engine") or '').lower().strip() == "krea2":
+                res = _run_krea2_planner_image(
+                    t2i_job=t2i_job,
+                    images_dir=images_dir,
+                    sid=sid,
+                    aspect_mode=aspect_mode,
+                    log_func=lambda m: self.signals.log.emit(str(m)),
+                    stop_check=lambda: bool(getattr(self, "_stop_requested", False)),
+                )
+                out_file = str(res.get("out_file") or (res.get("files") or [""])[0])
+                try:
+                    shots_map = manifest.get("shots") if isinstance(manifest.get("shots"), dict) else {}
+                    rec2 = shots_map.get(sid) if isinstance(shots_map, dict) else None
+                    if not isinstance(rec2, dict):
+                        rec2 = {}
+                    rec2["image_engine"] = "krea2"
+                    rec2["krea2_model"] = str(res.get("krea2_model") or t2i_job.get("krea2_model") or '')
+                    rec2["krea2_llm"] = str(res.get("krea2_llm") or t2i_job.get("krea2_llm") or '')
+                    rec2["krea2_vae"] = str(res.get("krea2_vae") or t2i_job.get("krea2_vae") or '')
                     shots_map[sid] = rec2
                     manifest["shots"] = shots_map
                 except Exception:
@@ -9341,7 +12247,7 @@ class PipelineWorker(QThread):
                     )
                     if p.stdout:
                         for _raw in p.stdout:
-                            if self._stop_requested:
+                            if self._external_cancel_requested() or self._stop_requested:
                                 try:
                                     p.kill()
                                 except Exception:
@@ -9400,7 +12306,7 @@ class PipelineWorker(QThread):
                 _max_strips = 64
                 _stripped = []
                 while True:
-                    if self._stop_requested:
+                    if self._external_cancel_requested() or self._stop_requested:
                         raise RuntimeError("Cancelled by user.")
                     try:
                         res = _t2i.generate_one_from_job(_t2i_job, images_dir)
@@ -9493,7 +12399,7 @@ class PipelineWorker(QThread):
         return str(out_file)
 
     def _tick(self, msg: str, pct: int, sleep_s: float = 0.25) -> None:
-        if self._stop_requested:
+        if self._external_cancel_requested() or self._stop_requested:
             raise RuntimeError("Cancelled by user.")
         self.signals.log.emit(msg)
         try:
@@ -10012,7 +12918,10 @@ class PipelineWorker(QThread):
 
             ref_files = []
             try:
-                ref_files = (at.get("ref_images") or []) or (at.get("images") or [])
+                if _video_model_key((self.job.encoding or {}).get("video_model") or "") == "minimax_h3" and (at.get("minimax_video_refs") or []):
+                    ref_files = list(at.get("minimax_video_refs") or [])[:9]
+                else:
+                    ref_files = (at.get("ref_images") or []) or (at.get("images") or [])
             except Exception:
                 ref_files = []
 
@@ -10071,7 +12980,7 @@ class PipelineWorker(QThread):
                 _set_step(name, "skipped", why)
 
             def _run(name: str, fn, pct: int) -> None:
-                if self._stop_requested:
+                if self._external_cancel_requested() or self._stop_requested:
                     raise RuntimeError("Cancelled by user.")
                 self.signals.stage.emit(name)
                 self._tick(f"[RUN] {name}", pct, 0.05)
@@ -10235,7 +13144,7 @@ class PipelineWorker(QThread):
                 span = 6  # we occupy a small progress window before Plan
                 if proc.stdout:
                     for line in proc.stdout:
-                        if self._stop_requested:
+                        if self._external_cancel_requested() or self._stop_requested:
                             try:
                                 proc.terminate()
                             except Exception:
@@ -10512,7 +13421,7 @@ class PipelineWorker(QThread):
             # Run / skip reference guidance step
             try:
                 _refs_prev = (manifest.get("steps") or {}).get("Refs (Qwen3-VL Describe)") or {}
-                _need_refs_step = (_ref_strategy == "qwen3vl_describe" and bool(_copied_refs))
+                _need_refs_step = (_ref_strategy in ("qwen3vl_describe", "minimax_video_refs") and bool(_copied_refs))
                 if not _need_refs_step:
                     _skip("Refs (Qwen3-VL Describe)", "No reference strategy A selected (or no refs).")
                 else:
@@ -10625,32 +13534,31 @@ class PipelineWorker(QThread):
 
             _offline_storyline_client_cls, _offline_storyline_gen_cls, _offline_storyline_backend_path = _planner_load_offline_storyline_backend()
             try:
-                _offline_auto_cb_toggle = bool(self.job.encoding.get("character_bible_enabled", True))
+                _offline_auto_cb_toggle = bool(self.job.encoding.get("character_bible_enabled", False))
             except Exception:
                 _offline_auto_cb_toggle = True
             # Keep the Offline Storyline Creator active for automated storymode even when
             # the manual Own Character Bible is enabled. Disabling it here forces the old
             # JSON-enforced planning path, which is the branch that throws the
             # "Model response did not contain parseable JSON" error for this combo.
+            # Agent-style story engine is the ONE automated story path.  It is
+            # intentionally independent of model choice: built-in Qwen and an
+            # optional own GGUF use the same blueprint/beat/prompt architecture.
             _planner_use_offline_storyline_creator = bool(
-                _planner_llama_is_enabled(self.job.encoding)
-                and (not bool(_own_storyline_enabled))
-                and bool(_offline_storyline_client_cls)
+                (not bool(_own_storyline_enabled))
                 and bool(_offline_storyline_gen_cls)
             )
-            _offline_storyline_expected = bool(
-                _planner_llama_is_enabled(self.job.encoding)
-                and (not bool(_own_storyline_enabled))
-            )
+            _offline_storyline_expected = bool(not bool(_own_storyline_enabled))
             try:
                 if _offline_storyline_expected:
                     _why = []
-                    if not bool(_offline_storyline_client_cls) or not bool(_offline_storyline_gen_cls):
+                    if not bool(_offline_storyline_gen_cls):
                         _why.append(f"backend unavailable ({_OFFLINE_STORYLINE_BACKEND_ERROR or _offline_storyline_backend_path})")
                     if _planner_use_offline_storyline_creator:
-                        self.signals.log.emit(f"[planner] Offline Storyline Creator backend ACTIVE: {_offline_storyline_backend_path}")
+                        _llm_name = "own GGUF" if _planner_llama_is_enabled(self.job.encoding) else "built-in Qwen3-VL"
+                        self.signals.log.emit(f"[planner] Story creation: {_llm_name}: {_offline_storyline_backend_path}")
                     else:
-                        self.signals.log.emit("[planner] Offline Storyline Creator backend NOT active: " + "; ".join(_why or ["gate conditions not met"]))
+                        self.signals.log.emit("[planner] Story creation backend unavailable: " + "; ".join(_why or ["gate conditions not met"]))
             except Exception:
                 pass
 
@@ -10678,13 +13586,38 @@ class PipelineWorker(QThread):
                     _target = 0.0
                 if _target <= 0.0:
                     _target = float(len(_shots)) * max(1.0, float(_min_s))
-                each = max(float(_min_s), min(float(_max_s), float(_target) / float(max(1, len(_shots)))))
-                durs = [each for _ in _shots]
-                cur = float(sum(durs))
-                diff = float(_target) - cur
-                if abs(diff) > 0.02 and durs:
-                    step = diff / float(len(durs))
-                    durs = [max(float(_min_s), min(float(_max_s), float(d) + float(step))) for d in durs]
+
+                # V3 may already contain story-section duration allocation.
+                # Preserve those relative weights instead of flattening all shots
+                # to identical durations.
+                planned = []
+                for _sh in _shots:
+                    try:
+                        planned.append(max(0.01, float(_sh.get("duration_sec") or 0.0)))
+                    except Exception:
+                        planned.append(0.0)
+                if not any(v > 0.01 for v in planned):
+                    planned = [1.0 for _ in _shots]
+
+                total_w = sum(planned) or float(len(_shots))
+                durs = [float(_target) * (w / total_w) for w in planned]
+                durs = [max(float(_min_s), min(float(_max_s), d)) for d in durs]
+
+                # Redistribute remaining time among shots that still have room.
+                for _ in range(8):
+                    diff = float(_target) - float(sum(durs))
+                    if abs(diff) <= 0.02:
+                        break
+                    if diff > 0:
+                        eligible = [i for i, d in enumerate(durs) if d < float(_max_s) - 1e-6]
+                    else:
+                        eligible = [i for i, d in enumerate(durs) if d > float(_min_s) + 1e-6]
+                    if not eligible:
+                        break
+                    step = diff / float(len(eligible))
+                    for i in eligible:
+                        durs[i] = max(float(_min_s), min(float(_max_s), durs[i] + step))
+
                 for _sh, _dur in zip(_shots, durs):
                     _sh["duration_sec"] = round(float(_dur), 2)
 
@@ -10697,11 +13630,19 @@ class PipelineWorker(QThread):
                 style_hint = str(self.job.extra_info or '').strip()
                 negative_hint = str(self.job.negatives or '').strip()
                 _llm_cfg = _planner_llama_settings(self.job.encoding)
-                runner_path = str(_llm_cfg.get('runner_path') or '').strip()
-                model_path = str(_llm_cfg.get('model_path') or '').strip()
-                ctx_size = int(_llm_cfg.get('ctx_size') or 8192)
-                top_p = float(_llm_cfg.get('top_p') or 0.9)
-                client = _offline_storyline_client_cls(runner_path, model_path, ctx_size=ctx_size, top_p=top_p)
+                if _planner_llama_is_enabled(self.job.encoding):
+                    model_path = str(_llm_cfg.get('model_path') or '').strip()
+                else:
+                    model_path = str(_qwen_model_dir())
+                _story_llm_encoding = dict(self.job.encoding or {})
+                _story_llm_encoding['_auto_story_duration_sec'] = float(max(1.0, float(getattr(self.job, 'approx_duration_sec', 0) or 0.0)))
+                _story_llm_encoding['_auto_story_shot_count'] = int(prompt_count)
+                client = _PlannerStoryLLMClient(
+                    encoding=_story_llm_encoding,
+                    story_dir=story_dir,
+                    prompts_used_path=qwen_prompts_used,
+                    log_callback=self.signals.log.emit,
+                )
                 generator = _offline_storyline_gen_cls(client, log_callback=self.signals.log.emit)
                 shots_path_local = os.path.join(story_dir, "shots.json")
                 shots_raw_path_local = os.path.join(story_dir, "shots_raw.txt")
@@ -10761,6 +13702,15 @@ class PipelineWorker(QThread):
                         use_object_bible=True,
                         t2i_model_hint=t2i_model_hint,
                         i2v_model_hint=i2v_model_hint,
+                        predefined_character_bibles=list(_own_prompts) if bool(_own_active) else None,
+                        predefined_character_entries=(_planner_get_own_character_entries(self.job.encoding) if bool(_own_active) else None),
+                        target_duration_sec=float(max(1.0, float(getattr(self.job, "approx_duration_sec", 0) or 0.0))),
+                        reference_guidance=str(_refs_guidance_excerpt or ""),
+                        audio_context=(str(_transcript_excerpt or "") if _lyrics_mode == "lyrics" else ""),
+                        genre_preset=str((self.job.encoding or {}).get("minimax_story_genre_preset") or ""),
+                        genre_story_guidance=str((self.job.encoding or {}).get("minimax_story_genre_guidance") or ""),
+                        genre_video_prefix=str((self.job.encoding or {}).get("minimax_story_genre_prefix") or ""),
+                        genre_video_suffix=str((self.job.encoding or {}).get("minimax_story_genre_suffix") or ""),
                     )
                 finally:
                     try:
@@ -10769,8 +13719,13 @@ class PipelineWorker(QThread):
                         pass
 
                 beats = list(getattr(project, 'story_outline', None) or [])
+                narrative_beats = list(getattr(project, 'narrative_beats', None) or [])
+                story_bible = list(getattr(project, 'story_bible', None) or [])
+                directed_shot_plan = list(getattr(project, 'shot_plan', None) or [])
+                _offline_meta = dict(getattr(project, 'metadata', None) or {})
+                _continuity_bundle = _offline_meta.get("continuity_bundle") if isinstance(_offline_meta.get("continuity_bundle"), dict) else {}
                 t2i_prompts = _offline_force_style_and_strip_negative(list(getattr(project, 'text_to_image_prompts', None) or []), style_hint, negative_hint)
-                i2v_prompts = _offline_force_style_and_strip_negative(list(getattr(project, 'image_to_video_prompts', None) or []), style_hint, negative_hint)
+                i2v_prompts = _offline_force_style_and_strip_negative(list(getattr(project, 'image_to_video_prompts', None) or []), '', negative_hint)
                 if not beats or not t2i_prompts or not i2v_prompts:
                     raise RuntimeError('Offline Storyline Creator returned incomplete output.')
 
@@ -10791,8 +13746,11 @@ class PipelineWorker(QThread):
                         "Planner must not rewrite returned text-to-image or image-to-video prompts.",
                         "Only the optional random camera effects suffix may be appended to image-to-video prompts.",
                     ],
-                    "beats": [{"index": int(i + 1), "text": str(bt)} for i, bt in enumerate(beats)],
-                    "source": "offline_storyline_creator_backend",
+                    "beats": [{"index": int(i + 1), "text": str(bt)} for i, bt in enumerate(narrative_beats or beats)],
+                    "story_bible": story_bible,
+                    "narrative_beats": [{"index": int(i + 1), "text": str(bt)} for i, bt in enumerate(narrative_beats)],
+                    "directed_shot_plan": directed_shot_plan,
+                    "source": "offline_storyline_creator_backend_v2" if directed_shot_plan else "offline_storyline_creator_backend",
                     "metadata": {
                         "llm_model_path": model_path,
                         "t2i_model_hint": t2i_model_hint,
@@ -10809,25 +13767,41 @@ class PipelineWorker(QThread):
                 out_shots: List[Dict[str, Any]] = []
                 for i, beat in enumerate(beats, start=1):
                     sid = f"S{i:02d}"
+                    directed = directed_shot_plan[i - 1] if (i - 1) < len(directed_shot_plan) and isinstance(directed_shot_plan[i - 1], dict) else {}
+                    section_raw = str(directed.get("section") or _phase_for_index(i, len(beats)))
+                    purpose_raw = str(directed.get("purpose") or "").strip()
+                    change_raw = str(directed.get("change") or "").strip()
+                    visual_raw = str(directed.get("visual") or beat).strip()
+                    beat_index_raw = int(directed.get("beat_index") or i) if directed else i
+                    progression = {
+                        "different_now": change_raw,
+                        "harder_now": change_raw if _story_section_key(section_raw) in ("escalation", "setback", "climax") else "",
+                        "revealed_now": change_raw if _story_section_key(section_raw) in ("discovery", "setback") else "",
+                        "prepares_payoff": purpose_raw if _story_section_key(section_raw) not in ("ending",) else change_raw,
+                    }
                     out_shots.append({
                         "id": sid,
                         "index": int(i),
                         "phase": _phase_for_index(i, len(beats)),
-                        "seed": str(beat),
-                        "seed_int": int(_planner_seed_int_for_job(str(beat), (self.job.encoding or {}).get("planner_job_variation_seed"), sid=sid, purpose="image") or 0),
+                        "seed": visual_raw,
+                        "seed_int": int(_planner_seed_int_for_job(visual_raw, (self.job.encoding or {}).get("planner_job_variation_seed"), sid=sid, purpose="image") or 0),
                         "camera": "",
                         "mood": "",
                         "lighting": "",
-                        "notes": "offline storyline creator",
-                        "stage_directions": {},
-                        "visual_description": str(beat),
+                        "notes": f"offline storyline creator v2; parent narrative beat {beat_index_raw}",
+                        "stage_directions": {"purpose": purpose_raw, "continuity_change": change_raw, "parent_beat": beat_index_raw},
+                        "visual_description": visual_raw,
                         "subjects": [],
-                        "story_section": "",
-                        "section_change": "",
-                        "shot_purpose": "",
-                        "story_progression": {},
-                        "story_role": str(_phase_for_index(i, len(beats))),
-                        "duration_sec": 0.0,
+                        "story_section": section_raw,
+                        "story_section_key": _story_section_key(section_raw),
+                        "section_change": change_raw,
+                        "shot_purpose": purpose_raw,
+                        "story_progression": progression,
+                        "story_role": purpose_raw or str(_phase_for_index(i, len(beats))),
+                        "parent_narrative_beat": beat_index_raw,
+                        "duration_sec": float(directed.get("duration_sec") or 0.0),
+                        "present_character_ids": list(directed.get("present_character_ids") or []),
+                        "present_object_ids": list(directed.get("present_object_ids") or []),
                         "gen_fps": int(gen_profile.get("fps", 20)),
                         "gen_res": str(gen_profile.get("res", "384p")),
                         "steps": int(gen_profile.get("steps", 9)),
@@ -10843,8 +13817,16 @@ class PipelineWorker(QThread):
                         _own_line = str(_own_line or '').strip()
                         if _own_line and _own_line not in _offline_character_bibles:
                             _offline_character_bibles.append(_own_line)
-                _safe_write_json(character_bible_path_local, {"lines": _offline_character_bibles})
-                _safe_write_json(object_bible_path_local, {"lines": list(getattr(project, 'object_bibles', None) or [])})
+                _safe_write_json(character_bible_path_local, {
+                    "lines": _offline_character_bibles,
+                    "characters": list(_continuity_bundle.get("characters") or []),
+                    "shot_bindings": dict(_continuity_bundle.get("shot_bindings") or {}),
+                })
+                _safe_write_json(object_bible_path_local, {
+                    "lines": list(getattr(project, 'object_bibles', None) or []),
+                    "objects": list(_continuity_bundle.get("objects") or []),
+                    "shot_bindings": dict(_continuity_bundle.get("shot_bindings") or {}),
+                })
 
                 try:
                     _ms = manifest.setdefault("settings", {}) if isinstance(manifest.setdefault("settings", {}), dict) else {}
@@ -10860,13 +13842,28 @@ class PipelineWorker(QThread):
                 out_i2v_list: List[Dict[str, Any]] = []
                 for i, beat in enumerate(beats, start=1):
                     sid = f"S{i:02d}"
-                    t2i_prompt = str(t2i_prompts[i - 1] if (i - 1) < len(t2i_prompts) else beat).strip()
-                    i2v_prompt = str(i2v_prompts[i - 1] if (i - 1) < len(i2v_prompts) else beat).strip()
+                    t2i_prompt = _planner_clean_generated_prompt_line(t2i_prompts[i - 1] if (i - 1) < len(t2i_prompts) else beat)
+                    if not t2i_prompt:
+                        t2i_prompt = _planner_clean_generated_prompt_line(beat)
+                    if not t2i_prompt:
+                        t2i_prompt = f"cinematic visual scene for shot {i}"
+                    i2v_prompt = _planner_clean_generated_prompt_line(i2v_prompts[i - 1] if (i - 1) < len(i2v_prompts) else beat)
+                    if not i2v_prompt:
+                        i2v_prompt = _planner_clean_generated_prompt_line(beat)
+                    if not i2v_prompt:
+                        i2v_prompt = "animate the visible scene with natural motion" 
                     rec = shot_map.get(sid) if isinstance(shot_map.get(sid), dict) else {}
+                    directed = directed_shot_plan[i - 1] if (i - 1) < len(directed_shot_plan) and isinstance(directed_shot_plan[i - 1], dict) else {}
                     rec.update({
                         "id": sid,
-                        "prompt_authority": "offline_storyline_creator",
-                        "seed": str(beat),
+                        "prompt_authority": "offline_storyline_creator_v2" if directed_shot_plan else "offline_storyline_creator",
+                        "seed": str(directed.get("visual") or beat),
+                        "parent_narrative_beat": int(directed.get("beat_index") or i) if directed else i,
+                        "story_section": str(directed.get("section") or ""),
+                        "shot_purpose": str(directed.get("purpose") or ""),
+                        "continuity_change": str(directed.get("change") or ""),
+                        "present_character_ids": list(directed.get("present_character_ids") or []),
+                        "present_object_ids": list(directed.get("present_object_ids") or []),
                         "seed_int": int(_planner_seed_int_for_job(str(beat), (self.job.encoding or {}).get("planner_job_variation_seed"), sid=sid, purpose="image") or 0),
                         "phase": str(_phase_for_index(i, len(beats))),
                         "prompt_spec": t2i_prompt,
@@ -10882,7 +13879,7 @@ class PipelineWorker(QThread):
                         "i2v_negative": negative_hint,
                         "i2v_schema": {
                             "schema_version": int(_PLANNER_I2V_SCHEMA_VERSION),
-                            "mode": "offline_storyline_creator_raw",
+                            "mode": "agent_story_authoritative_v1",
                             "prompt_raw": i2v_prompt,
                             "wrapper_disabled": True,
                         },
@@ -10909,7 +13906,7 @@ class PipelineWorker(QThread):
                         "negative": negative_hint,
                         "schema": {
                             "schema_version": int(_PLANNER_I2V_SCHEMA_VERSION),
-                            "mode": "offline_storyline_creator_raw",
+                            "mode": "agent_story_authoritative_v1",
                             "prompt_raw": i2v_prompt,
                             "wrapper_disabled": True,
                         },
@@ -10931,9 +13928,13 @@ class PipelineWorker(QThread):
 
                 manifest.setdefault("project", {})["offline_storyline"] = {
                     "outline": beats,
+                    "story_bible": story_bible,
+                    "narrative_beats": narrative_beats,
+                    "directed_shot_plan": directed_shot_plan,
                     "character_bibles": _offline_character_bibles,
                     "object_bibles": list(getattr(project, 'object_bibles', None) or []),
-                    "metadata": dict(getattr(project, 'metadata', None) or {}),
+                    "continuity_bundle": _continuity_bundle,
+                    "metadata": _offline_meta,
                 }
                 manifest["paths"]["plan_json"] = plan_path
                 manifest["paths"]["plan_raw_txt"] = plan_raw_path
@@ -10948,11 +13949,11 @@ class PipelineWorker(QThread):
                 manifest.setdefault("settings", {})["i2v_schema_version"] = int(_PLANNER_I2V_SCHEMA_VERSION)
                 manifest["shots"] = shot_map
                 for _step_name, _note in (
-                    ("Plan (story + constraints)", "Offline Storyline Creator backend generated plan + prompts."),
-                    ("Shots (seeded shot list)", "Offline Storyline Creator backend generated shots from story outline."),
-                    ("Character Bible", "Offline Storyline Creator backend handled character/object bible output."),
-                    ("Image prompts (from shots)", "Offline Storyline Creator backend supplied text-to-image prompts."),
-                    ("I2V prompts (from shots)", "Offline Storyline Creator backend supplied image-to-video prompts."),
+                    ("Plan (story + constraints)", "Story pipeline generated locked blueprint, shots, continuity bible and prompts."),
+                    ("Shots (seeded shot list)", "Story pipeline generated authoritative shots from locked beats."),
+                    ("Character Bible", "Story pipeline generated the authoritative continuity bible after shot locking."),
+                    ("Image prompts (from shots)", "Story pipeline supplied authoritative start-frame prompts."),
+                    ("I2V prompts (from shots)", "Story pipeline supplied authoritative video-action prompts."),
                 ):
                     _srec = manifest["steps"].get(_step_name) or {}
                     _srec.update({"status": "done", "fingerprint": plan_fingerprint if _step_name == "Plan (story + constraints)" else shots_fingerprint_local, "note": _note, "ts": time.time()})
@@ -11008,12 +14009,23 @@ class PipelineWorker(QThread):
                                 ("music" if self.job.music_background else "none"))))
 
                 default_taxonomy = _infer_default_subject_taxonomy(self.job.prompt, self.job.extra_info)
+                # Use the SAME count logic here that the downstream shot generator uses.
+                # Previously the plan could ask for e.g. 11 beats while rendering only 9 shots,
+                # silently dropping story events and often the payoff.
                 try:
-                    _plan_avg_sec = float((gen_profile.get("min_sec", 2.5) + gen_profile.get("max_sec", 5.0)) / 2.0)
-                except Exception:
-                    _plan_avg_sec = 3.5
-                try:
-                    _plan_shot_hint = max(3, int(round(float(getattr(self.job, "approx_duration_sec", 0) or 0.0) / max(1.0, float(_plan_avg_sec)))))
+                    import math as _math
+                    _target_total_for_plan = float(max(1.0, float(getattr(self.job, "approx_duration_sec", 0) or 0.0)))
+                    _plan_avg_sec = float(_planner_preferred_clip_seconds(gen_profile))
+                    _plan_min_sec = float(gen_profile.get("min_sec", 2.5))
+                    _plan_max_sec = float(gen_profile.get("max_sec", 5.0))
+                    _plan_lo = max(1, int(_math.ceil(_target_total_for_plan / max(0.1, _plan_max_sec))))
+                    _plan_hi = max(1, int(_target_total_for_plan // max(0.1, _plan_min_sec)))
+                    if _plan_hi < _plan_lo:
+                        _plan_hi = _plan_lo
+                    _plan_guess = int(round(_target_total_for_plan / max(0.5, _plan_avg_sec)))
+                    _plan_shot_hint = max(_plan_lo, min(80, min(_plan_hi, max(1, _plan_guess))))
+                    if _uploaded_lipsync_count:
+                        _plan_shot_hint = max(1, min(80, int(_uploaded_lipsync_count)))
                 except Exception:
                     _plan_shot_hint = 6
                 _plan_section_hint = ", ".join([str(x).title() for x in _story_arc_template_keys(float(getattr(self.job, "approx_duration_sec", 0) or 0.0), int(_plan_shot_hint))])
@@ -11083,11 +14095,12 @@ class PipelineWorker(QThread):
                     user_p = (
                         "Convert the outline below into planner JSON.\n"
                         "Output JSON only.\n"
-                        "Include: title, logline, setting, characters (list), tone, continuity_rules (list), story_engine (object), arc_sections (list), beats (list).\n"
+                        "Include: title, logline, setting, visual_style, characters (list), tone, continuity_rules (list), persistent_visual_anchors (list), story_engine (object), arc_sections (list), beats (list).\n"
                         "story_engine keys: who_wants_what, what_blocks_them, what_happens_if_they_fail.\n"
                         "arc_sections item keys: key, label, job, change, emotion_shift.\n"
                         "Use 4-6 arc_sections depending on duration and complexity.\n"
-                        "beats must show real progression, not random variety.\n"
+                        f"beats must contain exactly {_plan_shot_hint} distinct visible events, one intended event per shot.\n"
+                        "Each beat must state who does what and what visibly changes; never use abstract writer labels as the beat itself.\n"
                         "Keep the strongest story turns from the outline.\n\n"
                         f"PROMPT: {self.job.prompt}\n"
                         + (f"DEFAULT_SUBJECT_TAXONOMY: {default_taxonomy}\n")
@@ -11116,7 +14129,7 @@ class PipelineWorker(QThread):
                         "1. If PROMPT/EXTRA_INFO/OWN_CHARACTERS does not clearly specify animals/creatures/non-human subjects, assume the story is about HUMANS.\n"
                         "2. Separate STAGE DIRECTIONS (metadata) from VISUAL_DESCRIPTION (what appears on screen)\n"
                         "3. Characters must include taxonomy detection: set 'taxonomy' to 'human', 'animal', or 'creature'\n"
-                        "4. For animals: use 'species' (e.g., 'Red Fox', 'Snowy Owl') not 'hair/outfit'\n"
+                        "4. For animals: use 'species' only when the prompt explicitly describes an animal; for humans omit species completely\n"
                         "5. visual_description must NEVER contain: 'Camera:', 'Shot:', 'Lighting:', 'Cut to', 'Fade'\n"
                         "6. visual_description must NEVER contain technical cinematography terms\n"
                         "7. If you use character names, keep identity consistent in every beat/shot (name + taxonomy/species) and do not change species.\n"
@@ -11124,7 +14137,8 @@ class PipelineWorker(QThread):
                         "9. Every plan MUST include a simple story engine with: who_wants_what, what_blocks_them, what_happens_if_they_fail\n"
                         "10. Keep arc_sections compact and simple even for longer videos; do not expand into extra long-form sectioning just because duration is higher\n"
                         "11. Every arc section must say what changes: reveal new info, increase danger, change location, shift emotion, or force a decision\n"
-                        "12. beats should describe progression, not random variety\n"
+                        "12. beats must be distinct visible events with a named or clearly described subject performing a concrete action\n"
+                        "13. Never use story-writing labels such as introduce, transition, payoff, reveal, force a decision, or who wants what as beat content\n"
                         "\n"
                         "Example BAD visual_description (will break generation):\n"
                         "'Camera: static, Lighting: cool. Cut to the scene.'\n"
@@ -11134,11 +14148,13 @@ class PipelineWorker(QThread):
                         "Create a concise but useful story plan and constraints for this video project.\n"
                         "Requirements:\n"
                         "- Output MUST be JSON only.\n"
-                        "- Include: title, logline, setting, characters (list), tone, continuity_rules (list), story_engine (object), arc_sections (list), beats (list).\n"
+                        "- Include: title, logline, setting, visual_style, characters (list), tone, continuity_rules (list), persistent_visual_anchors (list), story_engine (object), arc_sections (list), beats (list).\n"
+                        "- visual_style is ONE concise rendering medium/style for the entire project. Preserve an explicit user style; if none is given, choose one fitting stable style and keep it unchanged.\n"
                         "- story_engine keys: who_wants_what, what_blocks_them, what_happens_if_they_fail.\n"
                         "- arc_sections item keys: key, label, job, change, emotion_shift.\n"
                         "- Produce 3-4 arc_sections only; do not expand section count for longer durations.\n"
-                        "- beats should summarize progression across the arc, not just visual variety.\n"
+                        f"- beats must contain exactly {_plan_shot_hint} distinct visible events, one intended event per shot.\n"
+                        "- Every beat must state who does what and what visibly changes; no writer labels or abstract story goals.\n"
                         "- Keep it short and actionable for prompt generation.\n\n"
                         f"PROMPT: {self.job.prompt}\n"
                         + (f"DEFAULT_SUBJECT_TAXONOMY: {default_taxonomy}\n")
@@ -11238,6 +14254,11 @@ class PipelineWorker(QThread):
                     "videoclip_preset": self.job.encoding.get("videoclip_preset"),
                 }
                 parsed["planner_plan_fingerprint"] = plan_fingerprint
+                parsed = _planner_sanitize_plan_characters(
+                    parsed,
+                    default_taxonomy,
+                    f"{self.job.prompt} {self.job.extra_info}",
+                )
                 parsed = _normalize_story_arc(parsed, float(getattr(self.job, "approx_duration_sec", 0) or 0.0), 0)
 
                 _safe_write_json(plan_path, parsed)
@@ -11303,6 +14324,9 @@ class PipelineWorker(QThread):
                 "own_character_bible_enabled": self.job.encoding.get("own_character_bible_enabled"),
                 "own_character_1_prompt": self.job.encoding.get("own_character_1_prompt"),
                 "own_character_2_prompt": self.job.encoding.get("own_character_2_prompt"),
+                "ltx_lipsync_enabled": bool(getattr(self.job, "lipsync_enabled", False)),
+                "ltx_lipsync_source": str(getattr(self.job, "lipsync_source", "generated") or "generated"),
+                "ltx_lipsync_staging_version": "storyteller_stage_v1",
             }, sort_keys=True))
 
             def step_shots() -> None:
@@ -11314,6 +14338,12 @@ class PipelineWorker(QThread):
                 min_sec = float(gen_profile.get("min_sec", 2.5))
                 max_sec = float(gen_profile.get("max_sec", 5.0))
                 target_total = float(max(1.0, float(getattr(self.job, "approx_duration_sec", 0) or 0.0)))
+                _uploaded_lipsync_count = 0
+                try:
+                    if bool(getattr(self.job, "lipsync_enabled", False)) and str(getattr(self.job, "lipsync_source", "generated") or "generated").lower() == "uploaded":
+                        _uploaded_lipsync_count = int((self.job.encoding or {}).get("ltx_lipsync_line_count") or 0)
+                except Exception:
+                    _uploaded_lipsync_count = 0
 
                                 # Own storyline: build a minimal seeded shot list directly from the user's prompt blocks.
                 if bool(_own_storyline_enabled):
@@ -11325,12 +14355,21 @@ class PipelineWorker(QThread):
                     plist = _own_storyline_prompts if isinstance(_own_storyline_prompts, list) else []
                     clean_prompts: List[str] = []
                     clean_prompt_items: List[Tuple[int, str]] = []
+                    _own_storyline_duration_by_source: Dict[int, float] = {}
+                    _own_storyline_timestamp_mode = str(_own_storyline_parser_mode or '').strip().lower() == "minimax_timestamped"
                     for _src_i, it in enumerate(plist, start=1):
                         raw_txt = _own_storyline_extract_text(it)
                         raw_txt = _clean_own_story_prompt(raw_txt)
                         if raw_txt:
                             clean_prompts.append(raw_txt)
                             clean_prompt_items.append((int(_src_i), raw_txt))
+                            if isinstance(it, dict):
+                                try:
+                                    _d0 = float(it.get("duration_sec") or 0.0)
+                                    if _d0 > 0:
+                                        _own_storyline_duration_by_source[int(_src_i)] = _d0
+                                except Exception:
+                                    pass
 
                     # Narrow relaxed mode: LTX + split Own Storymode + end images.
                     # Here the I2V prompt list defines the shot/clip list. The T2I list is
@@ -11385,8 +14424,66 @@ class PipelineWorker(QThread):
                         except Exception:
                             pass
 
+                    # MiniMax is a direct video backend: when the legacy split prompt lane is
+                    # enabled, the VIDEO prompt lane is authoritative. The image/T2I lane must
+                    # never decide how many MiniMax clips are created, and missing video prompts
+                    # are never recycled merely to fill duration.
+                    try:
+                        _minimax_split_drives_shots = bool(
+                            _own_storyline_split_i2v_enabled
+                            and _video_model_key(str(self.job.encoding.get("video_model") or "")) == "minimax_h3"
+                        )
+                    except Exception:
+                        _minimax_split_drives_shots = False
+                    if bool(_minimax_split_drives_shots):
+                        try:
+                            _mm_src_list = (self.job.encoding or {}).get("own_storyline_i2v_prompts") or []
+                        except Exception:
+                            _mm_src_list = []
+                        _mm_mode = "paragraph"
+                        if not isinstance(_mm_src_list, list) or not _mm_src_list:
+                            try:
+                                _mm_txt0 = str((self.job.encoding or {}).get("own_storyline_i2v_text") or '')
+                                _mm_src_list, _mm_mode = _parse_own_storyline_prompts(_mm_txt0)
+                            except Exception:
+                                _mm_src_list, _mm_mode = [], "paragraph"
+                        _mm_items: List[Tuple[int, str]] = []
+                        _mm_duration_by_source: Dict[int, float] = {}
+                        for _mm_i, _mm_it in enumerate(list(_mm_src_list or []), start=1):
+                            try:
+                                _mm_body = _clean_own_story_prompt(_own_storyline_extract_text(_mm_it))
+                            except Exception:
+                                _mm_body = ""
+                            if not _mm_body:
+                                continue
+                            _mm_items.append((int(_mm_i), _mm_body))
+                            if isinstance(_mm_it, dict):
+                                try:
+                                    _mm_d0 = float(_mm_it.get("duration_sec") or 0.0)
+                                    if _mm_d0 > 0:
+                                        _mm_duration_by_source[int(_mm_i)] = _mm_d0
+                                except Exception:
+                                    pass
+                        if not _mm_items:
+                            raise RuntimeError("MiniMax Own Storyline needs at least 1 usable video prompt.")
+                        clean_prompt_items = list(_mm_items)
+                        clean_prompts = [str(x[1]) for x in _mm_items]
+                        _own_storyline_duration_by_source = dict(_mm_duration_by_source)
+                        _own_storyline_timestamp_mode = str(_mm_mode or '').strip().lower() == "minimax_timestamped"
+                        try:
+                            self.signals.log.emit(f"[RUN] MiniMax Own Storyline: video prompts drive {len(clean_prompt_items)} clip(s); prompt recycling disabled")
+                        except Exception:
+                            pass
+
                     if not clean_prompts:
                         raise RuntimeError("Own storyline is enabled but no usable prompts were found.")
+                    if _uploaded_lipsync_count:
+                        if len(clean_prompts) != _uploaded_lipsync_count:
+                            raise RuntimeError(
+                                f"Uploaded transcript has {_uploaded_lipsync_count} lines, but Own Storyline provides {len(clean_prompts)} image/video prompts. "
+                                "Use exactly one prompt/image for each transcript line. Planner will not skip, duplicate, merge, or split them."
+                            )
+                        _needs_time_fit = False
 
                     # Duration constraints for videoclip generation (min/max per image clip)
                     try:
@@ -11521,7 +14618,12 @@ class PipelineWorker(QThread):
                     for i, (_own_src_idx, prompt_txt) in enumerate(prompts_used_items, start=1):
                         sid = f"S{i:02d}"
                         # Base duration: stable but within bounds
-                        if _needs_time_fit and shortened:
+                        _timestamp_dur = float(_own_storyline_duration_by_source.get(int(_own_src_idx), 0.0) or 0.0)
+                        if _timestamp_dur > 0:
+                            # Official MiniMax timestamped storylines define their own clip
+                            # boundaries. The MiniMax slider remains the hard maximum.
+                            dur = min(float(_max_s), max(float(_min_s), float(_timestamp_dur)))
+                        elif _needs_time_fit and shortened:
                             dur = float(_max_s)
                         else:
                             try:
@@ -11550,8 +14652,17 @@ class PipelineWorker(QThread):
                         })
 
                     # If not shortened, try to fit durations to the selected target duration (within bounds).
-                    if _needs_time_fit and (not shortened):
+                    if _needs_time_fit and (not shortened) and (not _own_storyline_timestamp_mode):
                         _fit_durations_total_own(out_shots, float(eff_target), float(_min_s), float(_max_s))
+                    elif _own_storyline_timestamp_mode and out_shots:
+                        # Give the final timestamped shot the remaining project duration,
+                        # clamped by the selected MiniMax maximum clip length.
+                        try:
+                            _used_before_last = sum(float(x.get("duration_sec") or 0.0) for x in out_shots[:-1])
+                            _remain = max(float(_min_s), float(target_total) - float(_used_before_last))
+                            out_shots[-1]["duration_sec"] = round(min(float(_max_s), _remain), 2)
+                        except Exception:
+                            pass
 
                     # Debug raw file: keep a copy of the user prompts (for resume/repair)
                     try:
@@ -11644,8 +14755,17 @@ class PipelineWorker(QThread):
                     n_shots = max(lo, min(80, min(hi, max(1, n_guess))))
                 except Exception:
                     n_shots = max(1, min(80, int(target_total / max(1.5, avg_sec))))
+                if _uploaded_lipsync_count:
+                    n_shots = max(1, min(80, int(_uploaded_lipsync_count)))
 
                 plan_obj = _normalize_story_arc(plan_obj, float(target_total), int(n_shots))
+                assigned_events = _story_assigned_events(plan_obj, self.job.prompt, self.job.extra_info, int(n_shots))
+                visual_style_lock = _story_visual_style_lock(plan_obj, self.job.prompt, self.job.extra_info)
+                try:
+                    if isinstance(plan_obj, dict):
+                        plan_obj['visual_style'] = visual_style_lock
+                except Exception:
+                    pass
                 try:
                     if isinstance(plan_obj, dict) and os.path.exists(plan_path):
                         _safe_write_json(plan_path, plan_obj)
@@ -11658,7 +14778,7 @@ class PipelineWorker(QThread):
                     "The JSON must be a single object with key 'shots' as an array. "
                     "Each shot MUST include fields: id, stage_directions, visual_description, subjects, story_section, shot_purpose, story_progression. "
                     "story_progression must be an object with keys: different_now, harder_now, revealed_now, prepares_payoff. "
-                    "CRITICAL: visual_description must be 2-3 sentences of pure visual content with NO technical cinematography terms. It MUST include surroundings: clearly state the setting/location and add 3-7 concrete environmental details (foreground/midground/background cues, materials or objects, time of day, and atmosphere). It MUST NOT contain: Camera:, Shot:, Lighting:, Cut to, Fade. The sequence must follow the plan's story_engine and arc_sections, so the middle never becomes filler. Every section must change something real: reveal new info, increase danger, change location, shift emotion, or force a decision. Every shot must have a clear job such as introduce, build tension, show obstacle, reveal clue, transition, or payoff. Not every shot should keep the protagonist on screen: use environment-only or object-led shots whenever they better establish place, reveal a clue, show an obstacle, or show aftermath. Aim for roughly 20-35% of the shot list to be non-portrait story beats focused on location, clue, path, obstacle, or changed world. Avoid front-facing centered portraits unless the beat specifically needs a reaction or payoff. Default to humans unless the plan/prompt explicitly indicates animals or creatures; do not introduce animal protagonists unless requested." + " If OWN_CHARACTERS is provided, every shot MUST include those characters in subjects and visual_description, and you must not introduce new named protagonists."
+                    "CRITICAL: visual_description must be 2-3 sentences of pure visual content with NO technical cinematography terms. It MUST include surroundings: clearly state the setting/location and add 3-7 concrete environmental details (foreground/midground/background cues, materials or objects, time of day, and atmosphere). It MUST NOT contain: Camera:, Shot:, Lighting:, Cut to, Fade. The sequence must follow the supplied ASSIGNED_EVENTS exactly in order. You are staging those events, not writing a second story. The plan's story_engine and arc_sections are context only. Every section must change something real: reveal new info, increase danger, change location, shift emotion, or force a decision. Every shot must have a clear internal purpose, but visual_description must contain only the visible event and never that purpose label. Keep recurring subjects on screen whenever the event involves them. Use an environment-only or object-led shot only when PLAN_JSON explicitly contains that event; never invent cutaways merely to vary framing. Avoid front-facing centered portraits unless the beat specifically needs a reaction or payoff. Default to humans unless the plan/prompt explicitly indicates animals or creatures; do not introduce animal protagonists unless requested." + " If OWN_CHARACTERS is provided, every shot MUST include those characters in subjects and visual_description, and you must not introduce new named protagonists."
                 )
                 _story_creativity = _planner_story_creativity_profile(self.job.encoding)
                 _own_llama_story = bool(_story_creativity.get('use_own_llama'))
@@ -11671,12 +14791,15 @@ class PipelineWorker(QThread):
                         "- stage_directions: {camera, lighting, mood, purpose}\n"
                         "- story_progression: {different_now, harder_now, revealed_now, prepares_payoff}\n"
                         "- visual_description must stay pure visual content with no labels like Camera:, Shot:, Lighting:, Cut to, or Fade.\n"
+                        "- Shot S01 must visualize ASSIGNED_EVENT 1, S02 ASSIGNED_EVENT 2, and so on. Do not replace, skip, reorder, or invent a different event.\n"
+                        "- You may add only concrete surroundings/composition that make the assigned event renderable; do not add new plot actions, discoveries, props, or outcomes.\n"
                         "- Every shot must feel like the next real beat of the story, not a cosmetic variation of the previous one.\n"
                         "- Let the plot move: reveal something, change power, alter the plan, raise danger, shift emotion, or move to a more charged place.\n"
                         "- Use strong, memorable set pieces when the idea supports them.\n"
-                        "- Do not keep the protagonist visible in every shot; use environment beats, clue beats, obstacle beats, object beats, or reaction beats when they serve the story better.\n"
+                        "- Keep recurring subjects visible whenever the event involves them. Use an environment-only shot only when the plan explicitly describes an environment event.\n"
                         "- Keep continuity, but avoid repetition and looping behavior.\n"
                         "- Keep one main readable beat per shot so image/video generation stays stable.\n"
+                        "- visual_description must state the visible event directly; never put introduce, transition, payoff, build tension, reveal, force a decision, or next beat inside visual_description.\n"
                         "- Use ids like S01, S02, ... up to the requested count.\n\n"
                         f"REQUESTED_SHOTS: {n_shots}\n"
                         f"DEFAULT_SUBJECT_TAXONOMY: {default_taxonomy}\n"
@@ -11687,6 +14810,8 @@ class PipelineWorker(QThread):
                         + (f"LYRICS_TRANSCRIPT:\n{_transcript_excerpt}\n" if (_lyrics_mode == "lyrics" and (_transcript_excerpt or '').strip()) else "")
                         + (f"REFERENCE_GUIDANCE:\n{_refs_guidance_excerpt}\n" if (_refs_guidance_excerpt or '').strip() else "")
                         + (f"OWN_CHARACTER_BIBLE_ENABLED: true\nOWN_CHARACTERS:\n{_own_prose}\n\nRULES_FOR_OWN_CHARACTERS:\n- Use ONLY these characters as recurring characters.\n- Keep them as the core cast across the shot list.\n- Do not introduce a replacement protagonist.\n\n" if bool(_own_active) else "")
+                        + "ASSIGNED_EVENTS_JSON:\n" + json.dumps(assigned_events, ensure_ascii=False) + "\n"
+                        + "PROJECT_VISUAL_STYLE_LOCK: " + visual_style_lock + "\n"
                         + "PLAN_JSON:\n"
                         + json.dumps(plan_obj, ensure_ascii=False)
                     )
@@ -11700,14 +14825,17 @@ class PipelineWorker(QThread):
                         "- story_progression: {different_now, harder_now, revealed_now, prepares_payoff}\n"
                         "- visual_description: 2-3 sentences of pure visual content, NO technical terms\n- visual_description MUST include setting + surroundings (location plus 3-7 concrete environmental details; include foreground/midground/background cues, time of day, weather/atmosphere, and a distinctive prop/landmark when relevant).\n"
                         "- Use ids like S01, S02, ... up to the requested count.\n"
-                        "- Keep each shot to ONE clear action and ONE main subject (the subject can be one or two characters if needed).\n"
+                        "- Shot S01 must visualize ASSIGNED_EVENT 1, S02 ASSIGNED_EVENT 2, and so on. Do not replace, skip, reorder, or invent a different event.\n"
+                        "- You may add only concrete surroundings/composition that make the assigned event renderable; do not add new plot actions, discoveries, props, or outcomes.\n"
+                        "- Keep each shot to ONE clear visible action and ONE main subject group (one or two characters if needed).\n"
+                        "- visual_description must describe the event itself, never the narrative purpose or instructions for a future shot.\n"
                         "- Keep continuity across shots.\n"
                         "- Follow PLAN_JSON.story_engine and PLAN_JSON.arc_sections.\n"
                         "- story_section must use the relevant arc section label for that shot.\n"
                         "- stage_directions.purpose and shot_purpose must describe why the shot exists: introduce, build tension, show obstacle, reveal clue, transition, payoff, or force a decision.\n"
                         "- Make the middle progress: each section must reveal something, raise pressure, move somewhere new, shift emotion, or force a choice.\n"
                         "- Across the full shot list, progression must be visible: what changed, what got harder, what was revealed, and what payoff is being prepared next.\n"
-                        "- Do not keep the protagonist visible in every shot; use environment-only or object-led beats when they make the story clearer.\n"
+                        "- Keep recurring subjects visible whenever the event involves them. Do not invent an environment-only cutaway merely for variety.\n"
                         "- Avoid portrait-first wording unless a close emotional beat is really needed.\n\n"
                         f"REQUESTED_SHOTS: {n_shots}\n"
                         f"DEFAULT_SUBJECT_TAXONOMY: {default_taxonomy}\n"
@@ -11718,6 +14846,8 @@ class PipelineWorker(QThread):
                         + (f"LYRICS_TRANSCRIPT:\n{_transcript_excerpt}\n" if (_lyrics_mode == "lyrics" and (_transcript_excerpt or '').strip()) else "")
                         + (f"REFERENCE_GUIDANCE:\n{_refs_guidance_excerpt}\n" if (_refs_guidance_excerpt or '').strip() else "")
                         + (f"OWN_CHARACTER_BIBLE_ENABLED: true\nOWN_CHARACTERS:\n{_own_prose}\n\nRULES_FOR_OWN_CHARACTERS:\n- Use ONLY these characters as recurring characters.\n- Every shot MUST include them in subjects and visual_description.\n- Do not introduce new named protagonists.\n\n" if bool(_own_active) else "")
+                        + "ASSIGNED_EVENTS_JSON:\n" + json.dumps(assigned_events, ensure_ascii=False) + "\n"
+                        + "PROJECT_VISUAL_STYLE_LOCK: " + visual_style_lock + "\n"
                         + "PLAN_JSON:\n"
                         + json.dumps(plan_obj, ensure_ascii=False)
                     )
@@ -11745,6 +14875,14 @@ class PipelineWorker(QThread):
                         # try treat dict itself as shot map (unlikely)
                         pass
 
+                if _uploaded_lipsync_count and shots_list and len(shots_list) != int(_uploaded_lipsync_count):
+                    # Keep only exact, ordered one-to-one rows when the model returned extras;
+                    # missing rows use the existing deterministic fallback below.
+                    if len(shots_list) > int(_uploaded_lipsync_count):
+                        shots_list = shots_list[: int(_uploaded_lipsync_count)]
+                    else:
+                        shots_list = []
+
                 shots_generation_note = "Generated with Qwen (JSON enforced)."
                 shots_used_fallback = False
 
@@ -11763,7 +14901,7 @@ class PipelineWorker(QThread):
                             "- One shot per line, no numbering.\n"
                             "- Keep continuity, but make each line visually different from the others.\n"
                             "- The middle must progress instead of repeating the setup.\n"
-                            "- Do not keep the protagonist visible in every line; use environment-only or clue/obstacle lines when that tells the story better.\n"
+                            "- Keep recurring subjects visible when the event involves them. Do not invent environment-only cutaways merely for variety.\n"
                             "- Use the plan's arc sections and section changes.\n"
                             "- No camera labels, no shot labels, no technical prefixes.\n\n"
                             "PLAN_JSON:\n" + json.dumps(plan_obj, ensure_ascii=False)
@@ -11783,6 +14921,32 @@ class PipelineWorker(QThread):
                             manifest["paths"]["shots_retry_lines_txt"] = retry_log
                     except Exception:
                         pass
+
+                # Deterministic handoff guard: the shot LLM may stage an assigned event,
+                # but it may not silently become a second story writer.  Persist the
+                # authoritative event + style lock on each shot and restore the event
+                # when the generated description has drifted too far from it.
+                if shots_list and assigned_events:
+                    for _idx, _sh in enumerate(shots_list):
+                        if not isinstance(_sh, dict) or _idx >= len(assigned_events):
+                            continue
+                        _assigned = str(assigned_events[_idx] or '').strip()
+                        _generated = str(_sh.get('visual_description') or '').strip()
+                        _sh['assigned_event'] = _assigned
+                        _sh['visual_style_lock'] = visual_style_lock
+                        # Require at least semantic overlap with the assigned event.
+                        # If not, use the event itself rather than rendering hallucinated plot.
+                        if _assigned and (not _generated or not _story_prompt_texts_overlap(_assigned, _generated)):
+                            _sh['visual_description'] = _assigned
+                            _sh['seed'] = _assigned
+                            _sh['shot_handoff_repaired'] = True
+                        else:
+                            _sh['visual_description'] = _story_expand_character_semantics(_generated, plan_obj)
+                            _sh['seed'] = str(_sh.get('visual_description') or _assigned).strip()
+                        # Even when overlap passes, named non-human/typed identities must
+                        # remain meaningful to a standalone image model.
+                        _sh['visual_description'] = _story_expand_character_semantics(_sh.get('visual_description'), plan_obj)
+                        _sh['seed'] = str(_sh.get('visual_description') or _assigned).strip()
 
                 if shots_list and _story_shots_look_flat(shots_list):
                     shots_list = _build_local_story_fallback_shots(plan_obj, self.job.prompt, self.job.extra_info, int(n_shots), float(target_total))
@@ -11821,16 +14985,34 @@ class PipelineWorker(QThread):
                     stage_raw = sh.get("stage_directions") or {}
                     if not isinstance(stage_raw, dict):
                         stage_raw = {}
-                    cam = stage_raw.get("camera") or sh.get("camera") or "medium shot"
-                    mood = stage_raw.get("mood") or sh.get("mood") or "neutral"
-                    light = stage_raw.get("lighting") or sh.get("lighting") or "cinematic lighting"
                     purpose = stage_raw.get("purpose") or sh.get("purpose") or ""
                     visual_raw = sh.get("visual_description") or sh.get("seed") or ""
+                    _event_for_stage = str(sh.get("assigned_event") or visual_raw or sh.get("seed") or "")
+                    _derived_stage = _story_t2i_stage_for_event(_event_for_stage, stage_raw.get("camera") or sh.get("camera") or "medium shot")
+                    cam = _derived_stage.get("camera") or "medium shot"
+                    mood = _derived_stage.get("mood") or "focused"
+                    light = _derived_stage.get("lighting") or "scene-consistent natural lighting"
                     # Sanitize visual description to prevent metadata bleeding
                     visual_clean = _sanitize_visual_description(str(visual_raw))
                     subjects = sh.get("subjects")
                     if not isinstance(subjects, list):
                         subjects = []
+                    # Subject inference must survive into the standalone T2I stage.
+                    # Generated shot JSON often omits `subjects` even when the assigned
+                    # event says "they/their/both". Infer from the authoritative event
+                    # rather than expecting a downstream image model to remember prose.
+                    _inferred_subjects = _story_subjects_for_event(plan_obj, _event_for_stage)
+                    if _inferred_subjects:
+                        _seen_subject_names = {
+                            str((x.get("name") if isinstance(x, dict) else x) or "").strip().lower()
+                            for x in subjects
+                            if str((x.get("name") if isinstance(x, dict) else x) or "").strip()
+                        }
+                        for _sub in _inferred_subjects:
+                            _sn = str((_sub.get("name") if isinstance(_sub, dict) else _sub) or "").strip()
+                            if _sn and _sn.lower() not in _seen_subject_names:
+                                subjects.append(_sub)
+                                _seen_subject_names.add(_sn.lower())
                     seed = str(sh.get("seed") or visual_clean or f"{self.job.prompt} — moment {idx}").strip()
                     notes = str(sh.get("notes") or purpose or "One clear action, one subject. Keep continuity.").strip()
                     stage = {"camera": str(cam), "lighting": str(light), "mood": str(mood), "purpose": str(purpose).strip()}
@@ -11849,6 +15031,10 @@ class PipelineWorker(QThread):
                         "notes": str(notes),
                         "stage_directions": stage,
                         "visual_description": str(visual_clean),
+                        "assigned_event": str(sh.get("assigned_event") or (assigned_events[idx-1] if idx-1 < len(assigned_events) else visual_clean)).strip(),
+                        "visual_style_lock": str(sh.get("visual_style_lock") or visual_style_lock).strip(),
+                        "project_setting_anchor": _story_project_setting_anchor(plan_obj),
+                        "persistent_visual_anchor": _story_persistent_visual_anchor(plan_obj),
                         "subjects": subjects,
                         "story_section": str(sh.get("story_section") or sh.get("section") or "").strip(),
                         "section_change": str(sh.get("section_change") or sh.get("change") or "").strip(),
@@ -11919,6 +15105,21 @@ class PipelineWorker(QThread):
 
                 _fit_durations_total(out_shots, target_total, min_sec, max_sec)
 
+                # MiniMax continuation is frame-ladder based, not arbitrary seconds.
+                # Quantize the whole story together so its requested total stays as
+                # close as possible without shortening any generated transition tail.
+                try:
+                    _dur_model_key = _video_model_key((self.job.encoding or {}).get("video_model") or "")
+                    _dur_chain_on = bool(_planner_last_frame_chain_enabled(getattr(self.job, "encoding", {})))
+                    if _dur_model_key == "minimax_h3" and _dur_chain_on:
+                        _planner_fit_minimax_continuous_native_durations(
+                            out_shots,
+                            target_total,
+                            int(gen_profile.get("max_frames") or 1433),
+                        )
+                except Exception:
+                    pass
+
                 # Chunk 2: Drama curve labels + shot language rules (camera variety, meaningful close-ups, late establishing)
                 for j, _sh in enumerate(out_shots, start=1):
                     try:
@@ -11945,6 +15146,43 @@ class PipelineWorker(QThread):
                         _safe_write_json(plan_path, plan_obj)
                 except Exception:
                     pass
+
+                # LTX lip-sync needs the still images to be staged for a real visible speaker.
+                # Generated narration remains one continuous storyteller monologue; selected
+                # shots show the speaker, while the remaining shots are deliberate voice-over B-roll.
+                try:
+                    _mk_for_lipsync = _video_model_key(self.job.encoding.get("video_model") or "")
+                except Exception:
+                    _mk_for_lipsync = ""
+                if _mk_for_lipsync == "ltx23" and bool(getattr(self.job, "lipsync_enabled", False)):
+                    try:
+                        from helpers import planner_lipsync as _planner_lipsync_stage  # type: ignore
+                    except Exception:
+                        import planner_lipsync as _planner_lipsync_stage  # type: ignore
+                    out_shots, _lipsync_stage_meta = _planner_lipsync_stage.stage_shots_for_lipsync(
+                        out_shots,
+                        plan_obj,
+                        prompt=str(self.job.prompt or ""),
+                        source_mode=str(getattr(self.job, "lipsync_source", "generated") or "generated"),
+                    )
+                    if not out_shots:
+                        raise RuntimeError("LTX lip-sync staging produced an empty shot list.")
+                    if isinstance(plan_obj, dict):
+                        plan_obj["lipsync_storyteller"] = dict(_lipsync_stage_meta or {})
+                        _safe_write_json(plan_path, plan_obj)
+                    try:
+                        _speaker = str((_lipsync_stage_meta or {}).get("speaker_name") or "the storyteller")
+                        _onscreen = list((_lipsync_stage_meta or {}).get("onscreen_shot_ids") or [])
+                        self.signals.log.emit(
+                            f"[lip-sync] staged {_speaker} on-screen in {len(_onscreen)} shot(s); "
+                            "other speech windows remain natural voice-over B-roll"
+                        )
+                    except Exception:
+                        pass
+                    shots_generation_note = (
+                        f"{shots_generation_note.rstrip('.')} Added on-screen storyteller staging for LTX lip-sync."
+                    ).strip()
+
                 _safe_write_json(shots_path, out_shots)
                 manifest["paths"]["shots_json"] = shots_path
                 manifest["paths"]["shots_raw_txt"] = shots_raw_path
@@ -11988,8 +15226,8 @@ class PipelineWorker(QThread):
                     manifest.setdefault("settings", {})["n_shots"] = len(_load_shots_list(shots_path))
                 except Exception:
                     pass
-                _skip("Shots (seeded shot list)", "Offline Storyline Creator backend already wrote shots.json")
-                _set_step("Shots (seeded shot list)", "done", "Offline Storyline Creator backend reused existing shots.json")
+                _skip("Shots (seeded shot list)", "Story pipeline already wrote authoritative shots.json")
+                _set_step("Shots (seeded shot list)", "done", "Story pipeline reused authoritative shots.json")
             elif _resume_run and _resume_shots:
                 manifest["paths"]["shots_json"] = shots_path
                 if _file_ok(shots_raw_path, 1):
@@ -12031,7 +15269,7 @@ class PipelineWorker(QThread):
             # - Own Character Bible (manual 1–2) is allowed even in Own Storyline.
             # - "Use Character Bible" for downstream prompt injection means: auto OR manual.
             try:
-                _auto_cb_toggle = bool(self.job.encoding.get("character_bible_enabled", True))
+                _auto_cb_toggle = bool(self.job.encoding.get("character_bible_enabled", False))
             except Exception:
                 _auto_cb_toggle = True
 
@@ -12137,14 +15375,15 @@ class PipelineWorker(QThread):
                                 schema = """{
                   "name": "character name",
                   "taxonomy": "human",
-                  "face_traits": ["6-10 stable facial characteristics (face only)"],
-                  "hair": "hair details ONLY if clearly implied by the prompt; otherwise empty string",
-                  "outfit": "",
+                  "age": "explicit visible age/life stage from source when available, otherwise empty string",
+                  "face_traits": ["4-8 stable facial characteristics (face only)"],
+                  "hair": "stable hair details; infer a simple natural hairstyle only when needed for repeatability",
+                  "outfit": "stable outfit only when the source gives one; otherwise empty string",
                   "palette": ["2-4 colors (optional)"],
                   "vibe": ["2-3 visual adjectives (optional)"],
                   "do_not_change": ["do not invent outfits; keep clothing from the shot prompt", "no extra people", "no makeup unless explicitly requested"]
                 }"""
-                                rules = "Human character. Focus on FACE identity anchors (no outfits). Hair only if clearly implied. Never add makeup unless explicitly requested."
+                                rules = "Human character. Preserve explicit age/life stage and role (teenager, elderly, courier, soldier, etc.). Focus on stable face identity. Hair may use one simple natural repeatable description when source detail is absent. Do not invent a fashion-heavy outfit; preserve explicit clothing if supplied. Never add makeup unless explicitly requested."
 
                             # Build system prompt with correct schema
                             sys_p = f"""You are a Character Bible generator. Create a locked identity reference.
@@ -12205,8 +15444,8 @@ class PipelineWorker(QThread):
 
             if bool(_planner_use_offline_storyline_creator) and _file_ok(character_bible_path, 2):
                 manifest.setdefault("paths", {})["character_bible_json"] = character_bible_path
-                _skip("Character Bible", "Offline Storyline Creator backend already wrote character_bible.json")
-                _set_step("Character Bible", "done", "Offline Storyline Creator backend reused character_bible.json")
+                _skip("Character Bible", "Story pipeline already wrote authoritative character_bible.json")
+                _set_step("Character Bible", "done", "Story pipeline reused authoritative character_bible.json")
 
             elif _planner_use_direct_ref_edit:
                 # Direct reference-image edit runs should rely on storyline + shot prompts only.
@@ -12446,6 +15685,10 @@ class PipelineWorker(QThread):
                                 pr_final = _apply_own_character_codeword_replacements(pr_final, self.job.encoding)
                         except Exception:
                             pass
+                        try:
+                            pr_final = _cleanup_own_character_prompt_before_t2i(pr_final, self.job.encoding)
+                        except Exception:
+                            pass
                         if bool(_ref_strategy == "fireedit" and bool(_ref_files)):
                             pr_final = _apply_firered_prompt_addons(pr_final, add_environment=True)
 
@@ -12578,6 +15821,7 @@ class PipelineWorker(QThread):
                             s = re.sub(r"^\s*(?:\d+\s*[\.)]|[-*•])\s*", "", s).strip()
                             # Remove planner labels if Qwen echoes them
                             s = re.sub(r"(?i)^\s*(subject|context)\s*:\s*", "", s).strip()
+                            s = _planner_clean_generated_prompt_line(s)
                             return s
                     
                         prefix_text = _one_line(prefix_text).rstrip(".").strip()
@@ -12878,6 +16122,16 @@ class PipelineWorker(QThread):
                     prompt = str(render_prompt or spec_prompt or '').strip()
                     negative = str(render_negative or spec_negative or '').strip()
 
+                    # Final guard: never let workflow headings / markdown labels reach txt2img.
+                    try:
+                        _checked_prompt = _planner_clean_generated_prompt_line(prompt)
+                        if _checked_prompt:
+                            prompt = _checked_prompt
+                        elif spec_prompt:
+                            prompt = _planner_clean_generated_prompt_line(spec_prompt) or str(spec_prompt or '').strip()
+                    except Exception:
+                        pass
+
                     # Probe logger: capture every txt2img prompt that the planner compiles.
                     try:
                         if prompt:
@@ -12924,8 +16178,8 @@ class PipelineWorker(QThread):
             # Only regenerate when the prompt file is actually missing.
             if bool(_planner_use_offline_storyline_creator) and _file_ok(image_prompts_path, 10):
                 manifest["paths"]["image_prompts_txt"] = image_prompts_path
-                _skip("Image prompts (from shots)", "Offline Storyline Creator backend already wrote image_prompts.txt")
-                _set_step("Image prompts (from shots)", "done", "Offline Storyline Creator backend reused image_prompts.txt")
+                _skip("Image prompts (from shots)", "Story pipeline already wrote authoritative image_prompts.txt")
+                _set_step("Image prompts (from shots)", "done", "Story pipeline reused authoritative image_prompts.txt")
             elif _resume_run and _file_ok(image_prompts_path, 10):
                 manifest["paths"]["image_prompts_txt"] = image_prompts_path
                 _skip("Image prompts (from shots)", "Resume: reused existing image_prompts.txt")
@@ -13063,13 +16317,18 @@ class PipelineWorker(QThread):
 
 # Character bible (locks)
                 plan_obj = _safe_read_json(plan_path) if os.path.exists(plan_path) else {}
-                bible = [] if (not _planner_use_character_bible) else _ensure_character_bible(manifest, plan_obj)
+                # Automated storymode has one authoritative continuity bible, created by
+                # offline_storyline_creator.py. Do not create a legacy/Auto-CB-v2 bible
+                # after it. Own Character Bible remains a separate user override.
+                bible = [] if (_planner_use_offline_storyline_creator or (not _planner_use_character_bible)) else _ensure_character_bible(manifest, plan_obj)
 
-                # AUTO Character Bible v2 (hard gate): generate stable IDs + identity anchors + per-shot bindings.
-                _auto_cb_v2 = _auto_cb_v2_enabled(
-                    bool(_planner_auto_character_bible_enabled),
-                    bool(_own_active),
-                    bool(_own_storyline_enabled),
+                _auto_cb_v2 = bool(
+                    (not _planner_use_offline_storyline_creator)
+                    and _auto_cb_v2_enabled(
+                        bool(_planner_auto_character_bible_enabled),
+                        bool(_own_active),
+                        bool(_own_storyline_enabled),
+                    )
                 )
                 if _auto_cb_v2 and _HAVE_QWEN_TEXT and (_qwen_generate_text is not None):
                     try:
@@ -13095,7 +16354,9 @@ class PipelineWorker(QThread):
                                 "TASK: Create a stable AUTO Character Bible with ID binding and identity anchors for image generation. "
                                 "RULES: Character IDs must be C1, C2, C3... (stable within this run). "
                                 "Each character must include: id, optional display_name, optional role_tags, required identity_anchor. "
-                                "identity_anchor MUST describe only stable visual identity (face shape/cheekbones/nose, eye color/shape, hair color+hairstyle, skin tone, age range+build, 1-2 distinctive marks). "
+                                "identity_anchor MUST describe stable visual identity (face shape/cheekbones/nose/jaw, eye color/shape, eyebrows, hair color+hairstyle, skin tone, age range+build). "
+                                "Do not invent random distinctive marks or facial decorations just to make a character unique. "
+                                "If the user's idea/story explicitly includes tattoos, scars, freckles, face paint, clown makeup, piercings, birthmarks, markings or similar appearance details, preserve them exactly as intentional character features. "
                                 "identity_anchor MUST NOT include clothing or 'always wears' or outfits. "
                                 "Also return per-shot bindings: For each shot, specify present_characters as a list of character IDs. "
                                 "Do NOT rely on names appearing in the shot text."
@@ -13197,10 +16458,24 @@ class PipelineWorker(QThread):
                 except Exception:
                     multi_lora = ""
 
+                _qwen2511_int4_profile = None
                 if use_qwen2511:
-                    self.signals.log.emit(f"[REF] Using Qwen Edit 2511 for images (refs: {len(used_ref_files)}).")
-                    if multi_lora:
-                        self.signals.log.emit("[REF] Multi-angle LoRA detected; planner will apply it on a cadence.")
+                    try:
+                        _qwen2511_int4_profile = _qwen2511_int4_best_installed()
+                    except Exception:
+                        _qwen2511_int4_profile = None
+                    if _qwen2511_int4_profile is not None:
+                        self.signals.log.emit(
+                            f"[REF] Using Qwen Edit 2511 INT4 for images (refs: {len(used_ref_files)}; model: {_qwen2511_int4_profile.get('label')})."
+                        )
+                        if multi_lora:
+                            self.signals.log.emit(
+                                "[REF] Multi-angle LoRA detected but skipped for Qwen2511 INT4; planner will use prompt-based angle variation instead."
+                            )
+                    else:
+                        self.signals.log.emit(f"[REF] Using Qwen Edit 2511 for images (refs: {len(used_ref_files)}).")
+                        if multi_lora:
+                            self.signals.log.emit("[REF] Multi-angle LoRA detected; planner will apply it on a cadence.")
                 if use_flux_klein_edit:
                     self.signals.log.emit(f"[REF] Using Flux Klein Edit for images (refs: {len(used_ref_files)}).")
                 if use_hidream_ref_edit:
@@ -13319,7 +16594,7 @@ class PipelineWorker(QThread):
                 for i, sh in enumerate(shots, start=1):
                     sid = str(sh.get("id") or f"S{i:02d}")
 
-                    if self._stop_requested:
+                    if self._external_cancel_requested() or self._stop_requested:
                         _cancel_after_current_image = True
                         self._stop_requested = False
                         if not _cancel_log_emitted:
@@ -13577,6 +16852,16 @@ class PipelineWorker(QThread):
                             except Exception:
                                 prompt = str(seed_txt or '').strip()
                             prompt = str(prompt or '').replace("\n", " ").replace("\r", " ").replace("\\n", " ").strip()
+                        # Own Character Bible is the manual override/escape hatch. Even when
+                        # the story pipeline owns the raw prompt, preserve the established
+                        # codeword replacement behavior and never run an automatic character
+                        # bible on top of it.
+                        if bool(_own_active):
+                            try:
+                                prompt = _apply_own_character_codeword_replacements(str(prompt or ''), getattr(self.job, "encoding", {}))
+                                prompt = _cleanup_own_character_prompt_before_t2i(str(prompt or ''), getattr(self.job, "encoding", {}))
+                            except Exception:
+                                pass
                             prompt = " ".join(prompt.split())
 
                         negative = _ascii_only(str(negative or ''))
@@ -14060,10 +17345,14 @@ class PipelineWorker(QThread):
                                 prompt = _apply_own_character_codeword_replacements(str(prompt or ''), getattr(self.job, "encoding", {}))
                         except Exception:
                             pass
+                        try:
+                            prompt = _cleanup_own_character_prompt_before_t2i(str(prompt or ''), getattr(self.job, "encoding", {}))
+                        except Exception:
+                            pass
                         
                         # Auto Character Bible v2 (hard gate): append identity anchors for the characters present in this shot.
                         try:
-                            if _auto_cb_v2_enabled(bool(_planner_auto_character_bible_enabled), bool(_own_active), bool(_own_storyline_enabled)):
+                            if (not _planner_use_offline_storyline_creator) and _auto_cb_v2_enabled(bool(_planner_auto_character_bible_enabled), bool(_own_active), bool(_own_storyline_enabled)):
                                 _cm = _auto_cb_v2_char_map(manifest)
                                 _sb = _auto_cb_v2_bindings(manifest)
                                 _present = []
@@ -14123,12 +17412,14 @@ class PipelineWorker(QThread):
                     _sel = (image_model_sel or '').lower().strip()
 
                     if _sel.startswith("auto"):
-                        # Auto: keep user's last engine if available, otherwise default to Z-image GGUF
-                        pass
+                        # Auto now explicitly prefers Krea 2 when it is installed.
+                        _eng = "krea2" if _krea2_runtime_ready() else "zimage_gguf"
                     elif "z-image" in _sel and "low" in _sel:
                         _eng = "zimage_gguf"
                     elif "z-image" in _sel:
                         _eng = "zimage"
+                    elif ("krea 2" in _sel) or ("krea2" in _sel) or (_sel.startswith("krea")):
+                        _eng = "krea2"
                     elif "qwen" in _sel:
                         _eng = "qwen2512"
                     # SDXL via Diffusers
@@ -14144,7 +17435,7 @@ class PipelineWorker(QThread):
                     # (GMT Image is planned; not wired here yet)
 
                     if not _eng:
-                        _eng = "zimage_gguf"
+                        _eng = "krea2" if _krea2_runtime_ready() else "zimage_gguf"
 
                     # Chunk 4: reference-image edit workflows can override the chosen engine.
                     # Keep workflow names distinct so later expansions don't collide.
@@ -14200,6 +17491,35 @@ class PipelineWorker(QThread):
                             else:
                                 raise RuntimeError("Z-image Low Vram selected but no diffusion .gguf was found in models/Z-Image-Turbo GGUF")
                     
+                    elif str(_eng).lower().strip() == "krea2":
+                        # Krea 2 GGUF: Planner defaults = 8 steps, CFG 1, Guidance 3.5, Shift 1.15, Euler.
+                        bw, bh = 1376, 768
+                        ww, hh = _apply_aspect_to_size(bw, bh, aspect_mode)
+                        t2i_job["width"] = int(ww)
+                        t2i_job["height"] = int(hh)
+                        t2i_job["sampler"] = "auto"
+                        t2i_job["sampling_method"] = "auto"
+                        t2i_job["scheduler"] = "auto"
+                        t2i_job["scheduler_name"] = "auto"
+                        _kcfg = _krea2_effective_settings()
+                        t2i_job["steps"] = int(_kcfg.get("steps") or 8)
+                        t2i_job["cfg_scale"] = float(_kcfg.get("cfg") or 1.0)
+                        t2i_job["cfg"] = float(_kcfg.get("cfg") or 1.0)
+                        t2i_job["guidance"] = float(_kcfg.get("guidance") or 3.5)
+                        t2i_job["guidance_scale"] = float(_kcfg.get("guidance") or 3.5)
+                        t2i_job["shift"] = float(_kcfg.get("flow_shift") or 1.15)
+                        t2i_job["flow_shift"] = float(_kcfg.get("flow_shift") or 1.15)
+                        _kcfg = _krea2_effective_settings()
+                        t2i_job["diffusion_fa"] = bool(t2i_job.get("diffusion_fa", _kcfg.get("diffusion_fa", True)))
+                        t2i_job["offload"] = bool(t2i_job.get("offload", _kcfg.get("offload", False)))
+                        t2i_job["vae_tiling"] = bool(t2i_job.get("vae_tiling", _kcfg.get("vae_tiling", False)))
+                        t2i_job["verbose"] = bool(t2i_job.get("verbose", _kcfg.get("verbose", True)))
+                        t2i_job["backend"] = str(t2i_job.get("backend") or _kcfg.get("backend") or '')
+                        t2i_job["params_backend"] = str(t2i_job.get("params_backend") or _kcfg.get("params_backend") or '')
+                        t2i_job["extra_args"] = str(t2i_job.get("extra_args") or _kcfg.get("extra_args") or '')
+                        t2i_job["krea2_model"] = str(t2i_job.get("krea2_model") or _kcfg.get("model") or '')
+                        t2i_job["krea2_llm"] = str(t2i_job.get("krea2_llm") or _kcfg.get("llm") or '')
+                        t2i_job["krea2_vae"] = str(t2i_job.get("krea2_vae") or _kcfg.get("vae") or '')
                     elif str(_eng).lower().strip() == "fireedit":
                         # Locked-in for FireRed Edit: 20 steps, CFG 4, strength 0.75, Euler, 1344x768.
                         bw, bh = 1344, 768
@@ -14221,10 +17541,10 @@ class PipelineWorker(QThread):
                         _hidream_ref_count = len(list(t2i_job.get("ref_images") or t2i_job.get("refs") or []))
                         t2i_job["hidream_model_key"] = _hk
                         if str(t2i_job.get("ref_strategy") or '').strip().lower() == "hidream_ref_edit" and _hidream_ref_count > 1:
-                            t2i_job["width"] = 1920
-                            t2i_job["height"] = 1088
+                            t2i_job["width"] = 1600
+                            t2i_job["height"] = 896
                         else:
-                            bw, bh = 1280, 704
+                            bw, bh = 1600, 896
                             ww, hh = _apply_aspect_to_size(bw, bh, aspect_mode)
                             t2i_job["width"] = int(ww)
                             t2i_job["height"] = int(hh)
@@ -14244,8 +17564,8 @@ class PipelineWorker(QThread):
                             t2i_job["ref_strategy"] = "hidream_ref_edit"
                             t2i_job["keep_original_aspect"] = bool(len(used_ref_files) == 1)
                             if len(used_ref_files) > 1:
-                                t2i_job["width"] = 1920
-                                t2i_job["height"] = 1088
+                                t2i_job["width"] = 1600
+                                t2i_job["height"] = 896
 
                     elif str(_eng).lower().strip() == "lens":
                         # Lens Image uses the Lens UI defaults: 4 steps, CFG 1, offload ON, 1024 base buckets.
@@ -14378,201 +17698,244 @@ class PipelineWorker(QThread):
                     res = None
 
                     if use_qwen2511:
-                        # Call into helpers/qwen2511.py (best-effort, with fallbacks)
-                        try:
-                            from helpers import qwen2511 as _q2511  # type: ignore
-                        except Exception:
-                            import qwen2511 as _q2511  # type: ignore
-
-                        # Default test/output resolution for this chunk: 1024x576 (16:9)
-                        aspect_mode = str(self.job.encoding.get("aspect_mode") or '')
-                        _hq = bool(self.job.encoding.get("qwen2511_high_quality") or False)
-
-                        bw, bh = (1280, 720) if _hq else (1024, 576)
-
-                        qw, qh = _apply_aspect_to_size(bw, bh, aspect_mode)
-                        q_job = {
-                            "prompt": prompt,
-                            "negative_prompt": negative,
-                            "negative": negative,
-                            "seed": int(sh.get("seed_int") or _planner_seed_int_for_job(seed_txt, (self.job.encoding or {}).get("planner_job_variation_seed"), sid=sid, purpose="image") or 0),
-                            "width": int(qw),
-                            "height": int(qh),
-                            "vae_device": "cpu",
-                            "vae_on_cpu": True,
-                            "vae_cpu": True,
-                            "use_vae_on_cpu": True,
-                                                        "refs": list(used_ref_files[:2]),
-                            "ref_images": list(used_ref_files[:2]),
-                            "batch": 1,
-                            "out_file": os.path.join(images_dir, f"{self.job.job_id}_{sid}.png"),
-                        }
-
-                        # Multi-angle cadence: every 5 images, 3 become multi-angle variants.
-                        idx0 = int(i - 1) % 5
-                        do_multi = (idx0 in (0, 2, 4))
-                        if do_multi and multi_lora:
-                            q_job["lora_path"] = multi_lora
-                            q_job["lora"] = multi_lora
-                            q_job["multi_angle"] = True
-                            q_job["prompt"] = (q_job["prompt"] or '') + "\\n\\nMulti-angle variant: different camera angle of the same subject."
-
-                        # Update manifest per-shot record with ref info
-                        try:
-                            shot_map = manifest.setdefault("shots", {})
-                            rec = shot_map.get(sid) if isinstance(shot_map.get(sid), dict) else {}
-                            rec["ref_strategy"] = "qwen2511_best"
-                            rec["refs_used"] = list(used_ref_files[:2])
-                            rec["multi_angle"] = bool(do_multi and bool(multi_lora))
-                            shot_map[sid] = rec
-                        except Exception:
-                            pass
-
-                        self.signals.log.emit(f"[IMG] {sid} ({i}/{total}) [qwen2511]")
-                        # Planner-side execution: prefer sd-cli command build so VAE-on-CPU is honored.
-                        try:
-                            if hasattr(_q2511, "build_sdcli_cmd") and hasattr(_q2511, "detect_sdcli_caps"):
-                                # sd-cli path (prefer saved settings if available)
-                                sdcli_path = getattr(_q2511, "DEFAULT_SDCLI", "sd-cli.exe")
-                                try:
-                                    sp = getattr(_q2511, "SETSAVE_PATH", "")
-                                    if sp and hasattr(_q2511, "_read_jsonish"):
-                                        _s = _q2511._read_jsonish(sp)
-                                        if isinstance(_s, dict) and _s.get("sdcli_path"):
-                                            sdcli_path = str(_s.get("sdcli_path"))
-                                except Exception:
-                                    pass
-                        
-                                caps = _q2511.detect_sdcli_caps(sdcli_path)
-                        
-                                # Resolve model paths (fallback to helper defaults)
-                                try:
-                                    d = _q2511.default_model_paths() if hasattr(_q2511, "default_model_paths") else {}
-                                except Exception:
-                                    d = {}
-                                unet_path = str(d.get("unet") or '')
-                                llm_path = str(d.get("llm") or '')
-                                mmproj_path = str(d.get("mmproj") or '')
-                                vae_path = str(d.get("vae") or '')
-                                # Prefer Q5, then Q4, then any other UNet GGUF in models/qwen2511gguf/unet
-                                try:
-                                    _unet_dir = _root() / "models" / "qwen2511gguf" / "unet"
-                                    _cand = [str(x) for x in _unet_dir.glob("*.gguf") if x.is_file()] if _unet_dir.exists() else []
-                                    if _cand:
-                                        def _q2511_prio(p: str):
-                                            n = os.path.basename(p).lower()
-                                            mm = re.search(r"(?:^|[-_\s])q(\d+)(?:$|[-_\s])", n)
-                                            q = int(mm.group(1)) if mm else None
-                                            if q == 5:
-                                                return (0, n)
-                                            if q == 4:
-                                                return (1, n)
-                                            return (2, n)
-                                        _cand = sorted(_cand, key=_q2511_prio)
-                                        unet_path = str(_cand[0])
-                                except Exception:
-                                    pass
-
-                                try:
-                                    if unet_path:
-                                        self.signals.log.emit(f"[qwen2511] UNet selected: {os.path.basename(unet_path)}")
-                                except Exception:
-                                    pass
-
-                        
-                                refs = list(q_job.get("ref_images") or q_job.get("refs") or [])[:2]
-                        
-                                # Create blank canvas as image 1 (keeps ref numbering stable)
-                                tmp_blank = os.path.join(images_dir, f"_blank_{self.job.job_id}_{sid}_{int(time.time()*1000)}.png")
-                                try:
-                                    if hasattr(_q2511, "_write_blank_png"):
-                                        _q2511._write_blank_png(tmp_blank, int(q_job.get("width") or 1024), int(q_job.get("height") or 576))
-                                except Exception:
-                                    tmp_blank = ""
-                        
-                                _sm = str(q_job.get("sampling_method") or q_job.get("sampler") or "euler").strip().lower()
-                                if _sm != "euler":
-                                    _sm = "euler"
-                        
-                                # IMPORTANT: enforce VAE on CPU for VRAM headroom.
-                                _use_vae_cpu = True
-                        
-                                cmd = _q2511.build_sdcli_cmd(
-                                    sdcli_path=sdcli_path,
-                                    caps=caps,
-                                    init_img=tmp_blank,
-                                    mask_path=str(q_job.get("mask_path") or ''),
-                                    ref_images=refs,
-                                    use_increase_ref_index=True,
-                                    disable_auto_resize_ref_images=False,
-                                    prompt=str(q_job.get("prompt") or ''),
-                                    negative=str(q_job.get("negative_prompt") or q_job.get("negative") or ''),
-                                    unet_path=unet_path,
-                                    llm_path=llm_path,
-                                    mmproj_path=mmproj_path,
-                                    vae_path=vae_path,
-                                    steps=int(q_job.get("steps") or 20),
-                                    cfg=float(q_job.get("cfg") or 4.0),
-                                    seed=int(q_job.get("seed") or 0),
-                                    width=int(q_job.get("width") or 1024),
-                                    height=int(q_job.get("height") or 576),
-                                    strength=float(q_job.get("strength") or 1.0),
-                                    sampling_method=_sm,
-                                    shift=float(q_job.get("shift") or q_job.get("flow") or 2.3),
-                                    out_file=str(q_job.get("out_file") or ''),
-                                    use_vae_tiling=False,
-                                    vae_tile_size="",
-                                    vae_tile_overlap=0.0,
-                                    use_offload=False,
-                                    use_mmap=False,
-                                    use_vae_on_cpu=_use_vae_cpu,
-                                    use_clip_on_cpu=False,
-                                    use_diffusion_fa=True,
-                                    lora_model_dir=str(q_job.get("lora_model_dir") or ''),
-                                    lora_name=str(q_job.get("lora_name") or q_job.get("lora") or q_job.get("lora_path") or ''),
-                                    lora_strength=float(q_job.get("lora_strength") or q_job.get("lora_scale") or 1.0),
-                                )
-                        
-                                rc = 1
-                                try:
-                                    if hasattr(_q2511, "_run_capture"):
-                                        rc, _out_text = _q2511._run_capture(cmd)
-                                    else:
-                                        rc = os.system(" ".join([str(x) for x in cmd]))
-                                except Exception:
-                                    rc = 1
-                        
-                                out_file = str(q_job.get("out_file") or '')
-                                ok = (rc == 0 and out_file and os.path.exists(out_file))
-                                res = {"ok": bool(ok), "files": ([out_file] if ok else []), "out_file": out_file, "rc": int(rc)}
-                        
-                                try:
-                                    if tmp_blank and os.path.exists(tmp_blank):
-                                        os.remove(tmp_blank)
-                                except Exception:
-                                    pass
-                            else:
-                                raise RuntimeError("build_sdcli_cmd/detect_sdcli_caps not found")
-                        except Exception as _e:
-                            # If the user is missing the UNet GGUF, we already showed a popup; do not fall back.
+                        _int4_profile = _qwen2511_int4_best_installed()
+                        if _int4_profile is not None:
+                            aspect_mode = str(self.job.encoding.get("aspect_mode") or '')
+                            _hq = bool(self.job.encoding.get("qwen2511_high_quality") or False)
+                            bw, bh = (1280, 720) if _hq else (1024, 576)
+                            qw, qh = _apply_aspect_to_size(bw, bh, aspect_mode)
+                            _qseed = int(sh.get("seed_int") or _planner_seed_int_for_job(
+                                seed_txt, (self.job.encoding or {}).get("planner_job_variation_seed"),
+                                sid=sid, purpose="image") or 0)
+                            _qtarget = os.path.join(images_dir, f"{self.job.job_id}_{sid}.png")
+                            idx0 = int(i - 1) % 5
+                            do_multi = (idx0 in (0, 2, 4))
+                            _qprompt = str(prompt or '')
+                            if do_multi:
+                                _qprompt += "\n\nMulti-angle variant: different camera angle of the same subject."
+                            self.signals.log.emit(
+                                f"[IMG] {sid} ({i}/{total}) [Qwen2511 INT4: {_int4_profile.get('label')}]"
+                            )
+                            res = _run_qwen2511_int4_planner_image(
+                                profile=_int4_profile,
+                                prompt=_qprompt,
+                                negative=str(negative or ''),
+                                references=list(used_ref_files[:2]),
+                                output_path=_qtarget,
+                                width=int(qw),
+                                height=int(qh),
+                                seed=_QWEN2511_INT4_PLANNER_FIXED_SEED,
+                                log_func=lambda m: self.signals.log.emit(str(m)),
+                            )
                             try:
-                                if "Qwen2511: no UNet GGUF found" in str(_e):
-                                    raise
+                                shot_map = manifest.setdefault("shots", {})
+                                rec = shot_map.get(sid) if isinstance(shot_map.get(sid), dict) else {}
+                                rec["ref_strategy"] = "qwen2511_best"
+                                rec["refs_used"] = list(used_ref_files[:2])
+                                rec["multi_angle"] = bool(do_multi and bool(multi_lora))
+                                rec["qwen2511_backend"] = "int4"
+                                rec["qwen2511_int4_model"] = str(_int4_profile.get("key") or '')
+                                rec["seed_int"] = int(_QWEN2511_INT4_PLANNER_FIXED_SEED)
+                                rec["seed"] = int(_QWEN2511_INT4_PLANNER_FIXED_SEED)
+                                shot_map[sid] = rec
                             except Exception:
                                 pass
-                            # Fallback to helper entrypoints
-                            q_job["use_vae_on_cpu"] = True
-                            q_job["vae_on_cpu"] = True
-                            q_job["vae_cpu"] = True
-                            q_job["vae_device"] = "cpu"
-                            if hasattr(_q2511, "generate_one_from_job"):
-                                res = _q2511.generate_one_from_job(q_job, images_dir)
-                            elif hasattr(_q2511, "run_job"):
-                                res = _q2511.run_job(q_job, images_dir)
-                            elif hasattr(_q2511, "run"):
-                                res = _q2511.run(q_job, images_dir)
-                            else:
-                                raise RuntimeError("qwen2511 entrypoint not found (expected build_sdcli_cmd or generate_one_from_job/run_job/run)")
+                        else:
+                            # Call into helpers/qwen2511.py (best-effort, with fallbacks)
+                            try:
+                                from helpers import qwen2511 as _q2511  # type: ignore
+                            except Exception:
+                                import qwen2511 as _q2511  # type: ignore
+
+                            # Default test/output resolution for this chunk: 1024x576 (16:9)
+                            aspect_mode = str(self.job.encoding.get("aspect_mode") or '')
+                            _hq = bool(self.job.encoding.get("qwen2511_high_quality") or False)
+
+                            bw, bh = (1280, 720) if _hq else (1024, 576)
+
+                            qw, qh = _apply_aspect_to_size(bw, bh, aspect_mode)
+                            q_job = {
+                                "prompt": prompt,
+                                "negative_prompt": negative,
+                                "negative": negative,
+                                "seed": int(sh.get("seed_int") or _planner_seed_int_for_job(seed_txt, (self.job.encoding or {}).get("planner_job_variation_seed"), sid=sid, purpose="image") or 0),
+                                "width": int(qw),
+                                "height": int(qh),
+                                "vae_device": "cpu",
+                                "vae_on_cpu": True,
+                                "vae_cpu": True,
+                                "use_vae_on_cpu": True,
+                                                            "refs": list(used_ref_files[:2]),
+                                "ref_images": list(used_ref_files[:2]),
+                                "batch": 1,
+                                "out_file": os.path.join(images_dir, f"{self.job.job_id}_{sid}.png"),
+                            }
+
+                            # Multi-angle cadence: every 5 images, 3 become multi-angle variants.
+                            idx0 = int(i - 1) % 5
+                            do_multi = (idx0 in (0, 2, 4))
+                            if do_multi and multi_lora:
+                                q_job["lora_path"] = multi_lora
+                                q_job["lora"] = multi_lora
+                                q_job["multi_angle"] = True
+                                q_job["prompt"] = (q_job["prompt"] or '') + "\\n\\nMulti-angle variant: different camera angle of the same subject."
+
+                            # Update manifest per-shot record with ref info
+                            try:
+                                shot_map = manifest.setdefault("shots", {})
+                                rec = shot_map.get(sid) if isinstance(shot_map.get(sid), dict) else {}
+                                rec["ref_strategy"] = "qwen2511_best"
+                                rec["refs_used"] = list(used_ref_files[:2])
+                                rec["multi_angle"] = bool(do_multi and bool(multi_lora))
+                                shot_map[sid] = rec
+                            except Exception:
+                                pass
+
+                            self.signals.log.emit(f"[IMG] {sid} ({i}/{total}) [qwen2511]")
+                            # Planner-side execution: prefer sd-cli command build so VAE-on-CPU is honored.
+                            try:
+                                if hasattr(_q2511, "build_sdcli_cmd") and hasattr(_q2511, "detect_sdcli_caps"):
+                                    # sd-cli path (prefer saved settings if available)
+                                    sdcli_path = getattr(_q2511, "DEFAULT_SDCLI", "sd-cli.exe")
+                                    try:
+                                        sp = getattr(_q2511, "SETSAVE_PATH", "")
+                                        if sp and hasattr(_q2511, "_read_jsonish"):
+                                            _s = _q2511._read_jsonish(sp)
+                                            if isinstance(_s, dict) and _s.get("sdcli_path"):
+                                                sdcli_path = str(_s.get("sdcli_path"))
+                                    except Exception:
+                                        pass
+                        
+                                    caps = _q2511.detect_sdcli_caps(sdcli_path)
+                        
+                                    # Resolve model paths (fallback to helper defaults)
+                                    try:
+                                        d = _q2511.default_model_paths() if hasattr(_q2511, "default_model_paths") else {}
+                                    except Exception:
+                                        d = {}
+                                    unet_path = str(d.get("unet") or '')
+                                    llm_path = str(d.get("llm") or '')
+                                    mmproj_path = str(d.get("mmproj") or '')
+                                    vae_path = str(d.get("vae") or '')
+                                    # Prefer Q5, then Q4, then any other UNet GGUF in models/qwen2511gguf/unet
+                                    try:
+                                        _unet_dir = _root() / "models" / "qwen2511gguf" / "unet"
+                                        _cand = [str(x) for x in _unet_dir.glob("*.gguf") if x.is_file()] if _unet_dir.exists() else []
+                                        if _cand:
+                                            def _q2511_prio(p: str):
+                                                n = os.path.basename(p).lower()
+                                                mm = re.search(r"(?:^|[-_\s])q(\d+)(?:$|[-_\s])", n)
+                                                q = int(mm.group(1)) if mm else None
+                                                if q == 5:
+                                                    return (0, n)
+                                                if q == 4:
+                                                    return (1, n)
+                                                return (2, n)
+                                            _cand = sorted(_cand, key=_q2511_prio)
+                                            unet_path = str(_cand[0])
+                                    except Exception:
+                                        pass
+
+                                    try:
+                                        if unet_path:
+                                            self.signals.log.emit(f"[qwen2511] UNet selected: {os.path.basename(unet_path)}")
+                                    except Exception:
+                                        pass
+
+                        
+                                    refs = list(q_job.get("ref_images") or q_job.get("refs") or [])[:2]
+                        
+                                    # Create blank canvas as image 1 (keeps ref numbering stable)
+                                    tmp_blank = os.path.join(images_dir, f"_blank_{self.job.job_id}_{sid}_{int(time.time()*1000)}.png")
+                                    try:
+                                        if hasattr(_q2511, "_write_blank_png"):
+                                            _q2511._write_blank_png(tmp_blank, int(q_job.get("width") or 1024), int(q_job.get("height") or 576))
+                                    except Exception:
+                                        tmp_blank = ""
+                        
+                                    _sm = str(q_job.get("sampling_method") or q_job.get("sampler") or "euler").strip().lower()
+                                    if _sm != "euler":
+                                        _sm = "euler"
+                        
+                                    # IMPORTANT: enforce VAE on CPU for VRAM headroom.
+                                    _use_vae_cpu = True
+                        
+                                    cmd = _q2511.build_sdcli_cmd(
+                                        sdcli_path=sdcli_path,
+                                        caps=caps,
+                                        init_img=tmp_blank,
+                                        mask_path=str(q_job.get("mask_path") or ''),
+                                        ref_images=refs,
+                                        use_increase_ref_index=True,
+                                        disable_auto_resize_ref_images=False,
+                                        prompt=str(q_job.get("prompt") or ''),
+                                        negative=str(q_job.get("negative_prompt") or q_job.get("negative") or ''),
+                                        unet_path=unet_path,
+                                        llm_path=llm_path,
+                                        mmproj_path=mmproj_path,
+                                        vae_path=vae_path,
+                                        steps=int(q_job.get("steps") or 20),
+                                        cfg=float(q_job.get("cfg") or 4.0),
+                                        seed=int(q_job.get("seed") or 0),
+                                        width=int(q_job.get("width") or 1024),
+                                        height=int(q_job.get("height") or 576),
+                                        strength=float(q_job.get("strength") or 1.0),
+                                        sampling_method=_sm,
+                                        shift=float(q_job.get("shift") or q_job.get("flow") or 2.3),
+                                        out_file=str(q_job.get("out_file") or ''),
+                                        use_vae_tiling=False,
+                                        vae_tile_size="",
+                                        vae_tile_overlap=0.0,
+                                        use_offload=False,
+                                        use_mmap=False,
+                                        use_vae_on_cpu=_use_vae_cpu,
+                                        use_clip_on_cpu=False,
+                                        use_diffusion_fa=True,
+                                        lora_model_dir=str(q_job.get("lora_model_dir") or ''),
+                                        lora_name=str(q_job.get("lora_name") or q_job.get("lora") or q_job.get("lora_path") or ''),
+                                        lora_strength=float(q_job.get("lora_strength") or q_job.get("lora_scale") or 1.0),
+                                    )
+                        
+                                    rc = 1
+                                    try:
+                                        if hasattr(_q2511, "_run_capture"):
+                                            rc, _out_text = _q2511._run_capture(cmd)
+                                        else:
+                                            rc = os.system(" ".join([str(x) for x in cmd]))
+                                    except Exception:
+                                        rc = 1
+                        
+                                    out_file = str(q_job.get("out_file") or '')
+                                    ok = (rc == 0 and out_file and os.path.exists(out_file))
+                                    res = {"ok": bool(ok), "files": ([out_file] if ok else []), "out_file": out_file, "rc": int(rc)}
+                        
+                                    try:
+                                        if tmp_blank and os.path.exists(tmp_blank):
+                                            os.remove(tmp_blank)
+                                    except Exception:
+                                        pass
+                                else:
+                                    raise RuntimeError("build_sdcli_cmd/detect_sdcli_caps not found")
+                            except Exception as _e:
+                                # If the user is missing the UNet GGUF, we already showed a popup; do not fall back.
+                                try:
+                                    if "Qwen2511: no UNet GGUF found" in str(_e):
+                                        raise
+                                except Exception:
+                                    pass
+                                # Fallback to helper entrypoints
+                                q_job["use_vae_on_cpu"] = True
+                                q_job["vae_on_cpu"] = True
+                                q_job["vae_cpu"] = True
+                                q_job["vae_device"] = "cpu"
+                                if hasattr(_q2511, "generate_one_from_job"):
+                                    res = _q2511.generate_one_from_job(q_job, images_dir)
+                                elif hasattr(_q2511, "run_job"):
+                                    res = _q2511.run_job(q_job, images_dir)
+                                elif hasattr(_q2511, "run"):
+                                    res = _q2511.run(q_job, images_dir)
+                                else:
+                                    raise RuntimeError("qwen2511 entrypoint not found (expected build_sdcli_cmd or generate_one_from_job/run_job/run)")
 
                     else:
                         # stable-diffusion.cpp sd-cli backends (Flux Klein / FireRed Edit)
@@ -14693,6 +18056,25 @@ class PipelineWorker(QThread):
                             try:
                                 if (not ok) and os.path.exists(out_path) and os.path.getsize(out_path) == 0:
                                     os.remove(out_path)
+                            except Exception:
+                                pass
+                        elif _eng_now == "krea2":
+                            res = _run_krea2_planner_image(
+                                t2i_job=t2i_job,
+                                images_dir=images_dir,
+                                sid=sid,
+                                aspect_mode=aspect_mode,
+                                log_func=lambda m: self.signals.log.emit(str(m)),
+                                stop_check=lambda: bool(getattr(self, "_stop_requested", False)),
+                            )
+                            try:
+                                shot_map = manifest.setdefault("shots", {})
+                                rec = shot_map.get(sid) if isinstance(shot_map.get(sid), dict) else {}
+                                rec["image_engine"] = "krea2"
+                                rec["krea2_model"] = str(res.get("krea2_model") or t2i_job.get("krea2_model") or '')
+                                rec["krea2_llm"] = str(res.get("krea2_llm") or t2i_job.get("krea2_llm") or '')
+                                rec["krea2_vae"] = str(res.get("krea2_vae") or t2i_job.get("krea2_vae") or '')
+                                shot_map[sid] = rec
                             except Exception:
                                 pass
                         elif _eng_now == "hidream":
@@ -15042,7 +18424,7 @@ class PipelineWorker(QThread):
                     except Exception:
                         pass
 
-                    if self._stop_requested:
+                    if self._external_cancel_requested() or self._stop_requested:
                         _cancel_after_current_image = True
                         self._stop_requested = False
                         if not _cancel_log_emitted:
@@ -15095,18 +18477,22 @@ class PipelineWorker(QThread):
                     except Exception:
                         pass
 
-            # Skip if images already exist for all shots
-            try:
-                _shots_n = len(_load_shots_list(shots_path))
-                _existing = []
-                for _ext in ("*.png", "*.jpg", "*.jpeg", "*.webp", "*.bmp"):
-                    _existing.extend(list(Path(images_dir).glob(_ext)))
-                if _shots_n > 0 and len(_existing) >= _shots_n:
-                    _skip("Images (all shots)", f"{len(_existing)}/{_shots_n} images already exist")
-                else:
+            # MiniMax H3 can generate clips directly from text + optional video references.
+            # Do not force it through the planner's still-image staging pipeline.
+            if _video_model_key((self.job.encoding or {}).get("video_model") or "") == "minimax_h3":
+                _skip("Images (all shots)", "MiniMax H3 direct video workflow does not require generated start images")
+            else:
+                try:
+                    _shots_n = len(_load_shots_list(shots_path))
+                    _existing = []
+                    for _ext in ("*.png", "*.jpg", "*.jpeg", "*.webp", "*.bmp"):
+                        _existing.extend(list(Path(images_dir).glob(_ext)))
+                    if _shots_n > 0 and len(_existing) >= _shots_n:
+                        _skip("Images (all shots)", f"{len(_existing)}/{_shots_n} images already exist")
+                    else:
+                        _run("Images (all shots)", step_render_all_images, 52)
+                except Exception:
                     _run("Images (all shots)", step_render_all_images, 52)
-            except Exception:
-                _run("Images (all shots)", step_render_all_images, 52)
 
 
 
@@ -15117,7 +18503,7 @@ class PipelineWorker(QThread):
             _allow_post_image_review = bool((self.job.encoding or {}).get("allow_edit_while_running"))
             _resume_wants_image_review = bool((self.job.encoding or {}).get("planner_resume_review_existing"))
             _resume_pre_review_images_done = bool((self.job.encoding or {}).get("planner_resume_pre_review_images_done")) or _resume_pre_review_images_done
-            if ((_allow_post_image_review or _resume_wants_image_review) and not _resume_pre_review_images_done):
+            if (_video_model_key((self.job.encoding or {}).get("video_model") or "") != "minimax_h3" and (_allow_post_image_review or _resume_wants_image_review) and not _resume_pre_review_images_done):
                 self._image_review_gate(
                     output_dir=self.out_dir,
                     manifest_path=manifest_path,
@@ -15207,9 +18593,19 @@ class PipelineWorker(QThread):
                             if 0 <= _prompt_idx < len(split_i2v_clean):
                                 raw_prompt = str(split_i2v_clean[_prompt_idx]).strip()
                             else:
-                                _cycle_idx = int(idx) % max(1, len(split_i2v_clean))
-                                raw_prompt = str(split_i2v_clean[_cycle_idx]).strip()
-                                _reused = True
+                                try:
+                                    _is_mm_split0 = _video_model_key(str((enc0 or {}).get("video_model") or "")) == "minimax_h3"
+                                except Exception:
+                                    _is_mm_split0 = False
+                                if _is_mm_split0:
+                                    # Safety fallback only. MiniMax shot construction should already
+                                    # have matched the video-prompt count, so do not recycle prompt 1.
+                                    raw_prompt = str((sh.get("visual_description") if isinstance(sh, dict) else "") or "").strip()
+                                    _reused = False
+                                else:
+                                    _cycle_idx = int(idx) % max(1, len(split_i2v_clean))
+                                    raw_prompt = str(split_i2v_clean[_cycle_idx]).strip()
+                                    _reused = True
                             i2v_prompt = raw_prompt
                             i2v_negative = neg
                             schema = {
@@ -15267,6 +18663,341 @@ class PipelineWorker(QThread):
                         "schema": schema,
                     })
 
+                # MiniMax H3 deterministic prompt-builder pass.
+                # Story creation remains authoritative for WHAT happens.  The H3 builder only decides
+                # HOW the already-created beat is filmed: one project-wide visual preset, duration-aware
+                # internal shot timing, shot-flow/camera preset, native sound formatting and Ref2VA subjects.
+                _is_minimax_i2v = _video_model_key(str((enc0 or {}).get("video_model") or "")) == "minimax_h3"
+                # Own Storymode is explicitly user-authored. For MiniMax H3, keep those
+                # pasted prompts exactly as the Own Storymode pipeline produced them and
+                # bypass the deterministic H3 prompt builder entirely. Normal Planner
+                # stories still use the MiniMax prompt builder below.
+                _minimax_own_story_verbatim = bool(_is_minimax_i2v and own_storyline_enabled0)
+                if _minimax_own_story_verbatim:
+                    manifest.setdefault("settings", {})["minimax_prompt_conversion"] = "own_storyline_verbatim_bypass"
+                    try:
+                        self.signals.log.emit(
+                            f"[minimax-h3] Own Storymode: keeping {len(out_list)} pasted prompt(s) unchanged; H3 Prompt Builder bypassed"
+                        )
+                    except Exception:
+                        pass
+                if _is_minimax_i2v and out_list and not _minimax_own_story_verbatim:
+                    try:
+                        from planner_minimax_prompt_builder import (
+                            build_prompt as _mm_build_prompt,
+                            infer_project_style as _mm_infer_project_style,
+                        )
+                    except Exception:
+                        from helpers.planner_minimax_prompt_builder import (
+                            build_prompt as _mm_build_prompt,
+                            infer_project_style as _mm_infer_project_style,
+                        )
+
+                    try:
+                        _refs_meta = (((manifest.get("project") or {}).get("references") or {}))
+                        _copy_map = list(_refs_meta.get("copy_map") or [])
+                    except Exception:
+                        _copy_map = []
+                    try:
+                        _ref_desc_text = (_safe_read_text(refs_guidance_path) or "").strip()
+                    except Exception:
+                        _ref_desc_text = ""
+                    _desc_by_idx = {}
+                    try:
+                        _parts = re.split(r"(?im)^###\s+REF_(\d+)\s*:\s*[^\n]*\n", _ref_desc_text)
+                        for _pi in range(1, len(_parts), 2):
+                            try:
+                                _desc_by_idx[int(_parts[_pi])] = str(_parts[_pi + 1] or "").strip()
+                            except Exception:
+                                pass
+                    except Exception:
+                        pass
+
+                    _catalog = []
+                    for _ri, _cm in enumerate(_copy_map, start=1):
+                        if not isinstance(_cm, dict) or not bool(_cm.get("ok", False)):
+                            continue
+                        _src = str(_cm.get("src") or "")
+                        _name = Path(_src).stem.strip() or f"Reference {_ri}"
+                        _catalog.append({
+                            "subject_number": int(_ri),
+                            "name": _name,
+                            "original_filename": os.path.basename(_src),
+                            "description": str(_desc_by_idx.get(_ri, ""))[:2400],
+                        })
+
+                    def _mm_norm_name(_s):
+                        try:
+                            return re.sub(r"[^a-z0-9]+", " ", str(_s or "").lower()).strip()
+                        except Exception:
+                            return str(_s or "").lower().strip()
+
+                    def _mm_picture_bindings(_text):
+                        """Return explicit <picture N> bindings and optional `as Name` aliases.
+
+                        Own Prompts users may address MiniMax refs directly as <picture 1>,
+                        <Picture 2>, etc.  These are HARD bindings: later semantic/name
+                        matching is never allowed to drop them.
+                        """
+                        _bindings = []
+                        _aliases = {}
+                        _raw = str(_text or "")
+                        try:
+                            for _m in re.finditer(r"<\s*picture\s+(\d+)\s*>", _raw, re.I):
+                                _n = int(_m.group(1))
+                                if not any(int(c.get("subject_number") or 0) == _n for c in _catalog):
+                                    continue
+                                if _n not in _bindings:
+                                    _bindings.append(_n)
+                                # Parse a short semantic alias from constructs such as
+                                # `Use <picture 1> as Marcel and keep his identity...`.
+                                _tail = _raw[_m.end():_m.end()+120]
+                                _am = re.match(
+                                    r"\s+as\s+([A-Za-z][A-Za-z0-9'_-]*(?:\s+[A-Za-z][A-Za-z0-9'_-]*){0,2})",
+                                    _tail,
+                                    re.I,
+                                )
+                                if _am:
+                                    _alias = str(_am.group(1) or "").strip()
+                                    # Common prose immediately following the alias must not
+                                    # accidentally become part of a character name.
+                                    _alias = re.split(
+                                        r"\s+(?:and|who|that|while|then|with|walks?|runs?|stands?|sits?|rides?|drives?|shoots?|fights?|keeps?|keep)\b",
+                                        _alias,
+                                        maxsplit=1,
+                                        flags=re.I,
+                                    )[0].strip(" ,.;:-")
+                                    if _alias:
+                                        _aliases[_n] = _alias
+                        except Exception:
+                            pass
+                        return _bindings[:3], _aliases
+
+                    def _mm_refs_for_text(_text, _forced=None):
+                        # Explicit <picture N> / <Subject N> tokens always win.  Semantic
+                        # filename/name matching may only fill remaining slots.
+                        _chosen = []
+                        for _n in list(_forced or []):
+                            try:
+                                _n = int(_n)
+                            except Exception:
+                                continue
+                            if any(int(c.get("subject_number") or 0) == _n for c in _catalog) and _n not in _chosen:
+                                _chosen.append(_n)
+                        _hay = " " + _mm_norm_name(_text) + " "
+                        try:
+                            for _m in re.finditer(r"<\s*(?:Subject|picture)\s+(\d+)\s*>", str(_text or ""), re.I):
+                                _n = int(_m.group(1))
+                                if any(int(c.get("subject_number") or 0) == _n for c in _catalog) and _n not in _chosen:
+                                    _chosen.append(_n)
+                        except Exception:
+                            pass
+                        for _c in _catalog:
+                            try:
+                                _n = int(_c.get("subject_number") or 0)
+                            except Exception:
+                                continue
+                            if _n <= 0 or _n in _chosen:
+                                continue
+                            _aliases = {
+                                _mm_norm_name(_c.get("name") or ""),
+                                _mm_norm_name(Path(str(_c.get("original_filename") or "")).stem),
+                            }
+                            for _a in list(_aliases):
+                                if _a.startswith("mr "): _aliases.add(_a[3:])
+                                if _a.startswith("the "): _aliases.add(_a[4:])
+                            if any((" " + _a + " ") in _hay for _a in _aliases if len(_a) >= 3):
+                                _chosen.append(_n)
+                            if len(_chosen) >= 3:
+                                break
+                        return _chosen[:3]
+
+                    def _mm_cat(_num):
+                        for _c in _catalog:
+                            try:
+                                if int(_c.get("subject_number") or 0) == int(_num):
+                                    return _c
+                            except Exception:
+                                pass
+                        return None
+
+                    _selected_genre = str((enc0 or {}).get("minimax_story_genre_preset") or "").strip()
+                    _project_style = _selected_genre or str(((manifest.get("settings") or {}).get("minimax_prompt_builder_style") or "")).strip()
+                    if not _project_style:
+                        _project_style = _mm_infer_project_style(str(self.job.prompt or ""))
+                    manifest.setdefault("settings", {})["minimax_prompt_builder_style"] = _project_style
+                    manifest.setdefault("settings", {})["minimax_story_genre_preset"] = _selected_genre
+                    manifest.setdefault("settings", {})["minimax_prompt_conversion"] = "h3_prompt_builder_deterministic_v3"
+
+                    _debug = []
+                    _new_txt = []
+                    for _it in out_list:
+                        if not isinstance(_it, dict):
+                            continue
+                        _sid = str(_it.get("id") or "")
+                        _shrec = shot_map.get(_sid) if isinstance(shot_map.get(_sid), dict) else {}
+                        _shot_obj = None
+                        for _sx in shots:
+                            if str((_sx or {}).get("id") or "") == _sid:
+                                _shot_obj = _sx or {}
+                                break
+                        _shot_obj = _shot_obj or {}
+
+                        try:
+                            _dur = float(_shot_obj.get("duration_sec") or _shrec.get("duration_sec") or 0.0)
+                        except Exception:
+                            _dur = 0.0
+                        if _dur <= 0:
+                            try:
+                                _dur = float(_planner_minimax_clip_length_sec(enc0))
+                            except Exception:
+                                _dur = 8.0
+
+                        # The story event is authoritative for MiniMax.  In some Planner paths
+                        # visual_description can contain user instructions (for example "build a real story...")
+                        # instead of the actual shot event, so never prefer it over assigned_event.
+                        _beat_core = str(
+                            _shot_obj.get("assigned_event")
+                            or _shot_obj.get("event")
+                            or _shot_obj.get("description")
+                            or _shrec.get("assigned_event")
+                            or _shrec.get("event")
+                            or _shot_obj.get("visual_description")
+                            or _shrec.get("visual_description")
+                            or _it.get("prompt")
+                            or ""
+                        ).strip()
+                        _prog = _shot_obj.get("story_progression") if isinstance(_shot_obj.get("story_progression"), dict) else {}
+                        _purpose = str(_shot_obj.get("shot_purpose") or _shot_obj.get("story_role") or "").strip()
+
+                        # IMPORTANT: Planner metadata is context for planning, not
+                        # an on-screen action. Feeding labels such as "Shot purpose:",
+                        # "Visible change:" or "Escalation:" into MiniMax caused the
+                        # deterministic H3 builder to split them into timestamped
+                        # behavior beats. H3 could then restart/repeat the action at
+                        # ~2 seconds. The actual assigned event is the only action
+                        # text sent to the MiniMax prompt builder. story_role and
+                        # section_key are already passed separately below.
+                        _beat = _beat_core
+                        # Own Prompts can bind refs directly with <picture N>.  Parse those
+                        # BEFORE semantic matching and convert them to H3 <Subject N> tokens.
+                        # Example: `Use <picture 1> as Marcel ...` => physical ref #1,
+                        # subject name Marcel, and <Subject 1> in the compiled H3 prompt.
+                        _forced_ref_nums, _picture_aliases = _mm_picture_bindings(_beat_core + "\n" + _beat)
+                        _ref_nums = _mm_refs_for_text(_beat_core + "\n" + _beat, _forced_ref_nums)
+                        _subjects = []
+                        for _n in _ref_nums:
+                            _base_sub = _mm_cat(_n)
+                            if not isinstance(_base_sub, dict):
+                                continue
+                            _sub = dict(_base_sub)
+                            if _n in _picture_aliases:
+                                _sub["name"] = str(_picture_aliases[_n])
+                            _subjects.append(_sub)
+
+                        def _mm_picture_to_subject(_text):
+                            _out = str(_text or "")
+                            for _n in _forced_ref_nums:
+                                _out = re.sub(
+                                    rf"<\s*picture\s+{int(_n)}\s*>",
+                                    f"<Subject {int(_n)}>",
+                                    _out,
+                                    flags=re.I,
+                                )
+                                _alias = str(_picture_aliases.get(_n) or "").strip()
+                                if _alias:
+                                    _out = re.sub(
+                                        rf"(<Subject\s+{int(_n)}>)\s+as\s+{re.escape(_alias)}\b",
+                                        rf"\1 ({_alias})",
+                                        _out,
+                                        flags=re.I,
+                                    )
+                            return _out
+
+                        _beat_core = _mm_picture_to_subject(_beat_core)
+                        _beat = _mm_picture_to_subject(_beat)
+
+                        _ratio_label = str((enc0 or {}).get("format") or (enc0 or {}).get("aspect_ratio") or "16:9")
+                        _quality_label = str((enc0 or {}).get("gen_quality_preset") or "default")
+                        try:
+                            _gp = _resolve_generation_profile(
+                                (enc0 or {}).get("video_model") or "",
+                                (enc0 or {}).get("gen_quality_preset") or "",
+                                (enc0 or {}).get("planner_upscale"),
+                            )
+                            _w = int((_gp or {}).get("width") or 0)
+                            _h = int((_gp or {}).get("height") or 0)
+                            _res_label = f"{_w}x{_h}" if _w and _h else _quality_label
+                        except Exception:
+                            _res_label = _quality_label
+
+                        _built = _mm_build_prompt(
+                            project_idea=str(self.job.prompt or ""),
+                            beat_text=_beat,
+                            duration_sec=_dur,
+                            ratio=_ratio_label,
+                            resolution=_res_label,
+                            subjects=_subjects,
+                            project_style=_project_style,
+                            story_role=str(_shot_obj.get("story_role") or _shrec.get("story_role") or ""),
+                            section_key=str(_shot_obj.get("story_section_key") or _shrec.get("story_section_key") or ""),
+                            sound_enabled=True,
+                        )
+                        _cp = str((_built or {}).get("prompt") or _beat)
+                        # The selected H3 Prompt Builder preset is a hard wrapper, not an
+                        # LLM suggestion. Apply it after deterministic prompt construction
+                        # so every final MiniMax clip starts and ends with the same lock.
+                        if _selected_genre:
+                            _cp = _h3_wrap_with_selected_style_lock(
+                                _cp,
+                                _selected_genre,
+                                silent=bool(getattr(self.job, "silent", False)),
+                            )
+                        _it["prompt"] = _cp
+                        _it["minimax_ref_indices"] = list(_ref_nums)
+                        _it["schema"] = {
+                            "schema_version": int(_PLANNER_I2V_SCHEMA_VERSION),
+                            "mode": "minimax_h3_prompt_builder_v3",
+                            "reference_subject_numbers": list(_ref_nums),
+                            "wrapper_disabled": True,
+                            "builder_style": str((_built or {}).get("style") or _project_style),
+                            "builder_flow": str((_built or {}).get("flow") or ""),
+                            "builder_camera": str((_built or {}).get("camera") or ""),
+                            "builder_duration_sec": float((_built or {}).get("duration_sec") or _dur),
+                        }
+                        _shrec["i2v_prompt"] = _cp
+                        _shrec["minimax_ref_indices"] = list(_ref_nums)
+                        _shrec["i2v_schema"] = dict(_it["schema"])
+                        _shrec["i2v_schema_version"] = int(_PLANNER_I2V_SCHEMA_VERSION)
+                        shot_map[_sid] = _shrec
+                        _new_txt.append(f"{_sid}:\n{_cp}")
+                        _debug.append({
+                            "id": _sid,
+                            "duration_sec": _dur,
+                            "style": _it["schema"].get("builder_style"),
+                            "flow": _it["schema"].get("builder_flow"),
+                            "camera": _it["schema"].get("builder_camera"),
+                            "reference_subject_numbers": list(_ref_nums),
+                            "source_beat": _beat,
+                        })
+
+                    if _new_txt:
+                        out_txt = _new_txt
+                    _mm_debug_path = os.path.join(story_dir, "minimax_prompt_builder_debug.json")
+                    try:
+                        _safe_write_json(_mm_debug_path, {
+                            "project_style": _project_style,
+                            "source": "root/h3_prompt_builder presets + Planner story beats",
+                            "shots": _debug,
+                        })
+                        manifest.setdefault("paths", {})["minimax_prompt_builder_debug_json"] = _mm_debug_path
+                    except Exception:
+                        pass
+                    self.signals.log.emit(
+                        f"[minimax-h3] H3 Prompt Builder assembled {len(_debug)} prompt(s); "
+                        f"project style={_project_style}; no per-shot prompt-rewrite LLM pass"
+                    )
+
                 _safe_write_text(i2v_prompts_path, "\n\n".join(out_txt).strip() + "\n")
                 _safe_write_json(i2v_prompts_json, {"schema_version": int(_PLANNER_I2V_SCHEMA_VERSION), "shots": out_list})
 
@@ -15282,8 +19013,8 @@ class PipelineWorker(QThread):
             if (not _split_i2v_forces_regen) and bool(_planner_use_offline_storyline_creator) and _file_ok(i2v_prompts_path, 10) and _file_ok(i2v_prompts_json, 10) and _planner_i2v_prompts_are_current(i2v_prompts_json):
                 manifest["paths"]["i2v_prompts_txt"] = i2v_prompts_path
                 manifest["paths"]["i2v_prompts_json"] = i2v_prompts_json
-                _skip("I2V prompts (from shots)", "Offline Storyline Creator backend already wrote i2v prompts")
-                _set_step("I2V prompts (from shots)", "done", "Offline Storyline Creator backend reused i2v prompt files")
+                _skip("I2V prompts (from shots)", "Story pipeline already wrote authoritative i2v prompts")
+                _set_step("I2V prompts (from shots)", "done", "Story pipeline reused authoritative i2v prompt files")
             elif (not _split_i2v_forces_regen) and _file_ok(i2v_prompts_path, 10) and _file_ok(i2v_prompts_json, 10) and _planner_i2v_prompts_are_current(i2v_prompts_json):
                 _skip("I2V prompts (from shots)", "i2v prompts already exist")
             else:
@@ -15294,13 +19025,530 @@ class PipelineWorker(QThread):
                         pass
                 _run("I2V prompts (from shots)", step_i2v_prompts, 70)
 
+            # MiniMax H3 optional automatic reference-sheet pass.
+            # This intentionally runs AFTER I2V prompt creation so the Planner can decide which
+            # bible subjects really recur in the final clip list, then bind only those sheets to
+            # the clips that mention them.
+            def step_minimax_create_ref_sheets() -> None:
+                if _video_model_key(str((self.job.encoding or {}).get("video_model") or "")) != "minimax_h3":
+                    return
+                if not bool((self.job.encoding or {}).get("create_ref_sheets_enabled")):
+                    return
+
+                project = manifest.setdefault("project", {})
+                refs_meta = project.setdefault("references", {})
+                shot_map_now = manifest.get("shots") if isinstance(manifest.get("shots"), dict) else {}
+                shots_now = _load_shots_list(shots_path) or []
+                i2v_prompts_path_local = i2v_prompts_path
+                i2v_prompts_json_local = i2v_prompts_json
+
+                def _strip_auto_ref_sheet_state(reason: str = "") -> None:
+                    _auto_meta = refs_meta.get("auto_ref_sheets") if isinstance(refs_meta.get("auto_ref_sheets"), list) else []
+                    _auto_nums = set()
+                    _auto_files = set()
+                    for _it in _auto_meta:
+                        if not isinstance(_it, dict):
+                            continue
+                        try:
+                            _n = int(_it.get("subject_number") or 0)
+                        except Exception:
+                            _n = 0
+                        if _n > 0:
+                            _auto_nums.add(_n)
+                        _fp = str(_it.get("file") or "").strip()
+                        if _fp:
+                            _auto_files.add(_fp)
+                    _copied = []
+                    for _p in list(refs_meta.get("copied_files") or []):
+                        _ps = str(_p or "").strip()
+                        if _ps and _ps not in _auto_files:
+                            _copied.append(_ps)
+                    refs_meta["copied_files"] = list(_copied)
+                    refs_meta["ref_count"] = len(_copied)
+                    refs_meta["auto_ref_sheets"] = []
+                    refs_meta["auto_ref_sheet_count"] = 0
+                    try:
+                        refs_meta.pop("auto_ref_sheet_dir", None)
+                    except Exception:
+                        pass
+                    try:
+                        manifest.get("paths", {}).pop("auto_ref_sheets_dir", None)
+                    except Exception:
+                        pass
+                    for _sid, _rec in list(shot_map_now.items()):
+                        if not isinstance(_rec, dict):
+                            continue
+                        _prompt = str(_rec.get("i2v_prompt") or _rec.get("prompt") or "")
+                        if _prompt and _auto_nums:
+                            for _n in sorted(_auto_nums, reverse=True):
+                                try:
+                                    _prompt = re.sub(rf"(?im)^\s*<\s*Subject\s+{int(_n)}\s*>\s+is\s+.*?reference\s+image\s+{int(_n)}.*(?:\n|$)", "", _prompt)
+                                except Exception:
+                                    pass
+                                try:
+                                    _prompt = re.sub(rf"<\s*Subject\s+{int(_n)}\s*>\s+", "", _prompt, flags=re.I)
+                                except Exception:
+                                    pass
+                            try:
+                                _prompt = re.sub(r"(?is)^subject_definitions:\s*\n", "", _prompt, count=1)
+                            except Exception:
+                                pass
+                            try:
+                                _prompt = re.sub(r"\n{3,}", "\n\n", _prompt).strip()
+                            except Exception:
+                                _prompt = _prompt.strip()
+                            if _prompt:
+                                _rec["i2v_prompt"] = _prompt
+                        try:
+                            _prev = [int(x) for x in list(_rec.get("minimax_ref_indices") or [])]
+                        except Exception:
+                            _prev = []
+                        if _auto_nums:
+                            _prev = [x for x in _prev if x not in _auto_nums]
+                        _rec["minimax_ref_indices"] = _prev[:3]
+                        for _k in ("auto_ref_sheet_subject_numbers", "auto_ref_sheet_names", "ts_auto_ref_sheet_bind"):
+                            try:
+                                _rec.pop(_k, None)
+                            except Exception:
+                                pass
+                        shot_map_now[_sid] = _rec
+                    manifest["shots"] = shot_map_now
+                    if shots_now:
+                        _out_txt = []
+                        _out_json = []
+                        for _idx, _sh in enumerate(shots_now, start=1):
+                            _sid = str((_sh or {}).get("id") or f"S{_idx:02d}").strip()
+                            _rec = shot_map_now.get(_sid) if isinstance(shot_map_now.get(_sid), dict) else {}
+                            _prompt = str(_rec.get("i2v_prompt") or _rec.get("prompt") or "")
+                            _out_txt.append(f"{_sid}:\n{_prompt}")
+                            _out_json.append({
+                                "id": _sid,
+                                "prompt": _prompt,
+                                "negative": str(_rec.get("i2v_negative") or ""),
+                                "schema": _rec.get("i2v_schema") if isinstance(_rec.get("i2v_schema"), dict) else {},
+                                "minimax_ref_indices": list(_rec.get("minimax_ref_indices") or []),
+                            })
+                        _safe_write_text(i2v_prompts_path_local, "\n\n".join(_out_txt).strip() + "\n")
+                        _safe_write_json(i2v_prompts_json_local, {"schema_version": int(_PLANNER_I2V_SCHEMA_VERSION), "shots": _out_json})
+                    if reason:
+                        manifest.setdefault("settings", {})["create_ref_sheets_result"] = reason
+                    _safe_write_json(manifest_path, manifest)
+
+                # If the user already supplied MiniMax references, those are authoritative.
+                # Do not generate duplicate auto sheets on top of them.
+                _user_mm_refs = []
+                try:
+                    _user_mm_refs = [str(x) for x in list(((self.job.attachments or {}).get("minimax_video_refs") or [])) if str(x or "").strip()]
+                except Exception:
+                    _user_mm_refs = []
+                if not _user_mm_refs:
+                    try:
+                        _user_mm_refs = [str(x) for x in list(((self.job.encoding or {}).get("minimax_video_refs") or [])) if str(x or "").strip()]
+                    except Exception:
+                        _user_mm_refs = []
+                if _user_mm_refs:
+                    _strip_auto_ref_sheet_state("skipped_user_refs_present")
+                    self.signals.log.emit("[minimax-refsheet] MiniMax refs were supplied by the user; skipping auto ref-sheet creation and using only the provided refs")
+                    return
+
+                if not _krea2_runtime_ready():
+                    raise RuntimeError(
+                        "Create ref sheet(s) is enabled, but Krea 2 is not ready. "
+                        "Install/configure Krea 2 first or turn this Planner option off."
+                    )
+
+                bible = project.get("character_bible") if isinstance(project.get("character_bible"), list) else []
+                bible = [x for x in bible if isinstance(x, dict)]
+
+                def _norm_name(v: Any) -> str:
+                    return re.sub(r"\s+", " ", str(v or "").strip())
+
+                def _name_hits(text: str, name: str) -> bool:
+                    name = _norm_name(name)
+                    if not name:
+                        return False
+                    try:
+                        return bool(re.search(r"(?<![A-Za-z0-9_])" + re.escape(name) + r"(?![A-Za-z0-9_])", str(text or ""), re.I))
+                    except Exception:
+                        return name.lower() in str(text or "").lower()
+
+                def _subject_description(c: Dict[str, Any]) -> str:
+                    # Auto Character Bible v2 gives us the strongest source: one stable,
+                    # clothing-free visual identity anchor. Prefer that verbatim over trying
+                    # to reconstruct identity from the older Character Bible fields.
+                    _anchor = str(c.get("identity_anchor") or "").strip()
+                    _role_tags = c.get("role_tags") if isinstance(c.get("role_tags"), list) else []
+                    if _anchor:
+                        _bits = [str(x).strip() for x in _role_tags if str(x).strip()]
+                        _bits.append(_anchor)
+                        return ", ".join(_bits)
+                    tax = str(c.get("taxonomy") or "human").strip().lower()
+                    parts: List[str] = []
+                    role = str(c.get("role") or "").strip()
+                    if role:
+                        parts.append(role)
+                    if tax == "animal":
+                        for v in (
+                            c.get("species"),
+                            ((c.get("anatomy") or {}).get("body_type") if isinstance(c.get("anatomy"), dict) else ""),
+                            ((c.get("anatomy") or {}).get("size_relative") if isinstance(c.get("anatomy"), dict) else ""),
+                            ((c.get("coat") or {}).get("color_primary") if isinstance(c.get("coat"), dict) else ""),
+                            ((c.get("coat") or {}).get("color_secondary") if isinstance(c.get("coat"), dict) else ""),
+                            ((c.get("coat") or {}).get("texture") if isinstance(c.get("coat"), dict) else ""),
+                            ((c.get("facial") or {}).get("eyes") if isinstance(c.get("facial"), dict) else ""),
+                            ((c.get("facial") or {}).get("ears") if isinstance(c.get("facial"), dict) else ""),
+                            ((c.get("limbs") or {}).get("tail") if isinstance(c.get("limbs"), dict) else ""),
+                        ):
+                            if str(v or "").strip():
+                                parts.append(str(v).strip())
+                    elif tax == "creature":
+                        for v in (c.get("base_anatomy"),):
+                            if str(v or "").strip():
+                                parts.append(str(v).strip())
+                        sc = c.get("skin_coat") if isinstance(c.get("skin_coat"), dict) else {}
+                        for v in (sc.get("covering"), sc.get("texture")):
+                            if str(v or "").strip():
+                                parts.append(str(v).strip())
+                        for v in list(sc.get("colors") or []) + list(c.get("distinctive_features") or []) + list(c.get("face_head") or []):
+                            if str(v or "").strip():
+                                parts.append(str(v).strip())
+                    else:
+                        for v in (c.get("age"), c.get("hair"), c.get("outfit")):
+                            if str(v or "").strip():
+                                parts.append(str(v).strip())
+                        for v in list(c.get("face_traits") or []) + list(c.get("vibe") or []):
+                            if str(v or "").strip():
+                                parts.append(str(v).strip())
+                    for v in list(c.get("palette") or []) + list(c.get("do_not_change") or []):
+                        if str(v or "").strip():
+                            parts.append(str(v).strip())
+                    # Keep the prompt focused; repeated bible fragments do not help Krea.
+                    uniq: List[str] = []
+                    for v in parts:
+                        vv = str(v or "").strip(" ,.;")
+                        if vv and vv.lower() not in {x.lower() for x in uniq}:
+                            uniq.append(vv)
+                    return ", ".join(uniq[:18])
+
+                # Decide who gets a sheet. IMPORTANT: the Planner/LLM does NOT get a
+                # "reference needed?" vote here. With this toggle enabled, a recurring
+                # bound character is an automatic reference subject.
+                candidates: List[Dict[str, Any]] = []
+                important_role_terms = (
+                    "main", "lead", "protagonist", "antagonist", "villain", "hero", "heroine",
+                    "companion", "sidekick", "partner", "co-star", "costar", "recurring", "primary",
+                )
+
+                # Strongest source: Auto Character Bible v2. It already knows exactly which
+                # stable character ID is present in each shot, even when the prompt compiler
+                # later replaces a display name such as Alex with "the person".
+                _acb = project.get("auto_character_bible_v2") if isinstance(project.get("auto_character_bible_v2"), dict) else {}
+                _acb_chars = _acb.get("characters") if isinstance(_acb.get("characters"), list) else []
+                _acb_bind = _acb.get("shot_bindings") if isinstance(_acb.get("shot_bindings"), dict) else {}
+                _clip_ids_by_cid: Dict[str, List[str]] = {}
+                for _sid, _ids in _acb_bind.items():
+                    if not isinstance(_ids, list):
+                        continue
+                    for _cid in _ids:
+                        _cid = str(_cid or "").strip()
+                        if _cid:
+                            _clip_ids_by_cid.setdefault(_cid, []).append(str(_sid))
+                for _c0 in _acb_chars:
+                    if not isinstance(_c0, dict):
+                        continue
+                    _cid = str(_c0.get("id") or "").strip()
+                    if not _cid:
+                        continue
+                    _clip_ids = list(dict.fromkeys(_clip_ids_by_cid.get(_cid) or []))
+                    _role_tags = [str(x).strip() for x in (_c0.get("role_tags") or []) if str(x).strip()] if isinstance(_c0.get("role_tags"), list) else []
+                    _role_low = " ".join(_role_tags).lower()
+                    _role_important = any(t in _role_low for t in important_role_terms)
+                    if len(_clip_ids) < 2 and not (_role_important and len(_clip_ids) >= 1):
+                        continue
+                    _cc = dict(_c0)
+                    _display = _norm_name(_cc.get("display_name"))
+                    _cc["name"] = _display or _cid
+                    _cc["role"] = ", ".join(_role_tags)
+                    _cc.setdefault("taxonomy", "human")
+                    _cc["_clip_ids"] = _clip_ids
+                    _cc["_source"] = "auto_character_bible_v2"
+                    candidates.append(_cc)
+
+                # Fallback for planner modes where Auto Character Bible v2 is unavailable:
+                # use the older Character Bible and count occurrences across the actual final
+                # I2V/shot text. This still treats 2+ occurrences as mandatory.
+                if not candidates:
+                    for c in bible:
+                        name = _norm_name(c.get("name"))
+                        if not name or name.lower() in ("character", "person", "subject"):
+                            continue
+                        clip_ids: List[str] = []
+                        for idx, sh in enumerate(shots_now, start=1):
+                            sid = str((sh or {}).get("id") or f"S{idx:02d}").strip()
+                            rec = shot_map_now.get(sid) if isinstance(shot_map_now.get(sid), dict) else {}
+                            hay = "\n".join([
+                                str(rec.get("i2v_prompt") or ""),
+                                str(rec.get("prompt") or ""),
+                                str((sh or {}).get("assigned_event") or ""),
+                                str((sh or {}).get("event") or ""),
+                                str((sh or {}).get("description") or ""),
+                                str((sh or {}).get("visual_description") or ""),
+                            ])
+                            if _name_hits(hay, name):
+                                clip_ids.append(sid)
+                        role_low = str(c.get("role") or "").lower()
+                        role_important = any(t in role_low for t in important_role_terms)
+                        if len(clip_ids) >= 2 or (role_important and len(clip_ids) >= 1):
+                            cc = dict(c)
+                            cc["_clip_ids"] = list(dict.fromkeys(clip_ids))
+                            cc["_source"] = "legacy_character_bible"
+                            candidates.append(cc)
+
+                # Last deterministic fallback: the story plan's named characters. This is
+                # useful if Character Bible generation was skipped/failed but the Planner still
+                # created a named recurring cast (for example Alex in eight shots).
+                if not candidates:
+                    try:
+                        _plan_for_refs = _safe_read_json(plan_path) if os.path.isfile(plan_path) else {}
+                        _plan_chars = _plan_characters(_plan_for_refs)
+                    except Exception:
+                        _plan_chars = []
+                    for _pc in (_plan_chars or []):
+                        if not isinstance(_pc, dict):
+                            continue
+                        _pname = _norm_name(_pc.get("name"))
+                        if not _pname or _pname.lower() in ("character", "person", "subject"):
+                            continue
+                        _clip_ids: List[str] = []
+                        for _idx, _sh in enumerate(shots_now, start=1):
+                            _sid = str((_sh or {}).get("id") or f"S{_idx:02d}").strip()
+                            _rec = shot_map_now.get(_sid) if isinstance(shot_map_now.get(_sid), dict) else {}
+                            _hay = "\n".join([
+                                str(_rec.get("i2v_prompt") or ""),
+                                str(_rec.get("prompt") or ""),
+                                str((_sh or {}).get("assigned_event") or ""),
+                                str((_sh or {}).get("event") or ""),
+                                str((_sh or {}).get("description") or ""),
+                                str((_sh or {}).get("visual_description") or ""),
+                            ])
+                            if _name_hits(_hay, _pname):
+                                _clip_ids.append(_sid)
+                        _prole = str(_pc.get("role") or "").strip()
+                        _role_important = any(t in _prole.lower() for t in important_role_terms)
+                        if len(_clip_ids) >= 2 or (_role_important and len(_clip_ids) >= 1):
+                            _desc = str(_pc.get("description") or "").strip()
+                            candidates.append({
+                                "name": _pname,
+                                "role": _prole,
+                                "taxonomy": _detect_character_taxonomy((_prole + " " + _desc).strip()),
+                                "identity_anchor": _desc,
+                                "_clip_ids": list(dict.fromkeys(_clip_ids)),
+                                "_source": "story_plan",
+                            })
+
+                if not candidates:
+                    self.signals.log.emit("[minimax-refsheet] no recurring named/bound subjects found; no sheet created")
+                    manifest.setdefault("settings", {})["create_ref_sheets_result"] = "no_recurring_subjects"
+                    _safe_write_json(manifest_path, manifest)
+                    return
+
+                # On resume/re-run, remove the previous auto-sheet entries from the physical pool first.
+                # They are added back below in stable order, which prevents duplicate refs and subject-number drift.
+                _old_auto_meta = refs_meta.get("auto_ref_sheets") if isinstance(refs_meta.get("auto_ref_sheets"), list) else []
+                _old_auto_files = {str(x.get("file") or "") for x in _old_auto_meta if isinstance(x, dict) and str(x.get("file") or "")}
+                copied_files = [
+                    str(x) for x in list(refs_meta.get("copied_files") or [])
+                    if x and os.path.isfile(str(x)) and str(x) not in _old_auto_files
+                ]
+                # Preserve user refs first. Auto sheets occupy whatever MiniMax slots remain (max 9).
+                slots_left = max(0, 9 - len(copied_files))
+                if slots_left <= 0:
+                    self.signals.log.emit("[minimax-refsheet] MiniMax reference pool already contains 9 images; auto sheets skipped")
+                    manifest.setdefault("settings", {})["create_ref_sheets_result"] = "reference_pool_full"
+                    _safe_write_json(manifest_path, manifest)
+                    return
+                candidates = candidates[:slots_left]
+
+                refs_dir = os.path.join(story_dir, "auto_ref_sheets")
+                os.makedirs(refs_dir, exist_ok=True)
+                existing_meta = refs_meta.get("auto_ref_sheets") if isinstance(refs_meta.get("auto_ref_sheets"), list) else []
+                existing_by_name = {str(x.get("name") or "").strip().lower(): x for x in existing_meta if isinstance(x, dict)}
+                generated: List[Dict[str, Any]] = []
+
+                for ci, c in enumerate(candidates, start=1):
+                    if self._external_cancel_requested() or self._stop_requested:
+                        raise RuntimeError("Cancelled by user.")
+                    name = _norm_name(c.get("name"))
+                    tax = str(c.get("taxonomy") or "human").strip().lower()
+                    desc = _subject_description(c)
+                    slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", name).strip("_") or f"subject_{ci:02d}"
+                    out_file = os.path.join(refs_dir, f"{slug}_ref_sheet.png")
+                    desc_fp = _sha1_text(json.dumps({"name": name, "taxonomy": tax, "description": desc}, sort_keys=True, ensure_ascii=False))
+                    old = existing_by_name.get(name.lower()) or {}
+                    reuse = bool(
+                        str(old.get("fingerprint") or "") == desc_fp
+                        and str(old.get("file") or "")
+                        and os.path.isfile(str(old.get("file") or ""))
+                        and os.path.getsize(str(old.get("file") or "")) >= 1024
+                    )
+                    if reuse:
+                        out_file = str(old.get("file"))
+                        self.signals.log.emit(f"[minimax-refsheet] {name}: reusing existing sheet")
+                    else:
+                        type_word = "person" if tax == "human" else ("animal" if tax == "animal" else "creature")
+                        prompt = (
+                            f"Professional reference sheet for one single {type_word} named {name}. "
+                            f"Identity and design: {desc or 'preserve one unmistakably consistent identity and design'}. "
+                            "Show the exact same individual in three clearly separated panels only: "
+                            "panel 1 full-body front view, panel 2 full-body three-quarter view, panel 3 close-up face or head portrait. "
+                            "Same face, same body proportions, same hair or coat, same clothing or markings, same colors and distinctive features in every panel. "
+                            "Neutral clean studio background, even reference lighting, realistic high detail, unobstructed anatomy. "
+                            "Add clear readable labels beneath the panels exactly: FRONT VIEW, 3/4 VIEW, CLOSE-UP. "
+                            "This is one reference sheet of one individual, not three different characters, no extra people, no crowd, no duplicated subject."
+                        )
+                        self.signals.stage.emit(f"Create ref sheet(s) — {name} ({ci}/{len(candidates)})")
+                        self.signals.log.emit(f"[minimax-refsheet] FORCED recurring subject -> creating Krea 2 sheet for {name}; source={c.get('_source') or 'bible'}; clips={','.join(c.get('_clip_ids') or [])}")
+                        res = _run_krea2_planner_image(
+                            t2i_job={
+                                "engine": "krea2",
+                                "prompt": prompt,
+                                "negative_prompt": "multiple different characters, identity mismatch, different face, different outfit, cropped body, extra limbs, extra subject, crowd",
+                                "width": 1376,
+                                "height": 768,
+                                "seed": -1,
+                                "out_file": out_file,
+                            },
+                            images_dir=refs_dir,
+                            sid=f"refsheet_{slug}",
+                            aspect_mode="landscape",
+                            log_func=lambda m: self.signals.log.emit(str(m)),
+                            stop_check=lambda: bool(getattr(self, "_stop_requested", False)),
+                        )
+                        out_file = str(res.get("out_file") or out_file)
+
+                    subject_num = len(copied_files) + 1
+                    copied_files.append(out_file)
+                    generated.append({
+                        "name": name,
+                        "taxonomy": tax,
+                        "role": str(c.get("role") or ""),
+                        "file": out_file,
+                        "subject_number": int(subject_num),
+                        "clip_ids": list(c.get("_clip_ids") or []),
+                        "fingerprint": desc_fp,
+                        "description": desc,
+                    })
+                    try:
+                        self.signals.asset_created.emit(out_file)
+                    except Exception:
+                        pass
+
+                refs_meta["copied_files"] = list(copied_files)
+                refs_meta["ref_count"] = len(copied_files)
+                refs_meta["auto_ref_sheets"] = generated
+                refs_meta["auto_ref_sheet_dir"] = refs_dir
+                refs_meta["auto_ref_sheet_count"] = len(generated)
+                refs_meta["strategy"] = "user_plus_auto_ref_sheets" if len(copied_files) > len(generated) else "auto_ref_sheets"
+                manifest.setdefault("paths", {})["auto_ref_sheets_dir"] = refs_dir
+
+                # Bind only the relevant auto sheets to each shot. Existing user-ref Subject bindings
+                # stay untouched; the auto subject token is inserted only when that bible name occurs.
+                by_name = {str(x.get("name") or "").strip().lower(): x for x in generated}
+                out_txt2: List[str] = []
+                out_json2: List[Dict[str, Any]] = []
+                for idx, sh in enumerate(shots_now, start=1):
+                    sid = str((sh or {}).get("id") or f"S{idx:02d}").strip()
+                    rec = shot_map_now.get(sid) if isinstance(shot_map_now.get(sid), dict) else {}
+                    prompt = str(rec.get("i2v_prompt") or rec.get("prompt") or "")
+                    matched_nums: List[int] = []
+                    auto_defs: List[str] = []
+                    for nm, meta in by_name.items():
+                        name = str(meta.get("name") or "").strip()
+                        _relevant_here = bool(sid in list(meta.get("clip_ids") or [])) or _name_hits(prompt, name)
+                        if not _relevant_here:
+                            continue
+                        sn = int(meta.get("subject_number") or 0)
+                        if sn <= 0:
+                            continue
+                        # Replace the first plain-name occurrence with an explicit MiniMax subject token.
+                        token = f"<Subject {sn}> {name}"
+                        try:
+                            prompt2, nrep = re.subn(
+                                r"(?<![A-Za-z0-9_])" + re.escape(name) + r"(?![A-Za-z0-9_])",
+                                lambda _m: token,
+                                prompt,
+                                count=1,
+                                flags=re.I,
+                            )
+                        except Exception:
+                            prompt2, nrep = prompt, 0
+                        if nrep > 0:
+                            prompt = prompt2
+                        elif token.lower() not in prompt.lower():
+                            # The final I2V detector found the subject in shot metadata but not in the
+                            # formatted prompt body. Add a compact binding line rather than dropping the ref.
+                            prompt = f"{token} is the recurring subject matching reference image {sn}.\n" + prompt
+                        matched_nums.append(sn)
+                        auto_defs.append(f"<Subject {sn}> is {name}, matching reference image {sn}; preserve the exact identity and design from that reference sheet.")
+
+                    if auto_defs:
+                        # Put definitions at the top so the H3 prompt remains readable while the tagged
+                        # occurrence in detailed_description controls the per-shot physical ref selection.
+                        prompt = "subject_definitions:\n" + "\n".join(auto_defs) + "\n" + prompt
+                        prev_indices = []
+                        try:
+                            prev_indices = [int(x) for x in list(rec.get("minimax_ref_indices") or [])]
+                        except Exception:
+                            prev_indices = []
+                        for sn in matched_nums:
+                            if sn not in prev_indices:
+                                prev_indices.append(sn)
+                        rec["minimax_ref_indices"] = prev_indices[:3]
+                        rec["auto_ref_sheet_subject_numbers"] = list(matched_nums[:3])
+                        rec["auto_ref_sheet_names"] = [str(by_name[nm].get("name") or "") for nm in by_name if int(by_name[nm].get("subject_number") or 0) in matched_nums]
+                        rec["i2v_prompt"] = prompt
+                        rec["ts_auto_ref_sheet_bind"] = time.time()
+                        shot_map_now[sid] = rec
+                    out_txt2.append(f"{sid}:\n{prompt}")
+                    out_json2.append({
+                        "id": sid,
+                        "prompt": prompt,
+                        "negative": str(rec.get("i2v_negative") or ""),
+                        "schema": rec.get("i2v_schema") if isinstance(rec.get("i2v_schema"), dict) else {},
+                        "minimax_ref_indices": list(rec.get("minimax_ref_indices") or []),
+                    })
+
+                manifest["shots"] = shot_map_now
+                manifest.setdefault("settings", {})["create_ref_sheets_result"] = "done"
+                manifest["settings"]["create_ref_sheets_count"] = len(generated)
+                _safe_write_text(i2v_prompts_path, "\n\n".join(out_txt2).strip() + "\n")
+                _safe_write_json(i2v_prompts_json, {"schema_version": int(_PLANNER_I2V_SCHEMA_VERSION), "shots": out_json2})
+                _safe_write_json(manifest_path, manifest)
+                self.signals.log.emit(f"[minimax-refsheet] created/reused {len(generated)} sheet(s) and updated per-shot MiniMax bindings")
+
+            if _video_model_key(str((self.job.encoding or {}).get("video_model") or "")) == "minimax_h3" and bool((self.job.encoding or {}).get("create_ref_sheets_enabled")):
+                _run("Create ref sheet(s)", step_minimax_create_ref_sheets, 74)
+
             # Step F: Video clips (HunyuanVideo 1.5)
             # Creates stable per-shot MP4s for later assembly (Chunk 6).
             clips_manifest_path = os.path.join(clips_dir, "clips_manifest.json")
 
             def _hunyuan15_env_python() -> Path:
-                # MUST use python.exe from the tool's own /.hunyuan15_env/
-                return _root() / ".hunyuan15_env" / "Scripts" / "python.exe"
+                # Current portable installer location: <root>/environments/.hunyuan15_official/
+                # Keep older Hunyuan folders as fallbacks so old installs do not break.
+                candidates = [
+                    _root() / "environments" / ".hunyuan15_official" / "Scripts" / "python.exe",
+                    _root() / "environments" / ".hunyuan15_official" / "python.exe",
+                    _root() / "environments" / ".hunyuan15_env" / "Scripts" / "python.exe",
+                    _root() / ".hunyuan15_env" / "Scripts" / "python.exe",
+                ]
+                for cand in candidates:
+                    try:
+                        if cand.exists():
+                            return cand
+                    except Exception:
+                        pass
+                return candidates[0]
 
             def _run_hunyuan15_clip(*, prompt: str, negative: str, image_path: str, out_path: str,
                                     fps: int, frames: int, steps: int, seed: Optional[int],
@@ -15344,6 +19592,647 @@ class PipelineWorker(QThread):
                     args += ["--seed", str(int(seed))]
                 # Run
                 subprocess.run(args, cwd=str(_root()), check=True)
+
+            def _planner_profile_wh(prof: Dict[str, Any]) -> Tuple[int, int]:
+                aspect_mode = str((self.job.encoding or {}).get("aspect_mode") or "landscape")
+                if aspect_mode == "portrait": key = "res_portrait"
+                elif aspect_mode == "square": key = "res_square"
+                else: key = "res_landscape"
+                raw = str(prof.get(key) or prof.get("res") or "832x480").lower().replace("*", "x").replace(" ", "")
+                try:
+                    w, h = raw.split("x", 1); return int(w), int(h)
+                except Exception:
+                    return (832, 480)
+
+            def _planner_direct_video_seed(sid: str, rec: Dict[str, Any]) -> int:
+                try:
+                    if rec.get("clip_seed") is not None:
+                        return int(rec.get("clip_seed"))
+                except Exception:
+                    pass
+                return int(_planner_seed_int_for_job(sid, (self.job.encoding or {}).get("planner_job_variation_seed"), sid=sid, purpose="video") or 0)
+
+            def step_video_clips_ltx25() -> None:
+                shots = _load_shots_list(shots_path)
+                if not shots: raise RuntimeError("shots.json is empty; cannot generate LTX 2.5 clips")
+                _vram_release("before ltx25")
+                prof = _resolve_generation_profile(self.job.encoding.get("video_model") or "", self.job.encoding.get("gen_quality_preset") or "", self.job.encoding.get("planner_upscale"))
+                w, h = _planner_profile_wh(prof)
+                _requested_w, _requested_h = int(w), int(h)
+                w, h = _planner_ltx25_valid_resolution(_requested_w, _requested_h)
+                if (w, h) != (_requested_w, _requested_h):
+                    self.signals.log.emit(f"[ltx25] Resolution adjusted for two-stage LTX 2.5: {_requested_w}x{_requested_h} -> {w}x{h} (64-pixel alignment)")
+                fps = int(prof.get("fps") or 24); max_frames = int(prof.get("max_frames") or 241)
+                shot_map = manifest.get("shots") if isinstance(manifest.get("shots"), dict) else {}
+                clips_out=[]; cli=(_root()/"helpers"/"planner_ltx25_cli.py").resolve()
+                if not cli.is_file(): raise RuntimeError(f"Missing LTX 2.5 planner CLI: {cli}")
+
+                # Resume must preserve completed LTX 2.5 clips.  Older code reset
+                # clips_out to [] and immediately rendered S01 again, even when a
+                # cancelled project already had many valid clips on disk.
+                _ltx25_resume_run = bool((self.job.encoding or {}).get("planner_resume_run"))
+                _ltx25_existing_by_id: Dict[str, Dict[str, Any]] = {}
+
+                def _remember_ltx25_existing(_sid: Any, _file: Any, _meta: Optional[Dict[str, Any]] = None) -> None:
+                    _sid_s = str(_sid or "").strip()
+                    _file_s = str(_file or "").strip()
+                    if not _sid_s or not _file_s:
+                        return
+                    try:
+                        if not os.path.isfile(_file_s) or os.path.getsize(_file_s) < 1024:
+                            return
+                    except Exception:
+                        return
+                    _item = dict(_meta) if isinstance(_meta, dict) else {}
+                    _item["id"] = _sid_s
+                    _item["file"] = _file_s
+                    _ltx25_existing_by_id.setdefault(_sid_s, _item)
+
+                if _ltx25_resume_run:
+                    # 1) Main project manifest: authoritative when present.
+                    try:
+                        _saved = ((manifest.get("paths") or {}).get("clips") or [])
+                        if isinstance(_saved, list):
+                            for _it in _saved:
+                                if isinstance(_it, dict):
+                                    _remember_ltx25_existing(_it.get("id"), _it.get("file"), _it)
+                    except Exception:
+                        pass
+
+                    # 2) Per-shot clip_file survives some review/recreate paths even
+                    # when paths.clips was only partially written.
+                    try:
+                        if isinstance(shot_map, dict):
+                            for _sid0, _rec0 in shot_map.items():
+                                if isinstance(_rec0, dict):
+                                    _remember_ltx25_existing(_sid0, _rec0.get("clip_file"), {"id": str(_sid0), "file": _rec0.get("clip_file"), "seed": _rec0.get("clip_seed")})
+                    except Exception:
+                        pass
+
+                    # 3) Partial clip manifest is updated after every completed LTX
+                    # clip, specifically so cancellation can resume safely.
+                    try:
+                        _cm = _safe_read_json(clips_manifest_path) or {}
+                        _cm_clips = _cm.get("clips") if isinstance(_cm, dict) else []
+                        if isinstance(_cm_clips, list):
+                            for _it in _cm_clips:
+                                if isinstance(_it, dict):
+                                    _remember_ltx25_existing(_it.get("id"), _it.get("file"), _it)
+                    except Exception:
+                        pass
+
+                    # 4) Filesystem fallback for older manifests.  Prefer the exact
+                    # current job filename, then canonical/legacy SID forms.  This is
+                    # deliberately only active during Resume.
+                    try:
+                        for _idx0, _sh0 in enumerate(shots, start=1):
+                            _sid0 = str((_sh0 or {}).get("id") or f"S{_idx0:02d}").strip()
+                            if _sid0 in _ltx25_existing_by_id:
+                                continue
+                            _cands = [
+                                os.path.join(clips_dir, f"{self.job.job_id}_{_sid0}.mp4"),
+                                os.path.join(clips_dir, f"{_sid0}.mp4"),
+                            ]
+                            for _alias0 in _planner_sid_aliases(_sid0):
+                                _cands.append(os.path.join(clips_dir, f"{_alias0}.mp4"))
+                                try:
+                                    _cands.extend(str(x) for x in sorted(Path(clips_dir).glob(f"*_{_alias0}.mp4"), key=lambda q: q.stat().st_mtime, reverse=True))
+                                except Exception:
+                                    pass
+                            _seen_cands = set()
+                            for _cand0 in _cands:
+                                if not _cand0 or _cand0 in _seen_cands:
+                                    continue
+                                _seen_cands.add(_cand0)
+                                try:
+                                    if os.path.isfile(_cand0) and os.path.getsize(_cand0) >= 1024:
+                                        _remember_ltx25_existing(_sid0, _cand0, {"id": _sid0, "file": _cand0})
+                                        break
+                                except Exception:
+                                    pass
+                    except Exception:
+                        pass
+
+                id_to_img={}
+                for it in ((manifest.get("paths") or {}).get("images") or []):
+                    if isinstance(it,dict) and it.get("id") and it.get("file"): id_to_img[str(it["id"])]=str(it["file"])
+                for i, sh in enumerate(shots, start=1):
+                    # Planner Cancel is "stop after the current clip". Never launch a
+                    # new LTX 2.5 process once either the local button or remote marker
+                    # has requested cancellation.
+                    if self._external_cancel_requested() or self._stop_requested:
+                        raise RuntimeError("Cancelled by user.")
+
+                    sid=str((sh or {}).get("id") or f"S{i:02d}"); rec=shot_map.get(sid) if isinstance(shot_map.get(sid),dict) else {}
+                    prompt=str(rec.get("i2v_prompt") or rec.get("prompt") or (sh or {}).get("prompt") or '').strip()
+                    if not prompt: prompt=str((sh or {}).get("description") or self.job.prompt or '').strip()
+                    try: dsec=float((sh or {}).get("duration_sec") or 5.0)
+                    except Exception: dsec=5.0
+                    dsec=max(float(prof.get("min_sec") or 3.0),min(float(prof.get("max_sec") or 10.0),dsec))
+                    frames=_planner_ltx25_frames(int(round(dsec*fps))+1,max_frames); seed=_planner_direct_video_seed(sid,rec)
+                    out_file=os.path.join(clips_dir,f"{self.job.job_id}_{sid}.mp4")
+
+                    # Resume: re-register a valid completed clip and move straight
+                    # on to the next shot.  Do this before image validation/model
+                    # launch so S01..Sxx are not needlessly touched again.
+                    _existing = _ltx25_existing_by_id.get(sid) if _ltx25_resume_run else None
+                    _existing_file = str((_existing or {}).get("file") or "").strip() if isinstance(_existing, dict) else ""
+                    if _existing_file and os.path.isfile(_existing_file) and os.path.getsize(_existing_file) >= 1024:
+                        _reuse_item = dict(_existing) if isinstance(_existing, dict) else {}
+                        _reuse_item.update({
+                            "id": sid,
+                            "file": _existing_file,
+                            "frames": int(_reuse_item.get("frames") or frames),
+                            "fps": int(_reuse_item.get("fps") or fps),
+                            "duration_sec": float(_reuse_item.get("duration_sec") or round(frames/fps,2)),
+                            "seed": _reuse_item.get("seed", seed),
+                            "resolution": str(_reuse_item.get("resolution") or f"{w}x{h}"),
+                            "model_key": "ltx25",
+                            "video_model": "ltx25",
+                        })
+                        clips_out.append(_reuse_item)
+                        rec.update({
+                            "clip_file": _existing_file,
+                            "clip_seed": _reuse_item.get("seed", seed),
+                            "video_model": "ltx25",
+                            "model_key": "ltx25",
+                        })
+                        shot_map[sid] = rec
+                        manifest.setdefault("paths", {})["clips"] = clips_out
+                        manifest["paths"]["clips_dir"] = clips_dir
+                        manifest["shots"] = shot_map
+                        manifest.setdefault("settings", {})["video_engine"] = "ltx25"
+                        manifest["settings"]["video_model"] = "ltx25"
+                        manifest["settings"]["video_profile"] = prof
+                        _safe_write_json(manifest_path, manifest)
+                        _safe_write_json(clips_manifest_path, {"clips": clips_out, "profile": prof, "engine": "ltx25"})
+                        self.signals.stage.emit(f"Clips (LTX 2.5) — {sid} (skip {i}/{len(shots)})")
+                        self.signals.log.emit(f"[ltx25] {sid}: resume found valid completed clip; skipping regeneration")
+                        self.signals.progress.emit(min(99, 72 + int((i - 1) * (25 / max(1, len(shots))))))
+                        continue
+
+                    args=[sys.executable,str(cli),"--prompt",prompt,"--output",out_file,"--width",str(w),"--height",str(h),"--frames",str(frames),"--fps",str(fps),"--seed",str(seed)]
+
+                    # LTX 2.5 has its own direct clip loop, so it must explicitly honor
+                    # Planner's last-frame -> next-start-image chain.  Previously this
+                    # loop only looked up the pre-generated Planner image for each SID,
+                    # which meant S02+ ignored the completed previous clip and started
+                    # from an unrelated/generated still even though chain mode was ON.
+                    if _planner_last_frame_chain_enabled(getattr(self.job, "encoding", {})) and i > 1:
+                        _image_records = list((manifest.get("paths") or {}).get("images") or [])
+                        _chain_img = _planner_force_chain_image_for_shot(
+                            shots=shots,
+                            shot_index=i,
+                            images_dir=images_dir,
+                            shot_map=shot_map,
+                            image_records=_image_records,
+                            manifest=manifest,
+                            manifest_path=manifest_path,
+                            id_to_img=id_to_img,
+                            log_emit=self.signals.log.emit,
+                            chain_frames_dir=os.path.join(self.out_dir, "chain_frames"),
+                            force_refresh=True,
+                        )
+                        if not _chain_img or not os.path.isfile(_chain_img):
+                            raise RuntimeError(f"[CHAIN] {sid}: could not derive LTX 2.5 start image from previous clip.")
+                        id_to_img[sid] = _chain_img
+
+                    img=id_to_img.get(sid,'')
+                    _ltx_image = img
+                    _normalized_image = ''
+                    if img and os.path.isfile(img):
+                        # Validate the start image before handing it to the separate LTX CLI.
+                        # A manually regenerated/replaced PNG can be visually fine while its
+                        # dimensions, mode, or file encoding differ from the original Planner image.
+                        try:
+                            from PIL import Image as _PlannerLTXImage  # type: ignore
+                            with _PlannerLTXImage.open(img) as _im:
+                                _im.load()
+                                _src_size = tuple(_im.size)
+                                _src_mode = str(_im.mode or '')
+                                self.signals.log.emit(f"[ltx25] {sid} start image: {_src_size[0]}x{_src_size[1]} mode={_src_mode}")
+                                # The selected Planner quality preset controls VIDEO output
+                                # resolution only. Preserve the source image resolution for LTX
+                                # image conditioning; do not pre-resize/crop a high-quality image.
+                                if _src_mode != 'RGB':
+                                    _fixed = _im.convert('RGB')
+                                    _normalized_image = os.path.join(clips_dir, f".{self.job.job_id}_{sid}_ltx25_input.png")
+                                    _fixed.save(_normalized_image, format='PNG')
+                                    _ltx_image = _normalized_image
+                                    self.signals.log.emit(
+                                        f"[ltx25] {sid} start image pixel format normalized: "
+                                        f"{_src_size[0]}x{_src_size[1]} {_src_mode} -> RGB (resolution preserved)"
+                                    )
+                                elif _src_size != (int(w), int(h)):
+                                    self.signals.log.emit(
+                                        f"[ltx25] {sid} using full-resolution start image "
+                                        f"{_src_size[0]}x{_src_size[1]}; video output remains {w}x{h}"
+                                    )
+                        except Exception as _img_err:
+                            raise RuntimeError(f"LTX 2.5 start image validation failed for {sid}: {_img_err}") from _img_err
+                        args += ["--image",_ltx_image]
+                    self.signals.stage.emit(f"Clips (LTX 2.5) — {sid} ({i}/{len(shots)})")
+                    self.signals.log.emit(f"[ltx25] {sid}: {w}x{h}, {frames} frames @ {fps}fps, image={'yes' if img else 'no'}")
+
+                    # Do not use blocking subprocess.run here: while LTX is rendering,
+                    # poll the Planner cancel state so we remember a request immediately.
+                    # Capture the child output to a temporary file so a failed CLI cannot hide
+                    # its real error behind a generic CalledProcessError. A file avoids PIPE
+                    # back-pressure while the model is running and preserves cancel polling.
+                    _cancel_after_current = False
+                    _cancel_logged = False
+                    _cli_log_path = ''
+                    try:
+                        _cli_log = tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', errors='replace', suffix=f'_{sid}_ltx25.log', delete=False)
+                        _cli_log_path = _cli_log.name
+                        proc = subprocess.Popen(args, cwd=str(_root()), stdout=_cli_log, stderr=subprocess.STDOUT, text=True)
+                        while proc.poll() is None:
+                            if self._external_cancel_requested() or self._stop_requested:
+                                _cancel_after_current = True
+                                if not _cancel_logged:
+                                    self.signals.log.emit(f"[ltx25] Cancel requested — finishing {sid}, then stopping before the next clip.")
+                                    _cancel_logged = True
+                            time.sleep(0.20)
+                        rc = int(proc.returncode or 0)
+                        _cli_log.flush(); _cli_log.close()
+                    except Exception:
+                        try:
+                            _cli_log.close()
+                        except Exception:
+                            pass
+                        raise
+                    if rc != 0:
+                        if _cancel_after_current or self._stop_requested:
+                            raise RuntimeError("Cancelled by user.")
+                        _tail = ''
+                        try:
+                            with open(_cli_log_path, 'r', encoding='utf-8', errors='replace') as _f:
+                                _lines = _f.readlines()
+                            _tail = ''.join(_lines[-120:]).strip()
+                        except Exception as _read_err:
+                            _tail = f"(Could not read LTX 2.5 child log: {_read_err})"
+                        self.signals.log.emit(f"[ltx25] {sid} CLI failed with exit code {rc}")
+                        if _tail:
+                            self.signals.log.emit("[ltx25] Child output (tail):\n" + _tail)
+                        raise RuntimeError(f"LTX 2.5 CLI failed for {sid} with exit code {rc}. See the [ltx25] child output above for the actual backend error.")
+                    try:
+                        if _cli_log_path and os.path.isfile(_cli_log_path): os.remove(_cli_log_path)
+                    except Exception:
+                        pass
+                    try:
+                        if _normalized_image and os.path.isfile(_normalized_image): os.remove(_normalized_image)
+                    except Exception:
+                        pass
+
+                    if not os.path.isfile(out_file) or os.path.getsize(out_file)<1024: raise RuntimeError(f"LTX 2.5 output missing/too small: {out_file}")
+                    item={"id":sid,"file":out_file,"frames":frames,"fps":fps,"duration_sec":round(frames/fps,2),"seed":seed,"resolution":f"{w}x{h}","model_key":"ltx25","video_model":"ltx25"}
+                    clips_out.append(item); rec.update({"clip_file":out_file,"clip_seed":seed,"video_model":"ltx25","model_key":"ltx25"}); shot_map[sid]=rec
+                    manifest.setdefault("paths",{})["clips"]=clips_out; manifest["paths"]["clips_dir"]=clips_dir; manifest["shots"]=shot_map
+                    manifest.setdefault("settings",{})["video_engine"]="ltx25"; manifest["settings"]["video_model"]="ltx25"; manifest["settings"]["video_profile"]=prof; _safe_write_json(manifest_path,manifest)
+                    # Keep the partial clip manifest current as well, so a cancelled run
+                    # can resume from the clips that completed successfully.
+                    _safe_write_json(clips_manifest_path,{"clips":clips_out,"profile":prof,"engine":"ltx25"})
+                    try: self.signals.asset_created.emit(out_file)
+                    except Exception: pass
+
+                    # Materialize the next chained start image immediately after a
+                    # successful LTX 2.5 clip.  Besides making the next iteration use
+                    # the correct frame, this leaves a valid chain frame on disk when
+                    # the user cancels after the current clip and later resumes.
+                    if _planner_last_frame_chain_enabled(getattr(self.job, "encoding", {})) and i < len(shots):
+                        _next_sid = str((shots[i] or {}).get("id") or f"S{i + 1:02d}")
+                        _image_records = list((manifest.get("paths") or {}).get("images") or [])
+                        _derived = _planner_overwrite_next_image_from_clip(
+                            current_sid=sid,
+                            next_sid=_next_sid,
+                            clip_path=out_file,
+                            images_dir=images_dir,
+                            shot_map=shot_map,
+                            image_records=_image_records,
+                            manifest=manifest,
+                            manifest_path=manifest_path,
+                            id_to_img=id_to_img,
+                            log_emit=self.signals.log.emit,
+                            target_path=_planner_chain_frame_path(self.out_dir, _next_sid),
+                            mirror_to_images_dir=True,
+                        )
+                        if not _derived:
+                            raise RuntimeError(f"[CHAIN] {sid} -> {_next_sid}: could not extract LTX 2.5 last frame.")
+
+                    if _cancel_after_current or self._external_cancel_requested() or self._stop_requested:
+                        raise RuntimeError("Cancelled by user.")
+                _safe_write_json(clips_manifest_path,{"clips":clips_out,"profile":prof,"engine":"ltx25"})
+
+            def step_video_clips_minimax_h3() -> None:
+                shots=_load_shots_list(shots_path)
+                if not shots: raise RuntimeError("shots.json is empty; cannot generate MiniMax H3 clips")
+                _vram_release("before minimax h3")
+                prof=_resolve_generation_profile(self.job.encoding.get("video_model") or "",self.job.encoding.get("gen_quality_preset") or "",self.job.encoding.get("planner_upscale"))
+                w,h=_planner_profile_wh(prof); fps=24; max_frames=int(prof.get("max_frames") or 1433)
+                shot_map=manifest.get("shots") if isinstance(manifest.get("shots"),dict) else {}; clips_out=[]
+                cli=(_root()/"helpers"/"planner_minimax_h3_cli.py").resolve()
+                if not cli.is_file(): raise RuntimeError(f"Missing MiniMax H3 planner CLI: {cli}")
+                # Resolve the physical MiniMax reference list defensively.  The project-copied
+                # files are preferred, but Own Prompts/resumed jobs can still have valid refs only
+                # in the original job attachments or encoding.  Never silently drop those refs.
+                refs=[]
+                try:
+                    refs=list((((manifest.get("project") or {}).get("references") or {}).get("copied_files") or []))[:9]
+                except Exception:
+                    refs=[]
+                refs=[str(x) for x in refs if x and os.path.isfile(str(x))]
+                if not refs:
+                    try:
+                        _mm_att = self.job.attachments or {}
+                        refs=[str(x) for x in list(_mm_att.get("minimax_video_refs") or [])[:9] if x and os.path.isfile(str(x))]
+                    except Exception:
+                        refs=[]
+                if not refs:
+                    try:
+                        refs=[str(x) for x in list((self.job.encoding or {}).get("minimax_video_refs") or [])[:9] if x and os.path.isfile(str(x))]
+                    except Exception:
+                        refs=[]
+                try:
+                    if refs:
+                        self.signals.log.emit("[minimax-h3] physical reference pool: " + ", ".join(Path(x).name for x in refs))
+                    else:
+                        self.signals.log.emit("[minimax-h3] physical reference pool: EMPTY")
+                except Exception:
+                    pass
+                chain_on=bool(_planner_last_frame_chain_enabled(self.job.encoding))
+                chain_dir=os.path.join(self.out_dir,"minimax_chain_frames")
+                try: os.makedirs(chain_dir,exist_ok=True)
+                except Exception: pass
+
+                # MiniMax resume support: unlike the other video backends, the old H3
+                # loop always started rendering at S01 again.  Build a live per-shot
+                # clip index from the project manifest so Resume can keep completed
+                # clips (including a manually recreated take whose filename changed).
+                _mm_resume_run = bool((self.job.encoding or {}).get("planner_resume_run"))
+                _mm_existing_by_id = {}
+                try:
+                    _mm_manifest_clips = ((manifest.get("paths") or {}).get("clips") or [])
+                    if isinstance(_mm_manifest_clips, list):
+                        for _it in _mm_manifest_clips:
+                            if not isinstance(_it, dict):
+                                continue
+                            _sid0 = str(_it.get("id") or "").strip()
+                            _fp0 = str(_it.get("file") or "").strip()
+                            if _sid0 and _fp0 and os.path.isfile(_fp0) and os.path.getsize(_fp0) >= 1024:
+                                _mm_existing_by_id[_sid0] = dict(_it)
+                except Exception:
+                    pass
+                try:
+                    if isinstance(shot_map, dict):
+                        for _sid0, _rec0 in shot_map.items():
+                            if not isinstance(_rec0, dict):
+                                continue
+                            _fp0 = str(_rec0.get("clip_file") or "").strip()
+                            if _sid0 and _fp0 and os.path.isfile(_fp0) and os.path.getsize(_fp0) >= 1024:
+                                _mm_existing_by_id.setdefault(str(_sid0), {"id": str(_sid0), "file": _fp0})
+                except Exception:
+                    pass
+
+                prev_clip=""
+                seen_subjects=set()
+                _mm_resume_chain_broken = False
+                _subject_re=re.compile(r"<\s*Subject\s+(\d+)\s*>",re.I)
+                for i,sh in enumerate(shots,start=1):
+                    sid=str((sh or {}).get("id") or f"S{i:02d}"); rec=shot_map.get(sid) if isinstance(shot_map.get(sid),dict) else {}
+                    prompt=str(rec.get("i2v_prompt") or rec.get("prompt") or (sh or {}).get("prompt") or '').strip()
+                    if not prompt: prompt=str((sh or {}).get("description") or (sh or {}).get("visual_description") or self.job.prompt or '').strip()
+                    try:dsec=float((sh or {}).get("duration_sec") or 5.2)
+                    except Exception:dsec=5.2
+                    dsec=max(float(prof.get("min_sec") or 5.0),min(float(prof.get("max_sec") or 60.0),dsec))
+                    frames=_planner_native_h3_frames(int(round(dsec*fps)),max_frames); seed=_planner_direct_video_seed(sid,rec)
+                    out_file=os.path.join(clips_dir,f"{self.job.job_id}_{sid}.mp4")
+                    args=[sys.executable,str(cli),"--prompt",prompt,"--output",out_file,"--width",str(w),"--height",str(h),"--frames",str(frames),"--seed",str(seed)]
+                    _mm_enc = self.job.encoding if isinstance(getattr(self.job, "encoding", None), dict) else {}
+                    _mm_custom_model = _planner_minimax_h3_custom_model_args(args, _mm_enc)
+                    _mm_ema_lora = _planner_minimax_h3_append_ema_speed_defaults(args, _mm_enc)
+                    _mm_extra_loras = _planner_minimax_h3_append_extra_lora_args(args, _mm_enc)
+
+                    # Map <Subject N> to the Nth loaded MiniMax reference. This keeps
+                    # each Ref2VA shot at 1-2 refs in normal use and never above 3.
+                    # Subject definitions are repeated in every standalone MiniMax
+                    # clip prompt, so only inspect the detailed_description body when
+                    # deciding which character refs this specific shot needs.
+                    _shot_subject_text=prompt
+                    try:
+                        _mm=re.search(r"(?is)detailed_description\s*:\s*(.*?)(?:\n\s*(?:overall_soundscape|non_diegetic_music)\s*:|$)",prompt)
+                        if _mm:
+                            _shot_subject_text=str(_mm.group(1) or '')
+                    except Exception:
+                        pass
+                    # Own Prompts safety net: literal <picture N> is a hard physical ref binding.
+                    # Re-parse it here at the final generation boundary so metadata loss in an
+                    # earlier stage can never downgrade an explicitly referenced shot to FL2VA.
+                    _picture_indices=[]
+                    _picture_source_text="\n".join([
+                        str(prompt or ""),
+                        str((sh or {}).get("assigned_event") or ""),
+                        str((sh or {}).get("event") or ""),
+                        str((sh or {}).get("description") or ""),
+                        str((sh or {}).get("visual_description") or ""),
+                    ])
+                    try:
+                        for _pm in re.finditer(r"<\s*picture\s+(\d+)\s*>", _picture_source_text, re.I):
+                            _pn=int(_pm.group(1))
+                            if _pn > 0 and _pn not in _picture_indices:
+                                _picture_indices.append(_pn)
+                    except Exception:
+                        _picture_indices=[]
+
+                    used_subjects=[]
+                    for _m in _subject_re.findall(_shot_subject_text):
+                        try:
+                            _n=int(_m)
+                        except Exception:
+                            continue
+                        if _n not in used_subjects:
+                            used_subjects.append(_n)
+
+                    # Resolve <Subject N> to a reference filename by its semantic
+                    # name when possible (neo.png -> Subject defined as Neo). Fall
+                    # back to reference-list order for older prompts.
+                    _subject_name_by_num={}
+                    try:
+                        for _sm in re.finditer(r"(?im)^\s*<\s*Subject\s+(\d+)\s*>\s+is\s+([^,\n.]+)",prompt):
+                            _subject_name_by_num[int(_sm.group(1))]=str(_sm.group(2) or '').strip()
+                    except Exception:
+                        pass
+                    def _norm_ref_name(_v):
+                        try:
+                            return re.sub(r"[^a-z0-9]+","",str(_v or '').lower())
+                        except Exception:
+                            return ""
+                    shot_refs=[]
+                    for _n in used_subjects:
+                        _rp=""
+                        _wanted=_norm_ref_name(_subject_name_by_num.get(_n,""))
+                        if _wanted:
+                            for _cand in refs:
+                                if not os.path.isfile(_cand):
+                                    continue
+                                _stem=_norm_ref_name(Path(_cand).stem)
+                                if _stem and (_wanted in _stem or _stem in _wanted):
+                                    _rp=_cand; break
+                        if not _rp:
+                            _idx=_n-1
+                            if 0 <= _idx < len(refs) and os.path.isfile(refs[_idx]):
+                                _rp=refs[_idx]
+                        if _rp and _rp not in shot_refs:
+                            shot_refs.append(_rp)
+                        if len(shot_refs)>=2:
+                            break
+                    # New MiniMax conversion pass stores exact reference indices per shot.
+                    # Prefer those explicit bindings over prompt-text guessing.
+                    try:
+                        _explicit_ref_indices = list((rec or {}).get("minimax_ref_indices") or [])
+                    except Exception:
+                        _explicit_ref_indices = []
+                    if _explicit_ref_indices:
+                        _explicit_refs = []
+                        _explicit_subjects = []
+                        for _eri in _explicit_ref_indices[:3]:
+                            try:
+                                _enum = int(_eri)
+                                _eidx = _enum - 1
+                            except Exception:
+                                continue
+                            if 0 <= _eidx < len(refs):
+                                _erp = refs[_eidx]
+                                if os.path.isfile(_erp) and _erp not in _explicit_refs:
+                                    _explicit_refs.append(_erp)
+                                    _explicit_subjects.append(_enum)
+                        if _explicit_refs:
+                            shot_refs = _explicit_refs[:3]
+                            # Explicit converter bindings are authoritative for both
+                            # ref selection and hybrid continuation mode.
+                            used_subjects = list(_explicit_subjects[:3])
+
+                    # Literal <picture N> wins over every heuristic.  If the user explicitly
+                    # requested a picture that cannot be resolved, stop instead of silently
+                    # producing a text-to-video character replacement.
+                    if _picture_indices:
+                        _hard_refs=[]
+                        _hard_subjects=[]
+                        _missing=[]
+                        for _pn in _picture_indices[:3]:
+                            _pi=_pn-1
+                            if 0 <= _pi < len(refs) and os.path.isfile(refs[_pi]):
+                                if refs[_pi] not in _hard_refs:
+                                    _hard_refs.append(refs[_pi]); _hard_subjects.append(_pn)
+                            else:
+                                _missing.append(_pn)
+                        if _missing:
+                            raise RuntimeError(
+                                f"MiniMax shot {sid} explicitly requests "
+                                + ", ".join(f"<picture {n}>" for n in _missing)
+                                + f" but only {len(refs)} physical MiniMax reference image(s) could be resolved. "
+                                  "Refusing to fall back to FL2VA."
+                            )
+                        shot_refs=list(_hard_refs[:3])
+                        used_subjects=list(_hard_subjects[:3])
+
+                    # Never inject arbitrary references merely because this is the first
+                    # MiniMax shot. An older fallback used refs[0:2] here, which could
+                    # turn a text-only/failed-conversion shot into unrelated characters
+                    # (for example a Merovingian glass leaking into a Neo scene).
+
+                    # Resume: keep already completed MiniMax clips instead of rendering
+                    # again from clip 1.  In last-frame-chain mode reuse is only safe
+                    # until the first missing clip; after a gap, every later clip must be
+                    # rebuilt from the new chain.  A manual Recreate updates manifest
+                    # clip_file, so that replacement is treated as the completed take.
+                    _mm_existing = _mm_existing_by_id.get(sid) if _mm_resume_run else None
+                    _mm_existing_file = str((_mm_existing or {}).get("file") or "").strip() if isinstance(_mm_existing, dict) else ""
+                    _mm_can_reuse = bool(
+                        _mm_resume_run
+                        and _mm_existing_file
+                        and os.path.isfile(_mm_existing_file)
+                        and os.path.getsize(_mm_existing_file) >= 1024
+                        and (not chain_on or not _mm_resume_chain_broken)
+                    )
+                    if _mm_can_reuse:
+                        _reuse_item = dict(_mm_existing) if isinstance(_mm_existing, dict) else {}
+                        _reuse_item.update({
+                            "id": sid,
+                            "file": _mm_existing_file,
+                            "frames": int(_reuse_item.get("frames") or frames),
+                            "fps": int(_reuse_item.get("fps") or 24),
+                            "duration_sec": float(_reuse_item.get("duration_sec") or round(frames/24.0,2)),
+                            "seed": _reuse_item.get("seed", seed),
+                            "resolution": str(_reuse_item.get("resolution") or f"{w}x{h}"),
+                            "model_key": "minimax_h3",
+                            "video_model": "minimax_h3",
+                            "reference_images": list(_reuse_item.get("reference_images") or shot_refs),
+                        })
+                        clips_out.append(_reuse_item)
+                        rec.update({
+                            "clip_file": _mm_existing_file,
+                            "clip_seed": _reuse_item.get("seed", seed),
+                            "video_model": "minimax_h3",
+                            "model_key": "minimax_h3",
+                            "reference_images": list(_reuse_item.get("reference_images") or shot_refs),
+                        })
+                        shot_map[sid] = rec
+                        manifest.setdefault("paths", {})["clips"] = clips_out
+                        manifest["paths"]["clips_dir"] = clips_dir
+                        manifest["shots"] = shot_map
+                        _safe_write_json(manifest_path, manifest)
+                        seen_subjects.update(used_subjects)
+                        prev_clip = _mm_existing_file
+                        self.signals.stage.emit(f"Clips (MiniMax H3) — {sid} (skip {i}/{len(shots)})")
+                        self.signals.log.emit(f"[minimax-h3] {sid}: resume found valid completed clip; skipping regeneration")
+                        self.signals.progress.emit(min(99, 72 + int((i - 1) * (25 / max(1, len(shots))))))
+                        continue
+                    elif _mm_resume_run and chain_on:
+                        # The first missing chained clip is the resume boundary.  Do not
+                        # trust any later old clips because their continuation source may
+                        # no longer match after cancel/recreate.
+                        _mm_resume_chain_broken = True
+
+                    # In chain mode the hybrid checkpoint can switch per shot:
+                    # - no newly introduced subjects => native FL2VA continue-video
+                    # - refs needed/new subject => Ref2VA with the previous last frame
+                    #   as continuity context + up to two character refs (max 3 refs).
+                    new_subjects={n for n in used_subjects if n not in seen_subjects}
+                    continuity_frame=""
+                    native_continue=bool(chain_on and prev_clip and not new_subjects)
+                    if native_continue:
+                        args += ["--continue-video",prev_clip]
+                    else:
+                        if chain_on and prev_clip:
+                            continuity_frame=os.path.join(chain_dir,f"{sid}_from_prev.png")
+                            if _planner_extract_last_frame_to_image(prev_clip,continuity_frame):
+                                args += ["--ref-image",continuity_frame]
+                            else:
+                                continuity_frame=""
+                        # Previous-frame continuity consumes one of H3's three reference slots.
+                        # Otherwise allow the converter's hard maximum of three character refs.
+                        _char_ref_cap = 2 if continuity_frame else 3
+                        for rp in shot_refs[:_char_ref_cap]:
+                            args += ["--ref-image",rp]
+
+                    self.signals.stage.emit(f"Clips (MiniMax H3) — {sid} ({i}/{len(shots)})")
+                    _mode_note="FL2VA native continuation" if native_continue else ("Ref2VA + previous last frame" if continuity_frame else "Ref2VA")
+                    _ref_names=", ".join(Path(x).name for x in shot_refs) if shot_refs else "none"
+                    _lora_note = ", ".join(f"{Path(str(x.get('path') or '')).name}@{float(x.get('strength') or 0):.2f}" for x in (_mm_extra_loras or [])) or "none"
+                    _model_note = Path(_mm_custom_model).name if _mm_custom_model else "automatic hybrid preference"
+                    _speed_note = (f"EMA 4-step defaults: steps=10 SLA=ON Spectrum=ON Sage=OFF Sol=OFF ({Path(_mm_ema_lora).name})" if _mm_ema_lora else "standard MiniMax defaults")
+                    self.signals.log.emit(f"[minimax-h3] {sid}: {w}x{h}, {frames} frames @ 24fps, refs={len(shot_refs)} [{_ref_names}]; {_mode_note}; model={_model_note}; {_speed_note}; extra_loras=[{_lora_note}]")
+                    subprocess.run(args,cwd=str(_root()),check=True)
+                    if not os.path.isfile(out_file) or os.path.getsize(out_file)<1024: raise RuntimeError(f"MiniMax H3 output missing/too small: {out_file}")
+                    seen_subjects.update(used_subjects)
+                    prev_clip=out_file
+                    item={"id":sid,"file":out_file,"frames":frames,"fps":24,"duration_sec":round(frames/24.0,2),"seed":seed,"resolution":f"{w}x{h}","model_key":"minimax_h3","video_model":"minimax_h3","reference_images":list(shot_refs),"continued_from_previous":bool(chain_on and i>1),"continuation_mode":("native_video" if native_continue else ("last_frame_ref" if continuity_frame else "none"))}
+                    clips_out.append(item); rec.update({"clip_file":out_file,"clip_seed":seed,"video_model":"minimax_h3","model_key":"minimax_h3","reference_images":list(shot_refs),"continued_from_previous":bool(chain_on and i>1),"continuation_mode":item["continuation_mode"]}); shot_map[sid]=rec
+                    manifest.setdefault("paths",{})["clips"]=clips_out; manifest["paths"]["clips_dir"]=clips_dir; manifest["shots"]=shot_map
+                    manifest.setdefault("settings",{})["video_engine"]="minimax_h3"; manifest["settings"]["video_model"]="minimax_h3"; manifest["settings"]["video_profile"]=prof; _safe_write_json(manifest_path,manifest)
+                    try:self.signals.asset_created.emit(out_file)
+                    except Exception:pass
+                _safe_write_json(clips_manifest_path,{"clips":clips_out,"profile":prof,"engine":"minimax_h3","reference_images":refs,"last_frame_chain":chain_on})
 
             def step_video_clips_hunyuan15() -> None:
                 shots = _load_shots_list(shots_path)
@@ -15515,7 +20404,7 @@ class PipelineWorker(QThread):
                     shots_mtime = 0.0
 
                 for i, sh in enumerate(shots, start=1):
-                    if self._stop_requested:
+                    if self._external_cancel_requested() or self._stop_requested:
                         raise RuntimeError("Cancelled by user.")
 
                     sid = str(sh.get("id") or f"S{i:02d}")
@@ -15820,8 +20709,8 @@ class PipelineWorker(QThread):
                     manifest.setdefault("settings", {})["video_engine"] = "hunyuan15"
                     manifest["settings"]["video_model"] = model_key
                     manifest["settings"]["video_profile"] = prof
-                    manifest["settings"]["use_transition_lora"] = bool(use_transition_lora)
-                    manifest["settings"]["ltx23_extra_loras"] = _planner_ltx23_extra_loras_fingerprint(extra_loras)
+                    # Hunyuan does not use LTX/Wan2GP transition LoRA settings.
+                    # Keep this branch isolated so non-LTX jobs cannot crash on LTX-only locals.
                     _safe_write_json(manifest_path, manifest)
 
                     # Live preview: show clip immediately after it is written.
@@ -15999,6 +20888,183 @@ class PipelineWorker(QThread):
                     w, h = h, w
                 return max(32, w), max(32, h)
 
+            def _planner_lipsync_tool(exe_name: str) -> str:
+                bin_dir = _root() / "presets" / "bin"
+                candidates = []
+                if os.name == "nt":
+                    candidates.extend([bin_dir / f"{exe_name}.exe", bin_dir / f"{exe_name}.bat", bin_dir / exe_name])
+                else:
+                    candidates.append(bin_dir / exe_name)
+                for candidate in candidates:
+                    try:
+                        if candidate.exists():
+                            return str(candidate)
+                    except Exception:
+                        pass
+                return exe_name
+
+            def step_prepare_ltx_lipsync() -> None:
+                if not bool(getattr(self.job, "lipsync_enabled", False)):
+                    return
+                shots_obj = _safe_read_json(shots_path) if os.path.exists(shots_path) else {}
+                plan_obj = _safe_read_json(plan_path) if os.path.exists(plan_path) else {}
+                shots_list = _load_shots_list(shots_path)
+                if not shots_list:
+                    raise RuntimeError("LTX lip-sync cannot prepare audio because shots.json is empty.")
+
+                try:
+                    from helpers import planner_lipsync as _planner_lipsync  # type: ignore
+                except Exception:
+                    import planner_lipsync as _planner_lipsync  # type: ignore
+
+                root_dir = _root()
+                qwentts_script = root_dir / "helpers" / "qwentts_ui.py"
+                if not qwentts_script.exists():
+                    raise RuntimeError("Missing helpers/qwentts_ui.py (required for LTX lip-sync narration).")
+                if os.name == "nt":
+                    qwentts_python = root_dir / "environments" / ".qwen3tts" / "Scripts" / "python.exe"
+                else:
+                    qwentts_python = root_dir / "environments" / ".qwen3tts" / "bin" / "python"
+                if not qwentts_python.exists():
+                    raise RuntimeError("Qwen3 TTS environment not found. Install Qwen3 TTS via Optional Installs.")
+
+                narration_wav_early = os.path.join(audio_dir, "narration.wav")
+                narration_txt_early = os.path.join(audio_dir, "narration.txt")
+                narration_json_early = os.path.join(audio_dir, "narration.json")
+                tts_log_early = os.path.join(audio_dir, "tts_log.txt")
+                target_duration_early = 0.0
+                for _shot in shots_list:
+                    try:
+                        target_duration_early += max(0.1, float((_shot or {}).get("duration_sec") or 0.0))
+                    except Exception:
+                        pass
+                if target_duration_early <= 0.1:
+                    target_duration_early = float(getattr(self.job, "approx_duration_sec", 0) or 0.0)
+
+                tts_mode = "clone" if str(self.job.narration_mode or "builtin") == "clone" else "custom"
+                _requested_lipsync_source = str(
+                    getattr(self.job, "lipsync_source", "generated") or "generated"
+                ).strip().lower()
+                if _requested_lipsync_source not in ("generated", "uploaded"):
+                    _requested_lipsync_source = "generated"
+                _requested_transcript_path = str(
+                    getattr(self.job, "lipsync_transcript_path", "") or ""
+                ).strip()
+                if _requested_lipsync_source == "uploaded":
+                    self.signals.log.emit(
+                        f"[lip-sync] exact uploaded transcript source -> {_requested_transcript_path or '<missing>'}"
+                    )
+                else:
+                    self.signals.log.emit("[lip-sync] text source -> Planner-created narration")
+
+                result = _planner_lipsync.prepare_lipsync_assets(
+                    root_dir=str(root_dir),
+                    job_id=str(self.job.job_id),
+                    prompt=str(self.job.prompt or ''),
+                    extra_info=str(self.job.extra_info or ''),
+                    language=str(self.job.narration_language or "auto"),
+                    narration_mode=str(self.job.narration_mode or "builtin"),
+                    voice=str(self.job.narration_voice or "ryan"),
+                    voice_sample_path=str(self.job.narration_sample_path or ''),
+                    plan_obj=plan_obj,
+                    shots_obj=shots_obj,
+                    target_duration_sec=float(target_duration_early),
+                    audio_dir=str(audio_dir),
+                    prompts_dir=str(prompts_dir),
+                    narration_wav=str(narration_wav_early),
+                    narration_txt=str(narration_txt_early),
+                    narration_json=str(narration_json_early),
+                    transcript_path=str(transcript_path),
+                    source_mode=_requested_lipsync_source,
+                    uploaded_transcript_path=_requested_transcript_path,
+                    ffmpeg_path=str(_planner_lipsync_tool("ffmpeg")),
+                    ffprobe_path=str(_planner_lipsync_tool("ffprobe")),
+                    qwentts_python=str(qwentts_python),
+                    qwentts_script=str(qwentts_script.resolve()),
+                    tts_model_path=str(_qwen3tts_model_path_for_mode(tts_mode)),
+                    tts_tokenizer_path=str(_qwen3tts_tokenizer_path()),
+                    llm_json_call=_qwen_json_call,
+                    llm_settings=(self.job.encoding if isinstance(self.job.encoding, dict) else None),
+                    resume_existing=bool(
+                        isinstance(self.job.encoding, dict)
+                        and self.job.encoding.get("planner_resume_run")
+                    ),
+                    log_path=str(tts_log_early),
+                    stop_requested=lambda: bool(self._stop_requested),
+                    log_callback=lambda msg: self.signals.log.emit(str(msg)),
+                    uploaded_tail_sec=float(getattr(self.job, "lipsync_tail_sec", 0.30) or 0.30),
+                    uploaded_min_clip_sec=3.0,
+                    uploaded_max_clip_sec=max(3.0, float(min(241, int((self.job.encoding or {}).get("generation_profile", {}).get("max_frames") or 241))) / max(1.0, float((self.job.encoding or {}).get("generation_profile", {}).get("fps") or 24))),
+                )
+
+                _updated_lipsync_shots = list((result or {}).get("updated_shots") or [])
+                if _updated_lipsync_shots:
+                    _safe_write_json(shots_path, _updated_lipsync_shots)
+                    shots_list = _updated_lipsync_shots
+                    try:
+                        _actual_total = float((result or {}).get("target_duration_sec") or 0.0)
+                        self.job.approx_duration_sec = int(math.ceil(_actual_total))
+                        if isinstance(self.job.encoding, dict):
+                            self.job.encoding["ltx_lipsync_actual_total_duration_sec"] = _actual_total
+                        manifest.setdefault("settings", {})["audio_driven_duration_sec"] = round(_actual_total, 3)
+                        manifest["settings"]["n_shots"] = len(_updated_lipsync_shots)
+                        self.signals.log.emit(
+                            f"[lip-sync] audio-driven plan locked: {len(_updated_lipsync_shots)} clips, {_actual_total:.3f}s total"
+                        )
+                    except Exception:
+                        pass
+
+                _prepared_source_mode = str((result or {}).get("source_mode") or "").strip().lower()
+                if _prepared_source_mode != _requested_lipsync_source:
+                    raise RuntimeError(
+                        "Planner prepared the wrong lip-sync text source: "
+                        f"requested {_requested_lipsync_source}, prepared {_prepared_source_mode or 'unknown'}."
+                    )
+                if _requested_lipsync_source == "uploaded":
+                    _prepared_signature = str((result or {}).get("source_spoken_word_signature") or "").strip()
+                    if not _prepared_signature:
+                        raise RuntimeError(
+                            "Uploaded transcript narration was prepared without an exact-source verification signature."
+                        )
+                    self.signals.log.emit(
+                        "[lip-sync] uploaded transcript verified; generated prompt/story text was not used as narration"
+                    )
+
+                try:
+                    stable_sample = str(result.get("voice_sample_path") or '').strip()
+                    if stable_sample:
+                        self.job.narration_sample_path = stable_sample
+                except Exception:
+                    pass
+                manifest.setdefault("narration", {}).update({
+                    "enabled": True,
+                    "engine": str(result.get("engine") or "planner_lipsync_v1.0"),
+                    "strategy": "ltx_audio_conditioned_shots",
+                    "lipsync_enabled": True,
+                    "lipsync_source": str(result.get("source_mode") or getattr(self.job, "lipsync_source", "generated")),
+                    "lipsync_fingerprint": str(result.get("fingerprint") or ''),
+                    "lipsync_source_transcript_path": str(result.get("source_transcript_path") or ''),
+                    "lipsync_source_spoken_signature": str(result.get("source_spoken_word_signature") or ''),
+                    "voice": str(self.job.narration_voice or "ryan"),
+                    "mode": str(self.job.narration_mode or "builtin"),
+                    "language": str(self.job.narration_language or "auto"),
+                    "sample_path": str(getattr(self.job, "narration_sample_path", "") or ""),
+                    "ref_text": str(result.get("ref_text") or ''),
+                })
+                manifest.setdefault("paths", {}).update({
+                    "narration_wav": narration_wav_early,
+                    "narration_txt": narration_txt_early,
+                    "narration_json": narration_json_early,
+                })
+                try:
+                    for _key, _value in dict(result.get("paths") or {}).items():
+                        if str(_value or '').strip():
+                            manifest["paths"][_key] = str(_value)
+                except Exception:
+                    pass
+                _safe_write_json(manifest_path, manifest)
+                _vram_release("after LTX lip-sync TTS")
+
             def _run_ltx23_clip(*, prompt: str, negative: str, image_path: str, out_path: str,
                                 fps: int, frames: int, steps: int, seed: Optional[int],
                                 resolution: str, flow_shift: float = 5.0,
@@ -16006,7 +21072,9 @@ class PipelineWorker(QThread):
                                 guidance_phases: int = 1, denoising_strength: float = 1.0,
                                 lora_multiplier: float = 1.0, use_transition_lora: bool = True,
                                 extra_loras: Optional[List[Dict[str, Any]]] = None,
-                                image_end_path: str = "", log_path: Optional[str] = None) -> None:
+                                image_end_path: str = "", audio_path: str = "",
+                                audio_max_duration: float = 0.0, log_path: Optional[str] = None,
+                                preferred_backend: str = "auto") -> str:
                 cli = _root() / "helpers" / "ltx23_vram_lab_cli.py"
                 if not cli.exists():
                     raise RuntimeError(f"Missing CLI: {cli}")
@@ -16035,10 +21103,12 @@ class PipelineWorker(QThread):
                 gemma_root = _ltx23_native_find_file(["models", "ltx23", "text_encoder", "lightricks_gemma_original"], "FRAMEVISION_LTX23_GEMMA_ROOT")
                 spatial_upsampler = _ltx23_native_find_file(["models", "ltx23", "spatial_upsampler", "ltx-2.3-spatial-upscaler-x2-1.1.safetensors"], "FRAMEVISION_LTX23_SPATIAL_UPSAMPLER")
                 width, height = _ltx23_resolution_dims(resolution)
+                audio_path = str(audio_path or '').strip()
+                use_audio_conditioning = bool(audio_path and os.path.isfile(audio_path))
                 args = [
                     str(py_exe),
                     str(cli),
-                    "--pipeline", "two_stages",
+                    "--pipeline", "a2vid_two_stage" if use_audio_conditioning else "two_stages",
                     "--vram-lab", "safe",
                     "--vram-profile", "auto",
                     "--checkpoint-path", str(checkpoint),
@@ -16047,6 +21117,7 @@ class PipelineWorker(QThread):
                     "--output-path", str(out_path),
                     "--height", str(int(height)),
                     "--width", str(int(width)),
+                    # frames is normalized by _ltx23_planner_frame_count so the max-edge case is 241.
                     "--num-frames", str(min(241, int(frames))),
                     "--frame-rate", str(int(fps)),
                     "--num-inference-steps", str(int(steps)),
@@ -16058,6 +21129,15 @@ class PipelineWorker(QThread):
                     "--i2v-image-frame", "0",
                     "--i2v-image-strength", "1.0",
                     "--i2v-image-crf", "0",
+                ]
+                if use_audio_conditioning:
+                    args += [
+                        "--audio-path", audio_path,
+                        "--audio-start-time", "0",
+                    ]
+                    if float(audio_max_duration or 0.0) > 0.0:
+                        args += ["--audio-max-duration", f"{float(audio_max_duration):.4f}"]
+                args += [
                     "--ltx-root", str(ltx_root),
                     "--report-path", str(_root() / "tools" / "vram_lab" / "ltx_vram_lab_integration_report.txt"),
                 ]
@@ -16069,7 +21149,7 @@ class PipelineWorker(QThread):
                 # Keep --vram-profile auto so the CLI owns 12/16/24GB profile limits
                 # such as main hot-window and Stage-2 block limits.
                 extra_args = [
-                    "--video-cfg-guidance-scale", "2",
+                    "--video-cfg-guidance-scale", "3",
                     "--video-stg-guidance-scale", "0",
                     "--video-rescale-scale", "0.7",
                     "--audio-cfg-guidance-scale", "1",
@@ -16081,12 +21161,18 @@ class PipelineWorker(QThread):
                     "--audio-skip-step", "0",
                     "--max-batch-size", "2",
                 ]
+                # Keep the official guidance list separate from native-only image/LoRA
+                # arguments. The Planner INT4 adapter receives structured conditions and
+                # adapters before its --extra remainder.
+                int4_extra_args = list(extra_args)
+                planner_loras: List[tuple[str, float]] = []
                 if bool(use_transition_lora):
                     # Public FrameVision-native LTX must not pull transition LoRAs from the old Wan2GP bridge.
                     # The hidden Wan2GP workflow can keep its own bridge path elsewhere; this path stays native.
                     transition_lora = _ltx23_native_find_file(["models", "ltx23", "loras", "ltx2.3-transition.safetensors"], "FRAMEVISION_LTX23_TRANSITION_LORA")
                     if transition_lora and os.path.isfile(transition_lora):
                         extra_args += ["--lora", transition_lora, "0.5"]
+                        planner_loras.append((str(transition_lora), 0.5))
                 for _lor in (extra_loras or []):
                     try:
                         _lp = str((_lor or {}).get("path") or "").strip()
@@ -16094,12 +21180,60 @@ class PipelineWorker(QThread):
                     except Exception:
                         continue
                     if _lp and os.path.isfile(_lp):
-                        extra_args += ["--lora", _lp, str(max(0.5, min(1.5, _lm)))]
+                        _safe_lora_strength = max(0.5, min(1.5, _lm))
+                        extra_args += ["--lora", _lp, str(_safe_lora_strength)]
+                        planner_loras.append((_lp, float(_safe_lora_strength)))
                 if str(image_end_path or '').strip():
                     extra_args += ["--image", str(image_end_path).strip(), str(max(0, min(240, int(frames) - 1))), "1.0"]
                 if extra_args:
                     args.append("--extra")
                     args.extend(extra_args)
+
+                selected_backend = "native"
+                backend_reason = "Planner INT4 adapter unavailable; native command kept unchanged"
+                try:
+                    try:
+                        from helpers import planner_ltx_int4 as _planner_ltx_int4  # type: ignore
+                    except Exception:
+                        import planner_ltx_int4 as _planner_ltx_int4  # type: ignore
+                    _selection = _planner_ltx_int4.build_auto_planner_command(
+                        app_root=_root(),
+                        native_command=args,
+                        prompt=str(prompt or ''),
+                        negative_prompt=str(negative or ''),
+                        output_path=str(out_path),
+                        width=int(width),
+                        height=int(height),
+                        num_frames=min(241, int(frames)),
+                        frame_rate=float(fps),
+                        num_inference_steps=int(steps),
+                        seed=int(seed) if seed is not None else 1234,
+                        shift=5.0,
+                        start_image=str(image_path or ''),
+                        end_image=str(image_end_path or ''),
+                        loras=planner_loras,
+                        audio_path=audio_path if use_audio_conditioning else "",
+                        audio_start_time=0.0,
+                        audio_max_duration=float(audio_max_duration or 0.0),
+                        spatial_upsampler_path=str(spatial_upsampler),
+                        extra_args=int4_extra_args,
+                        preferred_backend=str(preferred_backend or "auto"),
+                    )
+                    args = list(_selection.get("command") or args)
+                    selected_backend = str(_selection.get("backend") or "native")
+                    backend_reason = str(_selection.get("reason") or "")
+                except Exception as _select_exc:
+                    # The Planner's visible LTX choice is automatic. A stored
+                    # INT4 backend is only a preference; if INT4 is unavailable,
+                    # resume/recreate continues with the proven native FP16/FP8
+                    # command instead of hard-failing.
+                    selected_backend = "native"
+                    backend_reason = f"INT4 selection failed; automatic native fallback: {type(_select_exc).__name__}: {_select_exc}"
+                try:
+                    self.signals.log.emit(f"[ltx23] backend -> {selected_backend} ({backend_reason})")
+                except Exception:
+                    pass
+
                 try:
                     Path(out_path).parent.mkdir(parents=True, exist_ok=True)
                 except Exception:
@@ -16124,7 +21258,7 @@ class PipelineWorker(QThread):
                         )
                         assert proc.stdout is not None
                         for line in proc.stdout:
-                            if self._stop_requested:
+                            if self._external_cancel_requested() or self._stop_requested:
                                 if not stop_after_current:
                                     stop_after_current = True
                                     try:
@@ -16153,7 +21287,7 @@ class PipelineWorker(QThread):
                     )
                     assert proc.stdout is not None
                     for line in proc.stdout:
-                        if self._stop_requested:
+                        if self._external_cancel_requested() or self._stop_requested:
                             if not stop_after_current:
                                 stop_after_current = True
                                 try:
@@ -16170,11 +21304,94 @@ class PipelineWorker(QThread):
                         raise subprocess.CalledProcessError(rc, args)
                 if stop_after_current:
                     self._stop_requested = True
+                return selected_backend
 
             def step_video_clips_ltx23() -> None:
                 shots = _load_shots_list(shots_path)
                 if not shots:
                     raise RuntimeError("shots.json is empty; cannot generate video clips")
+
+                ltx23_backend = "native"
+                ltx23_backend_reason = "INT4 helper/model not available"
+                _stored_ltx23_backend = ""
+                try:
+                    _stored_ltx23_backend = str(
+                        ((manifest.get("settings") or {}).get("ltx23_backend")
+                         if isinstance(manifest.get("settings"), dict) else "")
+                        or ""
+                    ).strip().lower()
+                    if _stored_ltx23_backend not in {"int4", "native"}:
+                        _prior_backend_obj = _safe_read_json(clips_manifest_path) if os.path.isfile(clips_manifest_path) else {}
+                        _stored_ltx23_backend = str(
+                            (_prior_backend_obj.get("ltx23_backend") if isinstance(_prior_backend_obj, dict) else "")
+                            or ""
+                        ).strip().lower()
+                except Exception:
+                    _stored_ltx23_backend = ""
+                try:
+                    try:
+                        from helpers import planner_ltx_int4 as _planner_ltx_int4  # type: ignore
+                    except Exception:
+                        import planner_ltx_int4 as _planner_ltx_int4  # type: ignore
+                    _int4_status = _planner_ltx_int4.int4_install_status(_root())
+                    _int4_ready = bool((_int4_status or {}).get("ok"))
+                    # Backend selection is automatic on every run. Existing
+                    # INT4 metadata is a preference only: when the INT4 install
+                    # is absent or incomplete, resume continues with native
+                    # FP16/FP8 and updates the job metadata after generation.
+                    if _int4_ready:
+                        ltx23_backend = "int4"
+                        if _stored_ltx23_backend == "int4":
+                            ltx23_backend_reason = "recorded INT4 backend is available"
+                        else:
+                            ltx23_backend_reason = str((_int4_status or {}).get("message") or "complete INT4 install detected")
+                    else:
+                        ltx23_backend = "native"
+                        if _stored_ltx23_backend == "int4":
+                            ltx23_backend_reason = (
+                                "recorded INT4 backend unavailable; automatic native FP16/FP8 fallback: "
+                                + str((_int4_status or {}).get("message") or "unknown INT4 installation error")
+                            )
+                        else:
+                            ltx23_backend_reason = str((_int4_status or {}).get("message") or ltx23_backend_reason)
+                except Exception as _backend_exc:
+                    ltx23_backend = "native"
+                    ltx23_backend_reason = f"INT4 detection failed; automatic native fallback: {type(_backend_exc).__name__}: {_backend_exc}"
+                self.signals.log.emit(
+                    f"[ltx23] automatic backend -> {ltx23_backend} ({ltx23_backend_reason})"
+                )
+
+                lipsync_plan_obj: Dict[str, Any] = {}
+                lipsync_shot_map: Dict[str, Dict[str, Any]] = {}
+                lipsync_plan_fp = ""
+                if bool(getattr(self.job, "lipsync_enabled", False)):
+                    lipsync_plan_path = str((manifest.get("paths") or {}).get("lipsync_plan_json") or os.path.join(audio_dir, "lipsync_plan.json"))
+                    lipsync_plan_obj = _safe_read_json(lipsync_plan_path) if os.path.isfile(lipsync_plan_path) else {}
+                    try:
+                        from helpers import planner_lipsync as _planner_lipsync  # type: ignore
+                    except Exception:
+                        import planner_lipsync as _planner_lipsync  # type: ignore
+                    lipsync_shot_map = _planner_lipsync.load_shot_map(lipsync_plan_obj)
+                    lipsync_plan_fp = str((lipsync_plan_obj or {}).get("fingerprint") or '')
+                    if not lipsync_shot_map:
+                        raise RuntimeError("LTX lip-sync was enabled, but no prepared per-shot audio map was found.")
+                    _job_lipsync_source = str(
+                        getattr(self.job, "lipsync_source", "generated") or "generated"
+                    ).strip().lower()
+                    _plan_lipsync_source = str((lipsync_plan_obj or {}).get("source_mode") or "").strip().lower()
+                    if _plan_lipsync_source != _job_lipsync_source:
+                        raise RuntimeError(
+                            "The prepared lip-sync audio belongs to a different text source "
+                            f"({_plan_lipsync_source or 'unknown'} instead of {_job_lipsync_source}). "
+                            "Narration must be rebuilt before video generation."
+                        )
+                    if _job_lipsync_source == "uploaded" and not str(
+                        (lipsync_plan_obj or {}).get("source_spoken_word_signature") or ""
+                    ).strip():
+                        raise RuntimeError(
+                            "The uploaded transcript audio plan has no exact-source verification. "
+                            "Rebuild narration before generating clips."
+                        )
                 _vram_release("before ltx23")
 
                 id_to_img: Dict[str, str] = {}
@@ -16257,6 +21474,8 @@ class PipelineWorker(QThread):
                     "use_end_images": bool(_ltx_use_end_images),
                     "end_imgs_fp": end_imgs_fp,
                     "extra_loras": _planner_ltx23_extra_loras_fingerprint(extra_loras),
+                    "lipsync_plan_fp": lipsync_plan_fp,
+                    "ltx23_backend": ltx23_backend,
                 }, sort_keys=True))
 
                 prior = _safe_read_json(clips_manifest_path) if os.path.exists(clips_manifest_path) else {}
@@ -16279,6 +21498,7 @@ class PipelineWorker(QThread):
                         manifest["settings"]["video_profile"] = prof
                         manifest["settings"]["use_transition_lora"] = bool(use_transition_lora)
                         manifest["settings"]["ltx23_extra_loras"] = _planner_ltx23_extra_loras_fingerprint(extra_loras)
+                        manifest["settings"]["ltx23_backend"] = ltx23_backend
                         _safe_write_json(manifest_path, manifest)
                         return
 
@@ -16292,7 +21512,7 @@ class PipelineWorker(QThread):
 
                 clips_out: List[Dict[str, Any]] = []
                 for i, sh in enumerate(shots, start=1):
-                    if self._stop_requested:
+                    if self._external_cancel_requested() or self._stop_requested:
                         raise RuntimeError("Cancelled by user.")
                     if not isinstance(sh, dict):
                         continue
@@ -16344,6 +21564,25 @@ class PipelineWorker(QThread):
                         end_image_path = ""
                     prompt = str(rec.get("i2v_prompt") or '').strip()
                     negative = str(rec.get("i2v_negative") or '').strip()
+                    lipsync_item = lipsync_shot_map.get(sid, {}) if lipsync_shot_map else {}
+                    clip_audio_path = str((lipsync_item or {}).get("audio_file") or '').strip()
+                    if clip_audio_path and not os.path.isfile(clip_audio_path):
+                        raise RuntimeError(f"[ltx23] Missing prepared lip-sync WAV for shot {sid}: {clip_audio_path}")
+                    if (
+                        bool(getattr(self.job, "lipsync_enabled", False))
+                        and str(getattr(self.job, "lipsync_source", "generated") or "generated").strip().lower() == "uploaded"
+                        and bool((lipsync_item or {}).get("has_speech"))
+                        and not clip_audio_path
+                    ):
+                        raise RuntimeError(
+                            f"[ltx23] Uploaded transcript contains speech for {sid}, but no per-shot WAV was assigned. "
+                            "Planner will not silently generate ordinary LTX audio instead."
+                        )
+                    if clip_audio_path and not prompt:
+                        # Match the direct LTX UI: keep the normal shot prompt and use only
+                        # a minimal fallback when the shot has no I2V prompt at all.
+                        prompt = "The person is talking."
+
 
                     # Duration → frames (same idea as the other video engines).
                     try:
@@ -16360,7 +21599,11 @@ class PipelineWorker(QThread):
                         except Exception:
                             dsec = float(prof.get("min_sec") or 3.5)
                     dsec = max(0.1, float(dsec))
-                    frames = max(12, min(int(prof.get("max_frames") or fallback_frames or 240), int(round(dsec * fps))))
+                    _ltx_max_frames = int(prof.get("max_frames") or fallback_frames or 241)
+                    frames = max(12, min(_ltx_max_frames, int(round(dsec * fps))))
+                    # If the planner hits the LTX maximum through duration math (10s * 24fps = 240),
+                    # send 241 frames to LTX. This keeps normal shorter clips unchanged.
+                    frames = _ltx23_planner_frame_count(frames, _ltx_max_frames)
 
                     seed_txt = str(sh.get("seed") or sid)
                     seed = None
@@ -16391,10 +21634,13 @@ class PipelineWorker(QThread):
                         "resolution": resolution,
                         "flow_shift": flow_shift,
                         "end_image_fp": _file_fingerprint(end_image_path) if end_image_path else "",
+                        "lipsync_audio_fp": _file_fingerprint(clip_audio_path) if clip_audio_path else {},
+                        "lipsync_plan_fp": lipsync_plan_fp,
                         "sliding_window_size": sliding_window_size,
                         "sliding_window_overlap": sliding_window_overlap,
                         "guidance_phases": guidance_phases,
                         "denoising_strength": denoising_strength,
+                        "ltx23_backend": ltx23_backend,
                     }, sort_keys=True))
                     if os.path.isfile(out_file) and os.path.getsize(out_file) > 1024:
                         prev = existing_intents.get(sid) or str(rec.get("clip_intent_fp") or '')
@@ -16410,9 +21656,12 @@ class PipelineWorker(QThread):
                                 "resolution": str(resolution),
                                 "model_key": "ltx23",
                                 "video_model": "ltx23",
+                                "ltx23_backend": ltx23_backend,
                                 "use_transition_lora": bool(use_transition_lora),
                                 "ltx23_extra_loras": _planner_ltx23_extra_loras_fingerprint(extra_loras),
                                 "end_image_file": end_image_path,
+                                "lipsync_audio_file": clip_audio_path,
+                                "lipsync_text": str((lipsync_item or {}).get("text") or ''),
                                 "intent_fp": intent_fp,
                             })
                             try:
@@ -16445,7 +21694,10 @@ class PipelineWorker(QThread):
                             continue
                     self.signals.stage.emit(f"Clips (LTX 2.3) — {sid} ({i}/{len(shots)})")
                     self.signals.log.emit(f"[ltx23] {sid}: {frames} frames @ {fps} fps (~{round(float(dsec), 2)}s), res={resolution}, steps={steps}")
-                    self.signals.log.emit(f"[ltx23] {sid}: transition lora -> {'on' if use_transition_lora else 'off'}")
+                    # Transition LoRA belongs only to the hidden Wan2GP LTX workflow.
+                    # Do not show an irrelevant "transition lora -> off" line for the public FrameVision LTX VRAM Lab path.
+                    if bool(_allow_ltx_loras):
+                        self.signals.log.emit(f"[ltx23] {sid}: transition lora -> {'on' if use_transition_lora else 'off'}")
                     if extra_loras:
                         self.signals.log.emit("[ltx23] " + sid + ": extra loras -> " + ", ".join([f"{Path(str(x.get('path') or '')).name}@{float(x.get('multiplier') or 1.0):.2f}" for x in extra_loras]))
                     if bool(use_transition_lora):
@@ -16456,9 +21708,14 @@ class PipelineWorker(QThread):
                         except Exception:
                             pass
                     self.signals.log.emit(f"[ltx23] {sid}: start image -> {img_path}")
+                    if clip_audio_path:
+                        self.signals.log.emit(f"[ltx23] {sid}: on-screen lip-sync audio -> {clip_audio_path}")
+                    elif bool((lipsync_item or {}).get("has_speech")):
+                        self.signals.log.emit(f"[ltx23] {sid}: narration continues as voice-over B-roll (no mouth animation requested)")
                     if end_image_path:
                         self.signals.log.emit(f"[ltx23] {sid}: end image -> {end_image_path}")
                     self.signals.progress.emit(min(99, 72 + int((i - 1) * (25 / max(1, len(shots))))))
+                    actual_backend = ltx23_backend
                     try:
                         with open(log_file, "w", encoding="utf-8", errors="ignore") as lf:
                             lf.write(f"[planner] {sid}\n")
@@ -16467,7 +21724,7 @@ class PipelineWorker(QThread):
                             lf.write(f"[planner] frames: {frames} fps: {fps} steps: {steps} seed: {seed}\n")
                             lf.write(f"[planner] resolution: {resolution}\n\n")
                             lf.flush()
-                            _run_ltx23_clip(
+                            actual_backend = _run_ltx23_clip(
                                 prompt=prompt,
                                 negative=negative,
                                 image_path=img_path,
@@ -16485,8 +21742,18 @@ class PipelineWorker(QThread):
                                 use_transition_lora=use_transition_lora,
                                 extra_loras=extra_loras,
                                 image_end_path=end_image_path,
+                                audio_path=clip_audio_path,
+                                audio_max_duration=(
+                                    float((lipsync_item or {}).get("audio_condition_duration_sec") or 0.0)
+                                    if clip_audio_path else 0.0
+                                ) or float(dsec),
                                 log_path=log_file,
+                                preferred_backend=ltx23_backend,
                             )
+                            # Keep subsequent clips and final resume metadata on
+                            # the backend that was actually selected. This also
+                            # clears stale INT4 locking after a native fallback.
+                            ltx23_backend = str(actual_backend or ltx23_backend)
                     except subprocess.CalledProcessError as e:
                         raise RuntimeError(f"LTX 2.3 failed for {sid}. See log: {log_file}\n{e}") from e
                     if not os.path.isfile(out_file) or os.path.getsize(out_file) < 1024:
@@ -16502,8 +21769,11 @@ class PipelineWorker(QThread):
                         "resolution": str(resolution),
                         "model_key": "ltx23",
                         "video_model": "ltx23",
+                        "ltx23_backend": actual_backend,
                         "use_transition_lora": bool(use_transition_lora),
                         "ltx23_extra_loras": _planner_ltx23_extra_loras_fingerprint(extra_loras),
+                        "lipsync_audio_file": clip_audio_path,
+                        "lipsync_text": str((lipsync_item or {}).get("text") or ''),
                         "intent_fp": intent_fp,
                     })
                     try:
@@ -16513,8 +21783,11 @@ class PipelineWorker(QThread):
                         rec2["clip_file"] = out_file
                         rec2["model_key"] = "ltx23"
                         rec2["video_model"] = "ltx23"
+                        rec2["ltx23_backend"] = actual_backend
                         rec2["use_transition_lora"] = bool(use_transition_lora)
                         rec2["ltx23_extra_loras"] = _planner_ltx23_extra_loras_fingerprint(extra_loras)
+                        rec2["lipsync_audio_file"] = clip_audio_path
+                        rec2["lipsync_text"] = str((lipsync_item or {}).get("text") or '')
                         rec2["clip_intent_fp"] = intent_fp
                         rec2["clip_duration_sec"] = round(float(dsec), 2)
                         rec2["ts_clip_done"] = time.time()
@@ -16526,6 +21799,9 @@ class PipelineWorker(QThread):
                     manifest.setdefault("settings", {})["video_engine"] = "ltx23"
                     manifest["settings"]["video_model"] = "ltx23"
                     manifest["settings"]["video_profile"] = prof
+                    manifest["settings"]["ltx23_backend"] = actual_backend
+                    manifest["settings"]["lipsync_enabled"] = bool(getattr(self.job, "lipsync_enabled", False))
+                    manifest["settings"]["lipsync_plan_fingerprint"] = lipsync_plan_fp
                     _safe_write_json(manifest_path, manifest)
                     try:
                         if out_file and os.path.isfile(out_file):
@@ -16554,9 +21830,15 @@ class PipelineWorker(QThread):
                             )
                             if not _derived:
                                 raise RuntimeError(f"Could not extract last frame from {sid} to seed {_next_sid}.")
-                _safe_write_json(clips_manifest_path, {"fingerprint": clip_fingerprint, "clips": clips_out, "profile": prof})
+                _safe_write_json(clips_manifest_path, {
+                    "fingerprint": clip_fingerprint,
+                    "clips": clips_out,
+                    "profile": prof,
+                    "ltx23_backend": ltx23_backend,
+                })
                 manifest.setdefault("paths", {})["clips_dir"] = clips_dir
                 manifest["paths"]["clips"] = clips_out
+                manifest.setdefault("settings", {})["ltx23_backend"] = ltx23_backend
                 _safe_write_json(manifest_path, manifest)
 
 
@@ -16919,12 +22201,18 @@ class PipelineWorker(QThread):
 
             # Run or skip based on selected video model
             mk = _video_model_key(self.job.encoding.get("video_model") or '')
+            if mk == "ltx23" and bool(getattr(self.job, "lipsync_enabled", False)):
+                _run("Prepare LTX narration lip-sync", step_prepare_ltx_lipsync, 70)
             if mk == "wan22":
                 _run("Video clips (WAN 2.2 Turbo)", step_video_clips_wan22, 95)
             elif mk == "hunyuan":
                 _run("Video clips (HunyuanVideo 1.5)", step_video_clips_hunyuan15, 95)
             elif mk == "ltx23":
                 _run("Video clips (LTX 2.3)", step_video_clips_ltx23, 95)
+            elif mk == "ltx25":
+                _run("Video clips (LTX 2.5)", step_video_clips_ltx25, 95)
+            elif mk == "minimax_h3":
+                _run("Video clips (MiniMax H3)", step_video_clips_minimax_h3, 95)
             else:
                 _skip("Video clips", "Video model not wired yet")
 
@@ -16966,6 +22254,10 @@ class PipelineWorker(QThread):
                             _run("Video clips (HunyuanVideo 1.5 resume)", step_video_clips_hunyuan15, 95)
                         elif mk == "ltx23":
                             _run("Video clips (LTX 2.3 resume)", step_video_clips_ltx23, 95)
+                        elif mk == "ltx25":
+                            _run("Video clips (LTX 2.5 resume)", step_video_clips_ltx25, 95)
+                        elif mk == "minimax_h3":
+                            _run("Video clips (MiniMax H3 resume)", step_video_clips_minimax_h3, 95)
             except Exception as _chain_resume_err:
                 try:
                     self.signals.log.emit(f"[CHAIN] Resume-after-review check failed: {_chain_resume_err}")
@@ -17009,6 +22301,9 @@ class PipelineWorker(QThread):
                     "crf": self.job.encoding.get("crf"),
                     "bitrate_kbps": self.job.encoding.get("bitrate_kbps"),
                 },
+                # v3: MiniMax continuation chains preserve complete source clips;
+                # shot durations are native-frame fitted instead of trimmed at assembly.
+                "assembly_audio_policy": "minimax_embedded_audio_v3_continuation_full_sources",
             }, sort_keys=True))
 
             _assemble_step_name = "Assemble final video (timeline → final_cut)"
@@ -17056,6 +22351,17 @@ class PipelineWorker(QThread):
                 ffprobe = _tool("ffprobe")
                 ffmpeg = _tool("ffmpeg")
 
+                # MiniMax H3 generates useful diegetic/dialogue audio inside each source clip.
+                # Preserve that embedded audio through the visual assembly unless the user
+                # explicitly selected Silent.  Later Planner music/narration steps can still
+                # replace/mix this assembled audio when those features are enabled.
+                _assembly_model_key = _video_model_key((self.job.encoding or {}).get("video_model") or "")
+                _preserve_embedded_audio = bool(_assembly_model_key == "minimax_h3" and not bool(getattr(self.job, "silent", False)))
+                _minimax_continuous_chain = bool(
+                    _assembly_model_key == "minimax_h3"
+                    and _planner_last_frame_chain_enabled(getattr(self.job, "encoding", {}))
+                )
+
                 def _run_cmd(args: List[str]) -> None:
                     if _LOGGER.enabled:
                         _LOGGER.log_job(self.job.job_id, "[ffmpeg] " + " ".join([str(a) for a in args]))
@@ -17071,6 +22377,47 @@ class PipelineWorker(QThread):
                         return obj if isinstance(obj, dict) else {}
                     except Exception:
                         return {}
+
+                def _has_audio_stream(media_path: str) -> bool:
+                    try:
+                        info = _probe_json(str(media_path))
+                        for st in (info.get("streams") or []):
+                            if isinstance(st, dict) and st.get("codec_type") == "audio":
+                                return True
+                    except Exception:
+                        pass
+                    return False
+
+                def _media_duration(media_path: str) -> float:
+                    try:
+                        info = _probe_json(str(media_path))
+                        # Prefer the video-stream clock: that is the transition
+                        # boundary we must preserve for a MiniMax continuation chain.
+                        for st in (info.get("streams") or []):
+                            if not isinstance(st, dict) or st.get("codec_type") != "video":
+                                continue
+                            try:
+                                d = float(st.get("duration") or 0.0)
+                                if d > 0.0:
+                                    return d
+                            except Exception:
+                                pass
+                            try:
+                                nb = int(st.get("nb_frames") or 0)
+                                rate = _parse_rate(str(st.get("avg_frame_rate") or st.get("r_frame_rate") or ""))
+                                if nb > 0 and rate > 0.0:
+                                    return float(nb) / float(rate)
+                            except Exception:
+                                pass
+                        try:
+                            d = float((info.get("format") or {}).get("duration") or 0.0)
+                            if d > 0.0:
+                                return d
+                        except Exception:
+                            pass
+                    except Exception:
+                        pass
+                    return 0.0
 
                 def _parse_rate(s: str) -> float:
                     # "20/1" -> 20.0
@@ -17142,7 +22489,7 @@ class PipelineWorker(QThread):
 
                 cur_t = 0.0
                 for idx, it in enumerate(clips, start=1):
-                    if self._stop_requested:
+                    if self._external_cancel_requested() or self._stop_requested:
                         raise RuntimeError("Cancelled by user.")
 
                     if not isinstance(it, dict):
@@ -17152,8 +22499,14 @@ class PipelineWorker(QThread):
                     if not src or not os.path.isfile(src):
                         raise RuntimeError(f"Missing clip for {sid}: {src}")
 
-                    # Decide desired duration
-                    desired = float(shot_durs.get(sid, 0.0) or 0.0)
+                    # Decide desired duration.  A MiniMax continuation chain is
+                    # special: its final frames are the actual transition into the
+                    # next generated clip, so assembly must preserve the complete
+                    # source clip instead of trimming it back to a story-time float.
+                    if _minimax_continuous_chain:
+                        desired = float(_media_duration(src) or 0.0)
+                    else:
+                        desired = float(shot_durs.get(sid, 0.0) or 0.0)
                     if desired <= 0.0:
                         # best-effort: use frames/fps from clip manifest, else probe duration
                         try:
@@ -17164,41 +22517,72 @@ class PipelineWorker(QThread):
                         except Exception:
                             desired = 0.0
                     if desired <= 0.0:
-                        # probe format duration
-                        info = _probe_json(src)
-                        try:
-                            desired = float((info.get("format") or {}).get("duration") or 0.0)
-                        except Exception:
-                            desired = 0.0
+                        desired = float(_media_duration(src) or 0.0)
                     desired = max(0.1, float(desired))
 
                     out_norm = os.path.join(norm_dir, f"clip_{idx:03d}_{sid}.mp4")
 
-                    # If exists and newer than source, keep it (simple resume)
+                    # If exists and newer than source, keep it (simple resume).
+                    # For MiniMax audio-preserving assembly, an old silent normalized clip
+                    # is deliberately invalidated so jobs created before this fix rebuild once.
                     try:
-                        if os.path.isfile(out_norm) and os.path.getmtime(out_norm) >= os.path.getmtime(src) and os.path.getsize(out_norm) > 1024:
+                        _norm_resume_ok = bool(os.path.isfile(out_norm) and os.path.getmtime(out_norm) >= os.path.getmtime(src) and os.path.getsize(out_norm) > 1024)
+                        if _norm_resume_ok and _preserve_embedded_audio and not _has_audio_stream(out_norm):
+                            _norm_resume_ok = False
+                        if _norm_resume_ok and _minimax_continuous_chain:
+                            # Invalidate normalized files produced by the older assembly
+                            # path if they are shorter than the full source transition.
+                            _src_d = float(_media_duration(src) or 0.0)
+                            _norm_d = float(_media_duration(out_norm) or 0.0)
+                            _tol = 1.5 / float(max(1, target_fps))
+                            if _src_d > 0.0 and (_norm_d <= 0.0 or _norm_d + _tol < _src_d):
+                                _norm_resume_ok = False
+                        if _norm_resume_ok:
                             log_lines.append(f"[skip] {sid} → {os.path.basename(out_norm)} (already normalized)")
                         else:
                             vf = f"scale={tw}:{th}:force_original_aspect_ratio=increase,crop={tw}:{th},fps={target_fps}"
-                            args = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-i", str(src),
-                                    "-t", f"{desired:.3f}",
-                                    "-vf", vf,
-                                    "-an",
-                                    "-pix_fmt", "yuv420p",
-                                    "-movflags", "+faststart",
-                                    "-preset", "veryfast"]
+                            _src_has_audio = bool(_has_audio_stream(src)) if _preserve_embedded_audio else False
+                            args = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-i", str(src)]
+                            if _preserve_embedded_audio and not _src_has_audio:
+                                # Keep concat topology stable if an individual H3 clip happens
+                                # to contain no audio stream: create silence only for that clip.
+                                args += ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"]
+                            if _minimax_continuous_chain:
+                                # No -t here: let the source video end naturally so the
+                                # continuation boundary/final transition frames survive.
+                                args += ["-vf", vf]
+                                if _preserve_embedded_audio and not _src_has_audio:
+                                    args += ["-shortest"]
+                            else:
+                                args += ["-t", f"{desired:.3f}", "-vf", vf]
+                            if _preserve_embedded_audio:
+                                args += ["-map", "0:v:0", "-map", ("0:a:0" if _src_has_audio else "1:a:0")]
+                            else:
+                                args += ["-an"]
+                            args += ["-pix_fmt", "yuv420p", "-movflags", "+faststart", "-preset", "veryfast"]
                             if mode == "bitrate":
                                 args += ["-b:v", f"{bitrate_kbps}k", "-maxrate", f"{bitrate_kbps}k", "-bufsize", f"{bitrate_kbps*2}k"]
                             else:
                                 args += ["-crf", str(crf)]
-                            args += ["-c:v", "libx264", str(out_norm)]
+                            args += ["-c:v", "libx264"]
+                            if _preserve_embedded_audio:
+                                args += ["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"]
+                            args += [str(out_norm)]
                             _run_cmd(args)
-                            log_lines.append(f"[norm] {sid}: {os.path.basename(src)} → {os.path.basename(out_norm)} (t={desired:.3f}s)")
+                            _audio_note = " + embedded audio" if _preserve_embedded_audio else ""
+                            log_lines.append(f"[norm] {sid}: {os.path.basename(src)} → {os.path.basename(out_norm)} (t={desired:.3f}s{_audio_note})")
                     except subprocess.CalledProcessError as e:
                         raise RuntimeError(f"ffmpeg normalize failed for {sid}: {src}\n{e}") from e
 
                     if not os.path.isfile(out_norm) or os.path.getsize(out_norm) < 1024:
                         raise RuntimeError(f"Normalized clip missing/too small for {sid}: {out_norm}")
+
+                    if _minimax_continuous_chain:
+                        # Use the normalized file's real media clock in timeline.json;
+                        # do not carry the earlier arbitrary story-duration float forward.
+                        _actual_norm_duration = float(_media_duration(out_norm) or 0.0)
+                        if _actual_norm_duration > 0.0:
+                            desired = _actual_norm_duration
 
                     # Concat list requires absolute paths; quote to allow spaces.
                     _safe_path = str(out_norm).replace("'", "\\'")
@@ -17238,7 +22622,7 @@ class PipelineWorker(QThread):
                     "timeline": timeline,
                     "audio": {
                         "music_file": str((manifest.get("paths") or {}).get("music_file") or ''),
-                        "note": "Audio muxing not done yet"
+                        "note": ("MiniMax embedded clip audio preserved in assembly" if _preserve_embedded_audio else "Planner audio muxing not done yet")
                     },
                 })
                 _safe_write_text(concat_list_path, "\n".join(concat_lines).strip() + "\n")
@@ -17247,16 +22631,22 @@ class PipelineWorker(QThread):
                 try:
                     args = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
                             "-f", "concat", "-safe", "0",
-                            "-i", str(concat_list_path),
-                            "-an",
-                            "-pix_fmt", "yuv420p",
+                            "-i", str(concat_list_path)]
+                    if _preserve_embedded_audio:
+                        args += ["-map", "0:v:0", "-map", "0:a:0"]
+                    else:
+                        args += ["-an"]
+                    args += ["-pix_fmt", "yuv420p",
                             "-movflags", "+faststart",
                             "-preset", "veryfast"]
                     if mode == "bitrate":
                         args += ["-b:v", f"{bitrate_kbps}k", "-maxrate", f"{bitrate_kbps}k", "-bufsize", f"{bitrate_kbps*2}k"]
                     else:
                         args += ["-crf", str(crf)]
-                    args += ["-c:v", "libx264", str(final_video)]
+                    args += ["-c:v", "libx264"]
+                    if _preserve_embedded_audio:
+                        args += ["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"]
+                    args += [str(final_video)]
                     _run_cmd(args)
                 except subprocess.CalledProcessError as e:
                     raise RuntimeError(f"ffmpeg concat failed. See assembly_log: {assembly_log}\n{e}") from e
@@ -17299,7 +22689,7 @@ class PipelineWorker(QThread):
                 srec.update({
                     "fingerprint": _assembly_fingerprint,
                     "debug": {"timeline": timeline_json, "assembly_log": assembly_log},
-                    "note": "Hard-cut concat (no audio yet).",
+                    "note": ("Hard-cut concat preserving MiniMax embedded audio." if _preserve_embedded_audio else "Hard-cut concat (video-only base)."),
                     "ts": time.time(),
                 })
                 manifest["steps"][_assemble_step_name] = srec
@@ -18083,7 +23473,7 @@ class PipelineWorker(QThread):
                     assert proc.stdout is not None
                     assert proc.stdin is not None
                     for line in proc.stdout:
-                        if self._stop_requested:
+                        if self._external_cancel_requested() or self._stop_requested:
                             try:
                                 proc.terminate()
                             except Exception:
@@ -18692,7 +24082,7 @@ class PipelineWorker(QThread):
                         last_json = None
                         assert proc.stdout is not None
                         for line in proc.stdout:
-                            if self._stop_requested:
+                            if self._external_cancel_requested() or self._stop_requested:
                                 try:
                                     proc.terminate()
                                 except Exception:
@@ -18775,6 +24165,11 @@ class PipelineWorker(QThread):
                     "voice": str(self.job.narration_voice or "ryan"),
                     "sample_path": str(self.job.narration_sample_path or ''),
                     "language": str(self.job.narration_language or "auto"),
+                    # Bump the audio fingerprint when the timed speech engine changes.
+                    "engine": "planner_lipsync_v1.0" if bool(getattr(self.job, "lipsync_enabled", False)) else "planner_speech_v2.1",
+                    "strategy": "ltx_audio_conditioned_shots" if bool(getattr(self.job, "lipsync_enabled", False)) else "shot_timed_segments",
+                    "lipsync_enabled": bool(getattr(self.job, "lipsync_enabled", False)),
+                    "lipsync_source": str(getattr(self.job, "lipsync_source", "generated") or "generated"),
                 })
             except Exception:
                 pass
@@ -18951,253 +24346,123 @@ class PipelineWorker(QThread):
                 narr_wav_ready = False
                 narr_text = ""
                 if bool(self.job.narration_enabled) and (not bool(self.job.silent)):
-                    # Generate narration script using Qwen JSON path
-                    plan_obj = _safe_read_json(plan_path) if os.path.exists(plan_path) else {}
-                    shots_obj = _safe_read_json(shots_path) if os.path.exists(shots_path) else {}
-                    sys_p = (
-                        "You are a helpful video narrator. Produce a short spoken narration script for the video. "
-                        "Return strict JSON only."
+                    speech_result: Dict[str, Any] = {}
+                    prebuilt_lipsync = bool(
+                        getattr(self.job, "lipsync_enabled", False)
+                        and _file_ok(narration_wav, 512)
+                        and _file_ok(narration_json, 10)
                     )
-                    user_p = (
-                        "Create a narration script that matches the plan and shots.\n"
-                        "Constraints:\n"
-                        "- Keep it concise and natural spoken language.\n"
-                        "- No bullet points.\n"
-                        "- Avoid mentioning camera settings.\n"
-                        "- Target a spoken duration close to TARGET_SPOKEN_DURATION_SEC (±15%).\n"
-                        "- Keep it short: do not exceed MAX_WORDS words.\n"
-                        "- Output JSON with keys: narration_text.\n\n"
-                        f"LANGUAGE: {str(self.job.narration_language or 'auto')}\n\n"
-                        f"TARGET_SPOKEN_DURATION_SEC: {duration_sec:.1f}\n"
-                        f"MAX_WORDS: {max(10, int(round(duration_sec * 2.2)))}\n\n"
-                        f"PROMPT: {self.job.prompt}\n\n"
-                        f"EXTRA: {self.job.extra_info}\n\n"
-                        f"PLAN_JSON: {json.dumps(plan_obj, ensure_ascii=False)}\n\n"
-                        f"SHOTS_JSON: {json.dumps(shots_obj, ensure_ascii=False)}\n"
-                    )
-                    raw_path = os.path.join(prompts_dir, "narration_raw.txt")
-                    used_path = os.path.join(prompts_dir, "narration_prompts_used.txt")
-                    err_path = os.path.join(prompts_dir, "narration_error.txt")
-                    narr_json_obj, raw_text = _qwen_json_call(
-                        "Narration script",
-                        sys_p,
-                        user_p,
-                        raw_path,
-                        used_path,
-                        err_path,
-                        temperature=0.2,
-                        max_new_tokens=1024,
-                    )
-                    narration_text = ""
-                    try:
-                        if isinstance(narr_json_obj, dict):
-                            narration_text = str(narr_json_obj.get("narration_text") or '').strip()
-                    except Exception:
-                        narration_text = ""
-                    if not narration_text:
-                        # fallback: use raw text
-                        narration_text = (raw_text or '').strip()
-                    if not narration_text:
-                        raise RuntimeError("Narration script generation returned empty text.")
-                    _safe_write_text(narration_txt, narration_text)
-                    _safe_write_json(narration_json, {"narration_text": narration_text, "language": str(self.job.narration_language or "auto")})
-                    narr_text = narration_text
-
-                    # Generate narration audio via Qwen3 TTS worker (helpers/qwentts_ui.py)
-                    # Built-in voices use mode=custom + speaker token; clone uses mode=clone + ref audio
-                    root_dir = _root()
-                    helpers_qwentts = root_dir / "helpers" / "qwentts_ui.py"
-                    if not helpers_qwentts.exists():
-                        raise RuntimeError("Missing helpers/qwentts_ui.py (required for narration TTS).")
-
-                    if os.name == "nt":
-                        env_py = root_dir / "environments" / ".qwen3tts" / "Scripts" / "python.exe"
+                    if prebuilt_lipsync:
+                        speech_result = _safe_read_json(narration_json) or {}
+                        narr_text = str(_safe_read_text(narration_txt) or '').strip()
+                        if not narr_text:
+                            raise RuntimeError("Prepared LTX lip-sync narration has no transcript text.")
+                        narr_wav_ready = True
+                        self.signals.log.emit("[lip-sync] reusing the pre-generated master narration for the final audio mix")
                     else:
-                        env_py = root_dir / "environments" / ".qwen3tts" / "bin" / "python"
-                    if not env_py.exists():
-                        raise RuntimeError("Qwen3 TTS environment not found. Install Qwen3 TTS via Optional Installs.")
+                        if bool(getattr(self.job, "lipsync_enabled", False)):
+                            raise RuntimeError(
+                                "LTX lip-sync narration was not prepared before clip generation. "
+                                "The workflow stopped instead of producing unsynchronized replacement narration."
+                            )
+                        # Normal non-lip-sync narration is generated after assembly from the exact final timeline.
+                        plan_obj = _safe_read_json(plan_path) if os.path.exists(plan_path) else {}
+                        shots_obj = _safe_read_json(shots_path) if os.path.exists(shots_path) else {}
+                        timeline_obj = _safe_read_json(timeline_json) if os.path.exists(timeline_json) else {}
 
-                    mode = "custom" if str(self.job.narration_mode or "builtin") != "clone" else "clone"
-                    # Clone mode uses Whisper transcript as ref_text (stored in manifest).
-                    ref_text = ""
-                    if mode == "clone":
                         try:
-                            ref_text = str((manifest.get("narration") or {}).get("ref_text") or '').strip()
+                            from helpers import planner_speech as _planner_speech  # type: ignore
                         except Exception:
-                            ref_text = ""
-                        if not ref_text:
+                            import planner_speech as _planner_speech  # type: ignore
+
+                        root_dir = _root()
+                        helpers_qwentts = root_dir / "helpers" / "qwentts_ui.py"
+                        if not helpers_qwentts.exists():
+                            raise RuntimeError("Missing helpers/qwentts_ui.py (required for narration TTS).")
+
+                        if os.name == "nt":
+                            env_py = root_dir / "environments" / ".qwen3tts" / "Scripts" / "python.exe"
+                        else:
+                            env_py = root_dir / "environments" / ".qwen3tts" / "bin" / "python"
+                        if not env_py.exists():
+                            raise RuntimeError("Qwen3 TTS environment not found. Install Qwen3 TTS via Optional Installs.")
+
+                        mode = "clone" if str(self.job.narration_mode or "builtin") == "clone" else "custom"
+                        ref_text = ""
+                        if mode == "clone":
                             try:
-                                _tp = os.path.join(audio_dir, "voice_sample_transcript.txt")
-                                if os.path.exists(_tp):
-                                    ref_text = (_safe_read_text(_tp) or '').strip()
+                                ref_text = str((manifest.get("narration") or {}).get("ref_text") or '').strip()
                             except Exception:
                                 ref_text = ""
-                    payload = {
-                        "mode": mode,
-                        "payload": {
-                            "model_path": str(_qwen3tts_model_path_for_mode(mode)),
-                            "tokenizer_path": str(_qwen3tts_tokenizer_path()),
-                            "text": narr_text,
-                            "language": str(self.job.narration_language or "auto"),
-                            "speaker": str(self.job.narration_voice or "ryan"),
-                            "ref_audio_path": str(self.job.narration_sample_path or ''),
-                            "common": {
-                                "output_name": f"narration_{self.job.job_id}",
-                                "add_timestamp": False,
-                                "output_dir": str(audio_dir),
-                                "output_format": "wav",
-                            }
-                        }
-                    }
-
-                    if mode == "clone":
-                        payload["payload"]["ref_text"] = ref_text
-                        # Fallback supported by Qwen3 TTS clone if transcription is unavailable.
-                        payload["payload"]["x_vector_only_mode"] = (False if ref_text else True)
-
-                    cmd = [str(env_py), "-u", str(helpers_qwentts.resolve()), "--worker", "--task", "generate"]
-                    with open(tts_log, "a", encoding="utf-8", errors="replace") as lf:
-                        lf.write("[cmd] " + " ".join(cmd) + "\n")
-                        cp = subprocess.run(cmd, cwd=str(root_dir), input=json.dumps(payload), text=True, capture_output=True)
-                        lf.write(cp.stdout or '')
-                        if cp.stderr:
-                            lf.write("\n[stderr]\n" + cp.stderr + "\n")
-                    if cp.returncode != 0:
-                        raise RuntimeError(f"TTS failed (exit={cp.returncode}). See: {tts_log}")
-                                        # qwentts_ui returns JSON to stdout; extract out_path if present
-                    out_path = ""
-                    try:
-                        import re as _re
-                        stdout_text = (cp.stdout or '')
-                        # Look for the last __RESULT__{...} block in stdout (worker prints it on success).
-                        m_all = _re.findall(r"__RESULT__\s*(\{.*\})", stdout_text)
-                        if m_all:
-                            obj = json.loads(m_all[-1])
-                            if obj.get("ok") and obj.get("out_path"):
-                                out_path = str(obj.get("out_path"))
-                        if not out_path:
-                            # Fallback: try to locate any JSON with an out_path key.
-                            m2 = _re.findall(r"(\{[^\n\r]*\})", stdout_text)
-                            for raw in reversed(m2):
+                            if not ref_text:
                                 try:
-                                    obj = json.loads(raw)
-                                    if isinstance(obj, dict) and obj.get("out_path"):
-                                        out_path = str(obj.get("out_path"))
-                                        break
+                                    _tp = os.path.join(audio_dir, "voice_sample_transcript.txt")
+                                    if os.path.exists(_tp):
+                                        ref_text = (_safe_read_text(_tp) or '').strip()
                                 except Exception:
-                                    continue
-                    except Exception:
-                        out_path = ""
-                    def _force_local_wav(src_path: str, dst_wav: str) -> bool:
-                        """Ensure narration lands in this job's audio/ as narration.wav."""
-                        try:
-                            if not src_path or (not os.path.exists(src_path)):
-                                return False
-                            os.makedirs(os.path.dirname(dst_wav), exist_ok=True)
-                            # If already a wav, try a straight copy first
-                            try:
-                                import shutil as _shutil
-                                _shutil.copyfile(src_path, dst_wav)
-                                return os.path.exists(dst_wav)
-                            except Exception:
-                                pass
-                            # Fallback: transcode via ffmpeg (handles mp3/ogg/wav etc.)
-                            try:
-                                args = [
-                                    ffmpeg2, "-y",
-                                    "-i", str(src_path),
-                                    "-vn",
-                                    "-acodec", "pcm_s16le",
-                                    "-ar", "44100",
-                                    "-ac", "2",
-                                    str(dst_wav),
-                                ]
-                                cp2 = subprocess.run(args, cwd=str(root_dir), capture_output=True, text=True)
-                                if cp2.returncode == 0 and os.path.exists(dst_wav):
-                                    return True
-                                # log ffmpeg failure detail into tts_log
-                                try:
-                                    with open(tts_log, "a", encoding="utf-8", errors="replace") as lf:
-                                        lf.write("\n[ffmpeg] " + " ".join(args) + "\n")
-                                        if cp2.stdout:
-                                            lf.write(cp2.stdout + "\n")
-                                        if cp2.stderr:
-                                            lf.write("[ffmpeg_stderr]\n" + cp2.stderr + "\n")
-                                except Exception:
-                                    pass
-                            except Exception:
-                                pass
-                            return False
-                        except Exception:
-                            return False
+                                    ref_text = ""
 
-                    # Resolve the produced narration file and copy/transcode it into job/audio/narration.wav
-                    searched = []
-                    src_candidates = []
-
-                    if out_path and os.path.exists(out_path):
-                        src_candidates.append(out_path)
-
-                    # Common output folder used by qwentts_ui (and other helpers)
-                    try:
-                        out_dirs = [
-                            root_dir / "output" / "audio" / "qwen3tts",
-                            root_dir / "output" / "qwen3tts",
-                        ]
-                        for out_dir in out_dirs:
-                            if not out_dir.exists():
-                                continue
-                        for ext in (".wav", ".mp3", ".flac", ".ogg", ".m4a"):
-                                cands = sorted(
-                                    [p for p in out_dir.glob(f"narration*{ext}")],
-                                    key=lambda p: p.stat().st_mtime,
-                                    reverse=True
-                                )
-                                for p in cands:
-                                    src_candidates.append(str(p))
-                    except Exception:
-                        pass
-
-                    # Last resort: search job audio dir itself in case backend wrote there with a different name/ext
-                    try:
-                        for ext in (".wav", ".mp3", ".flac", ".ogg", ".m4a"):
-                            cands = sorted(
-                                [p for p in Path(audio_dir).glob(f"narration*{ext}")],
-                                key=lambda p: p.stat().st_mtime,
-                                reverse=True
-                            )
-                            for p in cands:
-                                src_candidates.append(str(p))
-                    except Exception:
-                        pass
-
-                    # Deduplicate candidates while preserving order
-                    _seen = set()
-                    src_candidates2 = []
-                    for p in src_candidates:
-                        if not p:
-                            continue
-                        if p in _seen:
-                            continue
-                        _seen.add(p)
-                        src_candidates2.append(p)
-                    src_candidates = src_candidates2
-
-                    for p in src_candidates:
-                        searched.append(p)
-                        if _force_local_wav(p, narration_wav):
-                            break
-
-                    if not os.path.exists(narration_wav):
-                        raise RuntimeError(
-                            "Narration WAV was not produced in the job folder (missing audio/narration.wav). "
-                            "TTS did run, but output could not be copied/transcoded. "
-                            f"Searched: {searched}. See: {tts_log}"
+                        speech_result = _planner_speech.create_story_narration(
+                            root_dir=str(root_dir),
+                            job_id=str(self.job.job_id),
+                            prompt=str(self.job.prompt or ''),
+                            extra_info=str(self.job.extra_info or ''),
+                            language=str(self.job.narration_language or "auto"),
+                            narration_mode=str(self.job.narration_mode or "builtin"),
+                            voice=str(self.job.narration_voice or "ryan"),
+                            voice_sample_path=str(self.job.narration_sample_path or ''),
+                            ref_text=str(ref_text or ''),
+                            plan_obj=plan_obj,
+                            shots_obj=shots_obj,
+                            timeline_obj=timeline_obj,
+                            target_duration_sec=float(duration_sec or 0.0),
+                            audio_dir=str(audio_dir),
+                            prompts_dir=str(prompts_dir),
+                            narration_wav=str(narration_wav),
+                            narration_txt=str(narration_txt),
+                            narration_json=str(narration_json),
+                            transcript_path=str(_transcript_txt or transcript_path or ''),
+                            ffmpeg_path=str(ffmpeg2),
+                            ffprobe_path=str(ffprobe2),
+                            qwentts_python=str(env_py),
+                            qwentts_script=str(helpers_qwentts.resolve()),
+                            tts_model_path=str(_qwen3tts_model_path_for_mode(mode)),
+                            tts_tokenizer_path=str(_qwen3tts_tokenizer_path()),
+                            llm_json_call=_qwen_json_call,
+                            llm_settings=(self.job.encoding if isinstance(self.job.encoding, dict) else None),
+                            log_path=str(tts_log),
+                            stop_requested=lambda: bool(self._stop_requested),
+                            log_callback=lambda msg: self.signals.log.emit(str(msg)),
                         )
 
-                    narr_wav_ready = True
+                        narr_text = str(_safe_read_text(narration_txt) or '').strip()
+                        if not narr_text:
+                            raise RuntimeError("Timed narration generated no transcript text.")
+                        if not _file_ok(narration_wav, 512):
+                            raise RuntimeError("Timed narration generated no usable narration.wav.")
+                        narr_wav_ready = True
+
+                    manifest.setdefault("narration", {}).update({
+                        "engine": "planner_lipsync_v1.0" if prebuilt_lipsync else str(speech_result.get("engine") or "planner_speech_v2.1"),
+                        "strategy": "ltx_audio_conditioned_shots" if prebuilt_lipsync else "shot_timed_segments",
+                        "segment_count": int(speech_result.get("segment_count") or len(speech_result.get("segments") or [])),
+                        "target_duration_sec": float(speech_result.get("target_duration_sec") or 0.0),
+                        "spoken_duration_sec": float(speech_result.get("spoken_duration_sec") or 0.0),
+                        "last_spoken_end_sec": float(speech_result.get("last_spoken_end_sec") or 0.0),
+                        "last_spoken_end_ratio": float(speech_result.get("last_spoken_end_ratio") or 0.0),
+                    })
                     manifest.setdefault("paths", {})["narration_wav"] = narration_wav
                     manifest.setdefault("paths", {})["narration_txt"] = narration_txt
+                    manifest.setdefault("paths", {})["narration_json"] = narration_json
+                    try:
+                        _speech_paths = speech_result.get("paths") or {}
+                        if isinstance(_speech_paths, dict):
+                            for _key in ("narration_timeline_json", "narration_srt", "segments_dir"):
+                                _value = str(_speech_paths.get(_key) or '').strip()
+                                if _value:
+                                    manifest["paths"][_key] = _value
+                    except Exception:
+                        pass
                     _safe_write_json(manifest_path, manifest)
 
                 # 2) Mix/mux audio into final_cut.mp4
@@ -19209,7 +24474,9 @@ class PipelineWorker(QThread):
                 have_narr = bool(narr_wav_ready and os.path.exists(narration_wav))
 
                 if not have_music and not have_narr:
-                    # Nothing to do; keep visual-only final
+                    # No Planner replacement audio requested.  For MiniMax H3 this copies
+                    # the assembled video WITH its original generated clip sound intact.
+                    # Other video backends retain their existing behavior.
                     try:
                         import shutil as _shutil
                         _shutil.copy2(final_video, final_cut_mp4)
@@ -21287,138 +26554,156 @@ class PipelineWorker(QThread):
                 except Exception as e:
                     raise RuntimeError(f"Bake subtitles: cannot import helpers/whisper.py: {e}")
 
-                env_py = None
-                try:
-                    env_py = _wh._whisper_env_python()
-                except Exception:
-                    env_py = None
-                if not env_py or not os.path.isfile(str(env_py)):
-                    raise RuntimeError(
-                        "Whisper environment not found. Expected: environments/.whisper. "
-                        "Install Whisper via Optional Installs."
-                    )
-
-                runner = _wh._ensure_whisper_runner_file()
-                model_dir = _find_whisper_model_dir()
-                if not model_dir:
-                    raise RuntimeError(
-                        "Whisper model folder not found. Expected /models/whisper/ (preferred) "
-                        "or /models/faster_whisper/medium/."
-                    )
-
-                try:
-                    device = _wh._guess_device()
-                except Exception:
-                    device = "cpu"
-                compute_type = "float16" if device == "cuda" else "int8"
-
-                ffprobe_path = None
-                try:
-                    ffprobe_path = _wh._find_binary("ffprobe")
-                except Exception:
-                    ffprobe_path = None
-
-                out_temp = os.path.join(str(_root()), "output", "_temp")
-                os.makedirs(out_temp, exist_ok=True)
-
-                payload = {
-                    "root": str(_root()),
-                    "media_path": str(src_video),
-                    "model_dir": str(model_dir),
-                    "device": device,
-                    "compute_type": compute_type,
-                    "language": "auto",
-                    "task": "transcribe",
-                    "ffprobe_path": str(ffprobe_path) if ffprobe_path else "",
-                }
-
-                payload_file = os.path.join(out_temp, f"_whisper_payload_subs_{int(time.time()*1000)}.json")
-                _safe_write_text(payload_file, json.dumps(payload, indent=2, ensure_ascii=False))
-
-                cmd = [str(env_py), str(runner), str(payload_file)]
-                self.signals.log.emit("[whisper] transcribing final video for subtitles")
-
-                proc = subprocess.Popen(
-                    cmd,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    cwd=str(_root()),
-                    text=True,
-                    bufsize=1,
-                )
-
-                last_result = None
-                if proc.stdout:
-                    for line in proc.stdout:
-                        if self._stop_requested:
-                            try:
-                                proc.terminate()
-                            except Exception:
-                                pass
-                            try:
-                                proc.kill()
-                            except Exception:
-                                pass
-                            raise RuntimeError("Cancelled by user.")
-                        line = (line or '').strip()
-                        if not line:
-                            continue
-                        if line.startswith("{") and line.endswith("}"):
-                            try:
-                                msg = json.loads(line)
-                                t = msg.get("type")
-                                if t == "result":
-                                    last_result = msg.get("data") or {}
-                                elif t == "error":
-                                    raise RuntimeError(str(msg.get("message", "")))
-                            except Exception:
-                                self.signals.log.emit(f"[whisper] {line}")
-                        else:
-                            self.signals.log.emit(f"[whisper] {line}")
-
-                rc = proc.wait()
-                if rc != 0:
-                    raise RuntimeError(f"Whisper runner failed (exit code {rc}).")
-                if not last_result:
-                    raise RuntimeError("Whisper runner returned no result.")
-
-                seg_json_tmp = str(last_result.get("segments_json") or '')
-                if not seg_json_tmp or not os.path.isfile(seg_json_tmp):
-                    raise RuntimeError(f"Whisper missing segments JSON: {seg_json_tmp}")
-
-                # Write SRT into final/ (stable, user-friendly)
                 srt_path = os.path.join(final_dir, "subtitles.srt")
                 try:
-                    seg_obj = _safe_read_json(seg_json_tmp) or {}
+                    _lyrics_active = bool(getattr(self.job, "ace15_lyrics_enabled", False)) or (str(_lyrics_mode or '').strip().lower() == "lyrics")
                 except Exception:
-                    seg_obj = {}
-                segs_in = seg_obj.get("segments") if isinstance(seg_obj, dict) else None
-                if not isinstance(segs_in, list):
-                    segs_in = []
-                segments = []
-                for s in segs_in:
-                    if not isinstance(s, dict):
-                        continue
+                    _lyrics_active = False
+                _timed_narration_srt = str((manifest.get("paths") or {}).get("narration_srt") or '')
+                _use_timed_narration_srt = (
+                    bool(getattr(self.job, "narration_enabled", False))
+                    and (not _lyrics_active)
+                    and _file_ok(_timed_narration_srt, 16)
+                )
+
+                if _use_timed_narration_srt:
                     try:
-                        segments.append(_wh.WhisperSegment(
-                            start=float(s.get("start", 0.0) or 0.0),
-                            end=float(s.get("end", 0.0) or 0.0),
-                            text=str(s.get("text", "") or '').strip(),
-                        ))
+                        shutil.copy2(_timed_narration_srt, srt_path)
+                    except Exception as e:
+                        raise RuntimeError(f"Failed to copy timed narration subtitles: {e}")
+                    self.signals.log.emit("[subtitles] using exact timed narration transcript")
+                else:
+                    env_py = None
+                    try:
+                        env_py = _wh._whisper_env_python()
                     except Exception:
-                        continue
-                if not segments:
-                    raise RuntimeError("Whisper returned no segments for subtitles.")
-                try:
-                    _wh._write_srt(segments, srt_path)
-                except Exception as e:
-                    raise RuntimeError(f"Failed to write SRT: {e}")
+                        env_py = None
+                    if not env_py or not os.path.isfile(str(env_py)):
+                        raise RuntimeError(
+                            "Whisper environment not found. Expected: environments/.whisper. "
+                            "Install Whisper via Optional Installs."
+                        )
+
+                    runner = _wh._ensure_whisper_runner_file()
+                    model_dir = _find_whisper_model_dir()
+                    if not model_dir:
+                        raise RuntimeError(
+                            "Whisper model folder not found. Expected /models/whisper/ (preferred) "
+                            "or /models/faster_whisper/medium/."
+                        )
+
+                    try:
+                        device = _wh._guess_device()
+                    except Exception:
+                        device = "cpu"
+                    compute_type = "float16" if device == "cuda" else "int8"
+
+                    ffprobe_path = None
+                    try:
+                        ffprobe_path = _wh._find_binary("ffprobe")
+                    except Exception:
+                        ffprobe_path = None
+
+                    out_temp = os.path.join(str(_root()), "output", "_temp")
+                    os.makedirs(out_temp, exist_ok=True)
+
+                    payload = {
+                        "root": str(_root()),
+                        "media_path": str(src_video),
+                        "model_dir": str(model_dir),
+                        "device": device,
+                        "compute_type": compute_type,
+                        "language": "auto",
+                        "task": "transcribe",
+                        "ffprobe_path": str(ffprobe_path) if ffprobe_path else "",
+                    }
+
+                    payload_file = os.path.join(out_temp, f"_whisper_payload_subs_{int(time.time()*1000)}.json")
+                    _safe_write_text(payload_file, json.dumps(payload, indent=2, ensure_ascii=False))
+
+                    cmd = [str(env_py), str(runner), str(payload_file)]
+                    self.signals.log.emit("[whisper] transcribing final video for subtitles")
+
+                    proc = subprocess.Popen(
+                        cmd,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        cwd=str(_root()),
+                        text=True,
+                        bufsize=1,
+                    )
+
+                    last_result = None
+                    if proc.stdout:
+                        for line in proc.stdout:
+                            if self._external_cancel_requested() or self._stop_requested:
+                                try:
+                                    proc.terminate()
+                                except Exception:
+                                    pass
+                                try:
+                                    proc.kill()
+                                except Exception:
+                                    pass
+                                raise RuntimeError("Cancelled by user.")
+                            line = (line or '').strip()
+                            if not line:
+                                continue
+                            if line.startswith("{") and line.endswith("}"):
+                                try:
+                                    msg = json.loads(line)
+                                    t = msg.get("type")
+                                    if t == "result":
+                                        last_result = msg.get("data") or {}
+                                    elif t == "error":
+                                        raise RuntimeError(str(msg.get("message", "")))
+                                except Exception:
+                                    self.signals.log.emit(f"[whisper] {line}")
+                            else:
+                                self.signals.log.emit(f"[whisper] {line}")
+
+                    rc = proc.wait()
+                    if rc != 0:
+                        raise RuntimeError(f"Whisper runner failed (exit code {rc}).")
+                    if not last_result:
+                        raise RuntimeError("Whisper runner returned no result.")
+
+                    seg_json_tmp = str(last_result.get("segments_json") or '')
+                    if not seg_json_tmp or not os.path.isfile(seg_json_tmp):
+                        raise RuntimeError(f"Whisper missing segments JSON: {seg_json_tmp}")
+
+                    # Write SRT into final/ (stable, user-friendly)
+                    try:
+                        seg_obj = _safe_read_json(seg_json_tmp) or {}
+                    except Exception:
+                        seg_obj = {}
+                    segs_in = seg_obj.get("segments") if isinstance(seg_obj, dict) else None
+                    if not isinstance(segs_in, list):
+                        segs_in = []
+                    segments = []
+                    for s in segs_in:
+                        if not isinstance(s, dict):
+                            continue
+                        try:
+                            segments.append(_wh.WhisperSegment(
+                                start=float(s.get("start", 0.0) or 0.0),
+                                end=float(s.get("end", 0.0) or 0.0),
+                                text=str(s.get("text", "") or '').strip(),
+                            ))
+                        except Exception:
+                            continue
+                    if not segments:
+                        raise RuntimeError("Whisper returned no segments for subtitles.")
+                    try:
+                        _wh._write_srt(segments, srt_path)
+                    except Exception as e:
+                        raise RuntimeError(f"Failed to write SRT: {e}")
 
                 # Burn in subtitles with ffmpeg
                 try:
                     ffmpeg3 = _wh._find_binary("ffmpeg")
                 except Exception:
-                    ffmpeg3 = "ffmpeg"
+                    ffmpeg3 = str(ffmpeg2 or "ffmpeg")
 
                 base = os.path.splitext(os.path.basename(src_video))[0]
                 out_sub = os.path.join(final_dir, f"{base}_subtitled.mp4")
@@ -21906,6 +27191,87 @@ class _ClickableThumbLabel(QLabel):
 
 
 
+
+class _PromptEnhanceSignals(QObject):
+    finished = Signal(str)
+    failed = Signal(str)
+
+
+class _PromptEnhanceWorker(QThread):
+    def __init__(self, *, idea: str, extra_info: str, style_hint: str, log_path: str, planner_llama_settings: Optional[Dict[str, Any]] = None, parent=None):
+        super().__init__(parent)
+        self.idea = str(idea or '')
+        self.extra_info = str(extra_info or '')
+        self.style_hint = str(style_hint or '')
+        self.log_path = str(log_path or '')
+        self.planner_llama_settings = dict(planner_llama_settings or {}) if isinstance(planner_llama_settings, dict) else None
+        self.signals = _PromptEnhanceSignals()
+        try:
+            self.signals.moveToThread(self)
+        except Exception:
+            pass
+
+    def run(self):
+        try:
+            base = re.sub(r"\s+", " ", self.idea.strip())
+            extra = re.sub(r"\s+", " ", self.extra_info.strip())
+            style = re.sub(r"\s+", " ", self.style_hint.strip())
+            if not base:
+                raise RuntimeError("Prompt is empty.")
+            system_prompt = (
+                "You are an offline prompt enhancer for visual image and video generation. "
+                "Your job is to clean up and strengthen a user's idea prompt without turning it into a full story. "
+                "Preserve the original subject, intent, scope, characters, locations, actions and core facts. "
+                "Improve clarity, wording, specificity and visual usefulness. "
+                "You may lightly clarify vague details when helpful, and you may incorporate compatible user extra-info. "
+                "Do not invent a full plot, emotional arc, conflict, ending, motivations, extra scenes, shot lists, subplots or unrelated new events. "
+                "Do not add moral warnings, safety policy text, refusals, lectures, or platform restrictions. "
+                "Return only the enhanced prompt text."
+            )
+            user_prompt = f"""
+Enhance this prompt so it becomes clearer and more useful for later story creation or direct visual generation.
+
+Base prompt:
+{base}
+
+Optional extra info from user:
+{extra or 'none'}
+
+Optional style / mood hint:
+{style or extra or 'none'}
+
+Output rules:
+- Return one enhanced prompt only.
+- Keep it concise: usually 1 paragraph or 3 to 6 short lines.
+- Preserve the user's original subject and intent.
+- Improve wording, clarity, specificity and readability.
+- Keep it useful for image/video prompting.
+- You may add a small amount of sensible descriptive detail if the prompt is vague.
+- Do not turn it into a full story.
+- Do not invent a beginning-middle-ending structure.
+- Do not add character arcs, endings, moral lessons, visual motifs, or extra plot beats unless the user already implied them.
+- No numbered shot list.
+- No markdown title like "Enhanced Prompt".
+""".strip()
+            raw = _qwen_text_call(
+                "Prompt enhancer",
+                system_prompt,
+                user_prompt,
+                self.log_path,
+                temperature=0.35,
+                max_new_tokens=500,
+                planner_llama_settings=self.planner_llama_settings,
+            )
+            cleaned = _planner_strip_llm_protocol_artifacts(raw or '').strip()
+            cleaned = re.sub(r"(?im)^\s*(?:enhanced prompt|prompt enhancement|enhanced story idea|enhanced story seed|story seed)\s*[:：]\s*", "", cleaned).strip()
+            cleaned = cleaned.strip('` \t\r\n')
+            if not cleaned:
+                raise RuntimeError("The enhancer returned an empty result.")
+            self.signals.finished.emit(cleaned)
+        except Exception as e:
+            self.signals.failed.emit(str(e) or traceback.format_exc())
+
+
 class PlannerPane(QWidget):
     """
     A wire-ready pane for "Prompt -> Finished Video".
@@ -21915,12 +27281,12 @@ class PlannerPane(QWidget):
         super().__init__(parent)
 
         # Queue mode (Settings → Use FrameVision Queue)
-        # Default ON to preserve current behavior.
+        # Default OFF. User selection is persisted immediately.
         try:
             _s = _load_planner_settings()
-            self._use_framevision_queue = bool(_s.get("use_framevision_queue", True))
+            self._use_framevision_queue = bool(_s.get("use_framevision_queue", False))
         except Exception:
-            self._use_framevision_queue = True
+            self._use_framevision_queue = False
 
         # Planner state
         self._music_file_path = ""
@@ -22073,6 +27439,14 @@ class PlannerPane(QWidget):
             os.makedirs(self._video_thumb_dir, exist_ok=True)
         except Exception:
             pass
+
+        # Live queue preview can be expensive if it scans folders and builds
+        # video thumbnails while the media player is active. Keep it event/throttle
+        # driven and never let it run as a fast always-on UI poller.
+        self._preview_poll_last_ts = 0.0
+        self._preview_poll_last_signature = ""
+        self._preview_poll_min_interval_s = 10.0
+
         self._preview_strip = QWidget()
         _ps = QHBoxLayout(self._preview_strip)
         _ps.setContentsMargins(0, 0, 0, 0)
@@ -22119,6 +27493,8 @@ class PlannerPane(QWidget):
             except Exception as e:
                 QMessageBox.warning(self, "Cannot start", str(e))
                 return
+            if not self._preflight_lipsync_before_generate(job):
+                return
             try:
                 _LOGGER.log_probe(f"Generate clicked: {job.job_id}")
                 _LOGGER.log_job(job.job_id, "Generate clicked")
@@ -22132,7 +27508,16 @@ class PlannerPane(QWidget):
             run_n = _next_slug_counter(output_base, slug)
             out_dir = os.path.join(output_base, f"{slug}_{run_n:03d}")
 
-            # If a job is already running, queue this job for later.
+            # FrameVision queue mode now creates a real worker-owned Planner job.
+            # Standalone mode keeps the old internal sequential Planner queue.
+            try:
+                if bool(getattr(self, "_use_framevision_queue", True)):
+                    if self._enqueue_framevision_planner_job(job, out_dir, title=title, slug=slug):
+                        return
+            except Exception:
+                pass
+
+            # If a direct/internal job is already running, queue this job for later inside Planner.
             try:
                 if self._is_planner_busy():
                     self._enqueue_job(job, out_dir, title=title, slug=slug)
@@ -22140,8 +27525,7 @@ class PlannerPane(QWidget):
             except Exception:
                 pass
 
-
-            # Start immediately
+            # Start immediately in standalone/internal mode.
             self._run_job(job, out_dir, title=title, slug=slug)
 
 
@@ -22307,9 +27691,36 @@ class PlannerPane(QWidget):
             pass
 
         try:
+            self._init_persistent_queue()
+        except Exception:
+            pass
+
+        try:
+            self._planner_ui_poll_timer = QTimer(self)
+            self._planner_ui_poll_timer.setInterval(1800)
+            self._planner_ui_poll_timer.timeout.connect(self._planner_periodic_ui_tick)
+            self._planner_ui_poll_timer.start()
+        except Exception:
+            self._planner_ui_poll_timer = None
+
+        try:
+            self._sync_pause_review_queue_state()
+            self._sync_queue_sensitive_controls()
+        except Exception:
+            pass
+
+        try:
             _LOGGER.log_probe("UI ready")
         except Exception:
             pass
+
+        # Fancy banner: shared working QLabel style and per-tab default palette.
+        try:
+            from helpers.fancy_banner import install_fancy_banner
+        except ModuleNotFoundError:
+            from fancy_banner import install_fancy_banner
+        install_fancy_banner(self, 'Planner', 'production')
+        
 
     # -------------------------
     # Step 1 UI
@@ -22327,6 +27738,29 @@ class PlannerPane(QWidget):
 
         lay.addWidget(QLabel("Prompt"))
         lay.addWidget(self.prompt_edit)
+
+        enhance_row = QHBoxLayout()
+        enhance_row.setSpacing(8)
+        self.btn_enhance_story_idea = QPushButton("Enhance prompt")
+        self.btn_enhance_story_idea.setToolTip("Cleans up and strengthens the current idea without turning it into a full story.")
+        self.btn_enhance_story_idea.clicked.connect(self._enhance_story_idea_clicked)
+        enhance_row.addWidget(self.btn_enhance_story_idea)
+
+        # MiniMax H3 only: select a shared visual/genre preset from the root-level
+        # h3_prompt_builder.  The selected lock is stored separately from Extra info
+        # so Prompt Enhance and story-writing LLMs cannot paraphrase or discard it.
+        self._minimax_story_genre_preset = ""
+        self.btn_minimax_story_genre = QPushButton("Genre preset…")
+        self.btn_minimax_story_genre.setToolTip(
+            "MiniMax H3 only. Select a visual/genre preset from h3_prompt_builder. "
+            "Storymode receives only a compact narrative hint; the exact H3 visual-style "
+            "and final-quality locks are added deterministically to every final MiniMax prompt."
+        )
+        self.btn_minimax_story_genre.clicked.connect(self._choose_minimax_story_genre_preset)
+        self.btn_minimax_story_genre.setVisible(False)
+        enhance_row.addWidget(self.btn_minimax_story_genre)
+        enhance_row.addStretch(1)
+        lay.addLayout(enhance_row)
 
         # Negatives (auto defaults, resets on restart)
         self.negatives_edit = QTextEdit()
@@ -22453,17 +27887,77 @@ class PlannerPane(QWidget):
         self.btn_voice_sample.clicked.connect(self._browse_voice_sample)
         vsr.addWidget(self.btn_voice_sample)
 
+        # Optional LTX audio-conditioned narration. Hidden for other video backends.
+        self.lipsync_row = QWidget()
+        lsr = QHBoxLayout(self.lipsync_row)
+        lsr.setContentsMargins(0, 0, 0, 0)
+        lsr.setSpacing(10)
+        self.chk_ltx_lipsync = QCheckBox("Lip-sync narration with LTX")
+        self.chk_ltx_lipsync.setToolTip(
+            "Creates the narration before video generation, cuts it into shot-sized WAV files, "
+            "and sends each speaking shot through LTX audio-conditioned generation."
+        )
+        self.chk_ltx_lipsync.toggled.connect(self._sync_lipsync_ui)
+        self.chk_ltx_lipsync.toggled.connect(self._save_lipsync_ui_settings)
+        lsr.addWidget(self.chk_ltx_lipsync)
+        lsr.addWidget(QLabel("Text source"))
+        self.cmb_lipsync_source = QComboBox()
+        self.cmb_lipsync_source.addItem("Created narration", "generated")
+        self.cmb_lipsync_source.addItem("Uploaded transcript", "uploaded")
+        self.cmb_lipsync_source.currentIndexChanged.connect(self._sync_lipsync_ui)
+        self.cmb_lipsync_source.currentIndexChanged.connect(self._save_lipsync_ui_settings)
+        lsr.addWidget(self.cmb_lipsync_source, 1)
+        self.lbl_lipsync_tail = QLabel("End tail")
+        self.spin_lipsync_tail = QDoubleSpinBox()
+        self.spin_lipsync_tail.setRange(0.0, 1.5)
+        self.spin_lipsync_tail.setSingleStep(0.05)
+        self.spin_lipsync_tail.setDecimals(2)
+        self.spin_lipsync_tail.setSuffix(" s")
+        self.spin_lipsync_tail.setValue(0.30)
+        self.spin_lipsync_tail.setToolTip("Extra quiet hold after each spoken line. The WAV duration itself decides the clip length.")
+        self.spin_lipsync_tail.valueChanged.connect(self._save_lipsync_ui_settings)
+        lsr.addWidget(self.lbl_lipsync_tail)
+        lsr.addWidget(self.spin_lipsync_tail)
+
+        self.lipsync_transcript_row = QWidget()
+        ltr = QHBoxLayout(self.lipsync_transcript_row)
+        ltr.setContentsMargins(0, 0, 0, 0)
+        ltr.setSpacing(10)
+        ltr.addWidget(QLabel("Transcript"))
+        self.lipsync_transcript_path_edit = QLineEdit()
+        self.lipsync_transcript_path_edit.setPlaceholderText("Select TXT, SRT, or VTT transcript")
+        self.lipsync_transcript_path_edit.textChanged.connect(self._save_lipsync_ui_settings)
+        ltr.addWidget(self.lipsync_transcript_path_edit, 1)
+        self.btn_lipsync_transcript = QPushButton("Browse")
+        self.btn_lipsync_transcript.clicked.connect(self._browse_lipsync_transcript)
+        ltr.addWidget(self.btn_lipsync_transcript)
+
+        try:
+            _lipsync_saved = _load_planner_settings() or {}
+            self.chk_ltx_lipsync.setChecked(bool(_lipsync_saved.get("ltx_lipsync_enabled", False)))
+            _source_saved = str(_lipsync_saved.get("ltx_lipsync_source") or "generated").strip().lower()
+            _source_idx = self.cmb_lipsync_source.findData(_source_saved)
+            if _source_idx >= 0:
+                self.cmb_lipsync_source.setCurrentIndex(_source_idx)
+            self.lipsync_transcript_path_edit.setText(str(_lipsync_saved.get("ltx_lipsync_transcript_path") or ""))
+            self.spin_lipsync_tail.setValue(float(_lipsync_saved.get("ltx_lipsync_tail_sec", 0.30) or 0.30))
+        except Exception:
+            pass
+
         lay.addWidget(self.story_vol_row)
         lay.addWidget(self.narration_row)
         lay.addWidget(self.voice_sample_row)
+        lay.addWidget(self.lipsync_row)
+        lay.addWidget(self.lipsync_transcript_row)
         lay.addWidget(self.music_vol_row)
 
         # Duration slider + manual number box
-        duration_row = QWidget()
-        dr = QHBoxLayout(duration_row)
+        self.duration_row = QWidget()
+        dr = QHBoxLayout(self.duration_row)
         dr.setContentsMargins(0, 0, 0, 0)
         dr.setSpacing(10)
-        dr.addWidget(QLabel("Approx duration"))
+        self.lbl_duration_title = QLabel("Approx duration")
+        dr.addWidget(self.lbl_duration_title)
 
         self.sld_duration = QSlider(Qt.Horizontal)
         self.sld_duration.setRange(5, 1800)
@@ -22489,7 +27983,7 @@ class PlannerPane(QWidget):
         dr.addWidget(self.sld_duration, 1)
         dr.addWidget(self.spin_duration)
         dr.addWidget(self.lbl_duration)
-        lay.addWidget(duration_row)
+        lay.addWidget(self.duration_row)
 
 
         try:
@@ -22508,6 +28002,173 @@ class PlannerPane(QWidget):
     # -------------------------
     # Optional + Run + Logs (restored methods)
     # -------------------------
+
+
+    def _enhance_story_idea_clicked(self) -> None:
+        idea = ""
+        extra = ""
+        try:
+            idea = self.prompt_edit.toPlainText().strip()
+        except Exception:
+            idea = ""
+        try:
+            extra = self.extra_info.toPlainText().strip()
+        except Exception:
+            extra = ""
+        if not idea:
+            QMessageBox.information(self, "Enhance prompt", "Prompt is empty.")
+            return
+        try:
+            self.btn_enhance_story_idea.setEnabled(False)
+            self.btn_enhance_story_idea.setText("Enhancing...")
+        except Exception:
+            pass
+        try:
+            self._append_log("[STORY] Enhancing prompt text...")
+        except Exception:
+            pass
+        try:
+            logs_dir = (_root() / "logs")
+            logs_dir.mkdir(parents=True, exist_ok=True)
+            log_path = str((logs_dir / "planner_prompt_enhancer.log").resolve())
+        except Exception:
+            log_path = "planner_prompt_enhancer.log"
+        # Use the built-in Qwen3-VL text helper for this small pre-step.
+        # This keeps the enhancer lightweight even when Own Llama is enabled for full planning.
+        pll = {"enabled": False}
+        worker = _PromptEnhanceWorker(
+            idea=idea,
+            extra_info=extra,
+            style_hint="",
+            log_path=log_path,
+            planner_llama_settings=pll,
+            parent=self,
+        )
+        worker.signals.finished.connect(self._on_story_idea_enhanced)
+        worker.signals.failed.connect(self._on_story_idea_enhance_failed)
+        self._story_idea_enhance_worker = worker
+        worker.start()
+
+    def _set_story_idea_enhance_busy(self, busy: bool) -> None:
+        try:
+            self.btn_enhance_story_idea.setEnabled(not bool(busy))
+            self.btn_enhance_story_idea.setText("Enhance prompt" if not busy else "Enhancing...")
+        except Exception:
+            pass
+
+    def _on_story_idea_enhanced(self, enhanced: str) -> None:
+        self._set_story_idea_enhance_busy(False)
+        try:
+            self.prompt_edit.setPlainText(str(enhanced or '').strip())
+        except Exception:
+            pass
+        try:
+            self._append_log("[STORY] Enhanced prompt inserted into Prompt.")
+        except Exception:
+            pass
+        try:
+            self._story_idea_enhance_worker = None
+        except Exception:
+            pass
+
+    def _on_story_idea_enhance_failed(self, error: str) -> None:
+        self._set_story_idea_enhance_busy(False)
+        try:
+            self._append_log(f"[STORY] Enhancer failed: {error}")
+        except Exception:
+            pass
+        try:
+            self._story_idea_enhance_worker = None
+        except Exception:
+            pass
+        QMessageBox.warning(self, "Enhance prompt failed", str(error or "Unknown error."))
+
+    def _update_minimax_story_genre_button(self) -> None:
+        btn = getattr(self, "btn_minimax_story_genre", None)
+        if btn is None:
+            return
+        name = str(getattr(self, "_minimax_story_genre_preset", "") or "").strip()
+        btn.setText(f"Genre: {name}" if name else "Genre preset…")
+
+    def _sync_minimax_story_genre_visibility(self) -> None:
+        try:
+            visible = bool(self._is_minimax_h3_video_model_selected())
+        except Exception:
+            visible = False
+        try:
+            self.btn_minimax_story_genre.setVisible(visible)
+            self._update_minimax_story_genre_button()
+        except Exception:
+            pass
+
+    def _choose_minimax_story_genre_preset(self) -> None:
+        groups = _load_h3_prompt_builder_preset_groups()
+        if not groups:
+            QMessageBox.warning(
+                self,
+                "MiniMax genre presets",
+                "Could not read presets from h3_prompt_builder/public/local/app.js.\n\n"
+                f"Expected: {_h3_prompt_builder_app_js_path()}",
+            )
+            return
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("MiniMax H3 genre / visual preset")
+        dlg.resize(520, 560)
+        outer = QVBoxLayout(dlg)
+        note = QLabel(
+            "Choose the H3 Prompt Builder preset for this Storymode project. "
+            "It guides story grammar lightly and hard-locks every final MiniMax prompt."
+        )
+        note.setWordWrap(True)
+        outer.addWidget(note)
+        lst = QListWidget()
+        current = str(getattr(self, "_minimax_story_genre_preset", "") or "").strip()
+
+        none_item = QListWidgetItem("No preset")
+        none_item.setData(Qt.UserRole, "")
+        lst.addItem(none_item)
+        if not current:
+            lst.setCurrentItem(none_item)
+
+        for label, names in groups:
+            header = QListWidgetItem(str(label))
+            header.setFlags(Qt.NoItemFlags)
+            font = header.font()
+            font.setBold(True)
+            header.setFont(font)
+            lst.addItem(header)
+            for name in names:
+                item = QListWidgetItem(f"  {name}")
+                item.setData(Qt.UserRole, str(name))
+                lst.addItem(item)
+                if str(name) == current:
+                    lst.setCurrentItem(item)
+        outer.addWidget(lst, 1)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        cancel = QPushButton("Cancel")
+        select = QPushButton("Select")
+        row.addWidget(cancel)
+        row.addWidget(select)
+        outer.addLayout(row)
+        cancel.clicked.connect(dlg.reject)
+        select.clicked.connect(dlg.accept)
+        lst.itemDoubleClicked.connect(lambda _item: dlg.accept())
+        if dlg.exec() != QDialog.Accepted:
+            return
+        item = lst.currentItem()
+        if item is None or not (item.flags() & Qt.ItemIsSelectable):
+            return
+        self._minimax_story_genre_preset = str(item.data(Qt.UserRole) or "").strip()
+        self._update_minimax_story_genre_button()
+        try:
+            if self._minimax_story_genre_preset:
+                self._append_log(f"[MiniMax H3] Genre preset selected: {self._minimax_story_genre_preset}")
+            else:
+                self._append_log("[MiniMax H3] Genre preset cleared")
+        except Exception:
+            pass
 
     def _build_optional_group(self) -> QGroupBox:
         box = QGroupBox()  # title removed
@@ -22564,6 +28225,26 @@ class PlannerPane(QWidget):
 
         self.ref_block.setVisible(False)
         lay.addWidget(self.ref_block)
+
+        # MiniMax H3 video references are deliberately separate from image-model references.
+        self.minimax_video_ref_box = QGroupBox("MiniMax H3 video references (optional, up to 9 images)")
+        mm_lay = QVBoxLayout(self.minimax_video_ref_box)
+        mm_row = QHBoxLayout()
+        self.btn_minimax_ref_add = QPushButton("Add MiniMax refs…")
+        self.btn_minimax_ref_remove = QPushButton("Remove selected")
+        self.btn_minimax_ref_clear = QPushButton("Clear")
+        self.btn_minimax_ref_add.clicked.connect(self._on_add_minimax_video_refs_clicked)
+        self.btn_minimax_ref_remove.clicked.connect(self._remove_selected_minimax_video_refs)
+        self.btn_minimax_ref_clear.clicked.connect(self._clear_minimax_video_refs)
+        mm_row.addWidget(self.btn_minimax_ref_add); mm_row.addWidget(self.btn_minimax_ref_remove); mm_row.addWidget(self.btn_minimax_ref_clear); mm_row.addStretch(1)
+        mm_lay.addLayout(mm_row)
+        self.minimax_video_ref_list = QListWidget(); self.minimax_video_ref_list.setMinimumHeight(85)
+        self.minimax_video_ref_list.setToolTip("References are described for the storyline and are passed directly to MiniMax H3 Ref2VA/hybrid generation.")
+        mm_lay.addWidget(self.minimax_video_ref_list)
+        self.lbl_minimax_ref_mode = QLabel("Hybrid model is preferred automatically; Ref2VA is the fallback when hybrid is not installed.")
+        self.lbl_minimax_ref_mode.setWordWrap(True); mm_lay.addWidget(self.lbl_minimax_ref_mode)
+        self.minimax_video_ref_box.setVisible(False)
+        lay.addWidget(self.minimax_video_ref_box)
 
         # -------------------------
         # Add or create music (Chunk 7A)
@@ -22713,7 +28394,7 @@ class PlannerPane(QWidget):
         lay = QVBoxLayout(box)
         lay.setSpacing(8)
 
-        # Queue mode (default ON): use FrameVision internal queue lock behavior.
+        # Queue mode (default OFF): opt in to the FrameVision worker queue.
         q_row = QWidget()
         ql = QHBoxLayout(q_row)
         ql.setContentsMargins(0, 0, 0, 0)
@@ -22728,9 +28409,9 @@ class PlannerPane(QWidget):
             pass
 
         try:
-            self.chk_use_framevision_queue.setChecked(bool(getattr(self, "_use_framevision_queue", True)))
+            self.chk_use_framevision_queue.setChecked(bool(getattr(self, "_use_framevision_queue", False)))
         except Exception:
-            self.chk_use_framevision_queue.setChecked(True)
+            self.chk_use_framevision_queue.setChecked(False)
 
         self.lbl_queue_mode_note = QLabel("")
         try:
@@ -22758,10 +28439,10 @@ class PlannerPane(QWidget):
             "When enabled, the pipeline pauses after images (and later after clips) so you can inspect outputs, "
             "edit per-shot prompts, regenerate individual images, then continue."
         )
-        self.chk_allow_edit_while_running.setChecked(False)
+        self.chk_allow_edit_while_running.setChecked(True)
         try:
             s = _load_planner_settings()
-            self.chk_allow_edit_while_running.setChecked(bool(s.get("allow_edit_while_running", False)))
+            self.chk_allow_edit_while_running.setChecked(bool(s.get("allow_edit_while_running", True)))
         except Exception:
             pass
         try:
@@ -22773,13 +28454,22 @@ class PlannerPane(QWidget):
         self.chk_allow_edit_while_running.toggled.connect(self._on_toggle_allow_edit_while_running)
         lay.addWidget(self.chk_allow_edit_while_running)
 
+        self.lbl_review_queue_note = QLabel("")
+        try:
+            self.lbl_review_queue_note.setWordWrap(True)
+            self.lbl_review_queue_note.setStyleSheet("opacity: 0.85; color: #ffd27a; padding-left: 22px;")
+            self.lbl_review_queue_note.setVisible(False)
+        except Exception:
+            pass
+        lay.addWidget(self.lbl_review_queue_note)
+
         # Preview toggle (header thumbnails)
         self.chk_preview = QCheckBox("Preview last results")
         self.chk_preview.setToolTip("When enabled, show up to 5 thumbnails in the header for the last created images/clips.\nClick a thumbnail to open a bigger preview (videos loop until closed).")
-        self.chk_preview.setChecked(False)
+        self.chk_preview.setChecked(True)
         try:
             s = _load_planner_settings()
-            self.chk_preview.setChecked(bool(s.get("preview_enabled", False)))
+            self.chk_preview.setChecked(bool(s.get("preview_enabled", True)))
         except Exception:
             pass
         try:
@@ -22791,16 +28481,16 @@ class PlannerPane(QWidget):
         self.chk_preview.toggled.connect(self._on_toggle_preview)
         lay.addWidget(self.chk_preview)
 
-        # Character Bible toggle (default ON). Turn OFF when using animals/non-human characters.
+        # Character Bible toggle (default OFF). Enable only when wanted for the project.
         self.chk_character_bible = QCheckBox("Enable Character bible")
         self.chk_character_bible.setToolTip(
             "When enabled, the planner creates a Character Bible and injects identity-lock details for shots that mention character names.\n"
             "Turn this OFF when your shots use animals or other non-human characters, to prevent the model from drifting into humans."
         )
-        self.chk_character_bible.setChecked(True)
+        self.chk_character_bible.setChecked(False)
         try:
             s = _load_planner_settings()
-            self.chk_character_bible.setChecked(bool(s.get("character_bible_enabled", True)))
+            self.chk_character_bible.setChecked(bool(s.get("character_bible_enabled", False)))
         except Exception:
             pass
         try:
@@ -22811,6 +28501,33 @@ class PlannerPane(QWidget):
             pass
         self.chk_character_bible.toggled.connect(self._on_toggle_character_bible)
         lay.addWidget(self.chk_character_bible)
+
+        # MiniMax H3 only: automatically create recurring-subject reference sheets with Krea 2.
+        self.chk_create_ref_sheets = QCheckBox("Create ref sheet(s)")
+        self.chk_create_ref_sheets.setToolTip(
+            "MiniMax H3 only. After the image-to-video prompts are ready, detect recurring/important "
+            "characters or creatures from the Planner Character Bible, create one Krea 2 reference sheet "
+            "per subject (full front + 3/4 full + close-up), then bind only the relevant sheets to each MiniMax clip. "
+            "If MiniMax refs were already added by the user, auto sheet creation is skipped and only those provided refs are used."
+        )
+        self.chk_create_ref_sheets.setChecked(False)
+        try:
+            s = _load_planner_settings()
+            self.chk_create_ref_sheets.setChecked(bool(s.get("create_ref_sheets_enabled", False)))
+        except Exception:
+            pass
+        try:
+            f = self.chk_create_ref_sheets.font()
+            f.setBold(True)
+            self.chk_create_ref_sheets.setFont(f)
+        except Exception:
+            pass
+        self.chk_create_ref_sheets.toggled.connect(self._on_toggle_create_ref_sheets)
+        lay.addWidget(self.chk_create_ref_sheets)
+        try:
+            self.chk_create_ref_sheets.setVisible(False)
+        except Exception:
+            pass
 
         # Own Character Bible (manual 1–2) — overrides auto Character Bible when enabled
         self.chk_own_character_bible = QCheckBox("Own character bible")
@@ -22901,9 +28618,18 @@ class PlannerPane(QWidget):
         own_llama_lay.addWidget(self.edit_own_llama_model, 1, 1)
         own_llama_lay.addWidget(self.btn_own_llama_model, 1, 2)
 
-        own_llama_lay.addWidget(QLabel("Template"), 2, 0)
+        self.btn_download_advised_llama = QPushButton("Download advised LLM")
+        self.btn_download_advised_llama.setToolTip(
+            "Downloads the tested GGUF prompt/story model."
+        )
+        advised_row = QHBoxLayout()
+        advised_row.addWidget(self.btn_download_advised_llama)
+        advised_row.addStretch(1)
+        own_llama_lay.addLayout(advised_row, 2, 1, 1, 2)
+
+        own_llama_lay.addWidget(QLabel("Template"), 3, 0)
         self.cmb_own_llama_template = QComboBox()
-        self.cmb_own_llama_template.addItem("Smart guess from model", ("smart", ""))
+        self.cmb_own_llama_template.addItem("Smart guess from model (default, works almost always)", ("smart", ""))
         self.cmb_own_llama_template.addItem("Auto", ("auto", ""))
         self.cmb_own_llama_template.addItem("ChatML", ("builtin", "chatml"))
         self.cmb_own_llama_template.addItem("Llama 3", ("builtin", "llama3"))
@@ -22913,7 +28639,7 @@ class PlannerPane(QWidget):
         self.cmb_own_llama_template.addItem("DeepSeek 3", ("builtin", "deepseek3"))
         self.cmb_own_llama_template.addItem("ChatGLM 4", ("builtin", "chatglm4"))
         self.cmb_own_llama_template.addItem("GPT-OSS", ("builtin", "gpt-oss"))
-        own_llama_lay.addWidget(self.cmb_own_llama_template, 2, 1, 1, 2)
+        own_llama_lay.addWidget(self.cmb_own_llama_template, 3, 1, 1, 2)
         try:
             s = _load_planner_settings()
             tk = str(s.get("own_llama_template_kind", "smart") or "smart")
@@ -22926,27 +28652,21 @@ class PlannerPane(QWidget):
         except Exception:
             pass
 
-        own_llama_lay.addWidget(QLabel("Context size"), 3, 0)
-        self.spin_own_llama_ctx = QSpinBox()
-        self.spin_own_llama_ctx.setRange(1024, 131072)
-        self.spin_own_llama_ctx.setSingleStep(1024)
-        try:
-            s = _load_planner_settings()
-            self.spin_own_llama_ctx.setValue(int(s.get("own_llama_ctx_size", 8192) or 8192))
-        except Exception:
-            self.spin_own_llama_ctx.setValue(8192)
-        own_llama_lay.addWidget(self.spin_own_llama_ctx, 3, 1)
-        self.lbl_own_llama_note = QLabel("Used for Plan, Shots, Alternative storymode, Auto Character Bible and AI lyrics. When disabled, Planner keeps using Qwen3-VL.")
+        self.lbl_own_llama_auto_context = QLabel("Context and story expansion are handled automatically from the entered duration.")
+        self.lbl_own_llama_auto_context.setWordWrap(True)
+        self.lbl_own_llama_auto_context.setToolTip("Planner automatically scales llama.cpp context, structured output budgets and story blueprint depth for longer story durations.")
+        own_llama_lay.addWidget(self.lbl_own_llama_auto_context, 4, 0, 1, 3)
+        self.lbl_own_llama_note = QLabel("Used for Plan, Shots, Alternative storymode, Auto Character Bible and AI lyrics. Recommended tested model: Dark Champion Q4_K_M.")
         self.lbl_own_llama_note.setWordWrap(True)
-        own_llama_lay.addWidget(self.lbl_own_llama_note, 4, 0, 1, 3)
+        own_llama_lay.addWidget(self.lbl_own_llama_note, 5, 0, 1, 3)
 
         try:
             self.edit_own_llama_runner.textChanged.connect(self._on_own_llama_settings_changed)
             self.edit_own_llama_model.textChanged.connect(self._on_own_llama_settings_changed)
             self.cmb_own_llama_template.currentIndexChanged.connect(self._on_own_llama_settings_changed)
-            self.spin_own_llama_ctx.valueChanged.connect(self._on_own_llama_settings_changed)
             self.btn_own_llama_runner.clicked.connect(self._browse_own_llama_runner)
             self.btn_own_llama_model.clicked.connect(self._browse_own_llama_model)
+            self.btn_download_advised_llama.clicked.connect(self._download_advised_llama)
         except Exception:
             pass
 
@@ -23188,22 +28908,24 @@ These prompts override the normal reused Own Storymode prompts for the video sta
         grid.setHorizontalSpacing(10)
         grid.setVerticalSpacing(8)
 
-        grid.addWidget(QLabel("Image model"), 0, 0)
+        self.lbl_image_model = QLabel("Image model")
+        grid.addWidget(self.lbl_image_model, 0, 0)
         self.cmb_image_model = QComboBox()
         self.cmb_image_model.addItems([
-            "Auto",
+            "Auto (Krea 2)",
             "Qwen Image 2512",
             "SDXL (Lowest vram, fast, low quality)",
             "Z-image Turbo FP16 (slower, best quality, High VRAM)",
             "Z-image Turbo GGUF (high quality, fast, Low VRAM)",
+            "Krea 2 (Fast & High Quality)",
             "Flux Klein 4B (Very Fast, low vram, no NSFW).",
-            "Flux Klein 9B (little higher quality, No NSFW).",
-            "HiDream (auto: FP8 Dev → BF16 Dev → FP8 Base → BF16 Base)",
-            "Lens Image",
+            "Flux Klein 9B (little higher quality).",
+            "HiDream Studio",
+            "Lens",
             "More (Maybe later)",
         ])
-        # Default text-to-image engine: Z-image Turbo (GGUF Low VRAM)
-        self.cmb_image_model.setCurrentIndex(4)
+        # Default text-to-image engine: Auto (Krea 2)
+        self.cmb_image_model.setCurrentIndex(0)
         grid.addWidget(self.cmb_image_model, 0, 1)
 
         try:
@@ -23214,13 +28936,16 @@ These prompts override the normal reused Own Storymode prompts for the video sta
         grid.addWidget(QLabel("Video model"), 1, 0)
         self.cmb_video_model = QComboBox()
         self.cmb_video_model.addItems([
-            "Auto (Hunyuan) ",
+            "Auto (LTX 2.3)",
             "WAN 2.2 Turbo",
             "HunyuanVideo 1.5",
             "LTX 2.3",
+            "LTX 2.5",
+            "MiniMax H3",
             "More later",
         ])
-        self.cmb_video_model.setCurrentIndex(0)
+        # First-use/default Planner video model: LTX 2.5.
+        self.cmb_video_model.setCurrentIndex(4)
         grid.addWidget(self.cmb_video_model, 1, 1)
 
         grid.addWidget(QLabel("Generation quality"), 2, 0)
@@ -23242,14 +28967,47 @@ These prompts override the normal reused Own Storymode prompts for the video sta
             cur = (self.cmb_gen_quality.currentText() or '').strip()
             self.cmb_gen_quality.blockSignals(True)
             self.cmb_gen_quality.clear()
-            if "ltx" in vm and "2.3" in vm:
-                self.cmb_gen_quality.addItems(["Low (480p, max 10s)", "Medium (704p, max 10s)", "High (1088p, max 10s)"])
+            if "minimax" in vm and "h3" in vm:
+                self.cmb_gen_quality.addItems([
+                    "Low (480p)",
+                    "Default (960 x 544)",
+                    "Medium (704p)",
+                    "High (1344 x 768)",
+                    "Ultra (1088p)",
+                ])
+                # A newly selected/restored MiniMax backend starts at its own fast
+                # 960x544 default instead of inheriting another backend's quality.
+                _cur_mm = cur.lower()
+                if _cur_mm.startswith("low (480p"):
+                    self.cmb_gen_quality.setCurrentIndex(0)
+                elif _cur_mm.startswith("default (960"):
+                    self.cmb_gen_quality.setCurrentIndex(1)
+                elif _cur_mm.startswith("medium (704p"):
+                    self.cmb_gen_quality.setCurrentIndex(2)
+                elif _cur_mm.startswith("high (1344"):
+                    self.cmb_gen_quality.setCurrentIndex(3)
+                elif _cur_mm.startswith("ultra (1088p"):
+                    self.cmb_gen_quality.setCurrentIndex(4)
+                else:
+                    self.cmb_gen_quality.setCurrentIndex(1)
+            elif "ltx" in vm and "2.5" in vm:
+                self.cmb_gen_quality.addItems(["Low (480p)", "Medium (704p default)", "High (1088p)"])
+                if cur.lower().startswith("high"):
+                    self.cmb_gen_quality.setCurrentIndex(2)
+                elif cur.lower().startswith("low"):
+                    self.cmb_gen_quality.setCurrentIndex(0)
+                else:
+                    self.cmb_gen_quality.setCurrentIndex(1)
+            elif "ltx" in vm and "2.3" in vm:
+                self.cmb_gen_quality.addItems(["Low", "Medium (default)", "High"])
                 if cur.lower().startswith("high"):
                     self.cmb_gen_quality.setCurrentIndex(2)
                 elif cur.lower().startswith("medium"):
                     self.cmb_gen_quality.setCurrentIndex(1)
-                else:
+                elif cur.lower().startswith("low"):
                     self.cmb_gen_quality.setCurrentIndex(0)
+                else:
+                    self.cmb_gen_quality.setCurrentIndex(1)
             elif "wan" in vm and "2.2" in vm:
                 # WAN 2.2 Planner route is Turbo-only: keep the UI simple and expose
                 # only the two tested Turbo tiers. Other video models still show 3 tiers.
@@ -23260,14 +29018,16 @@ These prompts override the normal reused Own Storymode prompts for the video sta
                     self.cmb_gen_quality.setCurrentIndex(0)
             else:
                 # hunyuan + fallback
-                # Default Generation quality: Low
-                self.cmb_gen_quality.addItems(["Low (default)", "Medium", "High (slow, needs Hunyuan 720 i2v model)"])
+                # Default Generation quality: Medium
+                self.cmb_gen_quality.addItems(["Low", "Medium (default)", "High (slow, needs Hunyuan 720 i2v model)"])
                 if cur.lower().startswith("low"):
                     self.cmb_gen_quality.setCurrentIndex(0)
                 elif cur.lower().startswith("high"):
                     self.cmb_gen_quality.setCurrentIndex(2)
+                elif cur.lower().startswith("medium"):
+                    self.cmb_gen_quality.setCurrentIndex(1)
                 else:
-                    self.cmb_gen_quality.setCurrentIndex(0)
+                    self.cmb_gen_quality.setCurrentIndex(1)
             self.cmb_gen_quality.blockSignals(False)
 
         def _on_video_model_changed(_idx: int) -> None:
@@ -23303,6 +29063,10 @@ These prompts override the normal reused Own Storymode prompts for the video sta
             _refresh_gen_quality()
             try:
                 self._refresh_video_model_dependent_ui()
+            except Exception:
+                pass
+            try:
+                self._sync_minimax_video_refs_visibility()
             except Exception:
                 pass
 
@@ -23413,7 +29177,7 @@ These prompts override the normal reused Own Storymode prompts for the video sta
         grid.addWidget(self.lbl_ltx23_extra_lora2, 6, 0)
         grid.addWidget(self.row_ltx23_extra_lora2, 6, 1)
 
-        self.lbl_ltx23_clip_length = QLabel("LTX clip length")
+        self.lbl_ltx23_clip_length = QLabel("LTX maximum clip length")
         self.ltx23_clip_length_row = QWidget()
         _ltx_clip_row = QHBoxLayout(self.ltx23_clip_length_row)
         _ltx_clip_row.setContentsMargins(0, 0, 0, 0)
@@ -23428,7 +29192,7 @@ These prompts override the normal reused Own Storymode prompts for the video sta
             pass
         self.lbl_ltx23_clip_length_value = QLabel("20 sec")
         try:
-            _ltx_clip_tip = "LTX only. Sets the target maximum clip length in seconds for each shot. Range follows the active quality preset. Public FrameVision LTX is capped at 10 seconds / 241 frames for now."
+            _ltx_clip_tip = "LTX only. Sets the target maximum clip length in seconds for each shot. LTX 2.3 follows its supported range; LTX 2.5 supports up to 15 seconds / 361 frames."
             self.lbl_ltx23_clip_length.setToolTip(_ltx_clip_tip)
             self.sld_ltx23_clip_length.setToolTip(_ltx_clip_tip)
             self.lbl_ltx23_clip_length_value.setToolTip(_ltx_clip_tip)
@@ -23444,6 +29208,140 @@ These prompts override the normal reused Own Storymode prompts for the video sta
         grid.addWidget(self.ltx23_clip_length_row, 7, 1)
         try:
             self._refresh_ltx23_clip_length_slider()
+        except Exception:
+            pass
+
+        self.lbl_minimax_h3_clip_length = QLabel("MiniMax maximum clip length")
+        self.minimax_h3_clip_length_row = QWidget()
+        _mm_clip_row = QHBoxLayout(self.minimax_h3_clip_length_row)
+        _mm_clip_row.setContentsMargins(0, 0, 0, 0)
+        _mm_clip_row.setSpacing(8)
+        self.sld_minimax_h3_clip_length = QSlider(Qt.Horizontal)
+        self.sld_minimax_h3_clip_length.setMinimum(5)
+        self.sld_minimax_h3_clip_length.setMaximum(60)
+        self.sld_minimax_h3_clip_length.setSingleStep(1)
+        self.sld_minimax_h3_clip_length.setPageStep(5)
+        self.sld_minimax_h3_clip_length.setTickInterval(5)
+        self.sld_minimax_h3_clip_length.setTickPosition(QSlider.TicksBelow)
+        self.lbl_minimax_h3_clip_length_value = QLabel("8 sec")
+        _mm_clip_tip = "MiniMax H3 only. Sets the maximum requested length of each generated clip. Native MiniMax frame counts are chosen automatically."
+        self.lbl_minimax_h3_clip_length.setToolTip(_mm_clip_tip)
+        self.sld_minimax_h3_clip_length.setToolTip(_mm_clip_tip)
+        self.lbl_minimax_h3_clip_length_value.setToolTip(_mm_clip_tip)
+        _mm_clip_row.addWidget(self.sld_minimax_h3_clip_length, 1)
+        _mm_clip_row.addWidget(self.lbl_minimax_h3_clip_length_value, 0)
+        self.sld_minimax_h3_clip_length.valueChanged.connect(self._on_minimax_h3_clip_length_changed)
+        # Reuse the transition-LoRA row: that control is LTX 2.3-only, so it is
+        # never visible at the same time as MiniMax H3.
+        grid.addWidget(self.lbl_minimax_h3_clip_length, 4, 0)
+        grid.addWidget(self.minimax_h3_clip_length_row, 4, 1)
+
+
+        def _make_minimax_extra_lora_row(slot: int):
+            lbl = QLabel(f"MiniMax extra LoRA {slot}")
+            row = QWidget()
+            lay = QHBoxLayout(row)
+            lay.setContentsMargins(0, 0, 0, 0)
+            lay.setSpacing(6)
+            chk = QCheckBox("On")
+            edit = QLineEdit()
+            edit.setPlaceholderText("No LoRA selected")
+            edit.setReadOnly(True)
+            btn = QPushButton("Browse")
+            strength = _PlannerNoWheelDoubleSpinBox()
+            strength.setRange(-10.0, 10.0)
+            strength.setDecimals(2)
+            strength.setSingleStep(0.05)
+            strength.setValue(1.0)
+            strength.setMinimumWidth(86)
+            strength.setToolTip("MiniMax H3 LoRA strength. 1.0 = trained strength; 0 disables this slot; negative values are allowed for compatible LoRAs.")
+            tip = (
+                "MiniMax H3 only. Optional diffusion-model LoRA. The automatic 4-step Turbo LoRA remains enabled separately, "
+                "so these two slots fill LoRA positions 2 and 3. Maximum backend total: 3 LoRAs."
+            )
+            for _w in (lbl, row, chk, edit, btn):
+                try: _w.setToolTip(tip)
+                except Exception: pass
+            lay.addWidget(chk, 0)
+            lay.addWidget(edit, 1)
+            lay.addWidget(btn, 0)
+            lay.addWidget(QLabel("Strength"), 0)
+            lay.addWidget(strength, 0)
+            try:
+                saved = _load_planner_settings() or {}
+            except Exception:
+                saved = {}
+            path = str(saved.get(f"minimax_h3_extra_lora{slot}_path", "") or "").strip()
+            chk.setChecked(bool(saved.get(f"minimax_h3_extra_lora{slot}_enabled", False)))
+            if path:
+                edit.setText(path)
+                edit.setToolTip(path)
+            try:
+                strength.setValue(float(saved.get(f"minimax_h3_extra_lora{slot}_strength", 1.0) or 1.0))
+            except Exception:
+                strength.setValue(1.0)
+            chk.toggled.connect(lambda checked, slot=slot: self._on_minimax_h3_extra_lora_changed(slot))
+            btn.clicked.connect(lambda _=False, slot=slot: self._browse_minimax_h3_extra_lora(slot))
+            strength.valueChanged.connect(lambda value, slot=slot: self._on_minimax_h3_extra_lora_changed(slot))
+            return lbl, row, chk, edit, btn, strength
+
+        (self.lbl_minimax_h3_extra_lora1, self.row_minimax_h3_extra_lora1, self.chk_minimax_h3_extra_lora1,
+         self.edit_minimax_h3_extra_lora1, self.btn_minimax_h3_extra_lora1, self.spin_minimax_h3_extra_lora1_strength) = _make_minimax_extra_lora_row(1)
+        (self.lbl_minimax_h3_extra_lora2, self.row_minimax_h3_extra_lora2, self.chk_minimax_h3_extra_lora2,
+         self.edit_minimax_h3_extra_lora2, self.btn_minimax_h3_extra_lora2, self.spin_minimax_h3_extra_lora2_strength) = _make_minimax_extra_lora_row(2)
+        # Rows 5/6 are shared with the LTX-only extra-LoRA controls; the visibility
+        # handlers guarantee that only the currently selected backend's rows are shown.
+        grid.addWidget(self.lbl_minimax_h3_extra_lora1, 5, 0)
+        grid.addWidget(self.row_minimax_h3_extra_lora1, 5, 1)
+        grid.addWidget(self.lbl_minimax_h3_extra_lora2, 6, 0)
+        grid.addWidget(self.row_minimax_h3_extra_lora2, 6, 1)
+
+        # MiniMax-only model override. Row 7 is shared with the LTX clip-length row,
+        # which is hidden whenever MiniMax is selected.
+        self.lbl_minimax_h3_own_model_variant = QLabel("Use own model variant")
+        self.minimax_h3_own_model_variant_row = QWidget()
+        _mm_model_row = QHBoxLayout(self.minimax_h3_own_model_variant_row)
+        _mm_model_row.setContentsMargins(0, 0, 0, 0)
+        _mm_model_row.setSpacing(6)
+        self.chk_minimax_h3_use_own_model_variant = QCheckBox("Enabled")
+        self.edit_minimax_h3_own_model_variant = QLineEdit()
+        self.edit_minimax_h3_own_model_variant.setReadOnly(True)
+        self.edit_minimax_h3_own_model_variant.setPlaceholderText("Select MiniMax H3 / hybrid checkpoint (.safetensors)")
+        self.btn_minimax_h3_own_model_variant = QPushButton("Browse…")
+        self.btn_minimax_h3_own_model_variant_clear = QPushButton("Clear")
+        _mm_model_tip = (
+            "MiniMax H3 only. Overrides automatic diffusion-model selection with one custom checkpoint, "
+            "usually a hybrid model. The same file is offered to both FL2VA and Ref2VA and is remembered after restart."
+        )
+        for _w in (self.lbl_minimax_h3_own_model_variant, self.minimax_h3_own_model_variant_row,
+                   self.chk_minimax_h3_use_own_model_variant, self.edit_minimax_h3_own_model_variant,
+                   self.btn_minimax_h3_own_model_variant, self.btn_minimax_h3_own_model_variant_clear):
+            try: _w.setToolTip(_mm_model_tip)
+            except Exception: pass
+        try:
+            _mm_saved = _load_planner_settings() or {}
+        except Exception:
+            _mm_saved = {}
+        _mm_saved_path = str(_mm_saved.get("minimax_h3_own_model_variant_path") or "").strip()
+        self.chk_minimax_h3_use_own_model_variant.setChecked(bool(_mm_saved.get("minimax_h3_use_own_model_variant", False)))
+        if _mm_saved_path:
+            self.edit_minimax_h3_own_model_variant.setText(_mm_saved_path)
+            self.edit_minimax_h3_own_model_variant.setToolTip(_mm_saved_path)
+        self.chk_minimax_h3_use_own_model_variant.toggled.connect(self._on_minimax_h3_own_model_variant_changed)
+        self.btn_minimax_h3_own_model_variant.clicked.connect(self._browse_minimax_h3_own_model_variant)
+        self.btn_minimax_h3_own_model_variant_clear.clicked.connect(self._clear_minimax_h3_own_model_variant)
+        _mm_model_row.addWidget(self.chk_minimax_h3_use_own_model_variant, 0)
+        _mm_model_row.addWidget(self.edit_minimax_h3_own_model_variant, 1)
+        _mm_model_row.addWidget(self.btn_minimax_h3_own_model_variant, 0)
+        _mm_model_row.addWidget(self.btn_minimax_h3_own_model_variant_clear, 0)
+        grid.addWidget(self.lbl_minimax_h3_own_model_variant, 7, 0)
+        grid.addWidget(self.minimax_h3_own_model_variant_row, 7, 1)
+        self._sync_minimax_h3_own_model_variant_enabled()
+
+        try:
+            self._refresh_minimax_h3_clip_length_slider()
+            self._sync_minimax_h3_controls_visibility()
+            self._sync_minimax_story_genre_visibility()
         except Exception:
             pass
 
@@ -23479,8 +29377,11 @@ These prompts override the normal reused Own Storymode prompts for the video sta
             self.cmb_videoclip_clip_order.currentIndexChanged.connect(self._on_videoclip_creator_clip_order_changed)
         except Exception:
             pass
-        grid.addWidget(self.lbl_videoclip_clip_order, 7, 0)
-        grid.addWidget(self.cmb_videoclip_clip_order, 7, 1)
+        # Keep Clip order on its own row. Row 7 is reserved for the LTX maximum clip length slider.
+        # Sharing row 7 caused the LTX slider to be covered whenever last-frame chaining forced
+        # Clip order visible.
+        grid.addWidget(self.lbl_videoclip_clip_order, 12, 0)
+        grid.addWidget(self.cmb_videoclip_clip_order, 12, 1)
 
         # Safeguard: Videoclip Creator presets are not compatible with Narration.
         self.lbl_videoclip_preset_hint = QLabel("Disable narration to have more presets")
@@ -24267,6 +30168,8 @@ These prompts override the normal reused Own Storymode prompts for the video sta
             if bool(self._is_ltx23_video_model_selected()) and hasattr(self, "sld_ltx23_clip_length") and self.sld_ltx23_clip_length is not None:
                 payload["ltx23_clip_length_sec"] = int(self.sld_ltx23_clip_length.value())
                 payload[f"ltx23_clip_length_sec_{self._ltx23_quality_key_ui()}"] = int(self.sld_ltx23_clip_length.value())
+            elif bool(self._is_ltx25_video_model_selected()) and hasattr(self, "sld_ltx23_clip_length") and self.sld_ltx23_clip_length is not None:
+                payload["ltx25_clip_length_sec"] = int(self.sld_ltx23_clip_length.value())
         except Exception:
             pass
 
@@ -24880,6 +30783,15 @@ These prompts override the normal reused Own Storymode prompts for the video sta
 
         root.addLayout(actions)
 
+        self.lbl_results_queue_guard = QLabel("")
+        try:
+            self.lbl_results_queue_guard.setWordWrap(True)
+            self.lbl_results_queue_guard.setStyleSheet("opacity: 0.85; color: #ffd27a;")
+            self.lbl_results_queue_guard.setVisible(False)
+        except Exception:
+            pass
+        root.addWidget(self.lbl_results_queue_guard)
+
         self.lbl_results_info = QLabel("Select one to open or resume.")
         root.addWidget(self.lbl_results_info)
 
@@ -24887,17 +30799,53 @@ These prompts override the normal reused Own Storymode prompts for the video sta
         return w
 
     def _set_results_actions_enabled(self, enabled: bool) -> None:
-        for b in (getattr(self, "btn_res_open_folder", None),
-                  getattr(self, "btn_res_open_manifest", None),
-                  getattr(self, "btn_res_open_errors", None),
-                  getattr(self, "btn_res_resume", None),
-                  getattr(self, "btn_res_remove", None),
-                  getattr(self, "btn_res_play_final", None)):
+        enabled = bool(enabled)
+        queue_busy = False
+        try:
+            queue_busy = bool(self._review_gpu_actions_blocked())
+        except Exception:
+            queue_busy = False
+
+        normal_buttons = (
+            getattr(self, "btn_res_open_folder", None),
+            getattr(self, "btn_res_open_manifest", None),
+            getattr(self, "btn_res_open_errors", None),
+            getattr(self, "btn_res_remove", None),
+            getattr(self, "btn_res_play_final", None),
+        )
+        for b in normal_buttons:
             try:
                 if b is not None:
-                    b.setEnabled(bool(enabled))
+                    b.setEnabled(enabled)
             except Exception:
                 pass
+
+        try:
+            btn = getattr(self, "btn_res_resume", None)
+            if btn is not None:
+                # Do not block opening old job details while the FrameVision queue is busy.
+                # Only GPU-starting actions inside the review popups stay locked.
+                btn.setEnabled(enabled)
+                if queue_busy:
+                    btn.setText("Check job details")
+                    btn.setToolTip("Open existing images/clips for this Planner job. Recreate/Resume stays locked until the FrameVision queue finishes.")
+                else:
+                    btn.setText("Resume")
+                    btn.setToolTip("")
+        except Exception:
+            pass
+
+        try:
+            lab = getattr(self, "lbl_results_queue_guard", None)
+            if lab is not None:
+                if queue_busy:
+                    lab.setText("A job is still running in FrameVision Queue. You can still check existing job details, but Resume / Recreate / Continue workflow actions that start GPU work are locked until the queue finishes.")
+                    lab.setVisible(True)
+                else:
+                    lab.setText("")
+                    lab.setVisible(False)
+        except Exception:
+            pass
 
     @Slot()
     def _on_results_selection_changed(self) -> None:
@@ -25188,8 +31136,176 @@ These prompts override the normal reused Own Storymode prompts for the video sta
                 continue
         return changed_files
 
+    def _open_selected_job_details_only(self) -> None:
+        """Open existing image/clip review windows without starting/resuming GPU work.
+
+        Used when the FrameVision worker queue is busy. It lets the user inspect old
+        Planner results while Recreate/Continue workflow stays disabled inside the
+        review dialogs.
+        """
+        paths = self._get_selected_result_paths()
+        job_dir = str(paths.get("job_dir") or '').strip()
+        job_json = str(paths.get("job_json") or '').strip()
+        manifest_path = str(paths.get("manifest") or '').strip()
+        if not job_dir:
+            return
+
+        try:
+            self._repair_renamed_job_paths(str(job_dir))
+        except Exception:
+            pass
+
+        try:
+            manifest = _safe_read_json(manifest_path) or {} if (manifest_path and os.path.exists(manifest_path)) else {}
+        except Exception:
+            manifest = {}
+        paths_obj = manifest.get("paths") if isinstance(manifest.get("paths"), dict) else {}
+
+        images_dir = str(paths_obj.get("images_dir") or os.path.join(job_dir, "images"))
+        clips_dir = str(paths_obj.get("clips_dir") or os.path.join(job_dir, "clips"))
+        shots_path = str(paths_obj.get("shots_json") or os.path.join(job_dir, "story", "shots.json"))
+
+        job_id = os.path.basename(job_dir.rstrip("/\\")) or "planner_review_only"
+        dummy_job = None
+        if job_json and os.path.exists(job_json):
+            try:
+                data = _safe_read_json(job_json) or {}
+                allowed = set(getattr(PlannerJob, "__dataclass_fields__", {}).keys())
+                cfg = {k: v for k, v in data.items() if k in allowed}
+                dummy_job = PlannerJob(**cfg)
+                job_id = str(getattr(dummy_job, "job_id", "") or job_id)
+            except Exception:
+                dummy_job = None
+        if dummy_job is None:
+            try:
+                dummy_job = PlannerJob(job_id=str(job_id), title=str(job_id))
+            except Exception:
+                class _TinyJob:
+                    pass
+                dummy_job = _TinyJob()
+                try:
+                    dummy_job.job_id = str(job_id)
+                    dummy_job.encoding = {}
+                except Exception:
+                    pass
+
+        class _ReviewOnlyWorker:
+            def __init__(self, job_obj):
+                self.job = job_obj
+            def isRunning(self):
+                return False
+            def post_review_command(self, cmd):
+                return None
+            def request_stop(self):
+                return None
+
+        worker = _ReviewOnlyWorker(dummy_job)
+
+        def _has_manifest_files(key: str) -> bool:
+            try:
+                items = paths_obj.get(key) if isinstance(paths_obj.get(key), list) else []
+                for it in items:
+                    if isinstance(it, dict):
+                        fp = str(it.get("file") or '').strip()
+                        if fp and os.path.isfile(fp) and os.path.getsize(fp) >= 1024:
+                            return True
+            except Exception:
+                pass
+            return False
+
+        def _dir_has_media(folder: str, exts: Tuple[str, ...]) -> bool:
+            try:
+                if not folder or not os.path.isdir(folder):
+                    return False
+                for ext in exts:
+                    if list(Path(folder).glob(ext)):
+                        return True
+            except Exception:
+                pass
+            return False
+
+        have_images = _has_manifest_files("images") or _dir_has_media(images_dir, ("*.png", "*.jpg", "*.jpeg", "*.webp", "*.bmp"))
+        have_clips = _has_manifest_files("clips") or _dir_has_media(clips_dir, ("*.mp4", "*.mov", "*.mkv", "*.webm", "*.avi", "*.m4v"))
+
+        if not have_images and not have_clips:
+            try:
+                QMessageBox.information(self, "Check job details", "No existing images or clips were found for this Planner job yet.")
+            except Exception:
+                pass
+            return
+
+        opened_any = False
+        image_requested_clip_check = False
+        if have_images:
+            try:
+                payload = {
+                    "job_id": str(job_id),
+                    "output_dir": str(job_dir),
+                    "manifest_path": str(manifest_path),
+                    "images_dir": str(images_dir),
+                    "clips_dir": str(clips_dir),
+                    "details_only": True,
+                }
+                dlg = ImageReviewDialog(self, worker=worker, payload=payload)
+                self._image_review_dialog = dlg
+                opened_any = True
+                dlg.exec()
+                try:
+                    image_requested_clip_check = bool(getattr(dlg, "_queue_details_check_clips", False))
+                except Exception:
+                    image_requested_clip_check = False
+            except Exception as e:
+                try:
+                    QMessageBox.warning(self, "Image review failed", str(e))
+                except Exception:
+                    pass
+            finally:
+                self._image_review_dialog = None
+
+        # In queue-busy details mode, Image Review's Continue button acts as "Check clips".
+        # After it closes through that button, open existing clips if they are available.
+        # If there were no images, open clips directly.
+        if have_clips and ((not have_images) or image_requested_clip_check):
+            try:
+                payload = {
+                    "job_id": str(job_id),
+                    "output_dir": str(job_dir),
+                    "manifest_path": str(manifest_path),
+                    "clips_dir": str(clips_dir),
+                    "shots_path": str(shots_path),
+                    "images_dir": str(images_dir),
+                    "details_only": True,
+                }
+                dlg = ClipReviewDialog(self, worker=worker, payload=payload)
+                self._clip_review_dialog = dlg
+                opened_any = True
+                dlg.exec()
+            except Exception as e:
+                try:
+                    QMessageBox.warning(self, "Clip review failed", str(e))
+                except Exception:
+                    pass
+            finally:
+                self._clip_review_dialog = None
+
+        if not opened_any:
+            try:
+                QMessageBox.information(self, "Check job details", "No reviewable images or clips were found for this Planner job.")
+            except Exception:
+                pass
+
     @Slot()
     def _res_resume(self) -> None:
+        if self._review_gpu_actions_blocked():
+            try:
+                self._sync_queue_sensitive_controls()
+                self._open_selected_job_details_only()
+            except Exception as e:
+                try:
+                    QMessageBox.warning(self, "Check job details", str(e))
+                except Exception:
+                    pass
+            return
         paths = self._get_selected_result_paths()
         job_dir = paths.get("job_dir", "")
         job_json = paths.get("job_json", "")
@@ -25224,6 +31340,97 @@ These prompts override the normal reused Own Storymode prompts for the video sta
             manifest = _safe_read_json(manifest_path) or {} if (manifest_path and os.path.exists(manifest_path)) else {}
         except Exception:
             manifest = {}
+
+        # Resume repair for cloned/custom narration voices.
+        #
+        # During the first run the selected external voice sample is copied into
+        # <job>/audio/voice_sample.<ext> and that stable path is written to the
+        # manifest. Older job.json files can still contain the original external
+        # path (or an empty value), so Resume used to complain that no reference
+        # voice was selected even though the project already contained it.
+        try:
+            if str(getattr(job, "narration_mode", "") or "").strip().lower() == "clone":
+                current_sample = str(getattr(job, "narration_sample_path", "") or "").strip()
+                candidates: List[str] = []
+
+                narr_obj = manifest.get("narration") if isinstance(manifest, dict) else {}
+                if isinstance(narr_obj, dict):
+                    candidates.append(str(narr_obj.get("sample_path") or "").strip())
+
+                paths_obj = manifest.get("paths") if isinstance(manifest, dict) else {}
+                if isinstance(paths_obj, dict):
+                    for key in (
+                        "voice_sample_path",
+                        "voice_sample",
+                        "narration_voice_sample",
+                        "reference_voice",
+                        "reference_audio",
+                    ):
+                        candidates.append(str(paths_obj.get(key) or "").strip())
+
+                narration_json_path = ""
+                if isinstance(paths_obj, dict):
+                    narration_json_path = str(paths_obj.get("narration_json") or "").strip()
+                if not narration_json_path:
+                    narration_json_path = os.path.join(str(job_dir), "audio", "narration.json")
+                if narration_json_path and os.path.isfile(narration_json_path):
+                    try:
+                        narration_meta = _safe_read_json(narration_json_path) or {}
+                    except Exception:
+                        narration_meta = {}
+                    if isinstance(narration_meta, dict):
+                        for key in ("voice_sample_path", "sample_path", "reference_voice_path"):
+                            candidates.append(str(narration_meta.get(key) or "").strip())
+
+                audio_dir_resume = os.path.join(str(job_dir), "audio")
+                try:
+                    if os.path.isdir(audio_dir_resume):
+                        for name in os.listdir(audio_dir_resume):
+                            low = str(name).lower()
+                            if low.startswith("voice_sample.") and not low.endswith((".txt", ".json")):
+                                candidates.append(os.path.join(audio_dir_resume, name))
+                except Exception:
+                    pass
+
+                # Keep the original path first when it still exists; otherwise
+                # recover the stable project-local copy.
+                ordered = [current_sample] + candidates
+                recovered = ""
+                for candidate in ordered:
+                    candidate = str(candidate or "").strip()
+                    if not candidate:
+                        continue
+                    try:
+                        if os.path.isfile(candidate) and os.path.getsize(candidate) > 0:
+                            recovered = os.path.abspath(candidate)
+                            break
+                    except Exception:
+                        continue
+
+                if recovered:
+                    job.narration_sample_path = recovered
+                    try:
+                        manifest.setdefault("narration", {})["sample_path"] = recovered
+                        _safe_write_json(manifest_path, manifest)
+                    except Exception:
+                        pass
+                    try:
+                        data["narration_sample_path"] = recovered
+                        _safe_write_json(job_json, data)
+                    except Exception:
+                        pass
+                elif bool(getattr(job, "narration_enabled", False)):
+                    raise RuntimeError(
+                        "The cloned reference voice could not be recovered. "
+                        "Expected a saved project copy in the job's audio folder."
+                    )
+        except RuntimeError as e:
+            QMessageBox.warning(self, "Cannot resume", str(e))
+            return
+        except Exception:
+            # Do not block non-clone/legacy jobs because optional metadata was malformed.
+            pass
+
         try:
             status = str(self._derive_job_status(str(job_dir), manifest) or '').strip().lower()
         except Exception:
@@ -26248,7 +32455,92 @@ These prompts override the normal reused Own Storymode prompts for the video sta
             self.voice_sample_row.setVisible(storytelling and is_clone)
         except Exception:
             pass
-    
+        try:
+            self._sync_lipsync_ui()
+        except Exception:
+            pass
+
+    def _save_lipsync_ui_settings(self, _value=None) -> None:
+        try:
+            source = str(self.cmb_lipsync_source.currentData() or "generated")
+        except Exception:
+            source = "generated"
+        try:
+            path = str(self.lipsync_transcript_path_edit.text() or '').strip()
+        except Exception:
+            path = ""
+        try:
+            enabled = bool(self.chk_ltx_lipsync.isChecked())
+        except Exception:
+            enabled = False
+        try:
+            _save_planner_settings({
+                "ltx_lipsync_enabled": enabled,
+                "ltx_lipsync_source": source,
+                "ltx_lipsync_transcript_path": path,
+                "ltx_lipsync_tail_sec": float(self.spin_lipsync_tail.value()) if hasattr(self, "spin_lipsync_tail") else 0.30,
+            })
+        except Exception:
+            pass
+
+    def _sync_lipsync_ui(self, _value=None) -> None:
+        try:
+            storytelling = bool(self.chk_story.isChecked())
+        except Exception:
+            storytelling = False
+        try:
+            ltx_selected = bool(self._is_ltx23_video_model_selected())
+        except Exception:
+            ltx_selected = False
+        try:
+            enabled = bool(self.chk_ltx_lipsync.isChecked())
+        except Exception:
+            enabled = False
+        try:
+            source = str(self.cmb_lipsync_source.currentData() or "generated").strip().lower()
+        except Exception:
+            source = "generated"
+        visible = bool(storytelling and ltx_selected)
+        try:
+            self.lipsync_row.setVisible(visible)
+            self.chk_ltx_lipsync.setEnabled(visible)
+            self.cmb_lipsync_source.setEnabled(visible and enabled)
+        except Exception:
+            pass
+        try:
+            uploaded_audio_driven = bool(visible and enabled and source == "uploaded")
+            self.lipsync_transcript_row.setVisible(uploaded_audio_driven)
+            if hasattr(self, "spin_lipsync_tail"):
+                self.spin_lipsync_tail.setEnabled(uploaded_audio_driven)
+            if hasattr(self, "lbl_lipsync_tail"):
+                self.lbl_lipsync_tail.setEnabled(uploaded_audio_driven)
+            if hasattr(self, "sld_duration"):
+                self.sld_duration.setEnabled(not uploaded_audio_driven)
+            if hasattr(self, "spin_duration"):
+                self.spin_duration.setEnabled(not uploaded_audio_driven)
+            if hasattr(self, "lbl_duration_title"):
+                self.lbl_duration_title.setText("Duration (audio-driven)" if uploaded_audio_driven else "Approx duration")
+            if hasattr(self, "lbl_duration"):
+                self.lbl_duration.setText("WAV + tail" if uploaded_audio_driven else _duration_label(int(self._current_duration_seconds())))
+        except Exception:
+            pass
+
+    def _browse_lipsync_transcript(self) -> None:
+        try:
+            fn, _ = QFileDialog.getOpenFileName(
+                self,
+                "Select narration transcript",
+                "",
+                "Transcript files (*.txt *.srt *.vtt);;All files (*.*)",
+            )
+        except Exception:
+            fn = ""
+        if fn:
+            try:
+                self.lipsync_transcript_path_edit.setText(str(fn))
+            except Exception:
+                pass
+        self._sync_lipsync_ui()
 
     def _sync_chain_start_image_ui(self) -> None:
         """Show/hide the optional user-supplied first start image controls for the chain workflow."""
@@ -26335,6 +32627,21 @@ These prompts override the normal reused Own Storymode prompts for the video sta
                     self.lbl_videoclip_preset_hint.setVisible(True)
             except Exception:
                 pass
+            # Keep duration and per-model clip-length sliders visible while the chain workflow is enabled.
+            # Only the external preset/order choices should be locked by this mode.
+            try:
+                if hasattr(self, "duration_row") and self.duration_row is not None:
+                    self.duration_row.setVisible(True)
+            except Exception:
+                pass
+            try:
+                self._sync_ltx23_only_controls_visibility()
+            except Exception:
+                pass
+            try:
+                self._sync_minimax_h3_controls_visibility()
+            except Exception:
+                pass
             return
 
         try:
@@ -26354,6 +32661,21 @@ These prompts override the normal reused Own Storymode prompts for the video sta
             pass
         try:
             self._sync_videoclip_creator_external_options_visibility()
+        except Exception:
+            pass
+        # When chain mode is turned back off, still keep the general duration row visible
+        # and restore model-specific clip-length controls according to the selected backend.
+        try:
+            if hasattr(self, "duration_row") and self.duration_row is not None:
+                self.duration_row.setVisible(True)
+        except Exception:
+            pass
+        try:
+            self._sync_ltx23_only_controls_visibility()
+        except Exception:
+            pass
+        try:
+            self._sync_minimax_h3_controls_visibility()
         except Exception:
             pass
 
@@ -26609,6 +32931,107 @@ These prompts override the normal reused Own Storymode prompts for the video sta
             except Exception:
                 pass
 
+    def _download_advised_llama(self) -> None:
+        target = _planner_advised_llama_path()
+        if target.exists():
+            try:
+                self.edit_own_llama_model.setText(str(target))
+                self._on_own_llama_settings_changed()
+            except Exception:
+                pass
+            QMessageBox.information(self, "Already downloaded", "The advised LLM is already installed and selected. Template setting was not changed.")
+            return
+
+        ans = QMessageBox.question(
+            self,
+            "Download advised LLM",
+            "Download the tested Own Llama model?\n\n"
+            "Model: Dark Champion Q4_K_M GGUF\n"
+            "Size: about 11.3 GB\n"
+            f"Folder:\n{_planner_advised_llama_folder()}\n\n"
+            "This needs an internet connection and can take a while.",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if ans != QMessageBox.Yes:
+            return
+
+        try:
+            self.btn_download_advised_llama.setEnabled(False)
+            self.btn_download_advised_llama.setText("Starting download...")
+        except Exception:
+            pass
+
+        state = {"done": False, "error": "", "bytes": 0, "total": 0, "path": str(target)}
+        self._advised_llama_download_state = state
+
+        def _worker():
+            part = target.with_suffix(target.suffix + ".part")
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                req = urllib.request.Request(_ADVISED_LLAMA_URL, headers={"User-Agent": "FrameVision"})
+                with urllib.request.urlopen(req, timeout=60) as resp:
+                    try:
+                        state["total"] = int(resp.headers.get("Content-Length") or 0)
+                    except Exception:
+                        state["total"] = 0
+                    with open(part, "wb") as fh:
+                        while True:
+                            chunk = resp.read(1024 * 1024)
+                            if not chunk:
+                                break
+                            fh.write(chunk)
+                            state["bytes"] += len(chunk)
+                if part.exists():
+                    if target.exists():
+                        target.unlink()
+                    part.replace(target)
+                state["done"] = True
+            except Exception as exc:
+                state["error"] = str(exc)
+                try:
+                    if part.exists() and part.stat().st_size <= 0:
+                        part.unlink()
+                except Exception:
+                    pass
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+        def _poll():
+            st = getattr(self, "_advised_llama_download_state", state)
+            if st.get("error"):
+                try:
+                    self.btn_download_advised_llama.setEnabled(True)
+                    self.btn_download_advised_llama.setText("Download advised LLM")
+                except Exception:
+                    pass
+                QMessageBox.warning(self, "Download failed", str(st.get("error") or "Unknown error"))
+                return
+            if st.get("done"):
+                try:
+                    self.btn_download_advised_llama.setEnabled(True)
+                    self.btn_download_advised_llama.setText("Download advised LLM")
+                    self.edit_own_llama_model.setText(str(target))
+                    self._on_own_llama_settings_changed()
+                except Exception:
+                    pass
+                QMessageBox.information(self, "Download complete", "The advised LLM is downloaded and selected for Own Llama. Template setting was not changed.")
+                return
+            try:
+                total = int(st.get("total") or 0)
+                got = int(st.get("bytes") or 0)
+                if total > 0:
+                    pct = max(0, min(100, int((got / float(total)) * 100)))
+                    self.btn_download_advised_llama.setText(f"Downloading {pct}%")
+                else:
+                    gb = got / (1024 ** 3)
+                    self.btn_download_advised_llama.setText(f"Downloading {gb:.1f} GB")
+            except Exception:
+                pass
+            QTimer.singleShot(1000, _poll)
+
+        QTimer.singleShot(1000, _poll)
+
     def _own_llama_ui_payload(self) -> Dict[str, Any]:
         try:
             item = self.cmb_own_llama_template.currentData() if hasattr(self, 'cmb_own_llama_template') else ('smart', '')
@@ -26622,7 +33045,6 @@ These prompts override the normal reused Own Storymode prompts for the video sta
             'own_llama_model_path': str((getattr(self, 'edit_own_llama_model', None).text() if getattr(self, 'edit_own_llama_model', None) else '') or '').strip(),
             'own_llama_template_kind': str(item[0] or 'smart'),
             'own_llama_template_value': str(item[1] or ''),
-            'own_llama_ctx_size': int((getattr(self, 'spin_own_llama_ctx', None).value() if getattr(self, 'spin_own_llama_ctx', None) else 8192) or 8192),
             'own_llama_top_p': 0.9,
         }
 
@@ -26639,6 +33061,19 @@ These prompts override the normal reused Own Storymode prompts for the video sta
             s = _load_planner_settings()
             s.update(self._own_llama_ui_payload())
             _save_planner_settings(s)
+        except Exception:
+            pass
+
+    def _on_toggle_create_ref_sheets(self, on: bool) -> None:
+        """Persist the MiniMax H3 automatic Krea 2 reference-sheet toggle."""
+        try:
+            s = _load_planner_settings()
+            s["create_ref_sheets_enabled"] = bool(on)
+            _save_planner_settings(s)
+        except Exception:
+            pass
+        try:
+            _LOGGER.log_probe(f"Create ref sheet(s) toggled {'ON' if on else 'OFF'}")
         except Exception:
             pass
 
@@ -26838,7 +33273,7 @@ These prompts override the normal reused Own Storymode prompts for the video sta
             idx = int(getattr(self, "cmb_video_model", None).currentIndex()) if getattr(self, "cmb_video_model", None) is not None else -1
         except Exception:
             idx = -1
-        if bool(getattr(self, "_ltx23_unlocked", False)) and idx == 4:
+        if bool(getattr(self, "_ltx23_unlocked", False)) and idx == int(combo.count() - 1):
             return "LTX 2.3 22B Distilled"
         return str(txt or "")
 
@@ -26850,6 +33285,13 @@ These prompts override the normal reused Own Storymode prompts for the video sta
         vm = vm.strip().lower()
         return ("ltx" in vm) and ("2.3" in vm)
 
+    def _is_ltx25_video_model_selected(self) -> bool:
+        try:
+            vm = str(self._current_video_model_label() if hasattr(self, "_current_video_model_label") else "")
+        except Exception:
+            vm = ""
+        return _video_model_key(vm) == "ltx25"
+
     def _is_ltx23_wangp_video_model_selected(self) -> bool:
         """True only for the old hidden Wan2GP LTX slot, not public FrameVision LTX."""
         try:
@@ -26860,7 +33302,7 @@ These prompts override the normal reused Own Storymode prompts for the video sta
             idx = -1
             txt = ""
         try:
-            if bool(getattr(self, "_ltx23_unlocked", False)) and idx == 4:
+            if bool(getattr(self, "_ltx23_unlocked", False)) and idx == int(combo.count() - 1):
                 return True
         except Exception:
             pass
@@ -26875,6 +33317,17 @@ These prompts override the normal reused Own Storymode prompts for the video sta
             pass
         try:
             self._refresh_ltx23_clip_length_slider()
+        except Exception:
+            pass
+        try:
+            self._sync_minimax_h3_controls_visibility()
+            self._refresh_minimax_h3_clip_length_slider()
+            self._sync_minimax_image_model_ui()
+            self._sync_minimax_story_genre_visibility()
+        except Exception:
+            pass
+        try:
+            self._sync_lipsync_ui()
         except Exception:
             pass
         try:
@@ -26937,7 +33390,14 @@ These prompts override the normal reused Own Storymode prompts for the video sta
                 elif k < int(n):
                     self.lbl_own_storyline_count.setText(f"Detected prompts: {n} → using {k} (Duration fit)")
                 else:
-                    self.lbl_own_storyline_count.setText(f"Detected prompts: {n} → {n} images will be generated")
+                    try:
+                        _mm_preview0 = bool(self._is_minimax_h3_video_model_selected())
+                    except Exception:
+                        _mm_preview0 = False
+                    if _mm_preview0:
+                        self.lbl_own_storyline_count.setText(f"Detected prompts: {n} → {n} MiniMax video prompt{'s' if n != 1 else ''} will be used")
+                    else:
+                        self.lbl_own_storyline_count.setText(f"Detected prompts: {n} → {n} images will be generated")
         except Exception:
             pass
 
@@ -26947,6 +33407,10 @@ These prompts override the normal reused Own Storymode prompts for the video sta
             split_i2v_on = bool(getattr(self, "chk_own_storyline_split_i2v", None) and self.chk_own_storyline_split_i2v.isChecked())
         except Exception:
             split_i2v_on = False
+        try:
+            _minimax_own_story_ui = bool(self._is_minimax_h3_video_model_selected())
+        except Exception:
+            _minimax_own_story_ui = False
         try:
             i2v_txt = (self.own_storyline_i2v_edit.toPlainText() or '') if hasattr(self, "own_storyline_i2v_edit") else ""
         except Exception:
@@ -26979,6 +33443,8 @@ These prompts override the normal reused Own Storymode prompts for the video sta
                 if hasattr(self, "lbl_own_storyline_i2v_count") and self.lbl_own_storyline_i2v_count is not None:
                     if vn <= 0:
                         self.lbl_own_storyline_i2v_count.setText("Detected prompts: 0")
+                    elif bool(_minimax_own_story_ui):
+                        self.lbl_own_storyline_i2v_count.setText(f"Detected prompts: {vn} → {vn} MiniMax clip{'s' if vn != 1 else ''} will use these prompts")
                     elif bool(_relaxed_ltx_split_i2v_ui):
                         self.lbl_own_storyline_i2v_count.setText(f"Detected prompts: {vn} → {vn} LTX clips will be driven by I2V prompts")
                     elif int(k) > 0 and vn < int(k):
@@ -26994,7 +33460,7 @@ These prompts override the normal reused Own Storymode prompts for the video sta
                     msgs2: List[str] = []
                     if vn > 0 and str(i2v_mode) == "paragraph":
                         msgs2.append("No markers found — using paragraphs.")
-                    if (not bool(_relaxed_ltx_split_i2v_ui)) and n > 0 and vn > 0 and int(n) != int(vn):
+                    if (not bool(_relaxed_ltx_split_i2v_ui)) and (not bool(_minimax_own_story_ui)) and n > 0 and vn > 0 and int(n) != int(vn):
                         msgs2.append("Prompt counts do not match; Generate will ask before continuing.")
                     if msgs2:
                         self.lbl_own_storyline_i2v_warn.setText("\n".join(msgs2))
@@ -27062,12 +33528,20 @@ These prompts override the normal reused Own Storymode prompts for the video sta
         try:
             on = bool(self.chk_use_framevision_queue.isChecked())
         except Exception:
-            on = bool(getattr(self, "_use_framevision_queue", True))
+            on = bool(getattr(self, "_use_framevision_queue", False))
         try:
             if on:
-                self.lbl_queue_mode_note.setText("Closing framevision will also close the job in the queue. Cancel while using review workflow is disabled.")
+                self.lbl_queue_mode_note.setText("Using the real FrameVision worker queue. Planner jobs run as worker jobs; review popups are skipped in this mode.")
             else:
-                self.lbl_queue_mode_note.setText("Using internal Planner queue, all features are enabled.")
+                self.lbl_queue_mode_note.setText("Using internal Planner queue, all review/edit features are enabled.")
+        except Exception:
+            pass
+        try:
+            self._sync_pause_review_queue_state()
+        except Exception:
+            pass
+        try:
+            self._sync_queue_sensitive_controls()
         except Exception:
             pass
 
@@ -27076,7 +33550,7 @@ These prompts override the normal reused Own Storymode prompts for the video sta
         try:
             self._use_framevision_queue = bool(on)
         except Exception:
-            self._use_framevision_queue = True
+            self._use_framevision_queue = False
         try:
             s = _load_planner_settings()
             s["use_framevision_queue"] = bool(on)
@@ -27085,6 +33559,10 @@ These prompts override the normal reused Own Storymode prompts for the video sta
             pass
         try:
             self._sync_use_framevision_queue_label()
+        except Exception:
+            pass
+        try:
+            self._sync_queue_sensitive_controls()
         except Exception:
             pass
 
@@ -27103,6 +33581,134 @@ These prompts override the normal reused Own Storymode prompts for the video sta
             try:
                 self._persist_running = None
                 self._save_planner_queue_state()
+            except Exception:
+                pass
+
+    def _sync_pause_review_queue_state(self) -> None:
+        """Queue mode cannot open interactive review gates inside worker.py.
+
+        Keep the saved checkbox value intact, but make it unavailable while real
+        FrameVision Queue mode is selected so the UI does not promise a feature
+        the worker intentionally skips.
+        """
+        try:
+            queue_on = bool(getattr(self, "_use_framevision_queue", False))
+        except Exception:
+            queue_on = False
+        try:
+            chk = getattr(self, "chk_allow_edit_while_running", None)
+            if chk is not None:
+                chk.setEnabled(not queue_on)
+                if queue_on:
+                    chk.setToolTip("Review popups are disabled while Planner uses the real FrameVision worker queue.")
+                else:
+                    chk.setToolTip(
+                        "When enabled, the pipeline pauses after images (and later after clips) so you can inspect outputs, "
+                        "edit per-shot prompts, regenerate individual images, then continue."
+                    )
+        except Exception:
+            pass
+        try:
+            lab = getattr(self, "lbl_review_queue_note", None)
+            if lab is not None:
+                if queue_on:
+                    lab.setText("Review/pause does not work while FrameVision Queue is used. Turn Queue off for interactive image/clip review.")
+                    lab.setVisible(True)
+                else:
+                    lab.setText("")
+                    lab.setVisible(False)
+        except Exception:
+            pass
+
+    def _queue_dir_has_live_jobs(self, folder: str) -> bool:
+        try:
+            d = pathlib.Path(str(folder or '')).resolve()
+            if not d.exists() or not d.is_dir():
+                return False
+            skip_tiny_stale_running = (d.name.lower() == 'running')
+            for p in d.iterdir():
+                try:
+                    if not p.is_file():
+                        continue
+                    name = p.name.lower()
+                    if name.endswith(('.tmp', '.cancel', '.lock')):
+                        continue
+                    if p.suffix.lower() in ('.json', '.job') or name.endswith('.txt'):
+                        # The worker can leave tiny completed/placeholder files behind in
+                        # jobs/running.  Those stale markers should not keep Planner's
+                        # VRAM-heavy review/resume guard locked forever.  Real active
+                        # running job JSON files are larger than this while they run.
+                        if skip_tiny_stale_running:
+                            try:
+                                if int(p.stat().st_size) < 1024:
+                                    continue
+                            except Exception:
+                                pass
+                        return True
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        return False
+
+    def _framevision_queue_has_active_job(self, include_pending: bool = False) -> bool:
+        """Return True when the global FrameVision queue is actively holding work.
+
+        This deliberately checks the shared /jobs folders and is not limited to
+        Planner jobs, because review/regenerate actions can fight with any GPU job.
+        """
+        try:
+            root = _root()
+            candidates = [root / 'jobs' / 'running']
+            if include_pending:
+                candidates.append(root / 'jobs' / 'pending')
+            for d in candidates:
+                if self._queue_dir_has_live_jobs(str(d)):
+                    return True
+        except Exception:
+            pass
+        return False
+
+    def _review_gpu_actions_blocked(self) -> bool:
+        """Block GPU-starting review/resume actions while any real FV queue job runs."""
+        try:
+            return bool(self._framevision_queue_has_active_job(include_pending=False))
+        except Exception:
+            return False
+
+    def _sync_queue_sensitive_controls(self) -> None:
+        """Refresh buttons that should not start GPU work while FV Queue is busy."""
+        try:
+            # Re-apply Results/History button rules if that tab has been built.
+            if hasattr(self, "results_view") and hasattr(self, "results_model"):
+                selected = False
+                try:
+                    selected = bool(self.results_view.selectionModel().selectedRows())
+                except Exception:
+                    selected = False
+                self._set_results_actions_enabled(selected)
+        except Exception:
+            pass
+
+    def _planner_periodic_ui_tick(self) -> None:
+        # Keep this tick lightweight. Do not scan Planner output folders here.
+        # The header preview used to poll the latest output folder every tick,
+        # which could spawn thumbnail work and repaint the footer while video
+        # playback was trying to stay smooth. Preview refresh is now only done
+        # on direct asset signals, on explicit toggle/queue events, or through
+        # the guarded queue poll below.
+        try:
+            self._sync_queue_sensitive_controls()
+        except Exception:
+            pass
+
+        try:
+            q_active = bool(self._framevision_queue_has_active_job(include_pending=True))
+        except Exception:
+            q_active = False
+        if q_active:
+            try:
+                self._preview_poll_from_last_output_dir(force=False)
             except Exception:
                 pass
 
@@ -27207,6 +33813,10 @@ These prompts override the normal reused Own Storymode prompts for the video sta
         except Exception:
             visible = False
         try:
+            clip_visible = bool(visible or self._is_ltx25_video_model_selected())
+        except Exception:
+            clip_visible = bool(visible)
+        try:
             lora_visible = bool(self._is_ltx23_wangp_video_model_selected())
         except Exception:
             lora_visible = False
@@ -27229,12 +33839,12 @@ These prompts override the normal reused Own Storymode prompts for the video sta
                 pass
         try:
             if hasattr(self, "lbl_ltx23_clip_length") and self.lbl_ltx23_clip_length is not None:
-                self.lbl_ltx23_clip_length.setVisible(bool(visible))
+                self.lbl_ltx23_clip_length.setVisible(bool(clip_visible))
         except Exception:
             pass
         try:
             if hasattr(self, "ltx23_clip_length_row") and self.ltx23_clip_length_row is not None:
-                self.ltx23_clip_length_row.setVisible(bool(visible))
+                self.ltx23_clip_length_row.setVisible(bool(clip_visible))
         except Exception:
             pass
         try:
@@ -27256,28 +33866,50 @@ These prompts override the normal reused Own Storymode prompts for the video sta
         return gk if gk in _LTX23_PRESETS else "medium"
 
     def _refresh_ltx23_clip_length_slider(self) -> None:
+        is_ltx25 = False
         try:
-            gk = self._ltx23_quality_key_ui()
+            is_ltx25 = bool(self._is_ltx25_video_model_selected())
         except Exception:
-            gk = "medium"
-        preset = dict(_LTX23_PRESETS.get(gk) or _LTX23_PRESETS.get("medium") or {})
-        try:
-            min_sec = int(round(float(preset.get("min_sec") or 4.0)))
-        except Exception:
-            min_sec = 4
-        try:
-            max_sec = int(round(float(preset.get("max_sec") or 20.0)))
-        except Exception:
-            max_sec = 20
-        try:
-            saved = _load_planner_settings() or {}
-        except Exception:
-            saved = {}
-        raw_val = saved.get(f"ltx23_clip_length_sec_{gk}", saved.get("ltx23_clip_length_sec", max_sec))
+            is_ltx25 = False
+        if is_ltx25:
+            try:
+                gq = str(self.cmb_gen_quality.currentText() or '').strip()
+            except Exception:
+                gq = ""
+            gk = _normalize_key(gq)
+            if gk not in _LTX25_PRESETS:
+                gk = "medium"
+            preset = dict(_LTX25_PRESETS.get(gk) or _LTX25_PRESETS.get("medium") or {})
+            min_sec = int(round(float(preset.get("min_sec") or 3.0)))
+            max_sec = 15
+            try:
+                saved = _load_planner_settings() or {}
+            except Exception:
+                saved = {}
+            raw_val = saved.get("ltx25_clip_length_sec", 10)
+        else:
+            try:
+                gk = self._ltx23_quality_key_ui()
+            except Exception:
+                gk = "medium"
+            preset = dict(_LTX23_PRESETS.get(gk) or _LTX23_PRESETS.get("medium") or {})
+            try:
+                min_sec = int(round(float(preset.get("min_sec") or 4.0)))
+            except Exception:
+                min_sec = 4
+            try:
+                max_sec = int(round(float(preset.get("max_sec") or 20.0)))
+            except Exception:
+                max_sec = 20
+            try:
+                saved = _load_planner_settings() or {}
+            except Exception:
+                saved = {}
+            raw_val = saved.get(f"ltx23_clip_length_sec_{gk}", saved.get("ltx23_clip_length_sec", max_sec))
         try:
             cur = int(round(float(raw_val)))
         except Exception:
-            cur = int(max_sec)
+            cur = 10 if is_ltx25 else int(max_sec)
         cur = max(min_sec, min(max_sec, cur))
         try:
             if hasattr(self, "sld_ltx23_clip_length") and self.sld_ltx23_clip_length is not None:
@@ -27296,16 +33928,24 @@ These prompts override the normal reused Own Storymode prompts for the video sta
 
     def _on_ltx23_clip_length_changed(self, value: int) -> None:
         try:
-            gk = self._ltx23_quality_key_ui()
+            is_ltx25 = bool(self._is_ltx25_video_model_selected())
         except Exception:
-            gk = "medium"
-        try:
-            preset = dict(_LTX23_PRESETS.get(gk) or _LTX23_PRESETS.get("medium") or {})
-            min_sec = int(round(float(preset.get("min_sec") or 4.0)))
-            max_sec = int(round(float(preset.get("max_sec") or 20.0)))
-        except Exception:
-            min_sec, max_sec = 4, 20
-        cur = max(int(min_sec), min(int(max_sec), int(value or max_sec)))
+            is_ltx25 = False
+        if is_ltx25:
+            min_sec, max_sec = 3, 15
+            cur = max(min_sec, min(max_sec, int(value or 10)))
+        else:
+            try:
+                gk = self._ltx23_quality_key_ui()
+            except Exception:
+                gk = "medium"
+            try:
+                preset = dict(_LTX23_PRESETS.get(gk) or _LTX23_PRESETS.get("medium") or {})
+                min_sec = int(round(float(preset.get("min_sec") or 4.0)))
+                max_sec = int(round(float(preset.get("max_sec") or 20.0)))
+            except Exception:
+                min_sec, max_sec = 4, 20
+            cur = max(int(min_sec), min(int(max_sec), int(value or max_sec)))
         try:
             if hasattr(self, "lbl_ltx23_clip_length_value") and self.lbl_ltx23_clip_length_value is not None:
                 self.lbl_ltx23_clip_length_value.setText(f"{int(cur)} sec")
@@ -27313,8 +33953,11 @@ These prompts override the normal reused Own Storymode prompts for the video sta
             pass
         try:
             s = _load_planner_settings()
-            s[f"ltx23_clip_length_sec_{gk}"] = int(cur)
-            s["ltx23_clip_length_sec"] = int(cur)
+            if is_ltx25:
+                s["ltx25_clip_length_sec"] = int(cur)
+            else:
+                s[f"ltx23_clip_length_sec_{gk}"] = int(cur)
+                s["ltx23_clip_length_sec"] = int(cur)
             _save_planner_settings(s)
         except Exception:
             pass
@@ -27322,6 +33965,113 @@ These prompts override the normal reused Own Storymode prompts for the video sta
             self._update_own_storyline_prompt_preview()
         except Exception:
             pass
+
+    def _sync_minimax_h3_controls_visibility(self) -> None:
+        try:
+            visible = bool(self._is_minimax_h3_video_model_selected())
+        except Exception:
+            visible = False
+        for _name in (
+            "chk_create_ref_sheets",
+            "lbl_minimax_h3_clip_length", "minimax_h3_clip_length_row",
+            "lbl_minimax_h3_extra_lora1", "row_minimax_h3_extra_lora1",
+            "lbl_minimax_h3_extra_lora2", "row_minimax_h3_extra_lora2",
+            "lbl_minimax_h3_own_model_variant", "minimax_h3_own_model_variant_row",
+        ):
+            try:
+                _w = getattr(self, _name, None)
+                if _w is not None:
+                    _w.setVisible(bool(visible))
+            except Exception:
+                pass
+
+    def _refresh_minimax_h3_clip_length_slider(self) -> None:
+        # MiniMax clip duration is intentionally session-only. Every Planner restart
+        # begins at 8 seconds, then the user can move it anywhere from 5 to 60.
+        try:
+            cur = int(getattr(self, "_minimax_h3_clip_length_session", 8) or 8)
+        except Exception:
+            cur = 8
+        cur = max(5, min(60, cur))
+        self._minimax_h3_clip_length_session = int(cur)
+        try:
+            sld = getattr(self, "sld_minimax_h3_clip_length", None)
+            if sld is not None:
+                sld.blockSignals(True)
+                sld.setMinimum(5)
+                sld.setMaximum(60)
+                sld.setValue(int(cur))
+                sld.blockSignals(False)
+            lbl = getattr(self, "lbl_minimax_h3_clip_length_value", None)
+            if lbl is not None:
+                lbl.setText(f"{int(cur)} sec")
+        except Exception:
+            pass
+
+    def _on_minimax_h3_clip_length_changed(self, value: int) -> None:
+        cur = max(5, min(60, int(value or 8)))
+        self._minimax_h3_clip_length_session = int(cur)
+        try:
+            self.lbl_minimax_h3_clip_length_value.setText(f"{int(cur)} sec")
+        except Exception:
+            pass
+        try:
+            self._update_own_storyline_prompt_preview()
+        except Exception:
+            pass
+
+    def _sync_minimax_image_model_ui(self) -> None:
+        """Make it obvious that MiniMax does not need a Planner-generated still image."""
+        combo = getattr(self, "cmb_image_model", None)
+        if combo is None:
+            return
+        try:
+            is_mm = bool(self._is_minimax_h3_video_model_selected())
+        except Exception:
+            is_mm = False
+        try:
+            ref_count = int(getattr(self, "minimax_video_ref_list", None).count()) if getattr(self, "minimax_video_ref_list", None) is not None else 0
+        except Exception:
+            ref_count = 0
+        if is_mm:
+            if not hasattr(self, "_minimax_image_model_saved_index"):
+                try:
+                    self._minimax_image_model_saved_index = int(combo.currentIndex())
+                    self._minimax_image_model_saved_text = str(combo.currentText() or "")
+                except Exception:
+                    self._minimax_image_model_saved_index = 0
+                    self._minimax_image_model_saved_text = "Auto (Krea 2)"
+            try:
+                idx = int(getattr(self, "_minimax_image_model_saved_index", 0))
+                idx = max(0, min(combo.count() - 1, idx))
+                display = "Using MiniMax ref images" if ref_count > 0 else "Not used by MiniMax H3"
+                combo.blockSignals(True)
+                combo.setItemText(idx, display)
+                combo.setCurrentIndex(idx)
+                combo.setEnabled(False)
+                combo.blockSignals(False)
+                if getattr(self, "lbl_image_model", None) is not None:
+                    self.lbl_image_model.setEnabled(False)
+            except Exception:
+                pass
+        else:
+            try:
+                if hasattr(self, "_minimax_image_model_saved_index"):
+                    idx = int(getattr(self, "_minimax_image_model_saved_index", 0))
+                    idx = max(0, min(combo.count() - 1, idx))
+                    combo.blockSignals(True)
+                    combo.setItemText(idx, str(getattr(self, "_minimax_image_model_saved_text", "Auto (Krea 2)")))
+                    combo.setCurrentIndex(idx)
+                    combo.setEnabled(True)
+                    combo.blockSignals(False)
+                    delattr(self, "_minimax_image_model_saved_index")
+                    delattr(self, "_minimax_image_model_saved_text")
+                else:
+                    combo.setEnabled(True)
+                if getattr(self, "lbl_image_model", None) is not None:
+                    self.lbl_image_model.setEnabled(True)
+            except Exception:
+                pass
 
     def _sync_end_images_ui(self) -> None:
         try:
@@ -27435,6 +34185,11 @@ These prompts override the normal reused Own Storymode prompts for the video sta
             pass
         try:
             self._apply_preview_visibility(bool(on))
+        except Exception:
+            pass
+        try:
+            if bool(on):
+                self._preview_poll_from_last_output_dir(force=True)
         except Exception:
             pass
 
@@ -27618,6 +34373,54 @@ These prompts override the normal reused Own Storymode prompts for the video sta
     # -------------------------
     # Optional — Reference images (Chunk 4)
     # -------------------------
+
+    def _is_minimax_h3_video_model_selected(self) -> bool:
+        try:
+            return _video_model_key(self._current_video_model_label()) == "minimax_h3"
+        except Exception:
+            return False
+
+    def _sync_minimax_video_refs_visibility(self) -> None:
+        try:
+            self.minimax_video_ref_box.setVisible(bool(self._is_minimax_h3_video_model_selected()))
+        except Exception:
+            pass
+        try:
+            self._sync_minimax_image_model_ui()
+        except Exception:
+            pass
+
+    def _on_add_minimax_video_refs_clicked(self) -> None:
+        files, _ = QFileDialog.getOpenFileNames(self, "Add MiniMax H3 reference images", "", "Images (*.png *.jpg *.jpeg *.webp *.bmp)")
+        existing = set()
+        for i in range(self.minimax_video_ref_list.count()):
+            d = self.minimax_video_ref_list.item(i).data(Qt.UserRole) or {}; existing.add(str(d.get("path") or ""))
+        for raw in files or []:
+            if self.minimax_video_ref_list.count() >= 9:
+                QMessageBox.information(self, "MiniMax H3 references", "MiniMax H3 supports up to 9 reference images."); break
+            p = str(Path(raw).resolve())
+            if p in existing: continue
+            item = QListWidgetItem(Path(p).name); item.setToolTip(p); item.setData(Qt.UserRole, {"kind":"minimax_video_ref", "path":p})
+            self.minimax_video_ref_list.addItem(item); existing.add(p)
+        try:
+            self._sync_minimax_image_model_ui()
+        except Exception:
+            pass
+
+    def _remove_selected_minimax_video_refs(self) -> None:
+        for item in list(self.minimax_video_ref_list.selectedItems()):
+            self.minimax_video_ref_list.takeItem(self.minimax_video_ref_list.row(item))
+        try:
+            self._sync_minimax_image_model_ui()
+        except Exception:
+            pass
+
+    def _clear_minimax_video_refs(self) -> None:
+        self.minimax_video_ref_list.clear()
+        try:
+            self._sync_minimax_image_model_ui()
+        except Exception:
+            pass
 
     def _toggle_ref_block(self, checked: bool) -> None:
         try:
@@ -28188,26 +34991,47 @@ These prompts override the normal reused Own Storymode prompts for the video sta
             except Exception:
                 pass
 
-            # Auto-detect multi-angle LoRA (if present) and inform user.
+            # Decide whether Planner will auto-use the resident INT4 backend.
             try:
-                lora = _find_newest_qwen2511_multi_angle_lora()
-                if lora:
-                    self._ref_multi_angle_lora = lora
-                    QMessageBox.information(
-                        self,
-                        'Multi-angle LoRA',
-                        'Multi-angle LoRA detected and will be auto-enabled for some shots:\n\n' + str(lora),
-                    )
-                else:
-                    self._ref_multi_angle_lora = ''
-                    QMessageBox.information(
-                        self,
-                        'Multi-angle LoRA',
-                        'No multi-angle LoRA detected under models/loras/.\n'
-                        'The planner will still run Qwen Edit 2511 without it.',
-                    )
+                _int4_profile = _qwen2511_int4_best_installed()
             except Exception:
+                _int4_profile = None
+
+            if _int4_profile is not None:
                 self._ref_multi_angle_lora = ''
+                try:
+                    QMessageBox.information(
+                        self,
+                        'Qwen 2511 backend',
+                        'Planner detected a Qwen2511 INT4 installation and will auto-use:\n\n'
+                        + str(_int4_profile.get('label') or 'INT4')
+                        + '\n\n'
+                        'The multi-angle LoRA is not used with the INT4 backend. '
+                        'Planner will create angle variation with prompt instructions instead.',
+                    )
+                except Exception:
+                    pass
+            else:
+                # GGUF fallback path keeps the existing multi-angle LoRA behavior.
+                try:
+                    lora = _find_newest_qwen2511_multi_angle_lora()
+                    if lora:
+                        self._ref_multi_angle_lora = lora
+                        QMessageBox.information(
+                            self,
+                            'Multi-angle LoRA',
+                            'Multi-angle LoRA detected and will be auto-enabled for some shots:\n\n' + str(lora),
+                        )
+                    else:
+                        self._ref_multi_angle_lora = ''
+                        QMessageBox.information(
+                            self,
+                            'Multi-angle LoRA',
+                            'No multi-angle LoRA detected under models/loras/.\n'
+                            'The planner will still run Qwen Edit 2511 without it.',
+                        )
+                except Exception:
+                    self._ref_multi_angle_lora = ''
 
         elif result == 'flux_klein_edit':
             self._ref_strategy = 'flux_klein_edit'
@@ -28382,9 +35206,137 @@ These prompts override the normal reused Own Storymode prompts for the video sta
                 out[f"ltx23_extra_lora{slot}_multiplier"] = 1.0
         return out
 
+    def _sync_minimax_h3_own_model_variant_enabled(self) -> None:
+        try:
+            enabled = bool(self.chk_minimax_h3_use_own_model_variant.isChecked())
+        except Exception:
+            enabled = False
+        for _name in ("edit_minimax_h3_own_model_variant", "btn_minimax_h3_own_model_variant", "btn_minimax_h3_own_model_variant_clear"):
+            try:
+                _w = getattr(self, _name, None)
+                if _w is not None:
+                    _w.setEnabled(bool(enabled))
+            except Exception:
+                pass
+
+    def _save_minimax_h3_own_model_variant(self) -> None:
+        try:
+            s = _load_planner_settings() or {}
+            s["minimax_h3_use_own_model_variant"] = bool(self.chk_minimax_h3_use_own_model_variant.isChecked())
+            s["minimax_h3_own_model_variant_path"] = str(self.edit_minimax_h3_own_model_variant.text() or "").strip()
+            _save_planner_settings(s)
+        except Exception:
+            pass
+
+    def _on_minimax_h3_own_model_variant_changed(self, _checked: bool) -> None:
+        self._sync_minimax_h3_own_model_variant_enabled()
+        self._save_minimax_h3_own_model_variant()
+
+    def _browse_minimax_h3_own_model_variant(self) -> None:
+        try:
+            current = str(self.edit_minimax_h3_own_model_variant.text() or "").strip()
+            if current and os.path.isfile(current):
+                start = str(Path(current).parent)
+            else:
+                start = str((_root() / "models" / "minimax_h3" / "diffusion_models").resolve())
+                if not os.path.isdir(start):
+                    start = str((_root() / "models" / "minimax_h3").resolve())
+            fn, _ = QFileDialog.getOpenFileName(self, "Select MiniMax H3 model variant", start, "MiniMax checkpoints (*.safetensors);;All files (*.*)")
+        except Exception:
+            fn = ""
+        if not fn:
+            return
+        try:
+            self.edit_minimax_h3_own_model_variant.setText(str(fn))
+            self.edit_minimax_h3_own_model_variant.setToolTip(str(fn))
+            self.chk_minimax_h3_use_own_model_variant.setChecked(True)
+        except Exception:
+            pass
+        self._save_minimax_h3_own_model_variant()
+
+    def _clear_minimax_h3_own_model_variant(self) -> None:
+        try:
+            self.edit_minimax_h3_own_model_variant.clear()
+            self.edit_minimax_h3_own_model_variant.setToolTip(
+                "MiniMax H3 only. Overrides automatic diffusion-model selection with one custom checkpoint, usually a hybrid model."
+            )
+            self.chk_minimax_h3_use_own_model_variant.setChecked(False)
+        except Exception:
+            pass
+        self._save_minimax_h3_own_model_variant()
+
+    def _collect_minimax_h3_model_variant_settings(self) -> Dict[str, Any]:
+        try:
+            return {
+                "minimax_h3_use_own_model_variant": bool(self.chk_minimax_h3_use_own_model_variant.isChecked()),
+                "minimax_h3_own_model_variant_path": str(self.edit_minimax_h3_own_model_variant.text() or "").strip(),
+            }
+        except Exception:
+            return {"minimax_h3_use_own_model_variant": False, "minimax_h3_own_model_variant_path": ""}
+
+    def _minimax_h3_extra_lora_widgets(self, slot: int):
+        return (
+            getattr(self, f"chk_minimax_h3_extra_lora{slot}", None),
+            getattr(self, f"edit_minimax_h3_extra_lora{slot}", None),
+            getattr(self, f"spin_minimax_h3_extra_lora{slot}_strength", None),
+        )
+
+    def _save_minimax_h3_extra_lora_slot(self, slot: int) -> None:
+        try:
+            chk, edit, strength = self._minimax_h3_extra_lora_widgets(slot)
+            path = str(edit.text() if edit is not None else "").strip()
+            value = float(strength.value() if strength is not None else 1.0)
+            _save_planner_settings({
+                f"minimax_h3_extra_lora{slot}_enabled": bool(chk.isChecked()) if chk is not None else False,
+                f"minimax_h3_extra_lora{slot}_path": path,
+                f"minimax_h3_extra_lora{slot}_strength": max(-10.0, min(10.0, value)),
+            })
+        except Exception:
+            pass
+
+    def _on_minimax_h3_extra_lora_changed(self, slot: int) -> None:
+        self._save_minimax_h3_extra_lora_slot(slot)
+
+    def _browse_minimax_h3_extra_lora(self, slot: int) -> None:
+        try:
+            start = str((_root() / "models" / "minimax_h3" / "loras").resolve())
+            if not os.path.isdir(start):
+                start = ""
+            fn, _ = QFileDialog.getOpenFileName(self, f"Select MiniMax H3 Extra LoRA {slot}", start, "LoRA files (*.safetensors);;All files (*.*)")
+        except Exception:
+            fn = ""
+        if not fn:
+            return
+        try:
+            chk, edit, _strength = self._minimax_h3_extra_lora_widgets(slot)
+            if edit is not None:
+                edit.setText(str(fn))
+                edit.setToolTip(str(fn))
+            if chk is not None:
+                chk.setChecked(True)
+        except Exception:
+            pass
+        self._save_minimax_h3_extra_lora_slot(slot)
+
+    def _collect_minimax_h3_extra_lora_settings(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        for slot in (1, 2):
+            try:
+                chk, edit, strength = self._minimax_h3_extra_lora_widgets(slot)
+                path = str(edit.text() if edit is not None else "").strip()
+                value = float(strength.value() if strength is not None else 1.0)
+                out[f"minimax_h3_extra_lora{slot}_enabled"] = bool(chk.isChecked()) if chk is not None else False
+                out[f"minimax_h3_extra_lora{slot}_path"] = path
+                out[f"minimax_h3_extra_lora{slot}_strength"] = max(-10.0, min(10.0, value))
+            except Exception:
+                out[f"minimax_h3_extra_lora{slot}_enabled"] = False
+                out[f"minimax_h3_extra_lora{slot}_path"] = ""
+                out[f"minimax_h3_extra_lora{slot}_strength"] = 1.0
+        return out
+
     def _collect_attachments(self) -> Dict[str, List[str]]:
         # Chunk 4: reference images are stored separately, but keep backward-compat with older "images" key.
-        out = {"json": [], "ref_images": [], "images": [], "end_images": [], "videos": [], "music": [], "music_new": [], "text": [], "transcripts": []}
+        out = {"json": [], "ref_images": [], "minimax_video_refs": [], "images": [], "end_images": [], "videos": [], "music": [], "music_new": [], "text": [], "transcripts": []}
 
         # Reference images list (if present)
         try:
@@ -28395,6 +35347,16 @@ These prompts override the normal reused Own Storymode prompts for the video sta
                     p = data.get("path", "")
                     if p:
                         out["ref_images"].append(p)
+        except Exception:
+            pass
+
+        # Dedicated MiniMax video-model references (do not feed these into image renderers).
+        try:
+            if hasattr(self, "minimax_video_ref_list"):
+                for i in range(self.minimax_video_ref_list.count()):
+                    item = self.minimax_video_ref_list.item(i); data = item.data(Qt.UserRole) or {}; p = str(data.get("path") or "").strip()
+                    if p:
+                        out["minimax_video_refs"].append(p)
         except Exception:
             pass
 
@@ -28422,6 +35384,29 @@ These prompts override the normal reused Own Storymode prompts for the video sta
             out["ref_images"] = list(out["images"])
 
         return out
+
+    def _preflight_lipsync_before_generate(self, job: PlannerJob) -> bool:
+        """Validate uploaded source only; speech itself owns the final duration."""
+        try:
+            if not bool(getattr(job, "lipsync_enabled", False)):
+                return True
+            if str(getattr(job, "lipsync_source", "generated") or "generated").strip().lower() != "uploaded":
+                return True
+            try:
+                from helpers import planner_lipsync as _planner_lipsync_preflight  # type: ignore
+            except Exception:
+                import planner_lipsync as _planner_lipsync_preflight  # type: ignore
+            result = _planner_lipsync_preflight.inspect_uploaded_transcript(
+                str(getattr(job, "lipsync_transcript_path", "") or ""),
+                tail_sec=float(getattr(job, "lipsync_tail_sec", 0.30) or 0.30),
+            )
+            if bool((result or {}).get("ok", False)):
+                return True
+            QMessageBox.warning(self, "Cannot use lip-sync transcript", str((result or {}).get("message") or "The transcript is invalid."))
+            return False
+        except Exception as exc:
+            QMessageBox.warning(self, "Cannot check lip-sync transcript", f"The transcript could not be checked before generation:\n{exc}")
+            return False
 
     def _build_job(self) -> PlannerJob:
         prompt = (self.prompt_edit.toPlainText() or '').strip()
@@ -28540,6 +35525,48 @@ These prompts override the normal reused Own Storymode prompts for the video sta
         if bool(narration_enabled) and narration_mode == "clone" and not narration_sample_path:
             raise ValueError("Narration is set to 'add your own…' but no voice sample file was provided.")
 
+        lipsync_enabled = False
+        lipsync_source = "generated"
+        lipsync_transcript_path = ""
+        try:
+            lipsync_enabled = bool(
+                narration_enabled
+                and self.chk_ltx_lipsync.isChecked()
+                and self._is_ltx23_video_model_selected()
+            )
+        except Exception:
+            lipsync_enabled = False
+        try:
+            lipsync_source = str(self.cmb_lipsync_source.currentData() or "generated").strip().lower()
+        except Exception:
+            lipsync_source = "generated"
+        if lipsync_source not in ("generated", "uploaded"):
+            lipsync_source = "generated"
+        try:
+            lipsync_transcript_path = str(self.lipsync_transcript_path_edit.text() or '').strip()
+        except Exception:
+            lipsync_transcript_path = ""
+        lipsync_tail_sec = 0.30
+        try:
+            lipsync_tail_sec = float(self.spin_lipsync_tail.value())
+        except Exception:
+            lipsync_tail_sec = 0.30
+        lipsync_inspection: Dict[str, Any] = {}
+        if lipsync_enabled and lipsync_source == "uploaded":
+            if not lipsync_transcript_path:
+                raise ValueError("LTX lip-sync is set to Uploaded transcript, but no transcript file was selected.")
+            if not os.path.isfile(lipsync_transcript_path):
+                raise ValueError(f"LTX lip-sync transcript file was not found:\n{lipsync_transcript_path}")
+            try:
+                from helpers import planner_lipsync as _planner_lipsync_job  # type: ignore
+            except Exception:
+                import planner_lipsync as _planner_lipsync_job  # type: ignore
+            lipsync_inspection = _planner_lipsync_job.inspect_uploaded_transcript(
+                lipsync_transcript_path, tail_sec=lipsync_tail_sec
+            )
+            if not bool(lipsync_inspection.get("ok")):
+                raise ValueError(str(lipsync_inspection.get("message") or "The uploaded transcript is invalid."))
+
         # Final polish: bake subtitles only when narration and/or lyrics is enabled.
         bake_subtitles = False
         try:
@@ -28585,12 +35612,15 @@ These prompts override the normal reused Own Storymode prompts for the video sta
             "use_20_camera_effects": bool(getattr(self, "chk_use_20_camera_effects", None) and self.chk_use_20_camera_effects.isChecked()),
             "use_transition_lora": bool(getattr(self, "chk_use_transition_lora", None) and self.chk_use_transition_lora.isChecked() and self._is_ltx23_wangp_video_model_selected()),
             "ltx23_clip_length_sec": int((getattr(self, "sld_ltx23_clip_length", None).value() if (getattr(self, "sld_ltx23_clip_length", None) is not None and self._is_ltx23_video_model_selected()) else 0) or 0),
+            "ltx25_clip_length_sec": int((getattr(self, "sld_ltx23_clip_length", None).value() if (getattr(self, "sld_ltx23_clip_length", None) is not None and self._is_ltx25_video_model_selected()) else 0) or 0),
+            "minimax_h3_clip_length_sec": int((getattr(self, "sld_minimax_h3_clip_length", None).value() if (getattr(self, "sld_minimax_h3_clip_length", None) is not None and self._is_minimax_h3_video_model_selected()) else 0) or 0),
             "use_end_images_as_last_frames": bool(getattr(self, "chk_use_end_images_as_last_frames", None) and self.chk_use_end_images_as_last_frames.isChecked()),
             "use_last_frame_as_next_image": bool(getattr(self, "chk_use_last_frame_as_next_image", None) and self.chk_use_last_frame_as_next_image.isChecked()),
             "chain_use_start_image": bool(getattr(self, "chk_chain_use_start_image", None) and self.chk_chain_use_start_image.isChecked()),
             "chain_start_image_path": str((getattr(self, "edit_chain_start_image", None).text() if getattr(self, "edit_chain_start_image", None) else "") or '').strip(),
             "allow_edit_while_running": bool(getattr(self, "chk_allow_edit_while_running", None) and self.chk_allow_edit_while_running.isChecked()),
             "character_bible_enabled": bool(getattr(self, "chk_character_bible", None) and self.chk_character_bible.isChecked()),
+            "create_ref_sheets_enabled": bool(getattr(self, "chk_create_ref_sheets", None) and self.chk_create_ref_sheets.isChecked() and self._is_minimax_h3_video_model_selected()),
             "own_character_bible_enabled": bool(getattr(self, "chk_own_character_bible", None) and self.chk_own_character_bible.isChecked()),
             "alternative_storymode": bool(getattr(self, "chk_alternative_storymode", None) and self.chk_alternative_storymode.isChecked()),
             "own_storyline_enabled": bool(getattr(self, "chk_own_storyline", None) and self.chk_own_storyline.isChecked()),
@@ -28607,9 +35637,40 @@ These prompts override the normal reused Own Storymode prompts for the video sta
             pass
 
         try:
+            if self._is_minimax_h3_video_model_selected():
+                enc.update(self._collect_minimax_h3_extra_lora_settings())
+                enc.update(self._collect_minimax_h3_model_variant_settings())
+            else:
+                for _slot in (1, 2):
+                    enc[f"minimax_h3_extra_lora{_slot}_enabled"] = False
+                    enc[f"minimax_h3_extra_lora{_slot}_path"] = ""
+                    enc[f"minimax_h3_extra_lora{_slot}_strength"] = 1.0
+                enc["minimax_h3_use_own_model_variant"] = False
+                enc["minimax_h3_own_model_variant_path"] = ""
+        except Exception:
+            pass
+
+        try:
             enc.update(self._own_llama_ui_payload())
         except Exception:
             pass
+
+        # Shared H3 Prompt Builder genre/visual preset. Keep the large lock text out
+        # of Extra info and out of the story-writing prompts. Store both the selected
+        # name and deterministic wrappers in the job so resume/queue runs are stable.
+        try:
+            _genre_name = str(getattr(self, "_minimax_story_genre_preset", "") or "").strip()
+            if _video_model_key(enc.get("video_model", "")) != "minimax_h3":
+                _genre_name = ""
+            enc["minimax_story_genre_preset"] = _genre_name
+            enc["minimax_story_genre_guidance"] = _h3_genre_story_guidance(_genre_name) if _genre_name else ""
+            enc["minimax_story_genre_prefix"] = _h3_selected_visual_style_lock(_genre_name) if _genre_name else ""
+            enc["minimax_story_genre_suffix"] = _h3_final_quality_lock(_genre_name, silent=bool(silent)) if _genre_name else ""
+        except Exception:
+            enc["minimax_story_genre_preset"] = ""
+            enc["minimax_story_genre_guidance"] = ""
+            enc["minimax_story_genre_prefix"] = ""
+            enc["minimax_story_genre_suffix"] = ""
 
         # Store selected videoclip preset id (if it came from JSON) for robust matching later.
         try:
@@ -28737,6 +35798,12 @@ These prompts override the normal reused Own Storymode prompts for the video sta
                     except Exception:
                         _own_storyline_i2v_mismatch_accepted = True
 
+        enc["ltx_lipsync_audio_driven"] = bool(lipsync_enabled and lipsync_source == "uploaded")
+        enc["ltx_lipsync_tail_sec"] = float(lipsync_tail_sec)
+        enc["ltx_lipsync_line_count"] = int(lipsync_inspection.get("line_count") or 0)
+        enc["ltx_lipsync_estimated_clip_durations_sec"] = list(lipsync_inspection.get("estimated_clip_durations_sec") or [])
+        enc["ltx_lipsync_estimated_total_duration_sec"] = float(lipsync_inspection.get("estimated_total_duration_sec") or 0.0)
+
         enc["own_storyline_text"] = str(_own_storyline_text or '')
         enc["own_storyline_prompts"] = _own_storyline_prompts if isinstance(_own_storyline_prompts, list) else []
         enc["own_storyline_parser_mode"] = str(_own_storyline_mode or "paragraph")
@@ -28805,6 +35872,16 @@ These prompts override the normal reused Own Storymode prompts for the video sta
                     _pu["ltx23_clip_length_sec"] = int(enc.get("ltx23_clip_length_sec") or 0)
             except Exception:
                 pass
+            try:
+                if int(enc.get("ltx25_clip_length_sec") or 0) > 0:
+                    _pu["ltx25_clip_length_sec"] = int(enc.get("ltx25_clip_length_sec") or 0)
+            except Exception:
+                pass
+            try:
+                if int(enc.get("minimax_h3_clip_length_sec") or 0) > 0:
+                    _pu["minimax_h3_clip_length_sec"] = int(enc.get("minimax_h3_clip_length_sec") or 0)
+            except Exception:
+                pass
             enc["planner_upscale"] = _pu
             enc["generation_profile"] = _resolve_generation_profile(
                 enc.get("video_model", ""),
@@ -28823,13 +35900,27 @@ These prompts override the normal reused Own Storymode prompts for the video sta
             ref_lora = (getattr(self, "_ref_multi_angle_lora", "") or '').strip()
         except Exception:
             ref_lora = ""
+        try:
+            if str(getattr(self, "_ref_strategy", "") or "") == "qwen2511_best":
+                if _qwen2511_int4_best_installed() is not None:
+                    ref_lora = ""
+        except Exception:
+            pass
 
         try:
             has_refs = bool((attachments or {}).get("ref_images"))
         except Exception:
             has_refs = False
 
-        if has_refs and not ref_strategy:
+        try:
+            minimax_refs = list((attachments or {}).get("minimax_video_refs") or [])
+        except Exception:
+            minimax_refs = []
+        if _video_model_key(enc.get("video_model", "")) == "minimax_h3" and minimax_refs:
+            # Describe these for storyline planning, then pass the originals directly to MiniMax at video generation time.
+            ref_strategy = "minimax_video_refs"
+            enc["minimax_video_refs"] = list(minimax_refs[:9])
+        elif has_refs and not ref_strategy:
             # Default path when user cancels the popup: lightweight reuse.
             ref_strategy = "qwenvl_reuse"
 
@@ -28880,20 +35971,18 @@ These prompts override the normal reused Own Storymode prompts for the video sta
             narration_sample_path=str(narration_sample_path),
             narration_language=str(narration_language),
             bake_subtitles=bool(bake_subtitles),
-            approx_duration_sec=int(self._current_duration_seconds()),
+            approx_duration_sec=int(math.ceil(float(lipsync_inspection.get("estimated_total_duration_sec") or self._current_duration_seconds()))) if (lipsync_enabled and lipsync_source == "uploaded") else int(self._current_duration_seconds()),
             resolution_preset=str(aspect_label),
             quality_preset=f"{int(upscale_factor)}×",
             extra_info=(self.extra_info.toPlainText() or '').strip(),
             attachments=attachments,
             encoding=enc,
+            lipsync_enabled=bool(lipsync_enabled),
+            lipsync_source=str(lipsync_source),
+            lipsync_transcript_path=str(lipsync_transcript_path),
+            lipsync_tail_sec=float(lipsync_tail_sec),
         )
         return job
-
-        # Persistent Planner queue: survive restarts and guard against double-runs while FV queue is locked.
-        try:
-            self._init_persistent_queue()
-        except Exception:
-            pass
 
     def _ace15_collect_lyric_inputs(self) -> dict:
         data = {
@@ -29434,6 +36523,8 @@ These prompts override the normal reused Own Storymode prompts for the video sta
         try:
             if self._worker and self._worker.isRunning():
                 job = self._build_job()
+                if not self._preflight_lipsync_before_generate(job):
+                    return
                 output_base = (self.out_dir_edit.text() or '').strip() or self._default_out_dir()
                 output_base = _abspath_from_root(output_base)
                 title = _auto_title_from_prompt(job.prompt)
@@ -29451,6 +36542,9 @@ These prompts override the normal reused Own Storymode prompts for the video sta
             QMessageBox.warning(self, "Cannot start", str(e))
             return
 
+        if not self._preflight_lipsync_before_generate(job):
+            return
+
         try:
             _LOGGER.log_probe(f"Generate clicked: {job.job_id}")
             _LOGGER.log_job(job.job_id, "Generate clicked")
@@ -29466,7 +36560,15 @@ These prompts override the normal reused Own Storymode prompts for the video sta
         run_n = _next_slug_counter(output_base, slug)
         out_dir = os.path.join(output_base, f"{slug}_{run_n:03d}")
 
-        # Start immediately
+        # FrameVision queue mode now creates a real worker-owned Planner job.
+        try:
+            if bool(getattr(self, "_use_framevision_queue", True)):
+                if self._enqueue_framevision_planner_job(job, out_dir, title=title, slug=slug):
+                    return
+        except Exception:
+            pass
+
+        # Start immediately in standalone/internal mode.
         self._run_job(job, out_dir, title=title, slug=slug)
 
 
@@ -29505,6 +36607,11 @@ These prompts override the normal reused Own Storymode prompts for the video sta
                     self._header_preview_dialog.close()
             except Exception:
                 pass
+            try:
+                self._preview_poll_last_signature = ""
+                self._preview_poll_last_ts = 0.0
+            except Exception:
+                pass
             return
 
         # Turning ON: clear any stale pixmaps, then (optionally) restore from last run.
@@ -29528,6 +36635,11 @@ These prompts override the normal reused Own Storymode prompts for the video sta
             pass
         try:
             self._refresh_preview_strip()
+        except Exception:
+            pass
+        try:
+            self._preview_poll_last_signature = ""
+            self._preview_poll_last_ts = 0.0
         except Exception:
             pass
         # Persist the directory so we can restore thumbnails after restart.
@@ -29557,68 +36669,207 @@ These prompts override the normal reused Own Storymode prompts for the video sta
         if not last_dir or not os.path.isdir(last_dir):
             return
 
-        # Ingest common subfolders first (most relevant), then fall back to the root.
+        # Restore through the same guarded path used by queue preview. This avoids
+        # doing full video thumbnail extraction during startup.
         try:
-            for sub in ("final", "clips", "images", "audio"):
-                d = os.path.join(last_dir, sub)
-                if os.path.isdir(d):
-                    self._preview_ingest_dir(d)
-            # Also scan the run root (some tools write directly into the job folder).
-            self._preview_ingest_dir(last_dir)
+            self._preview_poll_from_last_output_dir(force=True)
         except Exception:
             pass
 
-    def _preview_add(self, path: str) -> None:
-        if not getattr(self, "chk_preview", None) or not self.chk_preview.isChecked():
-            return
-        p = str(path or '').strip()
-        if not p or not os.path.exists(p):
+    def _preview_last_output_dir(self) -> str:
+        # The preview strip follows the latest run folder saved by Generate/Queue.
+        # Results/History selection can change _active_project_dir, so settings wins.
+        try:
+            s = _load_planner_settings()
+            last_dir = str(s.get("preview_last_output_dir", "") or '').strip()
+            if last_dir and os.path.isdir(last_dir):
+                return last_dir
+        except Exception:
+            pass
+        try:
+            active = str(getattr(self, "_active_project_dir", "") or '').strip()
+            if active and os.path.isdir(active):
+                return active
+        except Exception:
+            pass
+        return ""
+
+    def _preview_folder_signature(self, base: str) -> str:
+        """Cheap change signature for the latest Planner output folder.
+
+        This intentionally looks only at media counts/latest mtimes in a few
+        shallow folders. It is much cheaper than rebuilding the preview strip
+        every timer tick and it prevents repeated ffmpeg thumbnail work.
+        """
+        root_dir = str(base or '').strip()
+        if not root_dir or not os.path.isdir(root_dir):
+            return ""
+        exts = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".gif")
+        parts: List[str] = []
+        for rel in ("final", "clips", "images", "audio", ""):
+            folder = os.path.join(root_dir, rel) if rel else root_dir
+            if not os.path.isdir(folder):
+                continue
+            count = 0
+            latest = 0.0
+            try:
+                with os.scandir(folder) as it:
+                    for entry in it:
+                        try:
+                            if not entry.is_file():
+                                continue
+                            if os.path.splitext(entry.name.lower())[1] not in exts:
+                                continue
+                            st = entry.stat()
+                            count += 1
+                            latest = max(latest, float(st.st_mtime))
+                        except Exception:
+                            continue
+            except Exception:
+                continue
+            parts.append(f"{rel or '.'}:{count}:{latest:.3f}")
+        return "|".join(parts)
+
+    def _preview_poll_from_last_output_dir(self, force: bool = False) -> None:
+        """Guarded refresh for worker-owned Planner output previews.
+
+        Real FrameVision Queue mode does not emit this tab's asset_created
+        signals, so we still need a fallback refresh. But it must not behave like
+        a hot folder scanner. The old path ran from the general UI timer and
+        repeatedly scanned media folders/rebuilt thumbnails; that could stutter
+        normal media playback badly.
+        """
+        try:
+            if not (getattr(self, "chk_preview", None) and self.chk_preview.isChecked()):
+                return
+        except Exception:
             return
 
+        now = time.monotonic()
+        if not force:
+            try:
+                last = float(getattr(self, "_preview_poll_last_ts", 0.0) or 0.0)
+                min_interval = float(getattr(self, "_preview_poll_min_interval_s", 10.0) or 10.0)
+                if (now - last) < max(3.0, min_interval):
+                    return
+            except Exception:
+                pass
+        try:
+            self._preview_poll_last_ts = now
+        except Exception:
+            pass
+
+        try:
+            base = self._preview_last_output_dir()
+        except Exception:
+            base = ""
+        if not base or not os.path.isdir(base):
+            return
+
+        try:
+            sig = self._preview_folder_signature(base)
+            old_sig = str(getattr(self, "_preview_poll_last_signature", "") or "")
+            if (not force) and sig and sig == old_sig:
+                return
+            if sig:
+                self._preview_poll_last_signature = sig
+        except Exception:
+            pass
+
+        changed = False
+        try:
+            for sub in ("final", "clips", "images", "audio"):
+                d = os.path.join(base, sub)
+                if os.path.isdir(d):
+                    changed = bool(self._preview_ingest_dir(d, refresh_each=False, move_existing=False)) or changed
+            changed = bool(self._preview_ingest_dir(base, refresh_each=False, move_existing=False)) or changed
+        except Exception:
+            pass
+
+        if changed or force:
+            try:
+                # Queue polling should never run ffmpeg thumbnail extraction on the
+                # GUI thread. Use the generic media icon for videos; clicking still
+                # opens the real video preview.
+                self._refresh_preview_strip(allow_video_thumb=False)
+            except Exception:
+                pass
+
+    def _preview_add(self, path: str, refresh: bool = True, move_existing: bool = True) -> bool:
+        if not getattr(self, "chk_preview", None) or not self.chk_preview.isChecked():
+            return False
+        p = str(path or '').strip()
+        if not p or not os.path.exists(p):
+            return False
+
         kind = "video" if _is_video_path(p) else "image"
-        # de-dupe
         try:
-            self._preview_items = [it for it in (self._preview_items or []) if str(it.get("path")) != p]
+            items = list(self._preview_items or [])
         except Exception:
-            self._preview_items = []
+            items = []
+
+        already = False
         try:
-            self._preview_items.append({"path": p, "kind": kind})
+            already = any(str((it or {}).get("path") or "") == p for it in items)
         except Exception:
-            self._preview_items = [{"path": p, "kind": kind}]
+            already = False
+
+        if already and not move_existing:
+            return False
+
+        # de-dupe, then append newest when requested by direct asset signals.
+        try:
+            items = [it for it in items if str((it or {}).get("path") or "") != p]
+        except Exception:
+            items = []
+        items.append({"path": p, "kind": kind})
 
         # keep last 5
         try:
-            if len(self._preview_items) > 5:
-                self._preview_items = self._preview_items[-5:]
+            if len(items) > 5:
+                items = items[-5:]
         except Exception:
             pass
 
-        self._refresh_preview_strip()
+        try:
+            self._preview_items = items
+        except Exception:
+            self._preview_items = [{"path": p, "kind": kind}]
 
-    def _preview_ingest_dir(self, folder: str) -> None:
+        if bool(refresh):
+            self._refresh_preview_strip()
+        return True
+
+    def _preview_ingest_dir(self, folder: str, refresh_each: bool = True, move_existing: bool = True) -> bool:
         if not getattr(self, "chk_preview", None) or not self.chk_preview.isChecked():
-            return
+            return False
         d = str(folder or '').strip()
         if not d or not os.path.isdir(d):
-            return
+            return False
 
+        changed = False
         try:
             exts = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".gif")
             files = []
-            for name in os.listdir(d):
-                p = os.path.join(d, name)
-                if os.path.isfile(p) and os.path.splitext(name.lower())[1] in exts:
+            with os.scandir(d) as it:
+                for entry in it:
                     try:
-                        files.append((os.path.getmtime(p), p))
+                        if not entry.is_file():
+                            continue
+                        if os.path.splitext(entry.name.lower())[1] not in exts:
+                            continue
+                        st = entry.stat()
+                        files.append((float(st.st_mtime), entry.path))
                     except Exception:
-                        files.append((0.0, p))
+                        continue
             files.sort(key=lambda t: t[0])
             for _, fp in files[-3:]:
-                self._preview_add(fp)
+                changed = bool(self._preview_add(fp, refresh=refresh_each, move_existing=move_existing)) or changed
         except Exception:
             pass
+        return changed
 
-    def _refresh_preview_strip(self) -> None:
+    def _refresh_preview_strip(self, allow_video_thumb: bool = True) -> None:
         try:
             items = list(self._preview_items or [])
         except Exception:
@@ -29642,14 +36893,18 @@ These prompts override the normal reused Own Storymode prompts for the video sta
 
             try:
                 if k == "video":
-                    # Prefer a real first-frame thumbnail (looks much better than a generic icon).
+                    # First-frame extraction uses ffmpeg and must not run during
+                    # queue-folder polling. Live queue preview can use the cheap
+                    # generic icon; direct asset signals may still request real
+                    # thumbnails when safe.
                     pm = QPixmap()
-                    try:
-                        thumb = self._ensure_video_firstframe_thumb(p)
-                        if thumb and os.path.exists(thumb):
-                            pm = QPixmap(thumb)
-                    except Exception:
-                        pm = QPixmap()
+                    if bool(allow_video_thumb):
+                        try:
+                            thumb = self._ensure_video_firstframe_thumb(p)
+                            if thumb and os.path.exists(thumb):
+                                pm = QPixmap(thumb)
+                        except Exception:
+                            pm = QPixmap()
 
                     if not pm.isNull():
                         lab.setPixmap(pm.scaled(lab.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
@@ -29879,7 +37134,12 @@ These prompts override the normal reused Own Storymode prompts for the video sta
     @Slot(object)
     def _on_request_image_review(self, payload: object) -> None:
         # Gate after images: ask user whether to inspect now.
-        if not (self._worker and self._worker.isRunning()):
+        # Do not require QThread.isRunning() here. Some Planner paths enter the
+        # review gate while the worker is paused/waiting on its command queue, and
+        # a too-strict running check can silently return without posting Continue.
+        # That leaves the pipeline stuck after image creation with no review popup.
+        worker = getattr(self, "_worker", None)
+        if worker is None:
             return
         p = payload if isinstance(payload, dict) else {}
         try:
@@ -29938,7 +37198,10 @@ These prompts override the normal reused Own Storymode prompts for the video sta
     @Slot(object)
     def _on_request_video_review(self, payload: object) -> None:
         # Gate after clips (Chunk 8B): ask user whether to inspect clips now.
-        if not (self._worker and self._worker.isRunning()):
+        # Same rule as image review: do not silently return just because the worker
+        # is paused inside a review gate. The worker may be waiting for our command.
+        worker = getattr(self, "_worker", None)
+        if worker is None:
             return
         p = payload if isinstance(payload, dict) else {}
         try:
@@ -30199,9 +37462,15 @@ These prompts override the normal reused Own Storymode prompts for the video sta
                 if d.exists():
                     out["finished"] = str(d)
                     break
+            for name in ("failed", "fail", "error", "errors"):
+                d = base / name
+                if d.exists():
+                    out["failed"] = str(d)
+                    break
             # Fallbacks even if they don't exist yet.
             out.setdefault("running", str(base / "running"))
-            out.setdefault("finished", str(base / "finished"))
+            out.setdefault("finished", str(base / "done"))
+            out.setdefault("failed", str(base / "failed"))
         except Exception:
             pass
         return out
@@ -30244,11 +37513,12 @@ These prompts override the normal reused Own Storymode prompts for the video sta
         return out
 
     def _scan_for_external_queue_items(self) -> list:
-        """Scan Planner output folders for jobs that were enqueued into the FrameVision queue.
-        Returns a list of dicts with status: pending/running/finished/unknown.
+        """Scan Planner output folders for jobs enqueued into the FrameVision queue.
+        Supports both the old _planner_lock_job.txt fake-lock marker and the new
+        _planner_queue_job.txt real worker-job marker.
+        Returns a list of dicts with status: pending/running/finished/failed/unknown.
         """
         items = []
-        # Standalone mode: do not attempt to recover/guard against FrameVision queue locks.
         try:
             if not bool(getattr(self, "_use_framevision_queue", True)):
                 return items
@@ -30262,8 +37532,45 @@ These prompts override the normal reused Own Storymode prompts for the video sta
                 try:
                     if not p.is_dir():
                         continue
+                    queue_txt = p / "_planner_queue_job.txt"
                     lock_txt = p / "_planner_lock_job.txt"
                     done_flag = p / "_planner_done.flag"
+
+                    if queue_txt.exists():
+                        info = self._parse_planner_lock_file(str(queue_txt))
+                        job_id = info.get("fv_job_id", "") or info.get("job_id", "") or info.get("planner_job_id", "")
+                        pending_dir = info.get("pending_dir", "")
+                        qdirs = self._fv_guess_queue_dirs(pending_dir)
+                        if self._fv_job_marker_exists(qdirs.get("running", ""), job_id):
+                            status = "running"
+                        elif self._fv_job_marker_exists(qdirs.get("pending", ""), job_id):
+                            status = "pending"
+                        elif self._fv_job_marker_exists(qdirs.get("finished", ""), job_id):
+                            status = "finished"
+                        elif self._fv_job_marker_exists(qdirs.get("failed", ""), job_id):
+                            status = "failed"
+                        else:
+                            status = "unknown"
+                            # If the final output exists, do not keep counting this forever.
+                            try:
+                                man = p / "manifest.json"
+                                if man.exists():
+                                    data = json.loads(man.read_text(encoding="utf-8", errors="replace"))
+                                    fv = str((data.get("paths") or {}).get("final_video") or data.get("final_video") or '')
+                                    if fv and os.path.isfile(fv):
+                                        status = "finished"
+                            except Exception:
+                                pass
+                        items.append({
+                            "out_dir": str(p.resolve()),
+                            "job_id": job_id,
+                            "pending_dir": pending_dir,
+                            "done_flag": "",
+                            "status": status,
+                            "mtime": float(p.stat().st_mtime) if p.exists() else 0.0,
+                        })
+                        continue
+
                     if not lock_txt.exists():
                         continue
                     info = self._parse_planner_lock_file(str(lock_txt))
@@ -30282,6 +37589,8 @@ These prompts override the normal reused Own Storymode prompts for the video sta
                             status = "pending"
                         elif self._fv_job_marker_exists(qdirs.get("finished", ""), job_id):
                             status = "finished"
+                        elif self._fv_job_marker_exists(qdirs.get("failed", ""), job_id):
+                            status = "failed"
                         else:
                             status = "unknown"
                     items.append({
@@ -30321,6 +37630,11 @@ These prompts override the normal reused Own Storymode prompts for the video sta
                 st = str(it.get("status") or '')
                 if st in ("pending", "running", "unknown"):
                     mt = float(it.get("mtime") or 0.0)
+                    # Only old queue-lock jobs have a done_flag and need a recovered
+                    # running guard. Real planner_generate jobs are owned by worker.py and
+                    # are counted through the queue folders instead of blocking this tab.
+                    if not str(it.get("done_flag") or ''):
+                        continue
                     if mt > best_m:
                         best_m = mt
                         out_dir = str(it.get("out_dir") or '')
@@ -30505,6 +37819,123 @@ These prompts override the normal reused Own Storymode prompts for the video sta
         except Exception:
             ext = 0
         return int(own + ext)
+
+    def _enqueue_framevision_planner_job(self, job: "PlannerJob", out_dir: str, title: str = "", slug: str = "", resume_note: str = "") -> bool:
+        """Add a real Planner pipeline job to the FrameVision worker queue.
+
+        Old behavior enqueued a fake/lock row and then ran PipelineWorker in this
+        Planner tab.  This writes a normal jobs/pending JSON with type
+        planner_generate, so worker.py runs the actual Planner pipeline.
+        """
+        try:
+            from helpers import queue_adapter as _qa
+        except Exception:
+            try:
+                import queue_adapter as _qa  # type: ignore
+            except Exception as e:
+                try:
+                    QMessageBox.warning(self, "Cannot queue Planner job", f"Could not import queue_adapter.py:\n{e}")
+                except Exception:
+                    pass
+                return False
+        try:
+            os.makedirs(out_dir, exist_ok=True)
+        except Exception:
+            pass
+
+        # Keep project-local settings available before the worker starts.
+        try:
+            self._active_project_dir = str(out_dir or '')
+            self._persist_upscale_settings_for_project(out_dir, force_write=False)
+        except Exception:
+            pass
+
+        # Queue worker mode cannot open review dialogs, so make a queued copy with
+        # interactive gates disabled. Direct/internal mode still keeps the setting.
+        try:
+            enc = job.encoding if isinstance(job.encoding, dict) else {}
+            enc = dict(enc)
+            enc["framevision_queue_worker_run"] = True
+            enc["allow_edit_while_running"] = False
+            enc.pop("planner_resume_review_existing", None)
+            enc.pop("planner_resume_pre_review_images_done", None)
+            if title:
+                enc.setdefault("title", title)
+            if slug:
+                enc.setdefault("slug", slug)
+            if resume_note:
+                enc["planner_resume_run"] = True
+            else:
+                enc.pop("planner_resume_run", None)
+            job.encoding = enc
+        except Exception:
+            pass
+
+        try:
+            payload = self._serialize_job(job)
+        except Exception:
+            try:
+                payload = asdict(job)
+            except Exception:
+                payload = {}
+        try:
+            if title:
+                payload["title"] = str(title)
+            if slug:
+                payload["slug"] = str(slug)
+            payload["out_dir"] = str(out_dir)
+        except Exception:
+            pass
+
+        try:
+            qid = _qa.enqueue_planner_generate(payload, out_dir=out_dir, title=title, slug=slug, priority=120)
+        except Exception as e:
+            try:
+                QMessageBox.warning(self, "Cannot queue Planner job", str(e))
+            except Exception:
+                pass
+            return False
+        if not qid:
+            try:
+                QMessageBox.warning(self, "Cannot queue Planner job", "queue_adapter did not return a queue job id.")
+            except Exception:
+                pass
+            return False
+
+        try:
+            _pending_dir = _qa.jobs_dirs().get('pending')
+            marker = os.path.join(out_dir, "_planner_queue_job.txt")
+            # queue_adapter creates this marker already; rewrite defensively with all fields.
+            with open(marker, "a", encoding="utf-8") as _f:
+                _f.write(f"fv_job_id={qid}\n")
+                _f.write(f"pending_dir={_pending_dir}\n")
+                _f.write(f"planner_job_id={getattr(job, 'job_id', '')}\n")
+        except Exception:
+            pass
+
+        try:
+            self._append_log(f"[QUEUE] Added real Planner worker job {qid} → {out_dir}")
+        except Exception:
+            pass
+        try:
+            self._active_project_dir = str(out_dir or '')
+        except Exception:
+            pass
+        try:
+            self._preview_reset_for_new_job(out_dir)
+            self._preview_poll_from_last_output_dir(force=True)
+        except Exception:
+            pass
+        try:
+            qn = self._queue_count()
+            self._set_header_status(f"Queued in FrameVision worker — queued: {qn}", mode="idle")
+        except Exception:
+            pass
+        try:
+            self._save_planner_queue_state()
+        except Exception:
+            pass
+        return True
 
     def _enqueue_job(self, job: "PlannerJob", out_dir: str, title: str = "", slug: str = "") -> None:
         try:
@@ -30946,7 +38377,9 @@ class ImageReviewDialog(QDialog):
         self.setModal(True)
         self._worker = worker
         self._payload = dict(payload or {})
+        self._planner_parent = parent
         self._sent_terminal_cmd = False
+        self._queue_details_check_clips: bool = False
         self._current_sid: str = ""
         self._regen_busy: bool = False
 
@@ -30981,7 +38414,16 @@ class ImageReviewDialog(QDialog):
         self.lst.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Expanding)
         body.addWidget(self.lst, 2)
 
-        right = QVBoxLayout()
+        # Right-side details can become taller than the screen when prompts are long.
+        # Put that side in a vertical scroll area so Play/Recreate/Continue stay reachable.
+        right_scroll = QScrollArea()
+        right_scroll.setWidgetResizable(True)
+        right_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        right_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        right_scroll.setFrameShape(QFrame.NoFrame)
+        right_widget = QWidget()
+        right = QVBoxLayout(right_widget)
+        right.setContentsMargins(0, 0, 8, 0)
         right.setSpacing(8)
 
         self.lbl_sel = QLabel("Selected: —")
@@ -31022,11 +38464,28 @@ class ImageReviewDialog(QDialog):
         except Exception:
             pass
 
+        self.lbl_queue_guard = QLabel("")
+        try:
+            self.lbl_queue_guard.setWordWrap(True)
+            self.lbl_queue_guard.setStyleSheet("opacity: 0.9; color: #ffd27a;")
+            self.lbl_queue_guard.setVisible(False)
+        except Exception:
+            pass
+        right.addWidget(self.lbl_queue_guard)
+
         self.lbl_status = QLabel("")
         self.lbl_status.setWordWrap(True)
         right.addWidget(self.lbl_status)
 
-        body.addLayout(right, 1)
+        right_scroll.setWidget(right_widget)
+        right_scroll.setMinimumWidth(360)
+        body.addWidget(right_scroll)
+        try:
+            body.setStretchFactor(0, 2)
+            body.setStretchFactor(1, 1)
+            body.setSizes([720, 520])
+        except Exception:
+            pass
         root.addLayout(body, 1)
 
         self.btn_recreate.clicked.connect(self._on_recreate)
@@ -31037,7 +38496,53 @@ class ImageReviewDialog(QDialog):
 
         self._load_items()
         try:
+            self._queue_guard_timer = QTimer(self)
+            self._queue_guard_timer.setInterval(1500)
+            self._queue_guard_timer.timeout.connect(self._sync_queue_guard)
+            self._queue_guard_timer.start()
+        except Exception:
+            self._queue_guard_timer = None
+        try:
+            self._sync_queue_guard()
+        except Exception:
+            pass
+        try:
             QTimer.singleShot(0, self._update_thumb_layout)
+        except Exception:
+            pass
+
+    def _queue_guard_active(self) -> bool:
+        try:
+            p = getattr(self, "_planner_parent", None)
+            if p is None:
+                p = self.parentWidget()
+            fn = getattr(p, "_framevision_queue_has_active_job", None)
+            if callable(fn):
+                return bool(fn(include_pending=False))
+        except Exception:
+            pass
+        return False
+
+    def _sync_queue_guard(self) -> None:
+        blocked = False
+        try:
+            blocked = bool(self._queue_guard_active())
+        except Exception:
+            blocked = False
+        try:
+            if blocked:
+                self.btn_recreate.setEnabled(False)
+                self.btn_continue.setEnabled(not bool(getattr(self, "_regen_busy", False)))
+                self.btn_continue.setText("Check clips")
+                self.lbl_queue_guard.setText("A job is still running in FrameVision Queue. Recreate is disabled. You can still check existing clips; missing images will not be created until the queue is finished.")
+                self.lbl_queue_guard.setVisible(True)
+            else:
+                self.btn_continue.setText("Continue pipeline")
+                self.lbl_queue_guard.setText("")
+                self.lbl_queue_guard.setVisible(False)
+                if not bool(getattr(self, "_regen_busy", False)):
+                    self.btn_recreate.setEnabled(True)
+                    self.btn_continue.setEnabled(True)
         except Exception:
             pass
 
@@ -31218,6 +38723,12 @@ class ImageReviewDialog(QDialog):
     def _on_recreate(self) -> None:
         if self._regen_busy:
             return
+        try:
+            if self._queue_guard_active():
+                self._sync_queue_guard()
+                return
+        except Exception:
+            pass
         sid = self._selected_sid()
         if not sid:
             return
@@ -31258,6 +38769,18 @@ class ImageReviewDialog(QDialog):
             QMessageBox.information(self, "Busy", "Wait for regeneration to finish first.")
             return
         try:
+            if self._queue_guard_active():
+                # Queue-busy review/details mode: do not resume the workflow or create
+                # missing images. Close this popup so the Results tab flow can open
+                # existing clips next.
+                self._sync_queue_guard()
+                self._queue_details_check_clips = True
+                self._sent_terminal_cmd = True
+                self.accept()
+                return
+        except Exception:
+            pass
+        try:
             self._worker.post_review_command({"type": "continue"})
         except Exception:
             pass
@@ -31281,6 +38804,10 @@ class ImageReviewDialog(QDialog):
         self.btn_reset.setEnabled(not busy)
         self.btn_continue.setEnabled(not busy)
         self.btn_cancel_job.setEnabled(True)
+        try:
+            self._sync_queue_guard()
+        except Exception:
+            pass
         if status:
             self.lbl_status.setText(status)
 
@@ -31462,6 +38989,41 @@ class ImageReviewDialog(QDialog):
 class ClipReviewDialog(QDialog):
     """Chunk 8B: Review generated clips and optionally regenerate individual clips in the worker thread."""
 
+    def _queue_guard_active(self) -> bool:
+        try:
+            p = getattr(self, "_planner_parent", None)
+            if p is None:
+                p = self.parentWidget()
+            fn = getattr(p, "_framevision_queue_has_active_job", None)
+            if callable(fn):
+                return bool(fn(include_pending=False))
+        except Exception:
+            pass
+        return False
+
+    def _sync_queue_guard(self) -> None:
+        blocked = False
+        try:
+            blocked = bool(self._queue_guard_active())
+        except Exception:
+            blocked = False
+        try:
+            if blocked:
+                self.btn_recreate.setEnabled(False)
+                self.btn_continue.setEnabled(not bool(getattr(self, "_regen_busy", False)))
+                self.btn_continue.setText("Exit")
+                self.lbl_queue_guard.setText("A job is still running in FrameVision Queue. Recreate is disabled. You can inspect/play existing clips, then Exit back to Results / History.")
+                self.lbl_queue_guard.setVisible(True)
+            else:
+                self.btn_continue.setText("Continue pipeline")
+                self.lbl_queue_guard.setText("")
+                self.lbl_queue_guard.setVisible(False)
+                if not bool(getattr(self, "_regen_busy", False)):
+                    self.btn_recreate.setEnabled(bool(getattr(self, "_current_sid", "")))
+                    self.btn_continue.setEnabled(True)
+        except Exception:
+            pass
+
     def _set_busy(self, busy: bool, status: str) -> None:
         """Enable/disable controls while a regeneration request is running.
 
@@ -31489,6 +39051,10 @@ class ClipReviewDialog(QDialog):
                     w.setEnabled(bool(enabled))
                 except Exception:
                     pass
+        try:
+            self._sync_queue_guard()
+        except Exception:
+            pass
         if status:
             lbl = getattr(self, "lbl_status", None)
             if lbl is not None:
@@ -31503,6 +39069,7 @@ class ClipReviewDialog(QDialog):
         self.setModal(True)
         self._worker = worker
         self._payload = dict(payload or {})
+        self._planner_parent = parent
         self._sent_terminal_cmd = False
         self._regen_busy: bool = False
         self._pending_chain_cascade_sid: str = ""
@@ -31527,15 +39094,26 @@ class ClipReviewDialog(QDialog):
         top.setWordWrap(True)
         root.addWidget(top)
 
-        body = QHBoxLayout()
-        body.setSpacing(10)
+        body = QSplitter(Qt.Horizontal)
+        try:
+            body.setChildrenCollapsible(False)
+            body.setHandleWidth(8)
+        except Exception:
+            pass
 
         self.lst = QListWidget()
-        self.lst.setMinimumWidth(360)
+        self.lst.setMinimumWidth(260)
         self.lst.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Expanding)
-        body.addWidget(self.lst, 2)
+        body.addWidget(self.lst)
 
-        right = QVBoxLayout()
+        right_scroll = QScrollArea()
+        right_scroll.setWidgetResizable(True)
+        right_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        right_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        right_scroll.setFrameShape(QFrame.NoFrame)
+        right_widget = QWidget()
+        right = QVBoxLayout(right_widget)
+        right.setContentsMargins(0, 0, 8, 0)
         right.setSpacing(8)
 
         self.lbl_sel = QLabel("Selected: —")
@@ -31552,8 +39130,8 @@ class ClipReviewDialog(QDialog):
 
         self.prompt_edit = QTextEdit()
         self.prompt_edit.setPlaceholderText("Edit the prompt for this clip, then click Recreate…")
-        self.prompt_edit.setMinimumHeight(140)
-        self.prompt_edit.setMaximumHeight(220)
+        self.prompt_edit.setMinimumHeight(110)
+        self.prompt_edit.setMaximumHeight(180)
         right.addWidget(self.prompt_edit)
 
         self.chk_retry_new_seed = QCheckBox("Retry with new seed")
@@ -31574,7 +39152,7 @@ class ClipReviewDialog(QDialog):
             self._thumb_label.setAlignment(Qt.AlignCenter)
         except Exception:
             pass
-        self._thumb_label.setMinimumHeight(240)
+        self._thumb_label.setMinimumHeight(180)
         self._thumb_label.setStyleSheet("border: 1px solid #444; padding: 6px;")
         try:
             self._thumb_label.setScaledContents(False)
@@ -31593,7 +39171,7 @@ class ClipReviewDialog(QDialog):
         if self._have_player:
             try:
                 self._video_widget = QVideoWidget()
-                self._video_widget.setMinimumHeight(240)
+                self._video_widget.setMinimumHeight(180)
                 self._player = QMediaPlayer(self)
                 try:
                     self._audio = QAudioOutput(self)
@@ -31611,7 +39189,7 @@ class ClipReviewDialog(QDialog):
         if not self._have_player:
             lab = QLabel("Play will open your system player (QtMultimedia unavailable).")
             lab.setWordWrap(True)
-            lab.setMinimumHeight(240)
+            lab.setMinimumHeight(180)
             lab.setStyleSheet("border: 1px solid #444; padding: 8px;")
             self._preview_stack.addWidget(lab)  # index 1
 
@@ -31646,17 +39224,44 @@ class ClipReviewDialog(QDialog):
         except Exception:
             pass
 
+        self.lbl_queue_guard = QLabel("")
+        try:
+            self.lbl_queue_guard.setWordWrap(True)
+            self.lbl_queue_guard.setStyleSheet("opacity: 0.9; color: #ffd27a;")
+            self.lbl_queue_guard.setVisible(False)
+        except Exception:
+            pass
+        right.addWidget(self.lbl_queue_guard)
+
         self.lbl_status = QLabel("")
         self.lbl_status.setWordWrap(True)
         right.addWidget(self.lbl_status)
 
-        body.addLayout(right, 1)
-        root.addLayout(body, 1)
+        right_scroll.setWidget(right_widget)
+        right_scroll.setMinimumWidth(360)
+        body.addWidget(right_scroll)
+        try:
+            body.setStretchFactor(0, 2)
+            body.setStretchFactor(1, 1)
+            body.setSizes([720, 520])
+        except Exception:
+            pass
+        root.addWidget(body, 1)
 
         self.btn_play.clicked.connect(self._on_play)
         self.btn_stop.clicked.connect(self._on_stop)
         self.btn_recreate.clicked.connect(self._on_recreate)
         def _do_continue():
+            try:
+                if self._queue_guard_active():
+                    # Queue-busy review/details mode: Exit without continuing or
+                    # creating missing clips. This returns to Results / History.
+                    self._sync_queue_guard()
+                    self._sent_terminal_cmd = True
+                    self.accept()
+                    return
+            except Exception:
+                pass
             # Persist prompt edits from the current selection before resuming
             try:
                 if getattr(self, "_current_sid", ""):
@@ -31683,12 +39288,25 @@ class ClipReviewDialog(QDialog):
         self.lst.currentItemChanged.connect(self._on_select)
 
         self._load_items()
+        try:
+            self._queue_guard_timer = QTimer(self)
+            self._queue_guard_timer.setInterval(1500)
+            self._queue_guard_timer.timeout.connect(self._sync_queue_guard)
+            self._queue_guard_timer.start()
+        except Exception:
+            self._queue_guard_timer = None
         self._set_busy(False, "")
 
     # NOTE: In a previous merge, the recreate handler was accidentally
     # dedented to module scope, so the dialog instance had no _on_recreate.
     # Keep this thin wrapper so existing projects don't crash.
     def _on_recreate(self) -> None:
+        try:
+            if self._queue_guard_active():
+                self._sync_queue_guard()
+                return
+        except Exception:
+            pass
         return _clipreview_on_recreate(self)
 
     def closeEvent(self, ev):  # type: ignore[override]
@@ -32617,7 +40235,7 @@ def _qwen_text_call(step_name: str, system_prompt: str, user_prompt: str, log_pa
                 max_new_tokens=int(max_new_tokens),
                 planner_llama_settings=planner_llama_settings,
             )
-            raw_text = (raw_text or '').strip()
+            raw_text = _planner_strip_llm_protocol_artifacts(raw_text or '').strip()
             if not raw_text:
                 raise RuntimeError(f"{step_name}: local llama returned empty output.")
             err = ''

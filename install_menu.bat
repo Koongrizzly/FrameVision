@@ -1,7 +1,28 @@
 @echo off
 setlocal EnableExtensions
 set "ROOT=%~dp0"
+set "FV_INSTALL_ROOT=%ROOT%"
 cd /d "%ROOT%"
+if not exist "%ROOT%logs\" mkdir "%ROOT%logs"
+set "FV_INSTALL_LOG=%ROOT%logs\install.log"
+>>"%FV_INSTALL_LOG%" echo ===== Installer entered %DATE% %TIME% =====
+if errorlevel 1 (
+  echo ERROR: Cannot write install log: "%FV_INSTALL_LOG%"
+  pause
+  exit /b 1
+)
+>>"%FV_INSTALL_LOG%" echo Root: "%ROOT%"
+set "PIP_LOG=%FV_INSTALL_LOG%"
+set "PYTHONUNBUFFERED=1"
+if /I "%~1"=="--full-upgrade" set "FV_FULL_UPGRADE=1"
+
+goto menu
+
+:logged_externals
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Continue'; & (Join-Path $env:FV_INSTALL_ROOT '.venv\Scripts\python.exe') -u (Join-Path $env:FV_INSTALL_ROOT 'scripts\download_externals.py') --all 2>&1 | ForEach-Object { $line=$_.ToString(); Write-Host $line; Add-Content -LiteralPath $env:FV_INSTALL_LOG -Value $line -Encoding UTF8 }; exit $LASTEXITCODE"
+set "FV_EXTERNAL_RC=%ERRORLEVEL%"
+>>"%FV_INSTALL_LOG%" echo External downloads exit code: %FV_EXTERNAL_RC%
+exit /b %FV_EXTERNAL_RC%
 
 :menu
 REM ===== [FRAMEVISION TOOL LINK - DO NOT REMOVE] =====
@@ -49,6 +70,12 @@ set "PURPLE=%ESC%[38;5;141m"
 set "TEAL=%ESC%[38;5;37m"
 set "LIME=%ESC%[38;5;154m"
 
+if defined FV_FULL_UPGRADE (
+  set "FV_FULL_UPGRADE="
+  >>"%FV_INSTALL_LOG%" echo Automatic option 3 selected for v2.6 upgrade.
+  goto cuda
+)
+
 if defined _SKIPCLS (set "_SKIPCLS=") else (cls)
 echo.
 echo %TITLE%==============================================%RST%
@@ -60,20 +87,21 @@ echo %RST%      Runs preflight checks (Python, Git, FFmpeg, GPU/driver)
 echo %RST%      and estimates storage needed. 
 echo %BLUE%      Can create Venv and installs Python on path
 echo.
-echo %ITEM% 2^)  Core install %ORANGE%(resets the app, this isn't a real install)%RST%
-echo %RST%      Creates/updates .venv and installs FrameVision without
-echo %RST%      dependencies or model downloads.
-echo %BLUE%      Good for a quick repair when the app no longer starts.
+echo %ITEM% 2^)  Core install/update %ORANGE%(resets the app, this isn't a real install)%RST%
+echo %RST%      Creates/updates .venv and installs FrameVision or removes old models that are no longer used.
+echo %BLUE%      Good for a quick repair when the app no longer starts or a model was removed by the developper.
 echo. 
 echo %ITEM% 3^)  Full install %ORANGE%(CUDA GPU)
-echo %RST%      Installs the app plus CUDA-enabled ML dependencies
-echo %BLUE%      for NVIDIA GPUs. 8 gig Vram or more is advised 
+echo %RST%      Installs the app plus CUDA-enabled dependencies and the smaller models
+echo %BLUE%      Built for RTX 30XX and above GPUs. 8-12 gig Vram or more is advised 
 echo.
 echo %ITEM% 4^)  Exit
 echo. %RST%
 
+echo Install log: "%FV_INSTALL_LOG%"
 choice /C 1234 /N /M "Choose an option [1-4]: "
 set "CHOICE=%ERRORLEVEL%"
+>>"%FV_INSTALL_LOG%" echo Menu choice: %CHOICE% at %DATE% %TIME%
 echo.
 
 if "%CHOICE%"=="1" goto check
@@ -87,7 +115,20 @@ echo.
 timeout /t 2 >nul
 goto menu
 
+:ensure_aria2
+rem Provision the portable downloader before Python or any package installer.
+if exist "%ROOT%presets\bin\aria2c.exe" exit /b 0
+powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%presets\extra_env\installer_download.ps1" -BootstrapOnly -AppRoot "%ROOT%."
+if errorlevel 1 echo [WARN] aria2c setup failed. Direct downloads will use the Windows fallback.
+exit /b 0
+
+:download_installer_file
+powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%presets\extra_env\installer_download.ps1" -Url "%~1" -Destination "%~2" -AppRoot "%ROOT%."
+exit /b %ERRORLEVEL%
+
 :ensure_python
+>>"%FV_INSTALL_LOG%" echo [%DATE% %TIME%] ensure_python
+call :ensure_aria2
 rem Ensure a REAL Python is available (not MS Store alias). Auto-install if missing.
 set "PYTHON="
 
@@ -157,7 +198,7 @@ if not errorlevel 1 (
 
 rem Fallback: download from python.org and run silent installer (requires elevation for AllUsers)
 echo Downloading %PY_FILE% from python.org ...
-powershell -NoProfile -Command "try{Invoke-WebRequest -UseBasicParsing '%PY_URL%' -OutFile '%PY_TMP%';exit 0}catch{Write-Host 'Download failed';exit 1}"
+call :download_installer_file "%PY_URL%" "%PY_TMP%"
 if errorlevel 1 (
   echo Download failed.
   exit /b 1
@@ -170,6 +211,7 @@ del /q "%PY_TMP%" >nul 2>nul
 exit /b 0
 
 :ensure_git
+>>"%FV_INSTALL_LOG%" echo [%DATE% %TIME%] ensure_git
 rem Ensure Git for Windows is available. Auto-install if missing.
 call :_detect_git && exit /b 0
 
@@ -223,7 +265,7 @@ if not errorlevel 1 (
 
 rem Fallback: download the latest Git for Windows installer from GitHub and run silently (requires elevation)
 echo Downloading %GIT_FILE% from Git for Windows (GitHub)...
-powershell -NoProfile -Command "try{Invoke-WebRequest -UseBasicParsing '%GIT_URL%' -OutFile '%GIT_TMP%';exit 0}catch{Write-Host 'Download failed';exit 1}"
+call :download_installer_file "%GIT_URL%" "%GIT_TMP%"
 if errorlevel 1 exit /b 1
 
 echo Running Git installer (silent)...
@@ -233,11 +275,12 @@ del /q "%GIT_TMP%" >nul 2>nul
 exit /b 0
 
 :ensure_conda
+>>"%FV_INSTALL_LOG%" echo [%DATE% %TIME%] ensure_conda
 rem Ensure Conda is available for optional AI model installers. This does NOT replace the main .venv app install.
 call :_detect_conda && exit /b 0
 
 echo.
-echo Conda was not found.
+echo Local FrameVision Conda was not found.
 echo Some optional AI model installers use Conda environments.
 choice /C YN /N /M "Install Miniconda now? [Y/N]: "
 if errorlevel 2 (
@@ -256,44 +299,37 @@ echo Some optional installers may not work until Miniconda is installed manually
 exit /b 1
 
 :_detect_conda
-rem Detect local FrameVision Miniconda first, then common user/system installs, then PATH.
+rem Detect only FrameVision-local Miniconda installations.
 set "CONDA_BAT="
 set "CONDA_EXE="
 
+if exist "%ROOT%environments\miniconda\condabin\conda.bat" (
+  set "CONDA_BAT=%ROOT%environments\miniconda\condabin\conda.bat"
+  set "PATH=%ROOT%environments\miniconda\condabin;%ROOT%environments\miniconda\Scripts;%ROOT%environments\miniconda;%PATH%"
+  exit /b 0
+)
+
+rem Reuse previous presets/bin installation without relocating it.
+if exist "%ROOT%presets\bin\miniconda\condabin\conda.bat" (
+  set "CONDA_BAT=%ROOT%presets\bin\miniconda\condabin\conda.bat"
+  set "PATH=%ROOT%presets\bin\miniconda\condabin;%ROOT%presets\bin\miniconda\Scripts;%ROOT%presets\bin\miniconda;%PATH%"
+  exit /b 0
+)
+
+rem Reuse legacy local Miniconda without moving its installed files.
 if exist "%ROOT%tools\miniconda3\condabin\conda.bat" (
   set "CONDA_BAT=%ROOT%tools\miniconda3\condabin\conda.bat"
   set "PATH=%ROOT%tools\miniconda3\condabin;%ROOT%tools\miniconda3\Scripts;%ROOT%tools\miniconda3;%PATH%"
   exit /b 0
 )
 
-if exist "%UserProfile%\miniconda3\condabin\conda.bat" (
-  set "CONDA_BAT=%UserProfile%\miniconda3\condabin\conda.bat"
-  set "PATH=%UserProfile%\miniconda3\condabin;%UserProfile%\miniconda3\Scripts;%UserProfile%\miniconda3;%PATH%"
-  exit /b 0
-)
-
-if exist "%LocalAppData%\miniconda3\condabin\conda.bat" (
-  set "CONDA_BAT=%LocalAppData%\miniconda3\condabin\conda.bat"
-  set "PATH=%LocalAppData%\miniconda3\condabin;%LocalAppData%\miniconda3\Scripts;%LocalAppData%\miniconda3;%PATH%"
-  exit /b 0
-)
-
-if exist "%ProgramData%\miniconda3\condabin\conda.bat" (
-  set "CONDA_BAT=%ProgramData%\miniconda3\condabin\conda.bat"
-  set "PATH=%ProgramData%\miniconda3\condabin;%ProgramData%\miniconda3\Scripts;%ProgramData%\miniconda3;%PATH%"
-  exit /b 0
-)
-
-where conda >nul 2>nul && (
-  for /f "delims=" %%C in ('where conda 2^>nul') do if not defined CONDA_EXE set "CONDA_EXE=%%C"
-  exit /b 0
-)
-
+rem Do not use user/system Conda or search Windows PATH.
 exit /b 1
 
 :_install_miniconda
-rem Installs Miniconda locally inside FrameVision tools\miniconda3 with minimal clicks.
-set "CONDA_DIR=%ROOT%tools\miniconda3"
+>>"%FV_INSTALL_LOG%" echo [%DATE% %TIME%] _install_miniconda
+rem Installs Miniconda locally inside FrameVision environments\miniconda with minimal clicks.
+set "CONDA_DIR=%ROOT%environments\miniconda"
 set "CONDA_TMP=%TEMP%\Miniconda3-latest-Windows-x86_64.exe"
 set "CONDA_URL=https://repo.anaconda.com/miniconda/Miniconda3-latest-Windows-x86_64.exe"
 
@@ -305,10 +341,10 @@ if /I not "%PROCESSOR_ARCHITECTURE%"=="AMD64" (
 
 if exist "%CONDA_DIR%\condabin\conda.bat" exit /b 0
 
-if not exist "%ROOT%tools" mkdir "%ROOT%tools" >nul 2>nul
+if not exist "%ROOT%environments" mkdir "%ROOT%environments" >nul 2>nul
 
 echo Downloading Miniconda...
-powershell -NoProfile -ExecutionPolicy Bypass -Command "try{Invoke-WebRequest -UseBasicParsing '%CONDA_URL%' -OutFile '%CONDA_TMP%';exit 0}catch{Write-Host 'Download failed';exit 1}"
+call :download_installer_file "%CONDA_URL%" "%CONDA_TMP%"
 if errorlevel 1 exit /b 1
 
 echo Installing Miniconda locally to: %CONDA_DIR%
@@ -321,21 +357,36 @@ if not "%CONDA_INSTALL_RC%"=="0" exit /b %CONDA_INSTALL_RC%
 exit /b 0
 
 :ensure_venv
-if exist ".venv\Scripts\python.exe" goto :eof
+>>"%FV_INSTALL_LOG%" echo [%DATE% %TIME%] ensure_venv
+rem If a usable .venv already exists, do not try to create it again.
+rem Important: use exit /b 0 instead of goto :eof so stale ERRORLEVEL values
+rem cannot make callers think venv creation failed.
+if exist ".venv\Scripts\python.exe" (
+  echo .venv already present.
+  exit /b 0
+)
+
+rem If the folder exists already, leave it alone. This avoids repair/reset
+rem failing because Python tries to recreate an existing/locked environment.
+if exist ".venv" (
+  echo .venv folder already exists; skipping venv creation.
+  exit /b 0
+)
+
 echo Creating virtual environment...
 call :ensure_python || exit /b 1
 %PYTHON% -m venv .venv
 if errorlevel 1 goto venv_fail
 echo Venv created.
-goto :eof
+exit /b 0
 :venv_fail
 echo Failed to create virtual environment.
-pause
 exit /b 1
 
 :pip_upgrade
 if exist ".venv\Scripts\python.exe" call ".venv\Scripts\python.exe" -m pip install --upgrade pip
 if exist ".venv\Scripts\python.exe" call ".venv\Scripts\python.exe" -m pip install --prefer-binary pygame==2.6.* || goto pip_fail
+if exist ".venv\Scripts\python.exe" call ".venv\Scripts\python.exe" -m pip install --prefer-binary pymunk==6.10.* || goto pip_fail
 rem if exist ".venv\Scripts\python.exe" call ".venv\Scripts\python.exe" -m pip install --no-cache-dir --upgrade mutagen
 REM --- Audio engine (for realtime mixing/crossfade) ---
 if exist ".venv\Scripts\python.exe" call ".venv\Scripts\python.exe" -m pip install --prefer-binary --no-cache-dir --upgrade miniaudio || goto pip_fail
@@ -358,7 +409,52 @@ rem ignore failures
 echo installing some extra packages
 
 exit /b 0
+
+:ensure_core_tools
+>>"%FV_INSTALL_LOG%" echo [%DATE% %TIME%] ensure_core_tools
+rem Ensures FrameVision command-line tools exist in presets\bin.
+set "FV_BIN=%ROOT%presets\bin"
+if not exist "%FV_BIN%" mkdir "%FV_BIN%" >nul 2>nul
+
+echo(
+echo %TITLE% Tool check: presets\bin %RST%
+
+if exist "%FV_BIN%\sd-cli.exe" (
+  echo( sd-cli.exe: OK
+) else (
+  echo( sd-cli.exe: MISSING - downloading latest stable-diffusion.cpp CUDA12 Windows build...
+  call :download_sd_cli
+  if exist "%FV_BIN%\sd-cli.exe" (echo( sd-cli.exe: OK) else echo( sd-cli.exe: STILL MISSING
+)
+
+set "FV_FFMPEG_MISSING="
+for %%F in (ffmpeg.exe ffprobe.exe ffplay.exe) do if not exist "%FV_BIN%\%%F" set "FV_FFMPEG_MISSING=1"
+if defined FV_FFMPEG_MISSING (
+  echo( FFmpeg bundle: MISSING - downloading latest BtbN Windows GPL build...
+  call :download_ffmpeg_bundle
+) else (
+  echo( FFmpeg bundle: OK
+)
+
+for %%F in (ffmpeg.exe ffprobe.exe ffplay.exe) do (
+  if exist "%FV_BIN%\%%F" (echo( %%F: OK) else echo( %%F: MISSING)
+)
+exit /b 0
+
+:download_sd_cli
+>>"%FV_INSTALL_LOG%" echo [%DATE% %TIME%] download_sd_cli
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; $bin=(Resolve-Path 'presets\bin').Path; $tmp=Join-Path $env:TEMP ('fv_sdcli_' + [guid]::NewGuid().ToString('N')); New-Item -ItemType Directory -Force -Path $tmp | Out-Null; try { [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; $headers=@{'User-Agent'='FrameVisionInstaller'}; $rel=Invoke-RestMethod -Uri 'https://api.github.com/repos/leejet/stable-diffusion.cpp/releases/latest' -Headers $headers; $asset=$rel.assets | Where-Object { $_.name -like 'sd-master-*-bin-win-cuda12-x64.zip' } | Select-Object -First 1; if(-not $asset){ throw 'No sd-master-*-bin-win-cuda12-x64.zip asset found in latest stable-diffusion.cpp release.' }; $zip=Join-Path $tmp $asset.name; Write-Host ('Downloading ' + $asset.name); . (Join-Path $env:FV_INSTALL_ROOT 'presets\extra_env\installer_download.ps1'); Get-FVInstallerFile $asset.browser_download_url $zip $env:FV_INSTALL_ROOT; Expand-Archive -LiteralPath $zip -DestinationPath $tmp -Force; $exe=Get-ChildItem -LiteralPath $tmp -Recurse -File | Where-Object { $_.Name -eq 'sd-cli.exe' -or $_.Name -eq 'sd.exe' } | Select-Object -First 1; if(-not $exe){ throw 'sd-cli.exe/sd.exe was not found inside the downloaded archive.' }; Copy-Item -Path (Join-Path $exe.DirectoryName '*') -Destination $bin -Force -ErrorAction SilentlyContinue; if(Test-Path (Join-Path $bin 'sd.exe')){ Copy-Item -LiteralPath (Join-Path $bin 'sd.exe') -Destination (Join-Path $bin 'sd-cli.exe') -Force }; if(-not (Test-Path (Join-Path $bin 'sd-cli.exe'))){ Copy-Item -LiteralPath $exe.FullName -Destination (Join-Path $bin 'sd-cli.exe') -Force }; } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }"
+if errorlevel 1 echo %NOTE%[WARN] sd-cli download/extract failed. Check internet connection or GitHub availability.%RST%
+exit /b 0
+
+:download_ffmpeg_bundle
+>>"%FV_INSTALL_LOG%" echo [%DATE% %TIME%] download_ffmpeg_bundle
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; $bin=(Resolve-Path 'presets\bin').Path; $tmp=Join-Path $env:TEMP ('fv_ffmpeg_' + [guid]::NewGuid().ToString('N')); New-Item -ItemType Directory -Force -Path $tmp | Out-Null; try { [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; $url='https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip'; $zip=Join-Path $tmp 'ffmpeg-master-latest-win64-gpl.zip'; Write-Host 'Downloading ffmpeg-master-latest-win64-gpl.zip'; . (Join-Path $env:FV_INSTALL_ROOT 'presets\extra_env\installer_download.ps1'); Get-FVInstallerFile $url $zip $env:FV_INSTALL_ROOT; Expand-Archive -LiteralPath $zip -DestinationPath $tmp -Force; $ffmpeg=Get-ChildItem -LiteralPath $tmp -Recurse -File -Filter 'ffmpeg.exe' | Select-Object -First 1; if(-not $ffmpeg){ throw 'ffmpeg.exe was not found inside the downloaded archive.' }; $src=$ffmpeg.DirectoryName; foreach($name in @('ffmpeg.exe','ffprobe.exe','ffplay.exe')){ $f=Join-Path $src $name; if(Test-Path $f){ Copy-Item -LiteralPath $f -Destination (Join-Path $bin $name) -Force } }; } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }"
+if errorlevel 1 echo %NOTE%[WARN] FFmpeg download/extract failed. If this keeps failing, provide a preferred FFmpeg bundle URL.%RST%
+exit /b 0
+
 :check
+>>"%FV_INSTALL_LOG%" echo [%DATE% %TIME%] check
 REM === [AUTO PATCH] Ensure Python is installed before venv creation (Option 1) ===
 call :ensure_python
 call :ensure_git
@@ -388,6 +484,9 @@ echo(
 echo %TITLE% ===============================%RST%
 echo(  Requirements and Disk Report
 echo %TITLE% ===============================%RST%
+echo(
+
+call :ensure_core_tools
 echo(
 
 rem --- Python ---
@@ -454,7 +553,6 @@ if defined CONDA_BAT (
 
 echo %GREENB%  Loading system info, This can take a minute %WHITE% 
 
-
 rem --- Single dxdiag pass for OS/BIOS/CPU/RAM + GPU details ---
 set "DXTXT=%TEMP%\dxdiag_framevision.txt"
 dxdiag /whql:off /t "%DXTXT%" >nul 2>nul
@@ -501,6 +599,7 @@ for /f "usebackq delims=" %%R in (`powershell -NoProfile -Command "[math]::Round
 if not defined REQ_GB set "REQ_GB=%BASE_REQ_GB%"
 echo( Estimated required (optional installs not included): ~!REQ_GB! GiB  ^(Base app+venv ~!BASE_REQ_GB! GiB  + Models/Zips ~!MODELS_REQ_GB! GiB^)
 
+
 echo(
 rem --- Recommendation ---
 set "RECO=Core install (option 2)"
@@ -510,6 +609,8 @@ echo( Suggested: !RECO!
 echo(
 pause
 endlocal & set "_SKIPCLS=1" & goto menu
+
+
 
 :_CheckNvidia
 rem helper: sets CUDA_CAPABLE=YES if %CAP% contains NVIDIA (case-insensitive), avoids 'ECHO is off.'
@@ -1398,6 +1499,7 @@ rem Return to caller (core/cuda/extras_only) with WAN22_EXTRA / COMFUI_EXTRA / A
 exit /b 0
 
 :core
+>>"%FV_INSTALL_LOG%" echo [%DATE% %TIME%] core
 call :ensure_python || (echo.& echo %BRIGHT_RED%Python setup failed.%RST%& pause & goto menu)
 call :ensure_venv   || (echo.& echo %BRIGHT_RED%Venv creation failed.%RST%& pause & goto menu)
 call :ensure_git   || (echo.& echo %BRIGHT_RED%Git setup failed.%RST%& pause & goto menu)
@@ -1464,7 +1566,23 @@ if exist ".venv\Scripts\python.exe"   call ".venv\Scripts\python.exe" -m pip ins
 )
 call :install_psutil
 if not exist "bin" mkdir "bin"
+
+rem === Download tools/models for Core repair/reset ===
+rem Keep this directly before the app launch so option 2 also restores the default describe model.
+if exist "scripts\download_externals.py" (
+  if exist ".venv\Scripts\python.exe" (
+    echo Running download_externals.py for Core repair/reset...
+    call :logged_externals
+    if errorlevel 1 echo %BRIGHT_YELLOW%[WARN] download_externals.py had issues; continuing to launch FrameVision.%RST%
+  ) else (
+    echo %BRIGHT_YELLOW%[WARN] .venv Python was not found, so download_externals.py could not run.%RST%
+  )
+) else (
+  echo %BRIGHT_YELLOW%[WARN] scripts\download_externals.py was not found; skipping external downloads.%RST%
+)
+
 echo > ".installed_core"
+>>"%FV_INSTALL_LOG%" echo Core install complete.
 echo Core install complete.
 if exist "framevision_run.py" (
   echo Launching FrameVision...
@@ -1498,8 +1616,7 @@ if exist ".venv\Scripts\python.exe"   call ".venv\Scripts\python.exe" -m pip ins
 )
 rem === Download tools & models for CPU (non-CUDA) ===
 if errorlevel 1 echo( (warning) tool download had issues; continuing...
-call ".venv\Scripts\python.exe" -u scripts\download_externals.py --all
-
+call :logged_externals
 IF %ERRORLEVEL% NEQ 0 (
   echo download_externals failed with exit code %ERRORLEVEL%.
   echo Not launching the app. Press any key to continue . . .
@@ -1529,6 +1646,7 @@ if exist "framevision_run.py" (
 )
 
 :cuda
+>>"%FV_INSTALL_LOG%" echo [%DATE% %TIME%] cuda
 call :ensure_python || (echo.& echo %BRIGHT_RED%Python setup failed.%RST%& pause & goto menu)
 call :ensure_venv   || (echo.& echo %BRIGHT_RED%Venv creation failed.%RST%& pause & goto menu)
 call :ensure_git   || (echo.& echo %BRIGHT_RED%Git setup failed.%RST%& pause & goto menu)
@@ -1587,12 +1705,16 @@ if "%SDXLJUGG_EXTRA%"=="1" (
     echo %NOTE%[WARN] SDXL Juggernaut extra selected, but "%ROOT%scripts\download_sd_models.py" was not found.%RST%
   )
 )
-call :pip_upgrade
+call :ensure_core_tools
+for %%F in (sd-cli.exe ffmpeg.exe ffprobe.exe ffplay.exe) do if not exist "presets\bin\%%F" goto pip_fail
+call :pip_upgrade || goto pip_fail
 if exist scripts\external_downloader.py (
-  call ".venv\Scripts\python.exe" scripts\external_downloader.py >nul 2>nul
+  call ".venv\Scripts\python.exe" scripts\external_downloader.py >>"%FV_INSTALL_LOG%" 2>&1
+  if errorlevel 1 goto pip_fail
 )
 echo Installing CUDA stack...
 if exist ".venv\Scripts\python.exe" call ".venv\Scripts\python.exe" -m pip install --no-cache-dir --force-reinstall torch==2.3.1+cu121 --index-url https://download.pytorch.org/whl/cu121
+if errorlevel 1 goto pip_fail
 call ".venv\Scripts\python.exe" -m pip install --no-cache-dir --upgrade torchvision==0.18.1+cu121 torchaudio==2.3.1+cu121 --index-url https://download.pytorch.org/whl/cu121
 if errorlevel 1 goto pip_fail
 if exist requirements-core.txt (
@@ -1602,27 +1724,31 @@ if exist ".venv\Scripts\python.exe"   call ".venv\Scripts\python.exe" -m pip ins
 echo Installing Diffusers for TXT->IMG...
 if errorlevel 1 goto pip_fail
 if exist requirements-gpu.txt (
-if exist ".venv\Scripts\python.exe"   call ".venv\Scripts\python.exe" -m pip install --no-cache-dir --upgrade diffusers>=0.30.0
+if exist ".venv\Scripts\python.exe"   call ".venv\Scripts\python.exe" -m pip install --no-cache-dir --upgrade "diffusers>=0.30.0"
+  if errorlevel 1 goto pip_fail
 rem call :maybe_install_qwen_t2i
 
 if exist ".venv\Scripts\python.exe"   call ".venv\Scripts\python.exe" -m pip install --no-cache-dir --upgrade -r requirements-gpu.txt
   if errorlevel 1 goto pip_fail
 )
 rem === Download tools & models for GPU (CUDA) ===
-if errorlevel 1 echo( (warning) tool download had issues; continuing...
 rem Ensure Transformers for Qwen
-call ".venv\Scripts\python.exe" -u scripts\download_externals.py --all
-if errorlevel 1 echo( (warning) model download had issues; continuing...
-rem Validate local Qwen20B model if present
-rem  call ".venv\Scripts\python.exe" -u scripts\qwen20b_validate.py ".\models\Qwen20B"
-)
-if errorlevel 1 echo( (warning) model download had issues; continuing...
+call :logged_externals
+if errorlevel 1 goto pip_fail
 
 
-call :install_mutagen
+call ".venv\Scripts\python.exe" -m pip install --no-cache-dir --upgrade mutagen
+if errorlevel 1 goto pip_fail
+if not exist "framevision_run.py" goto pip_fail
+rem Record date only after option 3 reaches completion.
+rem install_date.txt is portable and never copied by the updater.
 echo > ".installed_gpu"
+if errorlevel 1 goto pip_fail
+".venv\Scripts\python.exe" "presets\extra_env\release_upgrade.py" --stamp >>"%FV_INSTALL_LOG%" 2>&1
+if errorlevel 1 goto pip_fail
 if exist "framevision_run.py" (
-  echo CUDA install complete. Launching FrameVision...
+  >>"%FV_INSTALL_LOG%" echo CUDA install complete. Launching FrameVision...
+echo CUDA install complete. Launching FrameVision...
   start "" "start.bat"
   echo.
   echo %GREEN%Install finished. Returning to menu...%RST%
@@ -1635,7 +1761,9 @@ if exist "framevision_run.py" (
 )
 
 :pip_fail
+>>"%FV_INSTALL_LOG%" echo [%DATE% %TIME%] pip_fail
 echo.
+>>"%FV_INSTALL_LOG%" echo One or more install steps failed.
 echo One or more install steps failed.
 echo Close all Python apps and retry if DLLs were locked.
 pause
@@ -1661,7 +1789,8 @@ if exist ".venv\Scripts\python.exe" (
 call :install_mutagen
 echo > ".installed_gpu"
 if exist "framevision_run.py" (
-  echo CUDA install complete. Launching FrameVision...
+  >>"%FV_INSTALL_LOG%" echo CUDA install complete. Launching FrameVision...
+echo CUDA install complete. Launching FrameVision...
   start "" "start.bat"
   goto end
 ) else (
@@ -1672,6 +1801,7 @@ if exist "framevision_run.py" (
 
 :pip_fail
 echo.
+>>"%FV_INSTALL_LOG%" echo One or more install steps failed.
 echo One or more install steps failed.
 echo Close all Python apps and retry if DLLs were locked.
 pause

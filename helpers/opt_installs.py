@@ -85,6 +85,62 @@ def _cmd_call_bat(script_path: Path, cwd: Path) -> Tuple[str, List[str], Path]:
     return ("cmd.exe", ["/c", "call", str(script_path)], cwd)
 
 
+# -----------------------------
+# Shared model cleanup
+# -----------------------------
+
+_SHARED_MODEL_TARGETS: Dict[str, Tuple[str, ...]] = {
+    "Qwen2.5-VL-7B-Instruct-UD-Q4_K_XL.gguf": (
+        "models/Qwen-Image-2512 GGUF",
+        "models/FireRed-Image-Edit-1.1",
+        "models/qwen2511gguf/text_encoders",
+    ),
+    "Qwen3-8B-Q5_K_M.gguf": (
+        "models/klein4b_gguf/text_encoders",
+        "models/klein9b_gguf/text_encoders",
+    ),
+    "Qwen2.5-VL-7B-Instruct-mmproj-BF16.gguf": (
+        "models/FireRed-Image-Edit-1.1",
+        "models/qwen2511gguf/text_encoders",
+    ),
+}
+
+
+def _cleanup_shared_model_files(root: Path) -> List[str]:
+    """Move known FrameVision shared files into models/shared.
+
+    This is intentionally narrow: only the known FrameVision subfolders above are
+    checked. Custom/user model folders elsewhere are not scanned or touched.
+    """
+    moved: List[str] = []
+    try:
+        models_dir = root / "models"
+        shared_dir = models_dir / "shared"
+        shared_dir.mkdir(parents=True, exist_ok=True)
+        for filename, rel_folders in _SHARED_MODEL_TARGETS.items():
+            dest = shared_dir / filename
+            for rel in rel_folders:
+                src = root / rel / filename
+                try:
+                    if not src.exists() or not src.is_file():
+                        continue
+                    if src.resolve() == dest.resolve():
+                        continue
+                    if dest.exists():
+                        try:
+                            dest.unlink()
+                        except Exception:
+                            pass
+                    shutil.move(str(src), str(dest))
+                    moved.append(f"{filename} -> models/shared")
+                except Exception:
+                    # Quiet cleanup: never block opening Optional Installs.
+                    pass
+    except Exception:
+        pass
+    return moved
+
+
 def _run_wan22(root: Path) -> Optional[Tuple[str, List[str], Path]]:
     script = root / "presets" / "extra_env" / "wan22_setup.bat"
     if not script.exists():
@@ -463,6 +519,159 @@ def _run_klein9b_te_q8(root: Path) -> Optional[Tuple[str, List[str], Path]]:
 
 
 
+
+
+def _find_krea2_downloader_script(root: Path) -> Optional[Path]:
+    """Return the Krea 2 Turbo GGUF downloader script when present."""
+    candidates = [
+        root / "presets" / "extra_env" / "download_krea2_turbo.py",
+        root / "presets" / "extra_env" / "download_krea2.py",
+        root / "helpers" / "download_krea2_turbo.py",
+        root / "helpers" / "download_krea2.py",
+        root / "download_krea2_turbo.py",
+        root / "download_krea2.py",
+    ]
+    for c in candidates:
+        if c.exists():
+            return c
+    return None
+
+
+def _run_krea2_gguf(root: Path, quant: str) -> Optional[Tuple[str, List[str], Path]]:
+    """Download selected Krea 2 Turbo GGUF plus shared runtime files.
+
+    Runs non-interactively from Optional Installs: newest sd-cli, VAE, Qwen3-VL
+    text encoder and the selected Turbo GGUF. BASE GGUF files are not downloaded.
+    """
+    script = _find_krea2_downloader_script(root)
+    if script is None:
+        return None
+    py = _venv_python(root)
+    if py is None or (not py.exists()):
+        return None
+    args = [
+        "-u",
+        str(script),
+        "--app-root",
+        str(root),
+        "--gguf-quant",
+        str(quant),
+        "--yes",
+    ]
+    return (str(py), args, root)
+
+
+def _run_krea2_gguf_q3ks(root: Path) -> Optional[Tuple[str, List[str], Path]]:
+    return _run_krea2_gguf(root, "Q3_K_S")
+
+
+def _run_krea2_gguf_q3km(root: Path) -> Optional[Tuple[str, List[str], Path]]:
+    return _run_krea2_gguf(root, "Q3_K_M")
+
+
+def _run_krea2_gguf_q4km(root: Path) -> Optional[Tuple[str, List[str], Path]]:
+    return _run_krea2_gguf(root, "Q4_K_M")
+
+
+def _run_krea2_gguf_q5ks(root: Path) -> Optional[Tuple[str, List[str], Path]]:
+    return _run_krea2_gguf(root, "Q5_K_S")
+
+
+def _run_krea2_gguf_q6k(root: Path) -> Optional[Tuple[str, List[str], Path]]:
+    return _run_krea2_gguf(root, "Q6_K")
+
+
+def _run_krea2_gguf_q8(root: Path) -> Optional[Tuple[str, List[str], Path]]:
+    return _run_krea2_gguf(root, "Q8_0")
+
+
+def _find_boogu_downloader_script(root: Path) -> Optional[Path]:
+    """Return the Boogu Image downloader script when present."""
+    candidates = [
+        root / "presets" / "extra_env" / "Boogu_download.py",
+        root / "presets" / "extra_env" / "boogu_download.py",
+        root / "helpers" / "Boogu_download.py",
+        root / "helpers" / "boogu_download.py",
+    ]
+    for c in candidates:
+        if c.exists():
+            return c
+    return None
+
+
+def _run_boogu_gguf(root: Path, quant: str) -> Optional[Tuple[str, List[str], Path]]:
+    """Download Boogu Turbo V2 + Edit GGUF files plus required shared files.
+
+    Runs non-interactively from Optional Installs: newest sd-cli, VAE, Qwen3-VL text
+    encoder, mmproj, and the selected GGUF quant group.
+    """
+    script = _find_boogu_downloader_script(root)
+    if script is None:
+        return None
+    py = _venv_python(root)
+    if py is None or (not py.exists()):
+        return None
+    args = [
+        "-u",
+        str(script),
+        "--app-root",
+        str(root),
+        "--precision",
+        "gguf",
+        "--models",
+        "both",
+        "--gguf-quant",
+        str(quant),
+        "--yes",
+    ]
+    return (str(py), args, root)
+
+
+def _run_boogu_gguf_q4(root: Path) -> Optional[Tuple[str, List[str], Path]]:
+    return _run_boogu_gguf(root, "Q4")
+
+
+def _run_boogu_gguf_q5(root: Path) -> Optional[Tuple[str, List[str], Path]]:
+    return _run_boogu_gguf(root, "Q5")
+
+
+def _run_boogu_gguf_q8(root: Path) -> Optional[Tuple[str, List[str], Path]]:
+    return _run_boogu_gguf(root, "Q8")
+
+
+def _run_boogu_edit_turbo_gguf(root: Path, quant: str) -> Optional[Tuple[str, List[str], Path]]:
+    """Download one Boogu Edit-Turbo GGUF plus the shared runtime files."""
+    script = _find_boogu_downloader_script(root)
+    if script is None:
+        return None
+    py = _venv_python(root)
+    if py is None or (not py.exists()):
+        return None
+    args = [
+        "-u",
+        str(script),
+        "--install-sd-cli",
+        "--model",
+        "edit-turbo",
+        "--gguf-quant",
+        str(quant),
+        "--yes",
+    ]
+    return (str(py), args, root)
+
+
+def _run_boogu_edit_turbo_gguf_q4(root: Path) -> Optional[Tuple[str, List[str], Path]]:
+    return _run_boogu_edit_turbo_gguf(root, "Q4")
+
+
+def _run_boogu_edit_turbo_gguf_q5(root: Path) -> Optional[Tuple[str, List[str], Path]]:
+    return _run_boogu_edit_turbo_gguf(root, "Q5")
+
+
+def _run_boogu_edit_turbo_gguf_q8(root: Path) -> Optional[Tuple[str, List[str], Path]]:
+    return _run_boogu_edit_turbo_gguf(root, "Q8")
+
+
 def _run_ace(root: Path) -> Optional[Tuple[str, List[str], Path]]:
     script = root / "presets" / "extra_env" / "ace_setup.bat"
     if not script.exists():
@@ -571,6 +780,21 @@ def _run_hunyuan15_flashattn(root: Path) -> Optional[Tuple[str, List[str], Path]
     return (str(py), ["-m", "pip", "install", wheel_url], root)
 
 
+
+def _run_bernini_r_1p3b(root: Path) -> Optional[Tuple[str, List[str], Path]]:
+    """Install/update Bernini-R 1.3B using the portable conda-prefix installer.
+
+    Env target: <root>/environments/.bernini_r/
+    Models/repo target: <root>/models/bernini_r_1p3b/
+    """
+    script = root / "presets" / "extra_env" / "install_bernini_r_1p3b.py"
+    if not script.exists():
+        return None
+    py = _venv_python(root)
+    if py is None or (not py.exists()):
+        return None
+    return (str(py), ["-u", str(script), "--root", str(root), "--yes"], root)
+
 def _run_hiar(root: Path) -> Optional[Tuple[str, List[str], Path]]:
     """Install HiAR Wan 2.1 long-format video environment + repo + model files."""
     script = root / "presets" / "extra_env" / "hiar_install.py"
@@ -615,6 +839,41 @@ def _run_ltx23_fp8(root: Path) -> Optional[Tuple[str, List[str], Path]]:
     return (str(py), ["-u", str(script), "--root", str(root), "--repair", "--model-variant", "fp8"], root)
 
 
+def _run_ltx23_variant(root: Path, variant: str) -> Optional[Tuple[str, List[str], Path]]:
+    """Run the shared LTX 2.3 installer for one of its named model variants.
+
+    SDNQ variants use the same portable .ltx23 environment, but download complete
+    split Diffusers repositories into models/ltx23_int8 or models/ltx23_int4.
+    The installer also repairs SDNQ, Diffusers, Triton and the normal LTX runtime.
+    """
+    script = root / "presets" / "extra_env" / "ltx23_install.py"
+    if not script.exists():
+        return None
+    py = _venv_python(root)
+    if py is None or (not py.exists()):
+        return None
+    return (
+        str(py),
+        ["-u", str(script), "--root", str(root), "--repair", "--model-variant", str(variant)],
+        root,
+    )
+
+
+def _run_ltx23_sdnq_int8(root: Path) -> Optional[Tuple[str, List[str], Path]]:
+    """Install/repair the complete OzzyGT LTX 2.3 Distilled 1.1 SDNQ INT8 model."""
+    return _run_ltx23_variant(root, "sdnq-int8")
+
+
+def _run_ltx23_sdnq_int4(root: Path) -> Optional[Tuple[str, List[str], Path]]:
+    """Install/repair the complete OzzyGT LTX 2.3 Distilled 1.1 SDNQ INT4 model."""
+    return _run_ltx23_variant(root, "sdnq-int4")
+
+
+def _run_ltx23_sdnq_both(root: Path) -> Optional[Tuple[str, List[str], Path]]:
+    """Install/repair both SDNQ variants in one installer run."""
+    return _run_ltx23_variant(root, "sdnq-both")
+
+
 # (HeartMula optional installs removed)
 
 def _run_whisper(root: Path) -> Optional[Tuple[str, List[str], Path]]:
@@ -630,6 +889,17 @@ def _run_qwen3tts(root: Path) -> Optional[Tuple[str, List[str], Path]]:
     if not script.exists():
         return None
     return _cmd_call_bat(script, root)
+
+
+def _run_dotstts(root: Path) -> Optional[Tuple[str, List[str], Path]]:
+    """Install dots.tts conda environment + repo + turbo model."""
+    script = root / "presets" / "extra_env" / "dottstts_install.py"
+    if not script.exists():
+        return None
+    py = _venv_python(root)
+    if py is None or (not py.exists()):
+        return None
+    return (str(py), ["-u", str(script), "--root", str(root)], root)
 
 
 def _run_qwen3tts_models(root: Path) -> Optional[Tuple[str, List[str], Path]]:
@@ -801,6 +1071,60 @@ def _run_qwen2511_q8(root: Path) -> Optional[Tuple[str, List[str], Path]]:
     return _run_qwen2511_gguf(root, "Q8_0")
 
 
+def _find_qwen2511_int4_installer(root: Path) -> Optional[Path]:
+    """Return the Qwen2511 Nunchaku INT4 installer when present."""
+    candidates = [
+        root / "presets" / "extra_env" / "Qwen2511_INT4_install.py",
+        root / "scripts" / "Qwen2511_INT4_install.py",
+        root / "Qwen2511_INT4_install.py",
+    ]
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def _run_qwen2511_int4(root: Path, model_key: str) -> Optional[Tuple[str, List[str], Path]]:
+    """Install one Qwen-Image-Edit-2511 Nunchaku INT4 profile.
+
+    The installer owns environments/.qwen2511_int and models/qwen2511_int.
+    --non-interactive prevents a second console selection prompt because the
+    desired profile was already selected in Optional Installs.
+    """
+    script = _find_qwen2511_int4_installer(root)
+    if script is None:
+        return None
+    py = _venv_python(root)
+    if py is None or not py.exists():
+        return None
+    args = [
+        "-u",
+        str(script),
+        "--root",
+        str(root),
+        "--model",
+        model_key,
+        "--non-interactive",
+    ]
+    return (str(py), args, root)
+
+
+def _run_qwen2511_int4_recommended(root: Path) -> Optional[Tuple[str, List[str], Path]]:
+    return _run_qwen2511_int4(root, "recommended")
+
+
+def _run_qwen2511_int4_fastest(root: Path) -> Optional[Tuple[str, List[str], Path]]:
+    return _run_qwen2511_int4(root, "fastest")
+
+
+def _run_qwen2511_int4_best_low_step(root: Path) -> Optional[Tuple[str, List[str], Path]]:
+    return _run_qwen2511_int4(root, "best-low-step")
+
+
+def _run_qwen2511_int4_fidelity(root: Path) -> Optional[Tuple[str, List[str], Path]]:
+    return _run_qwen2511_int4(root, "fidelity")
+
+
 
 def _find_ideogram4_gguf_installer(root: Path) -> Optional[Path]:
     """Return the Ideogram 4 GGUF installer script when present."""
@@ -938,13 +1262,18 @@ def _run_sdxl_juggernaut(root: Path) -> Optional[Tuple[str, List[str], Path]]:
     return (str(py), ["-u", str(script)], root / "scripts")
 
 
-def _run_background_remover_inpainter(root: Path) -> Optional[Tuple[str, List[str], Path]]:
+def _run_background_removal_models(root: Path) -> Optional[Tuple[str, List[str], Path]]:
     script = root / "presets" / "extra_env" / "background_download.py"
     py = _venv_python(root)
     if (not script.exists()) or (py is None):
         return None
-    # Run from root so the script can resolve relative paths consistently.
+    # Downloads only ONNX model files into models/bg.
+    # No extra env is installed here; background removal uses the main FrameVision env.
     return (str(py), ["-u", str(script)], root)
+
+
+# Backwards-compatible internal name; the install now downloads background-removal models only.
+_run_background_remover_inpainter = _run_background_removal_models
 
 
 def _run_sdxl_inpaint_env(root: Path) -> Optional[Tuple[str, List[str], Path]]:
@@ -981,6 +1310,7 @@ from pathlib import Path
 
 root = Path(sys.argv[1]).resolve()
 target = Path(sys.argv[2]).resolve()
+shared = root / "models" / "shared"
 quant = sys.argv[3].strip()
 
 GGUF_REPO = "https://huggingface.co/vantagewithai/FireRed-Image-Edit-1.1-GGUF/resolve/main"
@@ -989,13 +1319,14 @@ MMPROJ_URL = "https://huggingface.co/QuantStack/Qwen-Image-Edit-GGUF/resolve/mai
 VAE_URL = "https://huggingface.co/Comfy-Org/Qwen-Image_ComfyUI/resolve/main/split_files/vae/qwen_image_vae.safetensors?download=1"
 
 files = [
-    (f"{GGUF_REPO}/FireRed-Image-Edit-1.1-{quant}.gguf?download=1", f"FireRed-Image-Edit-1.1-{quant}.gguf"),
-    (VAE_URL, "qwen_image_vae.safetensors"),
-    (MMPROJ_URL, "Qwen2.5-VL-7B-Instruct-mmproj-BF16.gguf"),
-    (TEXT_ENCODER_URL, "Qwen2.5-VL-7B-Instruct-UD-Q4_K_XL.gguf"),
+    (f"{GGUF_REPO}/FireRed-Image-Edit-1.1-{quant}.gguf?download=1", target / f"FireRed-Image-Edit-1.1-{quant}.gguf"),
+    (VAE_URL, target / "qwen_image_vae.safetensors"),
+    (MMPROJ_URL, shared / "Qwen2.5-VL-7B-Instruct-mmproj-BF16.gguf"),
+    (TEXT_ENCODER_URL, shared / "Qwen2.5-VL-7B-Instruct-UD-Q4_K_XL.gguf"),
 ]
 
 target.mkdir(parents=True, exist_ok=True)
+shared.mkdir(parents=True, exist_ok=True)
 headers = {"User-Agent": "FrameVision Optional Installs/1.0"}
 
 def remote_size(url: str):
@@ -1068,8 +1399,8 @@ def download(url: str, dest: Path) -> None:
 print("[INFO] FireRed 1.1 GGUF download started", flush=True)
 print(f"[INFO] target folder: {target}", flush=True)
 print(f"[INFO] selected quant: {quant}", flush=True)
-for url, name in files:
-    download(url, target / name)
+for url, dest in files:
+    download(url, dest)
 print("[DONE] FireRed 1.1 GGUF files are ready.", flush=True)
 """
 
@@ -1126,14 +1457,162 @@ def _run_firered_q8(root: Path) -> Optional[Tuple[str, List[str], Path]]:
 
 
 
+
+def _run_mage_models(root: Path, models: str) -> Optional[Tuple[str, List[str], Path]]:
+    """Install/repair the shared Mage environment and selected official checkpoint(s)."""
+    script = root / "presets" / "extra_env" / "Mage_edit.py"
+    if not script.exists():
+        return None
+    py = _venv_python(root)
+    if py is None or (not py.exists()):
+        return None
+    args = [
+        "-u",
+        str(script),
+        "--root",
+        str(root),
+        "--repair",
+        "--models",
+        str(models),
+    ]
+    return (str(py), args, root)
+
+
+def _run_mage_flow_turbo(root: Path) -> Optional[Tuple[str, List[str], Path]]:
+    return _run_mage_models(root, "turbo")
+
+
+def _run_mage_flow_edit_turbo(root: Path) -> Optional[Tuple[str, List[str], Path]]:
+    return _run_mage_models(root, "edit-turbo")
+
+
+def _run_mage_flow_edit(root: Path) -> Optional[Tuple[str, List[str], Path]]:
+    return _run_mage_models(root, "edit")
+
+def _run_ostris_lora_trainer(root: Path) -> Optional[Tuple[str, List[str], Path]]:
+    """Install/repair the Ostris AI Toolkit backend used by FrameVision's LoRA Trainer.
+
+    The installer keeps its normal GUI when launched directly. Optional Installs uses
+    --auto-install so repo/environment setup runs inside this dialog's process/log.
+    """
+    script = root / "presets" / "extra_env" / "ostris_install.py"
+    if not script.exists():
+        return None
+    py = _venv_python(root)
+    if py is None or not py.exists():
+        return None
+    return (str(py), ["-u", str(script), "--auto-install"], root)
+
+
+def _run_ltx25_action(root: Path, action: str) -> Optional[Tuple[str, List[str], Path]]:
+    """Run one action from the unified LTX 2.5 installer.
+
+    The installer owns UV bootstrap, dedicated environments, repositories, models,
+    ConvRot's isolated ComfyUI backend, and the optional Licon MSR model.
+    """
+    script = root / "presets" / "extra_env" / "ltx2_5_install.py"
+    if not script.exists():
+        return None
+    py = _venv_python(root)
+    if py is None or not py.exists():
+        return None
+    return (str(py), ["-u", str(script), "--root", str(root), "--action", str(action)], root)
+
+
+def _run_ltx25_fp16(root: Path) -> Optional[Tuple[str, List[str], Path]]:
+    return _run_ltx25_action(root, "install-fp16")
+
+
+def _run_ltx25_w4a8(root: Path) -> Optional[Tuple[str, List[str], Path]]:
+    return _run_ltx25_action(root, "install-w4a8")
+
+
+def _run_ltx25_int4(root: Path) -> Optional[Tuple[str, List[str], Path]]:
+    return _run_ltx25_action(root, "install-int4")
+
+
+def _run_ltx25_msr(root: Path) -> Optional[Tuple[str, List[str], Path]]:
+    return _run_ltx25_action(root, "install-msr")
+
+
+def _run_h3_image(root: Path, args: List[str]) -> Optional[Tuple[str, List[str], Path]]:
+    script = root / "presets" / "extra_env" / "install_h3_image.bat"
+    if not script.is_file():
+        return None
+    program, base_args, cwd = _cmd_call_bat(script, root)
+    return program, base_args + args, cwd
+
+
+def _run_h3_image_full(root: Path) -> Optional[Tuple[str, List[str], Path]]:
+    return _run_h3_image(root, ["--backend", "--models", "w4a8", "--encoder", "nvfp4"])
+
+
+def _run_h3_image_backend(root: Path) -> Optional[Tuple[str, List[str], Path]]:
+    return _run_h3_image(root, ["--backend"])
+
+
 def _default_installs() -> List[OptionalInstall]:
     # Titles/descriptions copied from install_menu.bat "extra options" page.
     return [
+        OptionalInstall(
+            key="ostris_lora_trainer",
+            title="Ostris AI Toolkit / LoRA Trainer",
+            description=(
+                "Installs or repairs the dedicated Ostris AI Toolkit training backend used by FrameVision's LoRA Trainer. "
+                "Downloads the ai-toolkit repository into models/ostris/ai-toolkit and creates environments/.ostris."
+            ),
+            runner=_run_ostris_lora_trainer,
+        ),
+        OptionalInstall(
+            key="ltx25_fp16",
+            title="LTX 2.5 Full FP16 / BF16",
+            description=(
+                "Installs or repairs the native LTX 2.5 distilled BF16 runtime using UV. "
+                "Uses environments/ltx25 and models/ltx-2.5, including the official LTX repo and required distilled model files."
+            ),
+            runner=_run_ltx25_fp16,
+        ),
+        OptionalInstall(
+            key="ltx25_w4a8",
+            title="LTX 2.5 W4A8 ConvRot (recommended)",
+            description=(
+                "Installs or repairs the W4A8 ConvRot model, shared ConvRot UV environment and its isolated ComfyUI backend. "
+                "Uses environments/ltx25_convrot and models/ltx_2_5_convrot."
+            ),
+            runner=_run_ltx25_w4a8,
+        ),
+        OptionalInstall(
+            key="ltx25_int4",
+            title="LTX 2.5 INT4 ConvRot",
+            description=(
+                "Installs or repairs the INT4 ConvRot model in the shared ConvRot runtime/model tree and ensures the isolated ComfyUI backend is present."
+            ),
+            runner=_run_ltx25_int4,
+        ),
+        OptionalInstall(
+            key="ltx25_msr",
+            title="LTX 2.5 Licon MSR addon",
+            description=(
+                "Downloads the Licon Multiple-Subject-Reference model into models/ltx-2.5/msr. "
+                "This is an add-on for the native LTX 2.5 install and does not create another environment."
+            ),
+            runner=_run_ltx25_msr,
+        ),
         OptionalInstall(
             key="qwen3tts",
             title="Qwen3-TTS-12Hz-1.7B-CustomVoice",
             description="Qwen 3 Text to speech. Installs environment + Qwen TTS Custom Voice model.",
             runner=_run_qwen3tts,
+        ),
+        OptionalInstall(
+            key="dotstts",
+            title="dots.tts Text to Speech",
+            description=(
+                "Installs the dots.tts conda environment, repo and turbo model. "
+                "Total disk space is about 16 GB. Needs less than 8 GB VRAM for small text fragments, "
+                "but VRAM use can rise quickly when adding too much text."
+            ),
+            runner=_run_dotstts,
         ),
         OptionalInstall(
             key="qwen3tts_models",
@@ -1160,6 +1639,16 @@ OptionalInstall(
             runner=_run_wan22_turbo,
         ),
         OptionalInstall(
+            key="ltx23_sdnq_int4",
+            title="LTX 2.3 Distilled 1.1 SDNQ INT4 (default for low VRAM)",
+            description=(
+                "Installs or repairs the shared portable .ltx23 runtime and downloads the complete split OzzyGT SDNQ INT4 repository. "
+                "Includes the quantized transformer and text encoder and stores the model in models/ltx23_int4. "
+                "Uses less disk, DDR RAM and VRAM than INT8, but remains the more experimental quality/speed option."
+            ),
+            runner=_run_ltx23_sdnq_int4,
+        ),
+        OptionalInstall(
             key="ltx23",
             title="LTX 2.3 FP16 Text/Image to Video (For RTX 30XX series)",
             description=(
@@ -1183,11 +1672,64 @@ OptionalInstall(
             description="Installs with Distilled 8 step 480p model, other models will be downloaded directly in the app at first time use",
             runner=_run_hunyuan15,
         ),
+
+        OptionalInstall(
+            key="bernini_r_1p3b",
+            title="Bernini-R 1.3B",
+            description=(
+                "1.3B is the Low(er) VRAM version of Bernini 14B. "
+                "It can do small edits in video but no complete inpainting. "
+                "It can also be used for image editing (fast and low VRAM), text to image, and text to video."
+            ),
+            runner=_run_bernini_r_1p3b,
+        ),
         OptionalInstall(
             key="hiar",
             title="Hiar wan 2.1 long format Video",
             description="Experimental model for long consistency, about 20 gigabyte for model + repo. Enabling this optional install checks existing files and installs/downloads everything needed to get started.",
             runner=_run_hiar,
+        ),
+        OptionalInstall(
+            key="h3_image_full",
+            title="MiniMax H3 Image · Full install (W4A8 + NVFP4)",
+            description="Text to image and editing. Installs the dedicated CUDA 13 ComfyUI backend, W4A8 diffusion model, NVFP4 text encoder and FP16 VAE. Large download; existing files are reused.",
+            runner=_run_h3_image_full,
+        ),
+        OptionalInstall(
+            key="h3_image_backend",
+            title="MiniMax H3 Image · Install / repair backend only",
+            description="Install or upgrade the dedicated H3 Image CUDA 13 environment and backend without downloading checkpoints. Keeps existing model files.",
+            runner=_run_h3_image_backend,
+        ),
+        OptionalInstall(
+            key="mage_flow_turbo",
+            title="Mage-Flow Turbo · Text to Image · 4 steps",
+            description=(
+                "Fast 4B BF16 text-to-image model. Installs or reuses the shared "
+                "environments/.mage_edit runtime and official Mage repository, then downloads "
+                "microsoft/Mage-Flow-Turbo into models/mage_edit/Mage-Flow-Turbo."
+            ),
+            runner=_run_mage_flow_turbo,
+        ),
+        OptionalInstall(
+            key="mage_flow_edit_turbo",
+            title="Mage-Flow Edit Turbo · Image Edit · 4 steps",
+            description=(
+                "Fast 4B BF16 image-editing model using the official four-step Turbo preset. "
+                "Installs or reuses environments/.mage_edit and stores the checkpoint in "
+                "models/mage_edit/Mage-Flow-Edit-Turbo."
+            ),
+            runner=_run_mage_flow_edit_turbo,
+        ),
+        OptionalInstall(
+            key="mage_flow_edit",
+            title="Mage-Flow Edit · Image Edit · 30 steps · higher quality",
+            description=(
+                "RL-aligned 4B BF16 image editor. Slower than Edit Turbo but intended for "
+                "higher-quality edits at 30 steps / CFG 5. Shares environments/.mage_edit and "
+                "downloads into models/mage_edit/Mage-Flow-Edit."
+            ),
+            runner=_run_mage_flow_edit,
         ),
         OptionalInstall(
             key="lens_turbo_u4",
@@ -1200,6 +1742,79 @@ OptionalInstall(
             title="Lens Turbo U4 download model cache",
             description="Optional extra step: downloads the Lens Turbo U4 model files into FrameVision's portable models/lens Hugging Face cache now, so first use can run offline/faster. Also refreshes the kernel cache.",
             runner=_run_lens_turbo_u4_model_cache,
+        ),
+
+        OptionalInstall(
+            key="krea2_gguf_q3ks",
+            title="Krea 2 Turbo GGUF (Q3_K_S)",
+            description="Lowest VRAM / smallest Turbo GGUF. Downloads selected Turbo GGUF plus newest sd-cli, VAE and Qwen3-VL text encoder without extra prompts.",
+            runner=_run_krea2_gguf_q3ks,
+        ),
+        OptionalInstall(
+            key="krea2_gguf_q3km",
+            title="Krea 2 Turbo GGUF (Q3_K_M)",
+            description="Low VRAM Turbo GGUF. Downloads selected Turbo GGUF plus newest sd-cli, VAE and Qwen3-VL text encoder without extra prompts.",
+            runner=_run_krea2_gguf_q3km,
+        ),
+        OptionalInstall(
+            key="krea2_gguf_q4km",
+            title="Krea 2 Turbo GGUF (Q4_K_M good default)",
+            description="Good default. Fast and low VRAM. Downloads selected Turbo GGUF plus newest sd-cli, VAE and Qwen3-VL text encoder without extra prompts.",
+            runner=_run_krea2_gguf_q4km,
+        ),
+        OptionalInstall(
+            key="krea2_gguf_q5ks",
+            title="Krea 2 Turbo GGUF (Q5_K_S)",
+            description="Higher quality / larger than Q4. Downloads selected Turbo GGUF plus newest sd-cli, VAE and Qwen3-VL text encoder without extra prompts.",
+            runner=_run_krea2_gguf_q5ks,
+        ),
+        OptionalInstall(
+            key="krea2_gguf_q6k",
+            title="Krea 2 Turbo GGUF (Q6_K)",
+            description="Larger Turbo GGUF. Downloads selected Turbo GGUF plus newest sd-cli, VAE and Qwen3-VL text encoder without extra prompts.",
+            runner=_run_krea2_gguf_q6k,
+        ),
+        OptionalInstall(
+            key="krea2_gguf_q8",
+            title="Krea 2 Turbo GGUF (Q8_0)",
+            description="Best quality / largest Turbo GGUF. Downloads selected Turbo GGUF plus newest sd-cli, VAE and Qwen3-VL text encoder without extra prompts.",
+            runner=_run_krea2_gguf_q8,
+        ),
+        OptionalInstall(
+            key="boogu_gguf_q4",
+            title="Boogu Image & edit  GGUF (Q4 good default)",
+            description="Boogu text to image and Image edit GGUF files, good default = Q4. Downloads Turbo V2 + Edit GGUF files plus newest sd-cli, VAE, text encoder and mmproj without extra prompts.",
+            runner=_run_boogu_gguf_q4,
+        ),
+        OptionalInstall(
+            key="boogu_gguf_q5",
+            title="Boogu Image GGUF a edit (Q5)",
+            description="Boogu text to image and Image edit GGUF files. Higher quality / larger than Q4. Downloads Turbo V2 + Edit GGUF files plus newest sd-cli, VAE, text encoder and mmproj without extra prompts.",
+            runner=_run_boogu_gguf_q5,
+        ),
+        OptionalInstall(
+            key="boogu_gguf_q8",
+            title="Boogu Image & edit GGUF (Q8)",
+            description="Boogu text to image and Image edit GGUF files. Best quality / largest. Downloads Turbo V2 + Edit GGUF files plus newest sd-cli, VAE, text encoder and mmproj without extra prompts.",
+            runner=_run_boogu_gguf_q8,
+        ),
+        OptionalInstall(
+            key="boogu_edit_turbo_gguf_q4",
+            title="Boogu Edit Turbo GGUF (Q4 good default)",
+            description="Fast 4-step Boogu image editing model. Downloads the Edit-Turbo Q4_1 GGUF plus newest sd-cli, VAE, text encoder and mmproj without extra prompts.",
+            runner=_run_boogu_edit_turbo_gguf_q4,
+        ),
+        OptionalInstall(
+            key="boogu_edit_turbo_gguf_q5",
+            title="Boogu Edit Turbo GGUF (Q5)",
+            description="Fast 4-step Boogu image editing model. Higher quality / larger than Q4. Downloads the Edit-Turbo Q5_1 GGUF plus newest sd-cli, VAE, text encoder and mmproj without extra prompts.",
+            runner=_run_boogu_edit_turbo_gguf_q5,
+        ),
+        OptionalInstall(
+            key="boogu_edit_turbo_gguf_q8",
+            title="Boogu Edit Turbo GGUF (Q8)",
+            description="Fast 4-step Boogu image editing model. Best quality / largest. Downloads the Edit-Turbo Q8_0 GGUF plus newest sd-cli, VAE, text encoder and mmproj without extra prompts.",
+            runner=_run_boogu_edit_turbo_gguf_q8,
         ),
         OptionalInstall(
             key="hidream_edit_base",
@@ -1284,6 +1899,43 @@ OptionalInstall(
             title="Qwen2512 GGUF (Q8)",
             description="Best quality / largest GGUF. Needs the most VRAM.",
             runner=_run_qwen2512_q8,
+        ),
+        OptionalInstall(
+            key="qwen2511_int4_recommended",
+            title="Qwen2511 Image Edit INT4 Lightning (Recommended · quality R64 · 4 steps)",
+            description=(
+                "Nunchaku INT4 for RTX 30XX and 40XX cards. Recommended balance of speed, "
+                "VRAM use and edit quality. RTX 50XX users should choose one of the GGUF "
+                "installs below because these INT4 checkpoints are not compatible with Blackwell."
+            ),
+            runner=_run_qwen2511_int4_recommended,
+        ),
+        OptionalInstall(
+            key="qwen2511_int4_fastest",
+            title="Qwen2511 Image Edit INT4 Lightning (Fastest / lowest footprint · R32 · 4 steps)",
+            description=(
+                "Fastest Nunchaku INT4 choice and the smallest-rank low-VRAM baseline for RTX "
+                "30XX and 40XX cards. RTX 50XX users should choose a Qwen2511 GGUF install below."
+            ),
+            runner=_run_qwen2511_int4_fastest,
+        ),
+        OptionalInstall(
+            key="qwen2511_int4_best_low_step",
+            title="Qwen2511 Image Edit INT4 Lightning (Best low-step · quality R128 · 4 steps)",
+            description=(
+                "Highest-rank four-step INT4 quality choice for RTX 30XX and 40XX cards. Larger "
+                "than the R32/R64 files but still uses only four steps. RTX 50XX should use GGUF."
+            ),
+            runner=_run_qwen2511_int4_best_low_step,
+        ),
+        OptionalInstall(
+            key="qwen2511_int4_fidelity",
+            title="Qwen2511 Image Edit INT4 Lightning (Best measured fidelity · R128 · 8 steps)",
+            description=(
+                "Eight-step INT4 option for stronger measured source fidelity when the four-step "
+                "models are not enough. Intended mainly for RTX 30XX and 40XX; RTX 50XX should use GGUF."
+            ),
+            runner=_run_qwen2511_int4_fidelity,
         ),
         OptionalInstall(
             key="qwen2511_q3",
@@ -1647,9 +2299,15 @@ OptionalInstall(
         ),
                 OptionalInstall(
             key="bgrem_inpaint",
-            title="Background remover and inpainter",
-            description="VRAM: 6–8GB recommended. Downloads sdxl Juggernaut inpaint model (~6.5GB disk).",
-            runner=_run_background_remover_inpainter,
+            title="Background removal models (no env)",
+            description="Downloads only the MODNet and BiRefNet ONNX background-removal models into models/bg. No extra Python environment is installed or required for this option.",
+            runner=_run_background_removal_models,
+        ),
+        OptionalInstall(
+            key="sdxl_inpaint_env",
+            title="SDXL Inpainter environment",
+            description="Separate optional install for the SDXL/Juggernaut inpaint tool. Background removal keeps working without this environment; install this only when you want to use the SDXL inpainter workflow.",
+            runner=_run_sdxl_inpaint_env,
         ),
 OptionalInstall(
             key="sdxljugg",
@@ -1666,7 +2324,12 @@ OptionalInstall(
 # These folders are safe to delete when re-installing an optional component:
 # they contain only the Python environment, not the downloaded model weights.
 _ENV_DIR_BY_KEY = {
+    "ostris_lora_trainer": Path("environments") / ".ostris",
+    "ltx25_fp16": Path("environments") / "ltx25",
+    "ltx25_w4a8": Path("environments") / "ltx25_convrot",
+    "ltx25_int4": Path("environments") / "ltx25_convrot",
     "qwen3tts": Path("environments") / ".qwen3tts",
+    "dotstts": Path("environments") / ".dots_tts",
     "whisper": Path("environments") / ".whisper",
     "ace15": Path("environments") / ".ace_15",
     "hunyuan15": Path("environments") / ".hunyuan15_official",
@@ -1679,6 +2342,10 @@ _ENV_DIR_BY_KEY = {
     "wan22_turbo": Path("environments") / ".wan22_i2v",
     "zimage": Path("environments") / ".images_models",
     "chroma": Path("environments") / ".images_models",
+    "mage_flow_turbo": Path("environments") / ".mage_edit",
+    "mage_flow_edit_turbo": Path("environments") / ".mage_edit",
+    "mage_flow_edit": Path("environments") / ".mage_edit",
+    "mage_models": Path("environments") / ".mage_edit",
     "hidream_edit_base": Path("environments") / ".hidream_dev",
     "hidream_edit_dev": Path("environments") / ".hidream_dev",
     "hidream_edit_dev_2604_bf16": Path("environments") / ".hidream_dev",
@@ -1688,6 +2355,10 @@ _ENV_DIR_BY_KEY = {
     "hidream_edit_both_fp8": Path("environments") / ".hidream_dev",
     "hidream_edit_all": Path("environments") / ".hidream_dev",
     "sdxl_inpaint_env": Path("environments") / ".sdxl_inpaint",
+    "qwen2511_int4_recommended": Path("environments") / ".qwen2511_int",
+    "qwen2511_int4_fastest": Path("environments") / ".qwen2511_int",
+    "qwen2511_int4_best_low_step": Path("environments") / ".qwen2511_int",
+    "qwen2511_int4_fidelity": Path("environments") / ".qwen2511_int",
     # Not on the UI list yet, but reserved for future use.
     "comfui": Path(".comfui_env"),
 }
@@ -1858,6 +2529,7 @@ class OptionalInstallsDialog(QtWidgets.QDialog):
         self.setWindowModality(QtCore.Qt.NonModal)
 
         self.root_dir: Path = (root_dir or _root_from_this_file()).resolve()
+        self._shared_cleanup_notes: List[str] = _cleanup_shared_model_files(self.root_dir)
         self.installs: List[OptionalInstall] = _default_installs()
 
         self._process: Optional[QtCore.QProcess] = None
@@ -1968,10 +2640,13 @@ class OptionalInstallsDialog(QtWidgets.QDialog):
             is_hunyuan15_extra = opt.key.startswith("hunyuan15_") and opt.key != "hunyuan15"
             is_hidream_extra = opt.key.startswith("hidream_edit_")
             is_ideogram4_extra = opt.key.startswith("ideogram4_") and opt.key != "ideogram4_runtime"
+            is_boogu_extra = opt.key.startswith("boogu_gguf_") or opt.key.startswith("boogu_edit_turbo_gguf_")
+            is_krea2_extra = opt.key.startswith("krea2_gguf_")
+            is_mage_extra = opt.key.startswith("mage_flow_")
 
             row = _OptionRow(
                 opt,
-                indent=(26 if (is_zimage_extra or is_qwen_extra or is_qwen3tts_extra or is_seedvr2_extra or is_hunyuan15_extra or is_hidream_extra or is_ideogram4_extra) else 0),
+                indent=(26 if (is_zimage_extra or is_qwen_extra or is_qwen3tts_extra or is_seedvr2_extra or is_hunyuan15_extra or is_hidream_extra or is_ideogram4_extra or is_boogu_extra or is_krea2_extra or is_mage_extra) else 0),
             )
 
             if is_zimage_extra:
@@ -1988,6 +2663,12 @@ class OptionalInstallsDialog(QtWidgets.QDialog):
                 row.toggled.connect(lambda checked, k=opt.key: self._on_ideogram4_model_toggled(k, checked))
             if opt.key.startswith("hidream_edit_"):
                 row.toggled.connect(lambda checked, k=opt.key: self._on_hidream_edit_model_toggled(k, checked))
+            if opt.key.startswith("boogu_gguf_") or opt.key.startswith("boogu_edit_turbo_gguf_"):
+                row.toggled.connect(lambda checked, k=opt.key: self._on_boogu_gguf_toggled(k, checked))
+            if opt.key.startswith("krea2_gguf_"):
+                row.toggled.connect(lambda checked, k=opt.key: self._on_krea2_gguf_toggled(k, checked))
+            if opt.key.startswith("mage_flow_"):
+                row.toggled.connect(lambda checked, k=opt.key: self._on_mage_model_toggled(k, checked))
 
             if is_seedvr2_extra:
                 row.toggled.connect(lambda checked, k=opt.key: self._on_seedvr2_model_toggled(k, checked))
@@ -2012,13 +2693,34 @@ class OptionalInstallsDialog(QtWidgets.QDialog):
         # ---- Video models
         opts_lay.addWidget(_mk_section_label("Video models"))
 
-        for k in ("wan22_turbo", "ltx23", "ltx23_fp8", "hunyuan15", "hiar"):
+        for k in (
+            "wan22_turbo",
+            "ltx25_w4a8",
+            "ltx25_int4",
+            "ltx25_fp16",
+            "ltx25_msr",
+            "ltx23",
+            "ltx23_fp8",
+            "ltx23_sdnq_int8",
+            "ltx23_sdnq_int4",
+            "hunyuan15",
+            "bernini_r_1p3b",
+            "hiar",
+        ):
             opt = by_key.get(k)
             if opt:
                 _add_opt(opt, opts_lay)
 
         # ---- Image models
         opts_lay.addWidget(_mk_section_label("Image models"))
+
+        # MiniMax H3 Image group (collapsible)
+        h3_sec = _CollapsibleSection("MiniMax H3 Image · Text to Image / Image Edit", start_collapsed=True)
+        self._h3_image_section = h3_sec
+        h3_lay = h3_sec.layout_content()
+        for k in ("h3_image_full", "h3_image_backend"):
+            _add_opt(by_key[k], h3_lay)
+        opts_lay.addWidget(h3_sec)
 
         # Lens Turbo U4 group (collapsible)
         lens_sec = _CollapsibleSection("Lens Turbo U4 Text to Image", start_collapsed=True)
@@ -2043,6 +2745,48 @@ class OptionalInstallsDialog(QtWidgets.QDialog):
                 _add_opt(opt, chroma_lay)
 
         opts_lay.addWidget(chroma_sec)
+
+        # Microsoft Mage-Flow group (collapsible)
+        mage_sec = _CollapsibleSection("Microsoft Mage-Flow Text to Image / Image Edit", start_collapsed=True)
+        mage_lay = mage_sec.layout_content()
+
+        _add_group_label("BF16 models sharing one Mage environment (select one or more)", mage_lay)
+        for k in ("mage_flow_turbo", "mage_flow_edit_turbo", "mage_flow_edit"):
+            opt = by_key.get(k)
+            if opt:
+                _add_opt(opt, mage_lay)
+
+        opts_lay.addWidget(mage_sec)
+
+        # Krea 2 Turbo GGUF group (collapsible)
+        krea2_sec = _CollapsibleSection("Krea 2 Turbo GGUF Text to Image", start_collapsed=True)
+        krea2_lay = krea2_sec.layout_content()
+
+        _add_group_label("Turbo GGUF model (choose one)", krea2_lay)
+        for k in ("krea2_gguf_q3ks", "krea2_gguf_q3km", "krea2_gguf_q4km", "krea2_gguf_q5ks", "krea2_gguf_q6k", "krea2_gguf_q8"):
+            opt = by_key.get(k)
+            if opt:
+                _add_opt(opt, krea2_lay)
+
+        opts_lay.addWidget(krea2_sec)
+
+        # Boogu Image GGUF group (collapsible)
+        boogu_sec = _CollapsibleSection("Boogu Image GGUF Text to Image / Image Edit", start_collapsed=True)
+        boogu_lay = boogu_sec.layout_content()
+
+        _add_group_label("Turbo V2 + Edit GGUF models (choose one)", boogu_lay)
+        for k in ("boogu_gguf_q4", "boogu_gguf_q5", "boogu_gguf_q8"):
+            opt = by_key.get(k)
+            if opt:
+                _add_opt(opt, boogu_lay)
+
+        _add_group_label("Edit-Turbo GGUF model (choose one)", boogu_lay)
+        for k in ("boogu_edit_turbo_gguf_q4", "boogu_edit_turbo_gguf_q5", "boogu_edit_turbo_gguf_q8"):
+            opt = by_key.get(k)
+            if opt:
+                _add_opt(opt, boogu_lay)
+
+        opts_lay.addWidget(boogu_sec)
 
         # HiDream group (collapsible)
         hidream_sec = _CollapsibleSection("HiDream", start_collapsed=True)
@@ -2073,7 +2817,18 @@ class OptionalInstallsDialog(QtWidgets.QDialog):
         qwen_lay = qwen_sec.layout_content()
 
         # Qwen Edit 2511
-        _add_group_label("Qwen Edit 2511", qwen_lay)
+        _add_group_label("Qwen Edit 2511 · Nunchaku INT4 (RTX 30XX / 40XX)", qwen_lay)
+        for k in (
+            "qwen2511_int4_recommended",
+            "qwen2511_int4_fastest",
+            "qwen2511_int4_best_low_step",
+            "qwen2511_int4_fidelity",
+        ):
+            opt = by_key.get(k)
+            if opt:
+                _add_opt(opt, qwen_lay)
+
+        _add_group_label("Qwen Edit 2511 · GGUF (choose this for RTX 50XX)", qwen_lay)
         for k in ("qwen2511_q3", "qwen2511_q4km", "qwen2511_q5km", "qwen2511_q6k", "qwen2511_q8"):
             opt = by_key.get(k)
             if opt:
@@ -2198,6 +2953,7 @@ class OptionalInstallsDialog(QtWidgets.QDialog):
         # Keep SeedVR2 close to GFPGAN (requested: "bottom" grouping).
         for k in (
             "bgrem_inpaint",
+            "sdxl_inpaint_env",
             "sdxljugg",
             "gfpgan",
             "seedvr2_env",
@@ -2219,6 +2975,14 @@ class OptionalInstallsDialog(QtWidgets.QDialog):
             if opt:
                 _add_opt(opt, opts_lay)
 
+        # ---- AI training
+        opts_lay.addWidget(_mk_section_label("AI training"))
+
+        for k in ("ostris_lora_trainer",):
+            opt = by_key.get(k)
+            if opt:
+                _add_opt(opt, opts_lay)
+
         # ---- Utilities
         opts_lay.addWidget(_mk_section_label("Utilities"))
 
@@ -2232,6 +2996,7 @@ class OptionalInstallsDialog(QtWidgets.QDialog):
         opts_lay.addStretch(1)
 
         scroll = QtWidgets.QScrollArea()
+        self._options_scroll = scroll
 
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
@@ -2249,6 +3014,8 @@ class OptionalInstallsDialog(QtWidgets.QDialog):
         self.log = QtWidgets.QPlainTextEdit()
         self.log.setReadOnly(True)
         self.log.setPlaceholderText("Install log will appear here...")
+        if self._shared_cleanup_notes:
+            self.log.appendPlainText(f"[cleanup] moved {len(self._shared_cleanup_notes)} shared model file(s) to models/shared")
 
         # Log tools (below progress bar)
         self.auto_continue_chk = QtWidgets.QCheckBox('Auto-continue when installer says "Press any key to continue"')
@@ -2540,6 +3307,12 @@ class OptionalInstallsDialog(QtWidgets.QDialog):
 
         k = (getattr(opt, "key", "") or "").strip()
 
+        # Qwen2511 Nunchaku INT4 owns a dedicated Python environment and must use
+        # the normal keep/delete/reinstall prompt. Check it before the broader
+        # qwen2511_ GGUF rule below.
+        if k.startswith("qwen2511_int4_"):
+            return (self.root_dir / "environments" / ".qwen2511_int").resolve()
+
         # Qwen2511/Qwen2512 GGUF installs download model files and use the Qwen sd-cli bin.
         # They do not own a Python environment, so do not show an env delete/reinstall prompt.
         if k == "qwen2512" or k.startswith("qwen2512_") or k.startswith("qwen2511_"):
@@ -2813,6 +3586,58 @@ class OptionalInstallsDialog(QtWidgets.QDialog):
         self._toast("Qwen 3 TTS models will download when you press Start (env install only needed once).")
 
 
+    def _on_krea2_gguf_toggled(self, key: str, checked: bool) -> None:
+        """Keep Krea 2 Turbo GGUF quant selection sane and warn when downloader is missing."""
+        if not checked:
+            return
+
+        try:
+            for k, row in getattr(self, "_row_by_key", {}).items():
+                if k.startswith("krea2_gguf_") and k != key and row.is_checked():
+                    row.set_checked(False)
+        except Exception:
+            pass
+
+        script = _find_krea2_downloader_script(self.root_dir)
+        if script is None:
+            self._toast("Missing downloader: presets/extra_env/download_krea2_turbo.py")
+            return
+
+        py = _venv_python(self.root_dir)
+        if py is None or (not py.exists()):
+            self._toast("Python .venv not found. Run the main installer first so FrameVision creates .venv.")
+            return
+
+        self._toast("Krea 2 will download the selected Turbo GGUF and shared runtime files when you press Start.")
+
+
+    def _on_boogu_gguf_toggled(self, key: str, checked: bool) -> None:
+        """Keep Boogu GGUF quant selection sane and warn when downloader is missing."""
+        if not checked:
+            return
+
+        try:
+            selected_group = "edit_turbo" if key.startswith("boogu_edit_turbo_gguf_") else "standard"
+            for k, row in getattr(self, "_row_by_key", {}).items():
+                row_group = "edit_turbo" if k.startswith("boogu_edit_turbo_gguf_") else ("standard" if k.startswith("boogu_gguf_") else "other")
+                if row_group == selected_group and k != key and row.is_checked():
+                    row.set_checked(False)
+        except Exception:
+            pass
+
+        script = _find_boogu_downloader_script(self.root_dir)
+        if script is None:
+            self._toast("Missing downloader: presets/extra_env/Boogu_download.py")
+            return
+
+        py = _venv_python(self.root_dir)
+        if py is None or (not py.exists()):
+            self._toast("Python .venv not found. Run the main installer first so FrameVision creates .venv.")
+            return
+
+        self._toast("Boogu will download the selected GGUF model files and shared runtime files when you press Start.")
+
+
     def _on_ideogram4_model_toggled(self, key: str, checked: bool) -> None:
         """Keep Ideogram 4 GGUF selections sane and warn when prerequisites are missing."""
         if not checked:
@@ -2843,6 +3668,28 @@ class OptionalInstallsDialog(QtWidgets.QDialog):
             self._toast("Ideogram 4 conditional GGUF will download when you press Start.")
         elif key.startswith("ideogram4_uncond_"):
             self._toast("Ideogram 4 unconditional GGUF will download when you press Start.")
+
+
+    def _on_mage_model_toggled(self, key: str, checked: bool) -> None:
+        """Check the shared Mage installer/env while allowing multiple model selections."""
+        if not checked:
+            return
+
+        script = self.root_dir / "presets" / "extra_env" / "Mage_edit.py"
+        if not script.exists():
+            self._toast("Mage installer missing: presets/extra_env/Mage_edit.py")
+            return
+
+        py = _venv_python(self.root_dir)
+        if py is None or (not py.exists()):
+            self._toast("Python .venv not found. Run the main installer first so FrameVision creates .venv.")
+            return
+
+        env_dir = (self.root_dir / "environments" / ".mage_edit").resolve()
+        if not env_dir.exists():
+            self._toast("Mage environment not found — it will be installed first.")
+        else:
+            self._toast("Mage will reuse the existing environment/repository and download only missing selected models.")
 
 
     def _on_hidream_edit_model_toggled(self, key: str, checked: bool) -> None:
@@ -2899,6 +3746,66 @@ class OptionalInstallsDialog(QtWidgets.QDialog):
         for opt in self.installs:
             if opt.key in checked_set:
                 ordered.append(opt)
+
+        # Both SDNQ checkboxes may be selected together. In that case run the
+        # LTX installer once with its sdnq-both mode instead of repairing the
+        # shared environment twice. The two separate UI entries remain useful
+        # when the user only wants one quant.
+        if {"ltx23_sdnq_int8", "ltx23_sdnq_int4"}.issubset(checked_set):
+            first_index = min(
+                i
+                for i, opt in enumerate(ordered)
+                if opt.key in {"ltx23_sdnq_int8", "ltx23_sdnq_int4"}
+            )
+            ordered = [
+                opt
+                for opt in ordered
+                if opt.key not in {"ltx23_sdnq_int8", "ltx23_sdnq_int4"}
+            ]
+            ordered.insert(
+                first_index,
+                OptionalInstall(
+                    key="ltx23_sdnq_both",
+                    title="LTX 2.3 Distilled 1.1 SDNQ INT8 + INT4",
+                    description=(
+                        "Installs or repairs the shared .ltx23 runtime and downloads both complete OzzyGT SDNQ repositories."
+                    ),
+                    runner=_run_ltx23_sdnq_both,
+                ),
+            )
+
+        # Mage model rows share one environment and source repository. Combine all
+        # selected checkpoints into one installer run so the existing-environment
+        # keep/delete prompt appears once and dependencies are not repaired repeatedly.
+        mage_key_to_token = {
+            "mage_flow_turbo": "turbo",
+            "mage_flow_edit_turbo": "edit-turbo",
+            "mage_flow_edit": "edit",
+        }
+        selected_mage_keys = [key for key in mage_key_to_token if key in checked_set]
+        if selected_mage_keys:
+            first_index = min(
+                i for i, opt in enumerate(ordered) if opt.key in selected_mage_keys
+            )
+            ordered = [opt for opt in ordered if opt.key not in selected_mage_keys]
+            model_tokens = tuple(mage_key_to_token[key] for key in selected_mage_keys)
+            labels = {
+                "turbo": "Text to Image Turbo",
+                "edit-turbo": "Edit Turbo",
+                "edit": "Edit 30-step",
+            }
+            ordered.insert(
+                first_index,
+                OptionalInstall(
+                    key="mage_models",
+                    title="Mage-Flow · " + " + ".join(labels[token] for token in model_tokens),
+                    description=(
+                        "Installs or reuses the shared .mage_edit environment and official Mage "
+                        "repository, then downloads every selected checkpoint in one pass."
+                    ),
+                    runner=lambda root, tokens=model_tokens: _run_mage_models(root, ",".join(tokens)),
+                ),
+            )
 
         # Qwen2511/Qwen2512 GGUF downloads do not auto-install a private Python env.
         # They only need the model files and the Qwen stable-diffusion.cpp bin folder.
@@ -3001,36 +3908,6 @@ class OptionalInstallsDialog(QtWidgets.QDialog):
         except Exception:
             pass
 
-
-        # SDXL inpaint env:
-        # If the user selects the Background remover + inpainter optional install,
-        # run the SDXL inpaint environment installer first (so dependencies exist),
-        # and use the same env "keep / delete & reinstall" strategy as other installs.
-        # New location: <root>/environments/.sdxl_inpaint/
-        self._auto_added_sdxl_inpaint_env = False
-        try:
-            if "bgrem_inpaint" in checked_set:
-                if not any(o.key == "sdxl_inpaint_env" for o in ordered):
-                    env_opt = OptionalInstall(
-                        key="sdxl_inpaint_env",
-                        title="SDXL Inpaint environment (required)",
-                        description="Creates: environments/.sdxl_inpaint/ (conda env + dependencies for SDXL inpaint).",
-                        runner=_run_sdxl_inpaint_env,
-                    )
-                    # Insert right before the bgrem_inpaint step (keeps the run order obvious).
-                    first_idx = None
-                    for i, opt in enumerate(ordered):
-                        if opt.key == "bgrem_inpaint":
-                            first_idx = i
-                            break
-                    if first_idx is None:
-                        ordered.insert(0, env_opt)
-                    else:
-                        ordered.insert(first_idx, env_opt)
-                    self._auto_added_sdxl_inpaint_env = True
-        except Exception:
-            pass
-
         return ordered
 
     # ---- run control
@@ -3061,8 +3938,6 @@ class OptionalInstallsDialog(QtWidgets.QDialog):
         self._append_line("=== Starting optional installs ===")
         if getattr(self, "_auto_added_zimage_env", False):
             self._append_line("[INFO] Shared image-model env not found — installing it first so Z-image can run after model download.")
-        if getattr(self, "_auto_added_sdxl_inpaint_env", False):
-            self._append_line("[INFO] Background remover + inpainter selected — running SDXL inpaint env install first (environments/.sdxl_inpaint).")
 
         if getattr(self, "_auto_added_qwen3tts_env", False):
             self._append_line("[INFO] Qwen3-TTS env not found — installing it first because you selected extra model downloads.")
@@ -3154,17 +4029,6 @@ class OptionalInstallsDialog(QtWidgets.QDialog):
             return
 
         # Special case:
-        # If the user chooses to keep an existing SDXL inpaint env, do NOT re-run sdxl_inpaint_install.bat.
-        # Keeping means we skip env reinstall and proceed to model download / next steps.
-        if decision == "keep" and self._running.key == "sdxl_inpaint_env":
-            self._append_line("[INFO] Skipping SDXL inpaint environment install (keeping existing env).")
-            self._toast("SDXL inpaint env kept. Continuing…")
-            self.progress.setValue(idx_done + 1)
-            self._running = None
-            self._run_next()
-            return
-
-        # Special case:
         # Whisper installer always recreates the env; if the user chooses to keep an existing env,
         # we should skip running whisper_install.bat to avoid deleting it again.
         if decision == "keep" and self._running.key == "whisper":
@@ -3236,6 +4100,10 @@ class OptionalInstallsDialog(QtWidgets.QDialog):
         else:
             self._append_line("[OK] Finished.")
 
+        notes = _cleanup_shared_model_files(self.root_dir)
+        if notes:
+            self._append_line(f"[cleanup] moved {len(notes)} shared model file(s) to models/shared")
+
         self._process = None
         self._running = None
         self._run_next()
@@ -3245,7 +4113,7 @@ class OptionalInstallsDialog(QtWidgets.QDialog):
 # Public API (import friendly)
 # -----------------------------
 
-def show_optional_installs(parent: Optional[QtWidgets.QWidget] = None, root_dir: Optional[str] = None) -> int:
+def show_optional_installs(parent: Optional[QtWidgets.QWidget] = None, root_dir: Optional[str] = None, *, focus_h3_image: bool = False) -> int:
     """
     Import-friendly entry point.
 
@@ -3261,6 +4129,11 @@ def show_optional_installs(parent: Optional[QtWidgets.QWidget] = None, root_dir:
         app = QtWidgets.QApplication(sys.argv)
 
     dlg = OptionalInstallsDialog(parent=parent, root_dir=root_path)
+    if focus_h3_image:
+        section = dlg._h3_image_section
+        section._btn.setChecked(True)
+        section._on_toggled()
+        QtCore.QTimer.singleShot(0, dlg, lambda: dlg._options_scroll.ensureWidgetVisible(section))
 
     # If we're running inside FrameVision already, show modeless so the main app stays usable.
     if not created_app:

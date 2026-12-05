@@ -16,6 +16,88 @@ Windows venv default:
 
 from __future__ import annotations
 
+
+# --- FrameVision media-explorer results opener ------------------------------
+def _fv_open_results_in_media_explorer(widget, folder, preset="images") -> bool:
+    """Open/scan a results folder in FrameVision Media Explorer when embedded.
+
+    Falls back to the operating-system file explorer when the main FrameVision
+    helper is not available (for standalone tool runs).
+    """
+    try:
+        from pathlib import Path as _Path
+        _folder = _Path(folder).expanduser()
+        try:
+            _folder.mkdir(parents=True, exist_ok=True)
+        except Exception:
+            pass
+        _folder_s = str(_folder)
+    except Exception:
+        return False
+
+    def _try_main(_mw) -> bool:
+        try:
+            if _mw is not None and hasattr(_mw, "open_media_explorer_folder"):
+                try:
+                    _mw.open_media_explorer_folder(_folder_s, preset=preset, include_subfolders=False)
+                    return True
+                except TypeError:
+                    kwargs = {"include_subfolders": False}
+                    if preset == "images":
+                        kwargs.update({"want_images": True, "want_videos": False, "want_audio": False})
+                    elif preset == "videos":
+                        kwargs.update({"want_images": False, "want_videos": True, "want_audio": False})
+                    elif preset == "audio":
+                        kwargs.update({"want_images": False, "want_videos": False, "want_audio": True})
+                    _mw.open_media_explorer_folder(_folder_s, **kwargs)
+                    return True
+        except Exception:
+            pass
+        return False
+
+    try:
+        _w = widget
+        while _w is not None:
+            if _try_main(_w):
+                return True
+            try:
+                _w = _w.parent()
+            except Exception:
+                break
+    except Exception:
+        pass
+
+    try:
+        from PySide6.QtWidgets import QApplication as _QApplication
+        _app = _QApplication.instance()
+        if _app is not None:
+            for _w in _app.topLevelWidgets():
+                if _try_main(_w):
+                    return True
+    except Exception:
+        pass
+
+    try:
+        from PySide6.QtGui import QDesktopServices as _QDesktopServices
+        from PySide6.QtCore import QUrl as _QUrl
+        _QDesktopServices.openUrl(_QUrl.fromLocalFile(_folder_s))
+        return True
+    except Exception:
+        pass
+
+    try:
+        import os as _os, sys as _sys, subprocess as _subprocess
+        if _os.name == "nt":
+            _os.startfile(_folder_s)  # type: ignore[attr-defined]
+        elif _sys.platform == "darwin":
+            _subprocess.Popen(["open", _folder_s])
+        else:
+            _subprocess.Popen(["xdg-open", _folder_s])
+        return True
+    except Exception:
+        return False
+# ---------------------------------------------------------------------------
+
 import os
 import sys
 import time
@@ -1176,6 +1258,14 @@ class MainWindow(QtWidgets.QMainWindow):
             pass
         self._refresh_outputs()
 
+        # Fancy banner: shared working QLabel style and per-tab default palette.
+        try:
+            from helpers.fancy_banner import install_fancy_banner
+        except ModuleNotFoundError:
+            from fancy_banner import install_fancy_banner
+        install_fancy_banner(self, 'Create Music with ACE-Step 1.5', 'sound')
+        
+
     # -----------------------------
     # Toast notifications
     # -----------------------------
@@ -1659,6 +1749,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.btn_stop = QtWidgets.QPushButton("Stop")
         self.btn_stop.setEnabled(False)
         self.btn_stop.clicked.connect(self._stop)
+        self.btn_view_results = QtWidgets.QPushButton("View results")
+        self.btn_view_results.setToolTip("Open the Ace Step output folder in FrameVision Media Explorer.")
+        self.btn_view_results.clicked.connect(self._view_results)
 
         page_l.addWidget(gb_simple, 0)
 
@@ -1680,7 +1773,7 @@ class MainWindow(QtWidgets.QMainWindow):
         footer.setSpacing(10)
 
         # Match the user's request: +3px font size for these buttons.
-        for b in (self.btn_presets, self.btn_save, self.btn_queue, self.btn_stop):
+        for b in (self.btn_presets, self.btn_save, self.btn_queue, self.btn_stop, self.btn_view_results):
             _bump_font_px(b, 3)
             b.setSizePolicy(QtWidgets.QSizePolicy.Preferred, QtWidgets.QSizePolicy.Fixed)
             # Let buttons grow if the font makes them taller.
@@ -1697,6 +1790,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         footer.addStretch(1)
         footer.addWidget(self.btn_queue)
+        footer.addWidget(self.btn_view_results)
         footer.addWidget(self.btn_presets)
         footer.addWidget(self.btn_save)
         footer.addWidget(self.btn_stop)
@@ -4143,6 +4237,10 @@ class MainWindow(QtWidgets.QMainWindow):
             it.setData(QtCore.Qt.UserRole, str(p))
             self.lst_outputs.addItem(it)
 
+    def _view_results(self):
+        out_dir = Path(self.ed_outdir.text().strip())
+        _fv_open_results_in_media_explorer(self, out_dir, preset="audio")
+
     def _open_output_folder(self):
         out_dir = Path(self.ed_outdir.text().strip())
         if out_dir.exists():
@@ -4211,12 +4309,8 @@ def main():
 # -----------------------------
 # FrameVision integration hook
 # -----------------------------
-class AceStep15Pane(QtWidgets.QWidget):
-    """Embeddable QWidget wrapper for FrameVision tabs.
-
-    Keeps the existing MainWindow logic intact by instantiating it and
-    re-parenting its central widget into this pane.
-    """
+class AceStep15ContentPane(QtWidgets.QWidget):
+    """Embeddable wrapper around the existing ACE-Step MainWindow UI."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -4228,8 +4322,6 @@ class AceStep15Pane(QtWidgets.QWidget):
         if cw is None:
             cw = QtWidgets.QWidget()
 
-        # If takeCentralWidget succeeded, the window now has no central widget.
-        # If it didn't, we still re-parent the existing central widget.
         try:
             cw.setParent(self)
         except Exception:
@@ -4239,18 +4331,80 @@ class AceStep15Pane(QtWidgets.QWidget):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.addWidget(cw, 1)
 
-    def closeEvent(self, e):
-        # Ensure background threads stop when the tab is closed / app exits.
+    def shutdown(self):
         try:
             if hasattr(self._mw, '_stop_run'):
                 self._mw._stop_run()
+        except Exception:
+            pass
+
+
+_AceStep15ContentPane = AceStep15ContentPane  # legacy compatibility
+
+
+class AceStep15Pane(QtWidgets.QWidget):
+    """FrameVision Music pane with ACE-Step and YuE2 as sibling tabs.
+
+    Existing FrameVision integrations that instantiate ``AceStep15Pane`` or call
+    ``create_pane`` now receive the combined two-tab music workspace.
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+
+        self.tabs = QtWidgets.QTabWidget(self)
+        self.tabs.setDocumentMode(True)
+        layout.addWidget(self.tabs, 1)
+
+        self.ace_step_pane = AceStep15ContentPane(self.tabs)
+        self.tabs.addTab(self.ace_step_pane, "ACE Step")
+
+        self.yue2_pane = self._create_yue2_pane()
+        self.tabs.addTab(self.yue2_pane, "Yue2")
+
+    def _create_yue2_pane(self):
+        try:
+            try:
+                from .yue2 import Yue2Pane  # package-style import
+            except Exception:
+                from yue2 import Yue2Pane   # helpers folder on sys.path
+            return Yue2Pane(self.tabs)
+        except Exception as exc:
+            # Keep the ACE-Step tab usable even if YuE2 has a local dependency/import issue.
+            fallback = QtWidgets.QWidget(self.tabs)
+            lay = QtWidgets.QVBoxLayout(fallback)
+            lay.setContentsMargins(24, 24, 24, 24)
+            label = QtWidgets.QLabel(
+                "YuE2 could not be loaded.\n\n"
+                f"{type(exc).__name__}: {exc}"
+            )
+            label.setWordWrap(True)
+            label.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
+            lay.addWidget(label)
+            lay.addStretch(1)
+            return fallback
+
+    def closeEvent(self, e):
+        try:
+            self.ace_step_pane.shutdown()
+        except Exception:
+            pass
+        try:
+            yue_window = getattr(self.yue2_pane, '_window', None)
+            if yue_window is not None:
+                yue_window.save_settings(quiet=True)
+                if yue_window._process.state() != QtCore.QProcess.NotRunning:
+                    yue_window._process.kill()
+                    yue_window._process.waitForFinished(3000)
         except Exception:
             pass
         return super().closeEvent(e)
 
 
 def create_pane(parent=None) -> QtWidgets.QWidget:
-    """Factory used by FrameVision to create the Ace-Step 1.5 tab widget."""
+    """Factory used by FrameVision to create the combined music tab widget."""
     return AceStep15Pane(parent)
 
 

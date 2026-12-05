@@ -32,6 +32,10 @@ from PySide6.QtWidgets import (
     QGroupBox,
     QComboBox,
     QCheckBox,
+    QSpinBox,
+    QDoubleSpinBox,
+    QRadioButton,
+    QButtonGroup,
     QMessageBox,
     QMenu,
 )
@@ -119,6 +123,13 @@ class MusicEditSettings:
     fade_in_sec: float = 1.0
     fade_out_enabled: bool = False
     fade_out_sec: float = 1.0
+
+    # Batch split options
+    split_mode: str = "count"  # "count" or "time"
+    split_count: int = 10
+    split_time_sec: float = 20.0
+    split_extra_start_sec: float = 0.0
+    split_extra_end_sec: float = 0.0
 
 
 class WaveformWidget(QWidget):
@@ -655,6 +666,14 @@ class MusicEditWidget(QWidget):
         self._apply_settings_to_ui()
         self._refresh_undo_buttons()
 
+        # Fancy banner: shared working QLabel style and per-tab default palette.
+        try:
+            from helpers.fancy_banner import install_fancy_banner
+        except ModuleNotFoundError:
+            from fancy_banner import install_fancy_banner
+        install_fancy_banner(self, 'Sound Edit', 'sound')
+        
+
     # ----- Player lifecycle -----
     def _setup_player(self):
         """Create a fresh player + audio output and wire signals."""
@@ -887,6 +906,31 @@ class MusicEditWidget(QWidget):
         playback_row2.addStretch(1)
         main_layout.addLayout(playback_row2)
 
+        # Row 3: volume adjustment for the active waveform selection (or full track).
+        volume_row = QHBoxLayout()
+        self.lbl_volume = QLabel("Volume:", self)
+        self.spin_volume_db = QDoubleSpinBox(self)
+        self.spin_volume_db.setRange(-60.0, 24.0)
+        self.spin_volume_db.setDecimals(1)
+        self.spin_volume_db.setSingleStep(1.0)
+        self.spin_volume_db.setValue(0.0)
+        self.spin_volume_db.setSuffix(" dB")
+        self.spin_volume_db.setToolTip(
+            "Volume change to apply to the selected waveform region. "
+            "Use a positive value to make it louder and a negative value to make it quieter."
+        )
+        self.btn_apply_volume = QPushButton("Apply volume", self)
+        self.btn_apply_volume.setToolTip(
+            "Apply this volume change to the current selection. "
+            "If the full waveform is selected, the whole track is changed."
+        )
+        self.btn_apply_volume.clicked.connect(self._on_apply_volume)
+        volume_row.addWidget(self.lbl_volume)
+        volume_row.addWidget(self.spin_volume_db)
+        volume_row.addWidget(self.btn_apply_volume)
+        volume_row.addStretch(1)
+        main_layout.addLayout(volume_row)
+
         # Export options
         export_group = QGroupBox("Export / Save As", self)
         export_layout = QFormLayout(export_group)
@@ -956,6 +1000,73 @@ class MusicEditWidget(QWidget):
         export_layout.addRow("", self.btn_save_as)
 
         main_layout.addWidget(export_group)
+
+        # Batch split export
+        split_group = QGroupBox("Split track", self)
+        split_layout = QFormLayout(split_group)
+
+        self.radio_split_count = QRadioButton("Number of equal parts", self)
+        self.radio_split_time = QRadioButton("Length of each part", self)
+        self.split_mode_group = QButtonGroup(self)
+        self.split_mode_group.addButton(self.radio_split_count)
+        self.split_mode_group.addButton(self.radio_split_time)
+
+        mode_row = QHBoxLayout()
+        mode_row.setContentsMargins(0, 0, 0, 0)
+        mode_row.addWidget(self.radio_split_count)
+        mode_row.addWidget(self.radio_split_time)
+        mode_widget = QWidget(self)
+        mode_widget.setLayout(mode_row)
+
+        self.spin_split_count = QSpinBox(self)
+        self.spin_split_count.setRange(2, 999)
+        self.spin_split_count.setValue(10)
+        self.spin_split_count.setToolTip("Split the full track into this many equal-length audio files.")
+
+        self.spin_split_time = QDoubleSpinBox(self)
+        self.spin_split_time.setRange(0.1, 86400.0)
+        self.spin_split_time.setDecimals(1)
+        self.spin_split_time.setSingleStep(0.5)
+        self.spin_split_time.setSuffix(" s")
+        self.spin_split_time.setValue(20.0)
+        self.spin_split_time.setToolTip("Create consecutive parts of this duration. The final part may be shorter.")
+
+        self.spin_split_extra_start = QDoubleSpinBox(self)
+        self.spin_split_extra_start.setRange(0.0, 1.0)
+        self.spin_split_extra_start.setDecimals(1)
+        self.spin_split_extra_start.setSingleStep(0.1)
+        self.spin_split_extra_start.setSuffix(" s")
+        self.spin_split_extra_start.setToolTip("Add up to one second before every part, creating overlap with the previous part.")
+
+        self.spin_split_extra_end = QDoubleSpinBox(self)
+        self.spin_split_extra_end.setRange(0.0, 1.0)
+        self.spin_split_extra_end.setDecimals(1)
+        self.spin_split_extra_end.setSingleStep(0.1)
+        self.spin_split_extra_end.setSuffix(" s")
+        self.spin_split_extra_end.setToolTip("Add up to one second after every part, creating overlap with the next part.")
+
+        self.lbl_split_preview = QLabel("Open a track to see the split result.", self)
+        self.lbl_split_preview.setWordWrap(True)
+
+        self.btn_split_track = QPushButton("Split track…", self)
+        self.btn_split_track.setToolTip("Choose an output folder and export all parts using the format and quality settings above.")
+        self.btn_split_track.clicked.connect(self._on_split_track_clicked)
+
+        self.radio_split_count.toggled.connect(self._on_split_mode_changed)
+        self.radio_split_time.toggled.connect(self._on_split_mode_changed)
+        self.spin_split_count.valueChanged.connect(self._update_split_preview)
+        self.spin_split_time.valueChanged.connect(self._update_split_preview)
+        self.spin_split_extra_start.valueChanged.connect(self._update_split_preview)
+        self.spin_split_extra_end.valueChanged.connect(self._update_split_preview)
+
+        split_layout.addRow("Split by:", mode_widget)
+        split_layout.addRow("Number of parts:", self.spin_split_count)
+        split_layout.addRow("Part duration:", self.spin_split_time)
+        split_layout.addRow("Extra at start:", self.spin_split_extra_start)
+        split_layout.addRow("Extra at end:", self.spin_split_extra_end)
+        split_layout.addRow("Preview:", self.lbl_split_preview)
+        split_layout.addRow("", self.btn_split_track)
+        main_layout.addWidget(split_group)
 
         # Metadata group
         meta_group = QGroupBox("MP3 Metadata (optional)", self)
@@ -1064,6 +1175,16 @@ class MusicEditWidget(QWidget):
         _select_fade_combo(self.combo_fade_in, float(getattr(self._settings, "fade_in_sec", 1.0)))
         _select_fade_combo(self.combo_fade_out, float(getattr(self._settings, "fade_out_sec", 1.0)))
         self._on_fade_toggle()
+
+        # Batch split settings
+        mode = str(getattr(self._settings, "split_mode", "count")).lower()
+        self.radio_split_time.setChecked(mode == "time")
+        self.radio_split_count.setChecked(mode != "time")
+        self.spin_split_count.setValue(max(2, int(getattr(self._settings, "split_count", 10))))
+        self.spin_split_time.setValue(max(0.1, float(getattr(self._settings, "split_time_sec", 20.0))))
+        self.spin_split_extra_start.setValue(max(0.0, min(1.0, float(getattr(self._settings, "split_extra_start_sec", 0.0)))))
+        self.spin_split_extra_end.setValue(max(0.0, min(1.0, float(getattr(self._settings, "split_extra_end_sec", 0.0)))))
+        self._on_split_mode_changed()
 
         # Detected BPM label always resets
         self.lbl_bpm_detect.setText("Detected BPM: –")
@@ -1194,6 +1315,7 @@ class MusicEditWidget(QWidget):
         self.position_slider.setRange(0, self._duration_ms)
         if self._player is not None:
             self._update_time_label(self._player.position())
+        self._update_split_preview()
 
         # Update waveform once duration is known
         if self._waveform_needs_update and self._current_file:
@@ -1449,6 +1571,127 @@ class MusicEditWidget(QWidget):
         self.load_file(out_path)
 
 
+    def _on_apply_volume(self):
+        """Apply a dB volume change to the current selection or the full track."""
+        if not self._current_file or self._duration_ms <= 0:
+            return
+
+        ff = self._get_ffmpeg_for_edit()
+        if not ff:
+            return
+
+        gain_db = float(self.spin_volume_db.value())
+        if abs(gain_db) < 0.0001:
+            QMessageBox.information(
+                self,
+                "Volume unchanged",
+                "The volume change is 0 dB, so there is nothing to apply.",
+            )
+            return
+
+        start_ms, end_ms = self.waveform_view.get_selection_ms()
+        if end_ms <= start_ms:
+            start_ms, end_ms = 0, self._duration_ms
+
+        # Treat a selection touching both ends as a full-track adjustment.
+        full_track = start_ms <= 1 and end_ms >= (self._duration_ms - 1)
+        start_sec = max(0.0, start_ms / 1000.0)
+        end_sec = min(self._duration_ms / 1000.0, end_ms / 1000.0)
+
+        out_path = self._make_edit_temp_path()
+        ext = os.path.splitext(self._current_file)[1].lower()
+        gain_expr = f"{gain_db:+.3f}dB"
+
+        if full_track:
+            cmd = [
+                ff,
+                "-y",
+                "-i",
+                self._current_file,
+                "-filter:a",
+                f"volume={gain_expr}",
+                "-vn",
+            ]
+        else:
+            # Rebuild the audio from unchanged before/after pieces plus the
+            # gain-adjusted selection.  Special-case selections that touch an
+            # edge so FFmpeg never has to concatenate a zero-length segment.
+            duration_sec = self._duration_ms / 1000.0
+            if start_sec <= 0.001:
+                filter_complex = (
+                    f"[0:a]atrim=start=0:end={end_sec:.6f},asetpts=N/SR/TB,"
+                    f"volume={gain_expr}[sel];"
+                    f"[0:a]atrim=start={end_sec:.6f}:end={duration_sec:.6f},"
+                    f"asetpts=N/SR/TB[after];"
+                    f"[sel][after]concat=n=2:v=0:a=1[aout]"
+                )
+            elif end_sec >= duration_sec - 0.001:
+                filter_complex = (
+                    f"[0:a]atrim=start=0:end={start_sec:.6f},asetpts=N/SR/TB[before];"
+                    f"[0:a]atrim=start={start_sec:.6f}:end={duration_sec:.6f},"
+                    f"asetpts=N/SR/TB,volume={gain_expr}[sel];"
+                    f"[before][sel]concat=n=2:v=0:a=1[aout]"
+                )
+            else:
+                filter_complex = (
+                    f"[0:a]atrim=start=0:end={start_sec:.6f},asetpts=N/SR/TB[before];"
+                    f"[0:a]atrim=start={start_sec:.6f}:end={end_sec:.6f},"
+                    f"asetpts=N/SR/TB,volume={gain_expr}[sel];"
+                    f"[0:a]atrim=start={end_sec:.6f}:end={duration_sec:.6f},"
+                    f"asetpts=N/SR/TB[after];"
+                    f"[before][sel][after]concat=n=3:v=0:a=1[aout]"
+                )
+            cmd = [
+                ff,
+                "-y",
+                "-i",
+                self._current_file,
+                "-filter_complex",
+                filter_complex,
+                "-map",
+                "[aout]",
+            ]
+
+        if ext == ".mp3":
+            cmd += ["-c:a", "libmp3lame", "-b:a", "320k"]
+        else:
+            cmd += ["-c:a", "pcm_s16le"]
+        cmd.append(out_path)
+
+        try:
+            proc = subprocess.run(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+        except Exception as e:
+            try:
+                if os.path.isfile(out_path):
+                    os.remove(out_path)
+            except Exception:
+                pass
+            QMessageBox.critical(self, "Volume change failed", f"Failed to run ffmpeg:\n{e}")
+            return
+
+        if proc.returncode != 0:
+            try:
+                if os.path.isfile(out_path):
+                    os.remove(out_path)
+            except Exception:
+                pass
+            QMessageBox.critical(
+                self,
+                "Volume change failed",
+                "ffmpeg reported an error while changing the volume.\n\n"
+                f"Command:\n{' '.join(cmd)}\n\nError:\n{proc.stderr}",
+            )
+            return
+
+        self._push_undo_point("volume")
+        self.load_file(out_path)
+
+
     def _on_split_at_playhead(self):
         """Split the track at the playhead.
 
@@ -1599,6 +1842,130 @@ class MusicEditWidget(QWidget):
             return
         self.load_file(out_path)
 
+
+    @Slot()
+    def _on_split_mode_changed(self):
+        by_count = bool(self.radio_split_count.isChecked())
+        self.spin_split_count.setEnabled(by_count)
+        self.spin_split_time.setEnabled(not by_count)
+        self._update_split_preview()
+
+    @Slot()
+    def _update_split_preview(self):
+        if not hasattr(self, "lbl_split_preview"):
+            return
+        if self._duration_ms <= 0:
+            self.lbl_split_preview.setText("Open a track to see the split result.")
+            return
+        total = self._duration_ms / 1000.0
+        extra_start = float(self.spin_split_extra_start.value())
+        extra_end = float(self.spin_split_extra_end.value())
+        if self.radio_split_count.isChecked():
+            count = int(self.spin_split_count.value())
+            base = total / count
+            last_base = base
+        else:
+            part = max(0.1, float(self.spin_split_time.value()))
+            count = max(1, int((total + part - 1e-9) // part))
+            if count * part < total - 1e-9:
+                count += 1
+            base = part
+            last_base = total - part * (count - 1)
+        normal_len = base + extra_start + extra_end
+        last_len = max(0.0, last_base) + extra_start + extra_end
+        if abs(last_len - normal_len) < 0.05:
+            detail = f"about {normal_len:.1f} s each"
+        else:
+            detail = f"about {normal_len:.1f} s each; final part about {last_len:.1f} s"
+        self.lbl_split_preview.setText(f"{count} files, {detail}. Boundary padding keeps the requested overlap length.")
+
+    def _split_ranges(self):
+        total = max(0.0, self._duration_ms / 1000.0)
+        if total <= 0.0:
+            return []
+        if self.radio_split_count.isChecked():
+            count = max(2, int(self.spin_split_count.value()))
+            step = total / count
+            return [(i * step, total if i == count - 1 else (i + 1) * step) for i in range(count)]
+        step = max(0.1, float(self.spin_split_time.value()))
+        ranges = []
+        start = 0.0
+        while start < total - 0.0005:
+            end = min(total, start + step)
+            ranges.append((start, end))
+            start = end
+        return ranges
+
+    @Slot()
+    def _on_split_track_clicked(self):
+        if not self._current_file or self._duration_ms <= 0:
+            QMessageBox.information(self, "No file", "Please open an audio file first.")
+            return
+        ff = self._get_ffmpeg_for_edit()
+        if not ff:
+            return
+        base_dir = self._settings.last_output_dir or self._settings.last_input_dir or os.path.dirname(self._current_file)
+        out_dir = QFileDialog.getExistingDirectory(self, "Choose folder for split audio files", base_dir)
+        if not out_dir:
+            return
+
+        fmt = str(self.combo_format.currentData() or "mp3")
+        ranges = self._split_ranges()
+        extra_start = float(self.spin_split_extra_start.value())
+        extra_end = float(self.spin_split_extra_end.value())
+        total = self._duration_ms / 1000.0
+        stem = os.path.splitext(os.path.basename(self._current_file))[0]
+        digits = max(2, len(str(len(ranges))))
+        created = []
+
+        for idx, (base_start, base_end) in enumerate(ranges, 1):
+            requested_start = base_start - extra_start
+            requested_end = base_end + extra_end
+            source_start = max(0.0, requested_start)
+            source_end = min(total, requested_end)
+            source_duration = max(0.0, source_end - source_start)
+            pad_start = max(0.0, -requested_start)
+            pad_end = max(0.0, requested_end - total)
+            target_duration = max(0.0, requested_end - requested_start)
+            out_path = os.path.join(out_dir, f"{stem}_part_{idx:0{digits}d}.{fmt}")
+
+            cmd = [ff, "-y", "-ss", f"{source_start:.6f}", "-i", self._current_file, "-t", f"{source_duration:.6f}"]
+            filters = []
+            if pad_start > 0.0005:
+                filters.append(f"adelay={int(round(pad_start * 1000))}:all=1")
+            if pad_end > 0.0005:
+                filters.append(f"apad=pad_dur={pad_end:.6f}")
+            if filters:
+                cmd += ["-af", ",".join(filters)]
+            cmd += ["-t", f"{target_duration:.6f}"]
+
+            if fmt == "mp3":
+                bitrate = int(self.combo_mp3_bitrate.currentData() or 320)
+                cmd += ["-vn", "-c:a", "libmp3lame", "-b:a", f"{bitrate}k"]
+            else:
+                sr = int(self.combo_wav_samplerate.currentData() or 48000)
+                cmd += ["-vn", "-c:a", "pcm_s16le", "-ar", str(sr)]
+            cmd.append(out_path)
+
+            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            if proc.returncode != 0:
+                QMessageBox.critical(self, "Split track failed", f"Part {idx} failed.\n\nCommand:\n{' '.join(cmd)}\n\nError:\n{proc.stderr}")
+                return
+            created.append(out_path)
+
+        self._settings.last_output_dir = out_dir
+        self._settings.output_format = fmt
+        self._settings.split_mode = "count" if self.radio_split_count.isChecked() else "time"
+        self._settings.split_count = int(self.spin_split_count.value())
+        self._settings.split_time_sec = float(self.spin_split_time.value())
+        self._settings.split_extra_start_sec = extra_start
+        self._settings.split_extra_end_sec = extra_end
+        if fmt == "mp3":
+            self._settings.mp3_bitrate_kbps = int(self.combo_mp3_bitrate.currentData() or 320)
+        else:
+            self._settings.wav_samplerate_hz = int(self.combo_wav_samplerate.currentData() or 48000)
+        self._save_settings()
+        QMessageBox.information(self, "Split track complete", f"Created {len(created)} audio files in:\n{out_dir}")
 
     @Slot()
     def _on_format_changed(self):
