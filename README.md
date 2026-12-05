@@ -23,13 +23,13 @@ Create, Edit, Upscale, Play
 - Integrated BeatSyncFX with music-reactive effects and animated lyrics.
 - 10 improved and 10 brand-new audio-reactive music player visualizations.
 - 3 new animated startup intros.
-- New Easter egg! Keep using FrameVision to unlock more Easter eggs.
-- Major improvements to queue performance and responsiveness.
+- New Easter eggs! Keep using FrameVision to unlock more Easter eggs.
+- improvements to queue performance and responsiveness.
 - Reduced background resource usage for smoother media playback.
 - Improved Settings layout and accessibility.
 - Improved model management and Hide/Unhide functionality.
 - Simplified System Monitor with less clutter and more useful information.
-- Much faster installer downloads using aria2c.
+- faster installer downloads using aria2c.
 - Updated FFmpeg and SD-CLI downloads.
 - Improved installation and update reliability.
 - Improved crash reporting and diagnostic logging.
