@@ -1707,17 +1707,35 @@ class InstantToolsPane(QWidget):
             self._set_reorder_tools_enabled(getattr(self, "_reorder_tools_enabled", False))
         except Exception:
             pass
-        # Build default whitelist (all except Trim and Audio)
-        default_whitelist = [k for k in self._sections_map.keys() if k not in ("Trim Lab","Sound Lab","Background Remover","LoRA Trainer","Upscale","BeatSyncFX")]
+        # These tools own their persistence; do not capture or restore their widgets.
+        independent_tools = {
+            "Upscale", "BeatSyncFX", "Music Clip Creator", "Video Text Overlay",
+            "Transition Video", "Beat-synced visuals", "Prompt Enhancement",
+            "HunyuanVideo 1.5", "LoRA Trainer",
+        }
+        menu_excluded = independent_tools | {"Trim Lab", "Sound Lab"}
+        default_whitelist = [k for k in self._sections_map
+                             if k not in menu_excluded | {"Background Remover"}]
         try:
             import json as _json
             wl_txt = self._qs.value("ToolsPane/remember_whitelist_json", "", type=str) or ""
             self._remember_whitelist = set(_json.loads(wl_txt)) if wl_txt else set(default_whitelist)
         except Exception:
             self._remember_whitelist = set(default_whitelist)
-        # Existing Registry whitelists may still include Upscale. Ignore that entry.
-        self._remember_whitelist.discard("Upscale")
-        self._remember_whitelist.discard("BeatSyncFX")
+        # Do not let old whitelists re-enable duplicate persistence.
+        self._remember_whitelist.difference_update(independent_tools)
+        self._remember_whitelist.intersection_update(self._sections_map)
+        try:
+            raw = self._qs.value("ToolsPane/saved_json", "", type=str) or ""
+            parsed = _json.loads(raw) if raw else {}
+            saved_sections = parsed.get("sections", {}) if isinstance(parsed, dict) else {}
+            if not isinstance(saved_sections, dict):
+                saved_sections = {}
+        except Exception:
+            raw, saved_sections = "", {}
+        dirty_tools = set()
+        last_serialized = raw
+        wired_widgets = set()
         # Helper: live read of the global "remember" toggle (checkbox if available, else QSettings)
         def _remember_enabled_now() -> bool:
             try:
@@ -1737,7 +1755,7 @@ class InstantToolsPane(QWidget):
                 cur = w
                 while cur is not None:
                     try:
-                        if bool(cur.property(prop_name)):
+                        if bool(cur.property(prop_name)) or bool(cur.property("_fv_own_settings")):
                             return True
                     except Exception:
                         pass
@@ -1756,7 +1774,7 @@ class InstantToolsPane(QWidget):
             if self.remember_menu:
                 self.remember_menu.clear()
                 for name in self._sections_map.keys():
-                    if name in ("Trim Lab","Sound Lab","Upscale","BeatSyncFX"): 
+                    if name in menu_excluded: 
                         continue
                     act = self.remember_menu.addAction(name)
                     act.setCheckable(True); act.setChecked(name in self._remember_whitelist)
@@ -1822,6 +1840,7 @@ class InstantToolsPane(QWidget):
                        "QSpinBox":QSpinBox, "QDoubleSpinBox":QDoubleSpinBox, "QSlider":QSlider,
                        "QComboBox":QComboBox, "QCheckBox":QCheckBox, "QRadioButton":QRadioButton,
                        "QDateEdit":QDateEdit, "QTimeEdit":QTimeEdit, "QDateTimeEdit":QDateTimeEdit}
+            children_by_class = {}
             for item in (snap or []):
                 try:
                     cls_name, idx, name, val = item
@@ -1834,7 +1853,9 @@ class InstantToolsPane(QWidget):
                 if name:
                     target = w.findChild(cls, name)
                 if target is None:
-                    children = w.findChildren(cls)
+                    if cls not in children_by_class:
+                        children_by_class[cls] = w.findChildren(cls)
+                    children = children_by_class[cls]
                     try:
                         idx_i = int(idx)
                     except Exception:
@@ -1873,135 +1894,132 @@ class InstantToolsPane(QWidget):
                 except Exception:
                     continue
 
-        def _save_all_tools():
+        def _save_dirty_tools():
+            """Keep cached legacy snapshots; walk only sections that actually changed."""
+            nonlocal last_serialized
             if not _remember_enabled_now():
                 return
+            pending = set(dirty_tools)
             try:
-                import json as _json
-                data = {"sections": {}}
                 for name, sec in self._sections_map.items():
-                    try:
-                        expanded = bool(getattr(sec, "isChecked", lambda: True)())
-                    except Exception:
-                        expanded = True
-                    content = getattr(sec, "content", sec)
-                    entry = {"expanded": bool(expanded)}
-                    if name not in ("Upscale", "BeatSyncFX") and name in self._remember_whitelist:
-                        entry["snap"] = _widget_snapshot(content)
-                    data["sections"][name] = entry
-                self._qs.setValue("ToolsPane/saved_json", _json.dumps(data))
+                    if sec is None:
+                        continue
+                    previous = saved_sections.get(name, {})
+                    entry = dict(previous) if isinstance(previous, dict) else {}
+                    if name in independent_tools or name not in self._remember_whitelist:
+                        entry.pop("snap", None)
+                    elif name in pending:
+                        entry["snap"] = _widget_snapshot(getattr(sec, "content", sec))
+                    # Layout state is cheap to read and independent of widget traversal.
+                    entry["expanded"] = bool(getattr(sec, "_expanded", True))
+                    saved_sections[name] = entry
+                # Discard obsolete entries for tools no longer registered here.
+                data = {"sections": {name: saved_sections[name] for name in self._sections_map
+                                      if name in saved_sections}}
+                encoded = _json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+                if encoded != last_serialized:
+                    self._qs.setValue("ToolsPane/saved_json", encoded)
+                    last_serialized = encoded
+                dirty_tools.difference_update(pending)
             except Exception:
                 pass
 
         def _apply_saved():
             if not _remember_enabled_now():
                 return
-            try:
-                import json as _json
-                txt = self._qs.value("ToolsPane/saved_json", "", type=str) or ""
-                if not txt:
-                    return
-                data = _json.loads(txt)
-                for name, sec in self._sections_map.items():
-                    entry = (data.get("sections") or {}).get(name)
-                    if not entry:
-                        continue
-                    snap = entry.get("snap")
-                    if name not in ("Upscale", "BeatSyncFX") and snap and (name in self._remember_whitelist):
-                        content = getattr(sec, "content", sec)
-                        _widget_restore(content, snap)
-                    if "expanded" in entry and sec not in self._production_sections.values() and sec not in [v[1] for v in self._workspace_sections.values()]:
-                        try:
-                            sec.setChecked(bool(entry["expanded"]))
-                        except Exception:
-                            pass
-            except Exception:
-                pass
-
-        def _autosave():
-            """Debounced autosave.
-            Creates a single QTimer once and restarts it on every call.
-            When the timer fires, it performs one _save_all_tools() and stops.
-            This avoids spawning/connecting new timers repeatedly.
-            """
-            try:
-                if getattr(self, '_autosave_timer', None) is None:
-                    self._autosave_timer = QTimer(self)
+            for name, sec in self._sections_map.items():
+                entry = saved_sections.get(name)
+                if sec is None or not isinstance(entry, dict):
+                    continue
+                snap = entry.get("snap")
+                if name not in independent_tools and snap and name in self._remember_whitelist:
+                    _widget_restore(getattr(sec, "content", sec), snap)
+                if "expanded" in entry and sec not in self._production_sections.values() and sec not in [v[1] for v in self._workspace_sections.values()]:
                     try:
-                        # Use a coarse timer on Windows to reduce WndProc load
-                        self._autosave_timer.setTimerType(Qt.TimerType.VeryCoarseTimer)
+                        sec.setChecked(bool(entry["expanded"]))
                     except Exception:
                         pass
-                    self._autosave_timer.setSingleShot(True)
-                    self._autosave_timer.setInterval(1500)
-                    self._autosave_timer.timeout.connect(lambda: _save_all_tools())
-                # debounce restart
+
+        def _autosave(name):
+            if name in independent_tools or name not in self._remember_whitelist or not _remember_enabled_now():
+                return
+            dirty_tools.add(name)
+            try:
                 self._autosave_timer.start()
             except Exception:
-                # Fallback: save immediately if timer can't start
-                try:
-                    _save_all_tools()
-                except Exception:
-                    pass
-
-        def _wire_watchers():
-            try:
-                from PySide6.QtWidgets import (QLineEdit, QPlainTextEdit, QTextEdit,
-                    QSpinBox, QDoubleSpinBox, QComboBox, QCheckBox, QRadioButton,
-                    QSlider, QDateEdit, QTimeEdit, QDateTimeEdit)
-            except Exception:
-                return
-            def _wire(root):
-                try:
-                    for w in root.findChildren(QLineEdit): w.textChanged.connect(_autosave)
-                    for w in root.findChildren(QPlainTextEdit): w.textChanged.connect(_autosave)
-                    for w in root.findChildren(QTextEdit): w.textChanged.connect(_autosave)
-                    for w in root.findChildren(QSpinBox): w.valueChanged.connect(lambda *_: _autosave())
-                    for w in root.findChildren(QDoubleSpinBox): w.valueChanged.connect(lambda *_: _autosave())
-                    for w in root.findChildren(QComboBox): w.currentIndexChanged.connect(lambda *_: _autosave())
-                    for w in root.findChildren(QCheckBox): w.toggled.connect(lambda *_: _autosave())
-                    for w in root.findChildren(QRadioButton): w.toggled.connect(lambda *_: _autosave())
-                    for w in root.findChildren(QSlider): w.valueChanged.connect(lambda *_: _autosave())
-                    for w in root.findChildren(QDateEdit): w.dateChanged.connect(lambda *_: _autosave())
-                    for w in root.findChildren(QTimeEdit): w.timeChanged.connect(lambda *_: _autosave())
-                    for w in root.findChildren(QDateTimeEdit): w.dateTimeChanged.connect(lambda *_: _autosave())
-                except Exception:
-                    pass
-            try:
-                for _name, _sec in self._sections_map.items():
-                    if _name in ("Upscale", "BeatSyncFX"):
-                        continue
-                    _root = getattr(_sec, 'content', _sec)
-                    _wire(_root)
-            except Exception:
                 pass
+
+        self._autosave_timer = QTimer(self)
+        self._autosave_timer.setSingleShot(True)
+        self._autosave_timer.setInterval(1500)
+        self._autosave_timer.timeout.connect(_save_dirty_tools)
+
+        def _wire_watchers(name):
+            if name in independent_tools or name not in self._remember_whitelist:
+                return
+            sec = self._sections_map.get(name)
+            if sec is None:
+                return
+            from PySide6.QtWidgets import (QLineEdit, QPlainTextEdit, QTextEdit,
+                QSpinBox, QDoubleSpinBox, QComboBox, QCheckBox, QRadioButton,
+                QSlider, QDateEdit, QTimeEdit, QDateTimeEdit)
+            root = getattr(sec, "content", sec)
+            signals = ((QLineEdit, "textChanged"), (QPlainTextEdit, "textChanged"),
+                       (QTextEdit, "textChanged"), (QSpinBox, "valueChanged"),
+                       (QDoubleSpinBox, "valueChanged"), (QComboBox, "currentIndexChanged"),
+                       (QCheckBox, "toggled"), (QRadioButton, "toggled"),
+                       (QSlider, "valueChanged"), (QDateEdit, "dateChanged"),
+                       (QTimeEdit, "timeChanged"), (QDateTimeEdit, "dateTimeChanged"))
+            for cls, signal_name in signals:
+                for w in root.findChildren(cls):
+                    if _has_skip_ancestor(w, "_fv_skip_snapshot") or _has_skip_ancestor(w, "_fv_skip_restore"):
+                        continue
+                    key = (name, id(w), signal_name)
+                    if key in wired_widgets:
+                        continue
+                    try:
+                        getattr(w, signal_name).connect(lambda *_, nm=name: _autosave(nm))
+                        wired_widgets.add(key)
+                    except Exception:
+                        pass
+
         def _toggle_remember_tool(name, on):
-            if name in ("Upscale", "BeatSyncFX"):
+            if name in independent_tools:
                 return
             try:
-                if on: self._remember_whitelist.add(name)
-                else: self._remember_whitelist.discard(name)
-                import json as _json
+                if on:
+                    self._remember_whitelist.add(name)
+                    _wire_watchers(name)
+                    dirty_tools.add(name)
+                else:
+                    self._remember_whitelist.discard(name)
+                    dirty_tools.discard(name)
                 self._qs.setValue("ToolsPane/remember_whitelist_json", _json.dumps(sorted(self._remember_whitelist)))
-                _save_all_tools()
+                _save_dirty_tools()
             except Exception:
                 pass
         self._toggle_remember_tool = _toggle_remember_tool
 
-        # Apply saved settings on init
+        def _remember_toggled(on):
+            if not on:
+                self._autosave_timer.stop()
+                return
+            # Capture enabled legacy tools when the user explicitly re-enables remembering.
+            for name in self._remember_whitelist:
+                _wire_watchers(name)
+                dirty_tools.add(name)
+            self._autosave_timer.start()
+
         try:
             _apply_saved()
-        except Exception:
-            pass
-
-        try:
             self._describer_lazy_ready = True
-        except Exception:
-            pass
-
-        try:
-            _wire_watchers()
-            _save_all_tools()
+            for name in self._remember_whitelist:
+                _wire_watchers(name)
+            if getattr(self, "cb_remember", None) is not None:
+                self.cb_remember.setToolTip("Remember legacy tool settings. Tools with their own settings files save independently.")
+                self.cb_remember.toggled.connect(_remember_toggled)
+            # Compact old duplicate entries without recapturing every tool at startup.
+            _save_dirty_tools()
         except Exception:
             pass
         # removed quality/img tool wiring

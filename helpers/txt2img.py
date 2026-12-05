@@ -1523,7 +1523,8 @@ class Txt2ImgPane(QWidget):
         self.txt2img_tabs.addTab(settings_scroll, "Settings / Advanced")
 
         # Embedded selective-edit tab for Z-Image GGUF only.
-        self._zimg_sel_edit_tab = QWidget(self)
+        self._zimg_sel_edit_tab = QWidget(self.txt2img_tabs)
+        self._zimg_sel_edit_tab.hide()  # Never float over the banner before insertion.
         self._zimg_sel_edit_tab_layout = QVBoxLayout(self._zimg_sel_edit_tab)
         try:
             self._zimg_sel_edit_tab_layout.setContentsMargins(0, 0, 0, 0)
@@ -5111,6 +5112,9 @@ class Txt2ImgPane(QWidget):
                 return None
 
             self._zimg_sel_edit_open_pending = False
+            if self.txt2img_tabs.indexOf(host) < 0:
+                host.hide()
+                return None
             win = getattr(self, "_zimg_sel_edit_window", None)
             if win is None:
                 try:
@@ -5236,6 +5240,7 @@ class Txt2ImgPane(QWidget):
                         tabs.removeTab(idx)
                     except Exception:
                         pass
+                tab.hide()
             try:
                 self._sync_zimg_sel_edit_footer_visibility()
             except Exception:

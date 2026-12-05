@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import queue
 import wave
 import time
 import urllib.error
@@ -57,6 +58,7 @@ HELPER_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = HELPER_DIR.parent
 AUDIOCPP_DIR = PROJECT_ROOT / "presets" / "bin" / "audio"
 AUDIOCPP_EXE = AUDIOCPP_DIR / "audiocpp_cli.exe"
+ARIA2_EXE = PROJECT_ROOT / "presets" / "bin" / "aria2c.exe"
 MODEL_DIR = PROJECT_ROOT / "models" / "yue2"
 SETTINGS_PATH = PROJECT_ROOT / "presets" / "setsave" / "yue2.json"
 PRESETS_PATH = PROJECT_ROOT / "presets" / "setsave" / "yue2_presets.json"
@@ -346,18 +348,47 @@ def _download(
     artifact_download: bool = False,
 ) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
+    partial = destination.with_name(destination.name + ".part")
+    control = partial.with_name(partial.name + ".aria2")
+    # Authenticated Actions endpoints stay on urllib; never expose tokens in argv.
+    if ARIA2_EXE.is_file() and not artifact_download:
+        args = [str(ARIA2_EXE), "--no-conf=true", "--continue=true", "--max-connection-per-server=8",
+                "--split=8", "--min-split-size=4M", "--max-tries=3", "--retry-wait=3",
+                "--connect-timeout=20", "--timeout=60", "--allow-overwrite=true",
+                "--auto-file-renaming=false", "--summary-interval=3", "--console-log-level=warn",
+                "--dir=" + str(destination.parent), "--out=" + partial.name, url]
+        try:
+            with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                  text=True, encoding="utf-8", errors="replace",
+                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as proc:
+                for line in proc.stdout:
+                    if progress_cb and line.strip():
+                        progress_cb(line.strip())
+                code = proc.wait()
+            if code == 0 and partial.is_file() and not control.exists():
+                os.replace(partial, destination)
+                return
+            if progress_cb: progress_cb(f"aria2 exit {code}; using built-in downloader")
+        except OSError as exc:
+            if progress_cb: progress_cb(f"aria2 unavailable: {exc}; using built-in downloader")
+    partial.unlink(missing_ok=True)
+    control.unlink(missing_ok=True)
     request = urllib.request.Request(url, headers=_headers(artifact_download=artifact_download))
-    with urllib.request.urlopen(request, timeout=timeout) as response, destination.open("wb") as out:
+    with urllib.request.urlopen(request, timeout=timeout) as response, partial.open("wb") as out:
         total = int(response.headers.get("Content-Length", "0") or 0)
         done = 0
+        last = 0.0
         while True:
             chunk = response.read(1024 * 1024)
-            if not chunk:
-                break
+            if not chunk: break
             out.write(chunk)
             done += len(chunk)
-            if progress_cb and total:
-                progress_cb(done, total)
+            if progress_cb and time.monotonic() - last >= 3:
+                progress_cb(f"Downloaded {done / 1048576:.0f} MiB" + (f" / {total / 1048576:.0f} MiB" if total else ""))
+                last = time.monotonic()
+        if total and done != total:
+            raise IOError(f"Incomplete download: {done}/{total} bytes")
+    os.replace(partial, destination)
 
 
 def _nightly_link_url(run_id: int, artifact_name: str) -> str:
@@ -618,22 +649,36 @@ class RuntimeInstallerThread(QThread):
 
             self.message.emit("[INSTALL] YuE2-capable audio.cpp runtime not found. Searching downloads...")
 
-            # YuE2 is currently a dev-branch-only feature. Published releases up to
-            # v0.7.4 do not contain it, so do NOT waste bandwidth downloading them.
-            # Dev artifacts are attempted newest-first. GitHub authenticated artifact
-            # download is preferred when a token already exists; otherwise a public
-            # nightly.link mirror is used automatically.
+            if self._try_releases():
+                self.finished_ok.emit(True, "Installed YuE2-capable official audio.cpp CUDA runtime.")
+                return
+            # Fall back to successful development artifacts if releases fail validation.
             if self._try_dev_actions():
                 self.finished_ok.emit(True, "Installed YuE2-capable audio.cpp CUDA runtime from dev artifacts.")
                 return
 
             raise RuntimeError(
                 "No working YuE2 dev Windows CUDA artifact could be downloaded. "
-                "YuE2 is not in the published audio.cpp releases yet. Open the Logs tab "
+                "Official releases and development artifacts were attempted. Open the Logs tab "
                 "for the exact GitHub/nightly.link download failure."
             )
         except Exception as exc:
             self.finished_ok.emit(False, str(exc))
+
+    def _try_releases(self) -> bool:
+        try:
+            releases = _url_json(f"{GITHUB_API}/releases?per_page=5")
+            for release in releases[:3]:
+                if release.get("draft") or release.get("prerelease"): continue
+                assets = [a for a in release.get("assets", []) if str(a.get("name", "")).lower().endswith(".zip")]
+                pairs = self._artifact_pairs(assets, "browser_download_url")
+                for label, runtime, cuda in pairs:
+                    if "portable" in str(runtime.get("name", "")).lower(): cuda = None
+                    self.message.emit(f"[INSTALL] Trying official {release.get('tag_name')} CUDA {label}")
+                    if self._install_pair(runtime, cuda, f"release_{release.get('id')}_{label}"): return True
+        except Exception as exc:
+            self.message.emit(f"[INSTALL] Official release lookup/install failed: {exc}")
+        return False
 
     def _try_dev_actions(self) -> bool:
         # The YuE2 model card points at the dev Release workflow. Querying workflow
@@ -767,7 +812,9 @@ class RuntimeInstallerThread(QThread):
                 downloaded = False
                 github_error = None
                 try:
-                    _download(url, archive, artifact_download=bool(run_id))
+                    if run_id and not (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")):
+                        raise RuntimeError("No GitHub artifact token; using public mirror")
+                    _download(url, archive, self.message.emit, artifact_download=bool(run_id))
                     downloaded = True
                 except urllib.error.HTTPError as exc:
                     github_error = f"HTTP {exc.code}"
@@ -784,7 +831,7 @@ class RuntimeInstallerThread(QThread):
                         f"trying public mirror..."
                     )
                     try:
-                        _download(mirror, archive)
+                        _download(mirror, archive, self.message.emit)
                         downloaded = True
                     except urllib.error.HTTPError as exc:
                         self.message.emit(f"[INSTALL] Public mirror rejected ({exc.code}) for {name}")
@@ -811,51 +858,31 @@ class RuntimeInstallerThread(QThread):
                 self.message.emit("[INSTALL] Bundle did not contain audiocpp_cli.exe")
                 return False
 
-            # Replace only after a complete pair has unpacked. Keep no download zips.
-            backup = None
-            if AUDIOCPP_DIR.exists() and any(AUDIOCPP_DIR.iterdir()):
-                backup = TEMP_DIR / f"audio_cpp_backup_{int(time.time())}"
-                if backup.exists():
-                    shutil.rmtree(backup, ignore_errors=True)
-                shutil.copytree(AUDIOCPP_DIR, backup)
-            shutil.rmtree(AUDIOCPP_DIR, ignore_errors=True)
-            AUDIOCPP_DIR.mkdir(parents=True, exist_ok=True)
-            _flatten_copy(stage, AUDIOCPP_DIR)
-
-            # If the executable ended up below a wrapper directory, move that runtime
-            # tree to the requested canonical /presets/bin/audio location.
-            actual_exe = _find_first(("audiocpp_cli.exe",), AUDIOCPP_DIR)
-            if actual_exe and actual_exe != AUDIOCPP_EXE:
-                runtime_root = actual_exe.parent
-                temp_flat = work / "flat"
-                temp_flat.mkdir(parents=True, exist_ok=True)
-                for item in runtime_root.iterdir():
-                    target = temp_flat / item.name
-                    if item.is_dir():
-                        shutil.copytree(item, target, dirs_exist_ok=True)
-                    else:
-                        shutil.copy2(item, target)
-                # Also preserve root-level CUDA DLLs that may have unpacked separately.
-                for dll in AUDIOCPP_DIR.rglob("*.dll"):
-                    target = temp_flat / dll.name
-                    if not target.exists():
-                        shutil.copy2(dll, target)
-                shutil.rmtree(AUDIOCPP_DIR, ignore_errors=True)
-                shutil.copytree(temp_flat, AUDIOCPP_DIR)
-
-            ok, reason = _runtime_has_yue2(AUDIOCPP_EXE)
+            candidate = work / "candidate"
+            _flatten_copy(stage, candidate)
+            actual_exe = _find_first(("audiocpp_cli.exe",), candidate)
+            if not actual_exe: return False
+            if actual_exe != candidate / AUDIOCPP_EXE.name:
+                flat = work / "flat"
+                shutil.copytree(actual_exe.parent, flat)
+                for dll in candidate.rglob("*.dll"):
+                    if not (flat / dll.name).exists(): shutil.copy2(dll, flat / dll.name)
+                candidate = flat
+            ok, reason = _runtime_has_yue2(candidate / AUDIOCPP_EXE.name)
             self.message.emit(f"[INSTALL] Validation: {reason}")
-            if ok:
-                if backup:
-                    shutil.rmtree(backup, ignore_errors=True)
-                return True
-
-            # Restore previous runtime if candidate did not support YuE2.
-            shutil.rmtree(AUDIOCPP_DIR, ignore_errors=True)
-            AUDIOCPP_DIR.mkdir(parents=True, exist_ok=True)
-            if backup and backup.exists():
-                shutil.copytree(backup, AUDIOCPP_DIR, dirs_exist_ok=True)
-                shutil.rmtree(backup, ignore_errors=True)
+            if not ok: return False
+            # Rename within installation volume; never delete the live runtime first.
+            backup = AUDIOCPP_DIR.with_name("audio_backup_" + work.name)
+            if AUDIOCPP_DIR.exists(): AUDIOCPP_DIR.rename(backup)
+            try:
+                candidate.rename(AUDIOCPP_DIR)
+            except Exception:
+                if backup.exists(): backup.rename(AUDIOCPP_DIR)
+                raise
+            shutil.rmtree(backup, ignore_errors=True)
+            return True
+        except Exception as exc:
+            self.message.emit(f"[INSTALL] Candidate failed: {exc}")
             return False
         finally:
             shutil.rmtree(work, ignore_errors=True)
@@ -893,6 +920,8 @@ class GenerationProcess(QProcess):
 
     def _error(self, error) -> None:
         self.line.emit(f"[PROCESS] QProcess error: {error}")
+        if error == QProcess.ProcessError.FailedToStart:
+            self.completed.emit(False, self._target)
 
 
 
@@ -1117,7 +1146,7 @@ class YuE2Window(QMainWindow):
         self._embedded_in_framevision = bool(embedded)
         _ensure_dirs()
         self.settings = _read_json(SETTINGS_PATH, DEFAULTS)
-        auto_model, auto_vae = _auto_model_defaults()
+        auto_model, auto_vae = _auto_model_defaults() if not (self.settings.get("model_gguf") and self.settings.get("vae_gguf")) else ("", "")
         if not self.settings.get("model_gguf") and auto_model:
             self.settings["model_gguf"] = auto_model
         if not self.settings.get("vae_gguf") and auto_vae:
@@ -1141,13 +1170,18 @@ class YuE2Window(QMainWindow):
             self._load_settings_to_ui()
         finally:
             self._loading_settings = False
+        self._background_result = queue.Queue()
+        self._background_busy = False
+        self._runtime_ok = None
+        self._runtime_reason = "Checking runtime"
+        self._background_timer = QTimer(self)
+        self._background_timer.setInterval(100)
+        self._background_timer.timeout.connect(self._poll_background)
         self._refresh_runtime_status()
         self.log(f"[YuE2] Helper started | project={PROJECT_ROOT}")
         self.log(f"[YuE2] Log file: {self._log_file}")
 
         # Requirement: if /presets/bin/audio/audiocpp_cli.exe is missing, bootstrap it.
-        if not AUDIOCPP_EXE.exists():
-            QTimer.singleShot(0, self.install_runtime)
 
         # Fancy banner: shared working QLabel style and per-tab default palette.
         try:
@@ -1646,6 +1680,7 @@ class YuE2Window(QMainWindow):
         layout = QVBoxLayout(page)
         self.log_view = QPlainTextEdit()
         self.log_view.setReadOnly(True)
+        self.log_view.document().setMaximumBlockCount(2000)
         self.log_view.setLineWrapMode(QPlainTextEdit.NoWrap)
         self.log_view.setMinimumHeight(520)
         layout.addWidget(self.log_view, 1)
@@ -1818,21 +1853,51 @@ class YuE2Window(QMainWindow):
 
     # --------------------------- runtime --------------------------------
 
-    def _refresh_runtime_status(self) -> None:
-        ok, reason = _runtime_has_yue2(AUDIOCPP_EXE)
-        if ok:
-            self.runtime_status.setText(f"audio.cpp: READY — {AUDIOCPP_EXE}")
-            self.runtime_status.setStyleSheet("color: #58d68d;")
-        elif AUDIOCPP_EXE.exists():
-            self.runtime_status.setText(f"audio.cpp: found but YuE2 unavailable — {reason}")
-            self.runtime_status.setStyleSheet("color: #f5b041;")
-        else:
-            self.runtime_status.setText(f"audio.cpp: NOT INSTALLED — expected {AUDIOCPP_EXE}")
-            self.runtime_status.setStyleSheet("color: #ec7063;")
+    def _background(self, operation, callback):
+        if self._background_busy: return False
+        self._background_busy = True
+        self._background_callback = callback
+        results = self._background_result
+        def run():
+            try: results.put((True, operation()))
+            except Exception as exc: results.put((False, str(exc)))
+        threading.Thread(target=run, daemon=True).start()
+        self._background_timer.start()
+        return True
+
+    def _poll_background(self):
+        try: ok, value = self._background_result.get_nowait()
+        except queue.Empty: return
+        self._background_timer.stop()
+        self._background_busy = False
+        callback = self._background_callback
+        self._background_callback = None
+        callback(ok, value)
+
+    def _refresh_runtime_status(self, mode=None):
+        self._runtime_ok = None
+        self._set_generation_enabled(False)
+        self.install_button.setEnabled(False)
+        self.runtime_status.setText("audio.cpp: checking...")
+        self._background(lambda: _runtime_has_yue2(AUDIOCPP_EXE),
+                         lambda ok, value: self._runtime_checked(ok, value, mode))
+
+    def _runtime_checked(self, success, value, mode):
+        ok, reason = value if success else (False, str(value))
+        self._runtime_ok, self._runtime_reason = ok, reason
+        self.install_button.setEnabled(True)
+        self._set_generation_enabled(True)
+        self.runtime_status.setText(f"audio.cpp: READY — {AUDIOCPP_EXE}" if ok else f"audio.cpp: {reason}")
+        self.runtime_status.setStyleSheet("color: #58d68d;" if ok else "color: #f5b041;")
+        if mode is not None: self._run_mode(mode, checked=True)
+        elif not AUDIOCPP_EXE.exists() and not getattr(self, "_auto_install_attempted", False):
+            self._auto_install_attempted = True
+            self.install_runtime()
 
     def install_runtime(self) -> None:
-        if self._installer and self._installer.isRunning():
+        if self._background_busy or self._process.state() != QProcess.NotRunning or (self._installer and self._installer.isRunning()):
             return
+        self._set_generation_enabled(False)
         self.install_button.setEnabled(False)
         self.install_button.setText("Installing...")
         self._installer = RuntimeInstallerThread(self)
@@ -2011,12 +2076,16 @@ class YuE2Window(QMainWindow):
 
     # -------------------------- generation ------------------------------
 
-    def _run_mode(self, mode: str) -> None:
+    def _run_mode(self, mode: str, checked=False) -> None:
+        if self._background_busy or (self._installer and self._installer.isRunning()): return
         if self._process.state() != QProcess.NotRunning:
             QMessageBox.information(self, "YuE2", "A YuE2 generation is already running.")
             return
 
-        ok, reason = _runtime_has_yue2(AUDIOCPP_EXE)
+        if not checked:
+            self._refresh_runtime_status(mode)
+            return
+        ok, reason = self._runtime_ok, self._runtime_reason
         if not ok:
             self.log(f"[RUN] Runtime unavailable: {reason}")
             self.install_runtime()
@@ -2328,38 +2397,13 @@ class YuE2Window(QMainWindow):
                     output_format = self._pending_duration_target[2]
             self._pending_duration_target = None
 
-            if requested_duration is not None:
-                trim_ok, trim_detail = _trim_wav_exact(Path(target), requested_duration)
-                if trim_ok:
-                    self.log(f"[DURATION] Exact output length applied: {trim_detail}")
-                else:
-                    self.log(f"[DURATION] WARNING: could not enforce exact {requested_duration}s: {trim_detail}")
-                    QMessageBox.warning(
-                        self,
-                        "YuE2 duration",
-                        f"Generation finished, but exact-duration trimming failed.\n\n"
-                        f"Requested: {requested_duration} seconds\n"
-                        f"Reason: {trim_detail}\n\n"
-                        f"The generated WAV was kept.",
-                    )
-
-            final_target = Path(target)
-            if output_format == "mp3_320":
-                mp3_ok, mp3_detail, mp3_path = _convert_wav_to_mp3_320(final_target)
-                if mp3_ok and mp3_path is not None:
-                    final_target = mp3_path
-                    self.log(f"[OUTPUT] Converted to {mp3_detail}: {final_target}")
-                else:
-                    self.log(f"[OUTPUT] WARNING: MP3 320 kbps conversion failed: {mp3_detail}")
-                    QMessageBox.warning(
-                        self,
-                        "YuE2 MP3 conversion",
-                        f"Generation finished, but MP3 320 kbps conversion failed.\n\n"
-                        f"Reason: {mp3_detail}\n\nThe generated WAV was kept.",
-                    )
-
-            self.log(f"[DONE] YuE2 generation finished: {final_target}")
-            QMessageBox.information(self, "YuE2", f"Generation complete:\n{final_target}")
+            self._set_generation_enabled(False)
+            self.install_button.setEnabled(False)
+            def postprocess():
+                trim = _trim_wav_exact(Path(target), requested_duration) if requested_duration is not None else None
+                mp3 = _convert_wav_to_mp3_320(Path(target)) if output_format == "mp3_320" else None
+                return trim, mp3
+            self._background(postprocess, lambda success, value: self._postprocess_done(success, value, target))
         elif ok:
             self.log(f"[DONE] Process returned success but output was not found: {target}")
             QMessageBox.warning(self, "YuE2", "audio.cpp returned success but the expected WAV file was not found. Check the Logs tab.")
@@ -2367,6 +2411,25 @@ class YuE2Window(QMainWindow):
             self._pending_duration_target = None
             self.log("[ERROR] YuE2 generation failed. See log output above.")
             QMessageBox.critical(self, "YuE2", "Generation failed. Check the Logs tab and the saved log file.")
+
+    def _postprocess_done(self, success, value, target):
+        self._set_generation_enabled(True)
+        self.install_button.setEnabled(True)
+        final_target = Path(target)
+        warnings = []
+        if success:
+            trim, mp3 = value
+            if trim:
+                self.log(f"[DURATION] {trim[1]}")
+                if not trim[0]: warnings.append("Duration trimming failed: " + trim[1])
+            if mp3:
+                self.log(f"[OUTPUT] {mp3[1]}")
+                if mp3[0] and mp3[2]: final_target = mp3[2]
+                else: warnings.append("MP3 conversion failed: " + mp3[1])
+        else: warnings.append(str(value))
+        self.log(f"[DONE] YuE2 generation finished: {final_target}")
+        if warnings: QMessageBox.warning(self, "YuE2", "\n".join(warnings))
+        QMessageBox.information(self, "YuE2", f"Generation complete:\n{final_target}")
 
     def closeEvent(self, event):  # noqa: N802
         try:

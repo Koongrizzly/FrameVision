@@ -1582,14 +1582,6 @@ def _default_installs() -> List[OptionalInstall]:
             runner=_run_ltx25_w4a8,
         ),
         OptionalInstall(
-            key="ltx25_int4",
-            title="LTX 2.5 INT4 ConvRot",
-            description=(
-                "Installs or repairs the INT4 ConvRot model in the shared ConvRot runtime/model tree and ensures the isolated ComfyUI backend is present."
-            ),
-            runner=_run_ltx25_int4,
-        ),
-        OptionalInstall(
             key="ltx25_msr",
             title="LTX 2.5 Licon MSR addon",
             description=(
