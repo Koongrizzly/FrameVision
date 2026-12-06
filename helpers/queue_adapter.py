@@ -2688,22 +2688,11 @@ def enqueue_h3_image_request(request: dict, root=None, priority: int = 600):
     clean = dict(request or {})
     request_path.write_text(_json.dumps(clean, indent=2, ensure_ascii=False), encoding='utf-8')
 
-    env_dir = root_path / 'environments' / 'h3_image_gui'
-    py = env_dir / 'Scripts' / 'python.exe'
-    if not py.exists():
-        py = env_dir / 'python.exe'
-    if not py.exists():
-        for alt in (
-            root_path / 'environments' / 'venv' / 'Scripts' / 'python.exe',
-            root_path / 'environments' / 'venv' / 'python.exe',
-            root_path / 'venv' / 'Scripts' / 'python.exe',
-            root_path / 'venv' / 'python.exe',
-        ):
-            if alt.exists():
-                py = alt
-                break
-    if not py.exists():
-        raise FileNotFoundError(f'H3 image launcher environment not found: {env_dir}')
+    # The queue worker is a client of the isolated H3 inference server.
+    # Use FrameVision's existing GUI/client dependencies, not a second GUI venv.
+    py = root_path / '.venv' / 'Scripts' / 'python.exe'
+    if not py.is_file():
+        raise FileNotFoundError(f'FrameVision main environment not found: {py}')
 
     helper = root_path / 'runtime' / 'h3_image' / 'queue_worker.py'
     if not helper.exists():
