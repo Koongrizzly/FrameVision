@@ -16,16 +16,17 @@ Create, Edit, Upscale, Play
 
 **New features & improvements**
 
+- Redesigned all tabs for easier and more user friendly navigation.
+- MiniMax ref2va video generation updated with RefPacks support for improved character and scene consistency.
+- unlocked low frame clips for minimax (experimental, create clips as low as 1 second)
+- Added the new Timeline Director (Minimax H3 only) for creating long, continuous video projects.
 - New Image & Video Compare tool with high-resolution image comparison and side-by-side video playback.
-- Redesigned Images, Video and Production tabs for easier navigation.
-- MiniMax video generation updated with RefPacks support for improved character and scene consistency.
-- Added Timeline Director for creating longer, continuous video projects.
-- Integrated BeatSyncFX with music-reactive effects and animated lyrics.
-- 10 improved and 10 brand-new audio-reactive music player visualizations.
-- 3 new animated startup intros.
+- Integrated BeatSyncFX in framevision, a full agent-ready studio for music-reactive effects and animated lyrics.
+- many improved and 10 brand-new audio-reactive music player visualizations.
+- 3 new animated startup intros. (check settings tab for 'intro overlays'
 - New Easter eggs! Keep using FrameVision to unlock more Easter eggs.
-- Updated the response voice in the chat app, now sounds more human/chatgpt while still fast and on cpu
-- 
+- Updated the response voice in the chat app with nano_edge tts, now sounds more human/chatgpt while still fast and on cpu.
+- Added Nvidea VSR and Relay VSR upscalers for video footage
 - improvements to queue performance and responsiveness.
 - Reduced background resource usage for smoother media playback.
 - Improved Settings layout and accessibility.
