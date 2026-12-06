@@ -902,6 +902,15 @@ def _run_dotstts(root: Path) -> Optional[Tuple[str, List[str], Path]]:
     return (str(py), ["-u", str(script), "--root", str(root)], root)
 
 
+def _run_auk(root: Path) -> Optional[Tuple[str, List[str], Path]]:
+    """Install the dedicated AuK-Flash environment and checkpoints."""
+    script = root / "presets" / "extra_env" / "auk_install.py"
+    py = _venv_python(root)
+    if not script.is_file() or py is None or not py.is_file():
+        return None
+    return (str(py), ["-u", str(script)], root)
+
+
 def _run_qwen3tts_models(root: Path) -> Optional[Tuple[str, List[str], Path]]:
     """Download extra Qwen3-TTS models (uses the existing Qwen3-TTS env)."""
     script = root / "presets" / "extra_env" / "download_qwentts_models.bat"
@@ -1595,6 +1604,13 @@ def _default_installs() -> List[OptionalInstall]:
             title="Qwen3-TTS-12Hz-1.7B-CustomVoice",
             description="Qwen 3 Text to speech. Installs environment + Qwen TTS Custom Voice model.",
             runner=_run_qwen3tts,
+        ),
+        OptionalInstall(
+            key="auk",
+            title="AuK-Flash Text to Speech / Audio Studio",
+            description=("Installs the dedicated AuK environment, AuK-Flash checkpoint and Qwen2.5-Omni-3B encoder. "
+                         "Supports reference-voice cloning, described voices and instruction-based audio editing."),
+            runner=_run_auk,
         ),
         OptionalInstall(
             key="dotstts",
@@ -2322,6 +2338,7 @@ _ENV_DIR_BY_KEY = {
     "ltx25_int4": Path("environments") / "ltx25_convrot",
     "qwen3tts": Path("environments") / ".qwen3tts",
     "dotstts": Path("environments") / ".dots_tts",
+    "auk": Path("environments") / ".auk",
     "whisper": Path("environments") / ".whisper",
     "ace15": Path("environments") / ".ace_15",
     "hunyuan15": Path("environments") / ".hunyuan15_official",
@@ -2962,7 +2979,7 @@ class OptionalInstallsDialog(QtWidgets.QDialog):
         # ---- Audio models
         opts_lay.addWidget(_mk_section_label("Audio models"))
 
-        for k in ("qwen3tts", "qwen3tts_models", "qwen3tts_flashattn", "ace15"):
+        for k in ("auk", "dotstts", "qwen3tts", "qwen3tts_models", "qwen3tts_flashattn", "ace15"):
             opt = by_key.get(k)
             if opt:
                 _add_opt(opt, opts_lay)

@@ -20,7 +20,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable
 
-BRIDGE_PATCH_VERSION = "2026-08-25-convrot-i2v-route-v5"
+BRIDGE_PATCH_VERSION = "2026-12-06-native-msr-route-v6"
 
 HERE = Path(__file__).resolve().parent
 APP_ROOT = HERE.parent if HERE.name.lower() == "helpers" else HERE
@@ -624,7 +624,14 @@ def install_generation_patch(base, mode: str):
     if not callable(original):
         raise RuntimeError("clip2ltx_cli.py does not expose _ltx23_build_vramlab_direct_args; cannot safely replace only the renderer.")
 
+    # The inherited 2.3 builder is only an argument template; never launch it.
+    base._ltx25_command_template_only = True
+
     def build(*args, **kwargs):
+        if kwargs.get("msr_enabled", False):
+            if not MSR_MODEL.is_file():
+                raise FileNotFoundError(f"LTX 2.5 MSR model is missing: {MSR_MODEL}")
+            kwargs = dict(kwargs, lora_file=str(MSR_MODEL))
         old_cmd = [str(x) for x in list(original(*args, **kwargs) or [])]
         # The known-working LTX 2.3 Music Clip route marks MSR at this layer with
         # msr_enabled/--msr-enabled.  --video-conditioning only appears deeper in

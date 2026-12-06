@@ -366,6 +366,16 @@ def build_registry() -> List[Entry]:
         ),
 
         Entry(
+            id="auk",
+            title="AuK-Flash Text to Speech / Audio Studio",
+            env_paths=["/environments/.auk/"],
+            model_paths=["/models/AuK/"],
+            repo_paths=[],
+            helper_paths=["/helpers/auk_helper.py"],
+            shared_helper_note=("Removes the dedicated AuK environment, checkpoints and source repository. "
+                                "Keeps the helper, installer, saved settings and generated audio for later reuse."),
+        ),
+        Entry(
             id="qwentts",
             title="Qwen3 TTS",
             env_paths=["/environments/.qwen3tts/"],

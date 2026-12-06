@@ -3,8 +3,8 @@ from __future__ import annotations
 
 try:
     from .ltx25_music_bridge_common import BRIDGE_PATCH_VERSION, _load_base, export_base_api, install_generation_patch, install_settings_patch, install_status
-except Exception:
-    from ltx25_music_bridge_common import BRIDGE_PATCH_VERSION, _load_base, export_base_api, install_generation_patch, install_settings_patch, install_status
+except ImportError:
+    from helpers.ltx25_music_bridge_common import BRIDGE_PATCH_VERSION, _load_base, export_base_api, install_generation_patch, install_settings_patch, install_status
 
 _BASE = _load_base("fp16")
 install_settings_patch(_BASE, "fp16")

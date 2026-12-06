@@ -164,7 +164,10 @@ if "--auk-worker" in sys.argv:
 
 from PySide6.QtCore import QEvent, QObject, QProcess, Qt, QTimer, Signal
 from PySide6.QtGui import QDesktopServices
-import pyqtgraph as pg
+try:
+    import pyqtgraph as pg
+except ImportError:
+    pg = None  # TTS and installation remain available without waveform support.
 from PySide6.QtCore import QUrl
 try:
     from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
@@ -288,6 +291,21 @@ class _WaveformWidget(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
 
+        # AuK may be opened before its optional GUI dependency is installed.
+        global pg
+        if pg is None:
+            try:
+                import importlib
+                importlib.invalidate_caches()
+                pg = importlib.import_module("pyqtgraph")
+            except ImportError:
+                pass
+        self.plot = None
+        if pg is None:
+            hint = QLabel("Waveform display requires pyqtgraph. Install AuK from Settings or Optional Installs, then reopen FrameVision.")
+            hint.setWordWrap(True)
+            layout.addWidget(hint)
+            return
         self.plot = pg.PlotWidget()
         self.plot.setMinimumHeight(145)
         self.plot.setMaximumHeight(220)
@@ -425,12 +443,14 @@ class _WaveformWidget(QWidget):
         self.selectionChanged.emit(a, b)
 
     def selection(self) -> tuple[float, float] | None:
-        if not self._region.isVisible():
+        if self.plot is None or not self._region.isVisible():
             return None
         a, b = sorted(self._region.getRegion())
         return self._clamp_time(a), self._clamp_time(b)
 
     def set_selection(self, start: float, end: float):
+        if self.plot is None:
+            return
         start, end = sorted((self._clamp_time(start), self._clamp_time(end)))
         self._region.setRegion((start, end))
         self._region.show()
@@ -438,15 +458,17 @@ class _WaveformWidget(QWidget):
 
     def clear_selection(self):
         self._selection_anchor = None
-        self._region.hide()
+        if self.plot is not None:
+            self._region.hide()
         self.selectionChanged.emit(0.0, 0.0)
 
     def reset_zoom(self):
-        if self._duration > 0:
+        if self.plot is not None and self._duration > 0:
             self.plot.setXRange(0.0, self._duration, padding=0)
 
     def set_playhead(self, seconds: float):
-        self._playhead.setValue(self._clamp_time(seconds))
+        if self.plot is not None:
+            self._playhead.setValue(self._clamp_time(seconds))
 
     def _load_with_torchaudio(self, path: Path):
         import torchaudio
@@ -518,6 +540,8 @@ class _WaveformWidget(QWidget):
         self._path = Path(path)
         self._duration = 0.0
         self._selection_anchor = None
+        if self.plot is None:
+            return False
         self.plot.clear()
 
         self.plot.addItem(self._region)
@@ -646,6 +670,7 @@ class AuKHelperWidget(QWidget):
         self._wheel_filter = _NoWheelFilter(self)
         self._process: QProcess | None = None
         self._install_process: QProcess | None = None
+        self._stopping = False
         self._job_file: Path | None = None
         self._last_output: Path | None = None
         self._result_cards: dict[str, _ResultCard] = {}
@@ -1172,9 +1197,11 @@ class AuKHelperWidget(QWidget):
 
     def refresh_install_state(self):
         ready, missing = _install_state()
-        self.install_box.setVisible(not ready)
-        self.install_button.setVisible(not ready)
-        self.install_detail.setText("Missing: " + ", ".join(missing) if missing else "AuK is installed.")
+        needs_waveform = pg is None
+        self.install_box.setVisible(not ready or needs_waveform)
+        self.install_button.setVisible(not ready or needs_waveform)
+        self.install_detail.setText("Missing: " + ", ".join(missing) if missing else
+                                    ("AuK is installed; waveform display needs pyqtgraph. Run installer to repair." if needs_waveform else "AuK is installed."))
         self.status_label.setText("AuK ready" if ready else "AuK not installed")
         for b in self.findChildren(QPushButton):
             if b.property("auk_run_button"):
@@ -1197,7 +1224,8 @@ class AuKHelperWidget(QWidget):
         proc.readyReadStandardOutput.connect(self._read_install_output)
         proc.finished.connect(self._install_finished)
         proc.errorOccurred.connect(lambda e: self._log(f"Installer process error: {e}"))
-        proc.start(sys.executable, [str(INSTALLER_FILE)])
+        proc.setWorkingDirectory(str(FRAMEVISION_ROOT))
+        proc.start(sys.executable, ["-u", str(INSTALLER_FILE)])
 
     def _read_install_output(self):
         if self._install_process:
@@ -1214,6 +1242,18 @@ class AuKHelperWidget(QWidget):
             self.activity_label.setText("AuK installation finished")
         else:
             self.activity_label.setText(f"AuK installation failed (code {code})")
+        if code == 0:
+            global pg
+            if pg is None:
+                try:
+                    import importlib
+                    importlib.invalidate_caches()
+                    pg = importlib.import_module("pyqtgraph")
+                except ImportError:
+                    pass
+                if pg is not None:
+                    self._clear_result_cards()
+                    self._load_recent_results()
         self.refresh_install_state()
 
     # --------------------------- task building ---------------------------
@@ -1489,7 +1529,8 @@ class AuKHelperWidget(QWidget):
             msg = f"AuK job failed (exit code {code}). See Settings > Diagnostics or {LOG_FILE.name}."
             self.activity_label.setText(msg)
             self.generationFailed.emit(msg)
-            QMessageBox.warning(self, "AuK", msg)
+            if not self._stopping:
+                QMessageBox.warning(self, "AuK", msg)
 
     # --------------------------- audio studio ---------------------------
 
@@ -1701,14 +1742,28 @@ class AuKHelperWidget(QWidget):
         except Exception:
             pass
 
-    def closeEvent(self, event):
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.refresh_install_state()
+
+    def _stop_active_processes(self):
         self._stop_result()
-        if self._process is not None:
-            self._process.kill()
-            self._process.waitForFinished(3000)
-        if self._install_process is not None:
-            self._install_process.kill()
-            self._install_process.waitForFinished(3000)
+        self._stopping = True
+        try:
+            for proc in (self._process, self._install_process):
+                if proc is not None and proc.state() != QProcess.ProcessState.NotRunning:
+                    proc.kill()
+                    proc.waitForFinished(3000)
+        finally:
+            self._stopping = False
+
+    def prepare_optional_entry_removal(self, entry_id):
+        if entry_id == "auk":
+            self._stop_active_processes()
+            self.refresh_install_state()
+
+    def closeEvent(self, event):
+        self._stop_active_processes()
         self._save_settings()
         super().closeEvent(event)
 

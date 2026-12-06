@@ -39,6 +39,7 @@ class SoundTool:
 TOOLS = (
     SoundTool('ace_step_15', 'ACE-Step 1.5', 'ace_step_15', 'AceStep15ContentPane', ('ace_step_15',), '_ace_widget', 'Create music'),
     SoundTool('yue2', 'YuE2', 'yue2', 'Yue2Pane', ('yue2', 'yue_2'), '_yue_widget', 'Create music'),
+    SoundTool('auk', 'AuK-Flash', 'auk_helper', 'AuKHelperWidget', ('auk',), '_auk_widget', 'Text to Speech / Audio Studio', 'model'),
     SoundTool('dotstts', 'dots.tts', 'dotstts', 'DotsTtsTab', ('dotstts',), '_dots_widget', 'Text to Speech', 'model'),
     SoundTool('qwentts', 'Qwen 3 TTS', 'qwentts_ui', 'MainWindow', ('qwentts', 'qwen3_tts'), '_qwentts_widget', 'Text to Speech', 'model'),
     SoundTool('sound_edit', 'Sound Edit', '', '', (), '_sound_edit_widget', 'Mini Audacity-style editor', 'tool'),
