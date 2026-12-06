@@ -424,6 +424,20 @@ def ensure_auk_repo(aria2: Path | None) -> None:
 # Python dependencies
 # ---------------------------------------------------------------------------
 
+def ensure_framevision_waveform_dependency() -> None:
+    """Install the plotting dependency into FrameVision's local GUI environment."""
+    main_py = FRAMEVISION_ROOT / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    if not main_py.is_file():
+        log("FrameVision GUI environment not found; skipping embedded waveform dependency.")
+        return
+    probe = run([str(main_py), "-c", "import pyqtgraph"], check=False)
+    if probe.returncode == 0:
+        return
+    log("Installing pyqtgraph into the FrameVision GUI environment...")
+    run(uv_prefix() + ["pip", "install", "--python", str(main_py), "pyqtgraph>=0.13.7,<0.14"])
+    run([str(main_py), "-c", "import pyqtgraph"])
+
+
 def install_python_dependencies() -> None:
     uv = uv_prefix()
     py = env_python()
@@ -714,6 +728,7 @@ def main() -> int:
         aria2 = None if args.no_aria2 else install_portable_aria2()
 
         ensure_uv_environment()
+        ensure_framevision_waveform_dependency()
         ensure_auk_repo(aria2)
         install_python_dependencies()
 
