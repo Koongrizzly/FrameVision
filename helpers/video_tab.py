@@ -54,6 +54,7 @@ TOOLS = (
     VideoTool('reverse_video', 'Reverse Video / Boomerang', '', '', (), '', category='tool', description=''),
     VideoTool('rife_interpolation', 'RIFE Interpolation', '', '', (), '', category='tool', description='Add FPS for smoother video'),
     VideoTool('slow_motion_speedup', 'Slow Motion / Speedup', '', '', (), '', category='tool', description=''),
+    VideoTool('video_vsr', 'Upscale video with VSR', 'nvidia_vsr_gui', 'Window', (), '_vsr_widget', category='tool'),
     VideoTool('video_split_glue', 'Video Split & Glue', '', '', (), '', category='tool', description=''),
     VideoTool('video_trim_lab', 'Video Trim Lab', '', '', (), '', category='tool', description=''),
 )
@@ -281,7 +282,7 @@ class VideoGenerationPane(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
         try:
-            if tool.category == 'tool':
+            if tool.category == 'tool' and not tool.module:
                 scroll = QScrollArea(page)
                 scroll.setWidgetResizable(True)
                 scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
