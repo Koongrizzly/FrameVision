@@ -2694,7 +2694,7 @@ def enqueue_h3_image_request(request: dict, root=None, priority: int = 600):
     if not py.is_file():
         raise FileNotFoundError(f'FrameVision main environment not found: {py}')
 
-    helper = root_path / 'runtime' / 'h3_image' / 'queue_worker.py'
+    helper = root_path / 'runtime' / 'h3_image' / 'framevision_queue.py'
     if not helper.exists():
         raise FileNotFoundError(f'H3 image queue worker not found: {helper}')
 
@@ -2704,7 +2704,7 @@ def enqueue_h3_image_request(request: dict, root=None, priority: int = 600):
     prompt = str(clean.get('prompt') or '').strip()
     mode = str(clean.get('mode') or 'Generate').strip() or 'Generate'
     label = 'MiniMax H3 Image: ' + (' '.join(prompt.split())[:72] or mode)
-    cmd = [str(py), '-u', str(helper), '--queue-request', str(request_path), '--root', str(root_path)]
+    cmd = [str(py), '-u', '-m', 'runtime.h3_image.framevision_queue', '--queue-request', str(request_path), '--root', str(root_path)]
     env = {
         'PYTHONNOUSERSITE': '1', 'PYTHONUTF8': '1', 'PYTHONUNBUFFERED': '1',
         'HF_HOME': str(root_path / 'models' / 'minimax_h3_image' / 'hf_cache'),

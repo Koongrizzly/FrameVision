@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""FrameLemmings — an original, standalone FrameVision puzzle platformer.
+"""FrameLemmings Stage 3 — an original, standalone FrameVision puzzle platformer.
 Install in helpers/. Pygame is needed only for the GUI; --self-test tests the
 simulation without Pygame. All art is original and replaceable. No downloads.
 """
 from __future__ import annotations
 import json, math, random, sys, os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+import tempfile
 from pathlib import Path
 from collections import Counter
 
@@ -28,13 +29,14 @@ DESCRIPTIONS = (
     'Digger: digs straight down through soft terrain.',
 )
 # Terrain materials: 1 earth, 2 rock, 3 steel, 4 brick, 5 staircase.
-EARTH, ROCK, STEEL, BRICK, STEP = 1,2,3,4,5
+EARTH, ROCK, STEEL, BRICK, STEP, RIGHT, LEFT = 1,2,3,4,5,6,7
 
 @dataclass(frozen=True)
 class Level:
     name: str; category: str; width: int; spawn: tuple; exit: tuple
     total: int; required: int; seconds: int; rate: int
     skills: tuple; rects: tuple; hazards: tuple; hint: str
+    extra_spawns: tuple=(); extra_exits: tuple=()
 
 # Rectangles are x,y,width,height,material. Entrances and exits are feet coordinates.
 # A hazard is x,y,w,h,kind. All layouts are independent and original.
@@ -58,6 +60,109 @@ LEVELS = [
  L('The Last Wall','Mayhem',(55,199,1),(875,199),36,30,(0,0,3,3,6,5,0,0),[floor(0,200,300,STEEL),floor(334,200,566,STEEL),(210,156,24,44,ROCK),(485,181,9,19,BRICK),(700,151,35,49,ROCK)], 'Bash, bridge, bomb the thin wall (or use a spare basher), then bash again.',[(300,236,34,28,'lava')],width=900,seconds=210),
  L('The Great Escape','Mayhem',(55,109,1),(935,194),40,34,(0,0,2,3,8,6,2,5),[(0,110,240,15,ROCK),(220,52,20,58,STEEL),floor(0,155,315),floor(347,175,220),(465,127,30,48,ROCK),floor(600,195,380),(760,145,35,50,BRICK)], 'Dig, cross two gaps, and tunnel through both walls. Use the camera and pause.',[(315,240,32,24,'water'),(567,242,33,22,'lava')],width=980,seconds=240),
 ]
+
+# The 15 original records keep their indices. New levels have stable IDs 15–39.
+# Explicit puzzle blueprints: (kind, position, width, optional height/drop).
+# G=gap, W=wall, O=one-way wall, B=thin bomb wall, D=dig down, M=mine down.
+EXTRA_POLICIES=[]
+def extra(name,cat,ops, *, total=24, need=None, rate=95, seconds=240, reverse=False, extra_spawn=False, exit_alt=False, trap=False, spare=0):
+    width=max(640,ops[-1][1]+ops[-1][2]+135); y=180; start=0; rects=[]; hazards=[]; policy=[]; stock=[0]*8
+    for kind,x,w,*args in ops:
+        h=args[0] if args else 40
+        if kind=='G':
+            rects.append(floor(start,y,x-start)); hazards.append((x,239,w,25,'lava' if x%2 else 'water')); start=x+w
+            policy.append(('Build',x-6,y-1)); stock[4]+=1
+        elif kind in ('W','O','B'):
+            mat=ROCK if kind=='W' else RIGHT if kind=='O' else BRICK
+            rects.append((x,y-h,w,h,mat))
+            if kind=='B':
+                policy.extend([('Block',x-4,y-1),('Bomb',x-4,y-1)]); stock[3]+=1; stock[2]+=1
+            else: policy.append(('Bash',x-5,y-1)); stock[5]+=1
+        elif kind in ('D','M'):
+            # Upper shelf ends against a steel stop; route goes below it.
+            rects.append((start,y,x+w-start,14 if kind=='D' else 24,EARTH if kind=='D' else ROCK))
+            rects.append((x+w-16,y-55,16,55,STEEL)); policy.append(('Dig' if kind=='D' else 'Mine',x-65,y-1)); stock[7 if kind=='D' else 6]+=1
+            start=x-90; y+=h
+        elif kind=='T':
+            # Timed crusher, crossed by going underneath a diggable shelf.
+            rects.append((start,y,x+w-start,14,EARTH)); hazards.append((x,y-24,w,24,'crusher'))
+            rects.append((x+w-12,y-50,12,50,STEEL)); policy.append(('Dig',x-65,y-1)); stock[7]+=1; start=x-90; y+=h
+    rects.append(floor(start,y,width-start,STEEL if any(o[0]=='B' for o in ops) and not any(o[0] in ('D','M','T') for o in ops) else EARTH))
+    # Thin bomb walls need an indestructible walking surface at their feet.
+    for kind,x,w,*_ in ops:
+        if kind=='B':
+            yy=next((py for sk,px,py in policy if sk=='Block' and px==x-4),y-1)+1
+            rects.append((x-24,yy,w+48,5,STEEL))
+    for i,n in enumerate(stock):
+        if n: stock[i]+=spare
+    spawn=(45,179,1); end=(width-45,y-1); spawns=((75,179,1),) if extra_spawn else (); exits=((width-30,y-1),) if exit_alt else ()
+    if reverse:
+        rects=[(width-x-w,yy,w,h,LEFT if m==RIGHT else m) for x,yy,w,h,m in rects]
+        hazards=[(width-x-w,yy,w,h,k) for x,yy,w,h,k in hazards]
+        spawn=(width-1-spawn[0],spawn[1],-1); end=(width-1-end[0],end[1]); spawns=tuple((width-1-x,yy,-1) for x,yy,_ in spawns); exits=tuple((width-1-x,yy) for x,yy in exits)
+        policy=[(sk,width-1-x,yy) for sk,x,yy in policy]
+    EXTRA_POLICIES.append(policy)
+    return replace(L(name,cat,spawn,end,total,need if need is not None else total-3,stock,rects,'Plan the route; inspect the terrain and conserve skills.',hazards,width=width,seconds=seconds,rate=rate),extra_spawns=spawns,extra_exits=exits)
+
+LEVELS += [
+ extra('The Return Journey','Mayhem',[('W',200,26),('G',390,34),('W',560,24)],reverse=True,spare=1),
+ extra('Twin Hatches','Mayhem',[('G',220,30),('W',410,28),('G',620,32)],extra_spawn=True,exit_alt=True,spare=1),
+ extra('The Iron Gate','Mayhem',[('O',230,26),('G',430,34),('W',625,40)],spare=1),
+ extra('Below the Crusher','Mayhem',[('T',260,55,44),('W',470,26),('G',640,30)],spare=1),
+ extra('The Last Crossing','Mayhem',[('D',230,65,42),('G',420,34),('W',610,32),('G',795,33)],total=32,spare=1),
+ # Veteran campaign: no free walks or isolated single-skill training stages.
+ extra('No Room for Error','Taxing',[('G',185,32),('O',355,24),('G',535,34)],total=24,need=21),
+ extra('Turn the Tables','Taxing',[('W',155,24),('G',310,34),('O',480,32)],reverse=True,need=21),
+ extra('Down and Out','Taxing',[('D',240,60,46),('W',430,32),('G',600,32)],need=21),
+ extra('The Sacrifice','Taxing',[('B',210,9,19),('G',410,34),('O',590,28)],rate=95,need=23),
+ extra('Two Streams','Taxing',[('W',195,36),('G',385,33),('O',565,24)],extra_spawn=True,need=21,rate=95),
+ extra('Under Pressure','Mayhem',[('T',235,65,42),('G',435,34),('O',620,32)],need=21),
+ extra('Back to the Depths','Mayhem',[('D',245,55,40),('O',445,28),('G',630,31)],reverse=True,need=21),
+ extra('Fault Lines','Mayhem',[('M',245,65,44),('G',435,30),('W',615,30)],need=21),
+ extra('The Furnace Run','Mayhem',[('G',197,34),('W',350,35),('G',531,35),('O',720,25)],need=21),
+ extra('Double or Nothing','Mayhem',[('B',210,9,19),('W',365,26),('G',540,32),('B',720,9,19)],need=20,rate=95),
+ extra('Steel and Stone','Extreme',[('O',165,40),('W',325,30),('G',505,34),('O',700,35)],reverse=True,need=21),
+ extra('The High Road','Extreme',[('M',250,65,46),('O',450,32),('G',635,34),('W',825,26)],need=21),
+ extra('Silent Machinery','Extreme',[('T',260,60,44),('O',460,30),('G',650,34),('W',820,28)],reverse=True,need=21),
+ extra('The Long March','Extreme',[('G',190,32),('W',365,30),('G',540,34),('O',730,35),('G',920,30)],total=32,need=28,extra_spawn=True,rate=95),
+ extra('Two Ways Home','Extreme',[('D',250,60,44),('G',450,33),('O',625,30),('G',810,32)],total=30,need=26,exit_alt=True),
+ extra('Bridge of Doubt','Insanity',[('G',170,34),('G',320,32),('O',485,35),('G',665,33),('W',850,24)],reverse=True,need=21),
+ extra('Beneath the Iron','Insanity',[('M',245,65,44),('G',435,34),('O',615,32),('G',795,34),('W',965,30)],need=21),
+ extra('The Demolition Crew','Insanity',[('B',190,9,19),('O',370,25),('G',545,33),('B',725,9,19),('G',900,31)],total=32,need=26,rate=95),
+ extra('Machine Room','Insanity',[('T',250,65,45),('G',450,32),('O',625,40),('G',805,33),('W',985,32)],total=32,need=28,extra_spawn=True,rate=95),
+ extra('Veterans Only','Insanity',[('D',250,65,44),('O',440,35),('G',620,34),('B',800,9,19),('G',980,34),('W',1160,38)],total=36,need=31,rate=95,seconds=300,reverse=True,exit_alt=True),
+]
+
+# Handcrafted branch layouts, with independently solved entrances/routes.
+LEVELS[16]=replace(L('Twin Hatches','Mayhem',(45,199,1),(390,199),24,21,(0,0,0,0,3,3,0,0),
+ [floor(0,200,125),floor(157,200,490),floor(680,200,120),(220,155,28,45,ROCK),(555,155,32,45,ROCK)],
+ 'Both groups must cross a gap and tunnel toward the middle.',[(125,240,32,24,'water'),(647,240,33,24,'lava')],width=800,rate=95,seconds=240),extra_spawns=((755,199,-1),))
+EXTRA_POLICIES[1]=[('Build',119,199),('Build',686,199),('Bash',215,199),('Bash',590,199)]
+LEVELS[24]=replace(L('Two Streams','Taxing',(45,129,1),(385,176),24,23,(0,0,0,0,0,1,0,1),
+ [(0,130,320,14,EARTH),(300,70,20,60,STEEL),floor(0,177,800),(520,136,27,41,RIGHT)],
+ 'Two entrances, one exit. Follow the arrows and find a way down.',width=800,rate=95,seconds=240),extra_spawns=((755,176,-1),))
+# The right-hand group faces left, so the directional wall must permit leftward bashing.
+LEVELS[24]=replace(LEVELS[24],rects=tuple((*r[:4],LEFT if r[4]==RIGHT else r[4]) for r in LEVELS[24].rects))
+EXTRA_POLICIES[9]=[('Dig',145,129),('Bash',550,176)]
+LEVELS[34]=replace(L('Two Ways Home','Extreme',(320,199,1),(730,199),30,26,(0,0,0,1,1,1,0,0),
+ [floor(0,200,190),floor(222,200,273),floor(528,200,272),(105,156,25,44,ROCK),(395,153,29,47,ROCK)],
+ 'One set of tools, two possible exits. Choose a route for the whole crew.',[(190,237,32,27,'water'),(495,237,33,27,'lava')],width=800,rate=95,seconds=240),extra_exits=((45,199),))
+EXTRA_POLICIES[19]=[('Bash',390,199),('Build',489,199)]
+
+LEVELS[27]=L('Fault Lines','Mayhem',(45,69,1),(755,199),18,17,(0,18,0,0,1,1,0,0),
+ [(0,70,185,18,ROCK),floor(0,200,420),floor(453,200,347),(305,155,27,45,RIGHT)],
+ 'A dangerous drop, directional rock and a water gap. No spare bridge.',[(420,240,33,24,'water')],width=800,rate=95,seconds=240)
+EXTRA_POLICIES[12]=[('FloatAll',0,0),('Bash',300,199),('Build',414,199)]
+LEVELS[30]=L('Steel and Stone','Extreme',(310,129,-1),(825,179),24,21,(0,0,0,1,1,1,0,1),
+ [(160,130,280,14,EARTH),(420,75,20,55,STEEL),floor(150,180,510),floor(693,180,207),(520,137,30,43,RIGHT)],
+ 'Wrong direction, an upper shelf and a narrow skill budget. Plan before the first drop.',[(0,175,150,89,'water'),(660,235,33,29,'lava')],width=900,rate=95,seconds=240)
+EXTRA_POLICIES[15]=[('Block',240,129),('Dig',350,129),('Bash',515,179),('Build',654,179)]
+LEVELS[31]=L('The High Road','Extreme',(45,69,1),(765,149),18,17,(18,18,0,0,1,0,0,0),
+ [(0,70,180,14,ROCK),floor(0,180,400),floor(400,150,180,ROCK),floor(613,150,187,ROCK)],
+ 'Survive the long drop, scale the high rock and cross the chasm.',[(580,235,33,29,'water')],width=800,rate=95,seconds=240)
+EXTRA_POLICIES[16]=[('FloatAll',0,0),('ClimbAll',0,0),('Build',574,149)]
+LEVELS[20]=replace(LEVELS[20],required=24)
+LEVELS[21]=replace(LEVELS[21],required=24)
 
 # Tutorial stages reuse proven training layouts, without touching numbered scores.
 TUTORIALS = [
@@ -97,6 +202,9 @@ class Terrain:
                     row[xx]=m; changed=True
         if changed: self.dirty.append((x0,y0,x1-x0,y1-y0))
         return changed
+    def blocked(self,x,y,w,h,d):
+        forbidden=LEFT if d>0 else RIGHT
+        return any(forbidden in self.rows[yy][max(0,x):min(self.width,x+w)] for yy in range(max(0,y),min(WORLD_H,y+h)))
     def blast(self,x,y,r):
         for yy in range(y-r,y+r+1):
             dx=math.isqrt(max(0,r*r-(yy-y)**2)); self.paint(x-dx,yy,2*dx+1,1,0)
@@ -123,7 +231,8 @@ class Simulation:
     @property
     def active(self): return [a for a in self.lems if not a.dead and not a.saved]
     def spawn(self):
-        x,y,d=self.level.spawn; self.spawned+=1
+        gates=(self.level.spawn,)+self.level.extra_spawns
+        x,y,d=gates[self.spawned%len(gates)]; self.spawned+=1
         self.lems.append(Lem(self.spawned,x,y,d)); self.events.append(('spawn',x,y))
     def kill(self,a,why='fall'):
         if a.dead or a.saved: return
@@ -146,7 +255,7 @@ class Simulation:
         else:
             if a.mode not in ('walk','build','bash','mine','dig') or not t.ground(a.x,a.y): return False,'Choose a grounded walker'
             if skill.lower()==a.mode: return False,'Already using that skill'
-            if skill=='Bash' and not any(t.at(a.x+a.d*i,a.y-j) not in (0,STEEL) for i in range(1,9) for j in (0,3,6)):
+            if skill=='Bash' and not any(t.at(a.x+a.d*i,a.y-j) not in (0,STEEL,LEFT if a.d>0 else RIGHT) for i in range(1,7) for j in (0,3,6)):
                 return False,'Move closer to soft terrain'
             if skill in ('Mine','Dig') and t.at(a.x,a.y+1)==STEEL: return False,'Cannot dig steel'
             if not check_only: a.set({'Block':'block','Build':'build','Bash':'bash','Mine':'mine','Dig':'dig'}[skill])
@@ -201,12 +310,13 @@ class Simulation:
                     left=min(a.x+a.d,nx); t.paint(left,ny+1,4,2,STEP)
                     # Fill a one-pixel seam on the inside if necessary, never replace existing material.
                     a.x=nx; a.y=ny; a.steps+=1
+                    if a.steps==9: self.events.append(('build_warn',a.x,a.y))
                     if a.steps>=12: a.set('walk'); self.events.append(('build_done',a.x,a.y))
         elif mode=='bash':
             if not t.ground(a.x,a.y): a.set('fall'); a.fall=0
             elif a.age%2==0:
                 nx=a.x+a.d; left=min(nx,a.x+a.d*5)
-                if t.steel_in(left,a.y-14,5,15): a.d=-a.d; a.set('walk')
+                if t.steel_in(left,a.y-14,5,15) or t.blocked(left,a.y-14,5,15,a.d): a.d=-a.d; a.set('walk')
                 elif not any(t.at(a.x+a.d*i,a.y-j) for i in range(1,7) for j in range(0,14)):
                     a.set('walk')
                 else: t.paint(left,a.y-14,5,15,0); a.x=nx
@@ -214,30 +324,35 @@ class Simulation:
             if not t.ground(a.x,a.y): a.set('fall'); a.fall=0
             elif a.age%3==0:
                 nx=a.x+a.d*2; ny=a.y+1; left=min(a.x,nx)-1
-                if t.steel_in(left,ny-14,4,15): a.d=-a.d; a.set('walk')
+                if t.steel_in(left,ny-14,4,15) or t.blocked(left,ny-14,4,15,a.d): a.d=-a.d; a.set('walk')
                 else: t.paint(left,ny-14,4,15,0); a.x=nx; a.y=ny
         elif mode=='dig':
             if not t.ground(a.x,a.y): a.set('fall'); a.fall=0
             elif a.age%3==0:
-                if t.steel_in(a.x-4,a.y+1,9,1): a.set('walk')
+                if t.steel_in(a.x-4,a.y+1,9,1) or t.blocked(a.x-4,a.y+1,9,1,a.d): a.set('walk')
                 else: t.paint(a.x-4,a.y+1,9,1,0); a.y+=1
         if a.y>=WORLD_H+8: self.kill(a); return
         for x,y,w,h,kind in self.level.hazards:
-            if x<=a.x<x+w and y<=a.y<y+h: self.kill(a,kind); return
-        ex,ey=self.level.exit
-        if abs(a.x-ex)<=5 and abs(a.y-ey)<=5 and a.mode not in ('fall','block','climb'):
-            self.rescue(a)
+            if x<=a.x<x+w and y<=a.y<y+h and (kind!='crusher' or self.tick%90<42): self.kill(a,kind); return
+        for ex,ey in (self.level.exit,)+self.level.extra_exits:
+            if abs(a.x-ex)<=5 and abs(a.y-ey)<=5 and a.mode not in ('fall','block','climb'):
+                self.rescue(a); break
     def step(self):
         if self.result: return
         self.tick+=1
-        if self.spawned<self.level.total and self.tick>=self.next_spawn:
+        if self.spawned<self.level.total and self.tick>=self.next_spawn and not getattr(self,'nuked',False):
             self.spawn(); self.next_spawn=self.tick+self.rate
         for a in self.lems:
             if not a.dead and not a.saved: self.update_lem(a)
         # A player may end early after reaching the quota, or wait for every walker.
         if self.spawned==self.level.total and not self.active: self.finish()
-        elif self.saved+(self.level.total-self.spawned)+len(self.active)<self.level.required: self.finish()
+        elif not getattr(self,'nuked',False) and self.saved+(self.level.total-self.spawned)+len(self.active)<self.level.required: self.finish()
         elif self.remaining<=0: self.finish()
+    def nuke(self):
+        if self.result or getattr(self,'nuked',False): return
+        self.nuked=True; self.lost+=self.level.total-self.spawned; self.spawned=self.level.total
+        for i,a in enumerate(self.active):
+            if not a.fuse: a.fuse=5*TICK+i*3
     def finish(self):
         self.result='won' if self.saved>=self.level.required else 'lost'
     def set_rate(self,rate):
@@ -277,6 +392,18 @@ def self_test(verbose=True):
         lambda s,u:(once(s,u,1,'Bash',205),once(s,u,2,'Build',294),once(s,u,3,'Bash',480,lo=190),once(s,u,4,'Bash',695,lo=190)),
         lambda s,u:(once(s,u,1,'Dig',130,hi=115),once(s,u,2,'Build',309,lo=145),once(s,u,3,'Bash',460,lo=170),once(s,u,4,'Build',561,lo=170),once(s,u,5,'Bash',755,lo=190)),
     ]
+    def extra_policy(plan):
+        def apply(s,u):
+            for i,(skill,x,y) in enumerate(plan):
+                if skill.endswith('All'):
+                    for a in s.active:
+                        key=(i,a.id)
+                        if key not in u and s.assign(a,skill[:-3])[0]: u.add(key)
+                    continue
+                if i in u: continue
+                once(s,u,i,skill,x,mode='block' if skill=='Bomb' else 'walk',lo=y-4,hi=y+4)
+        return apply
+    policies += [extra_policy(plan) for plan in EXTRA_POLICIES]
     # Steel, rectangular destructive edits, and explosive immunity.
     t=Terrain(64,[(0,20,64,5,EARTH),(30,20,4,5,STEEL)])
     t.blast(30,22,10); assert t.at(31,22)==STEEL and t.at(25,22)==0
@@ -303,8 +430,14 @@ def load_progress():
 def atomic_save(data, path=SAVE):
     try:
         path.parent.mkdir(parents=True,exist_ok=True)
-        tmp=path.with_suffix('.tmp'); tmp.write_text(json.dumps(data,indent=2),encoding='utf-8'); tmp.replace(path)
+        with tempfile.NamedTemporaryFile(mode='w',encoding='utf-8',dir=path.parent,prefix=path.stem+'-',suffix='.tmp',delete=False) as f:
+            tmp=Path(f.name); json.dump(data,f,indent=2)
+        try: tmp.replace(path)
+        finally: tmp.unlink(missing_ok=True)
     except (OSError,ValueError) as e: print('FrameLemmings save:',e)
+
+def medal(level,saved):
+    return 'Gold' if saved==level.total else 'Silver' if saved>=max(level.required,math.ceil(level.total*.9)) else 'Bronze'
 
 def score_entry(index, saved, ticks):
     level=LEVELS[index]
@@ -313,7 +446,7 @@ def score_entry(index, saved, ticks):
         raise ValueError('Invalid completed level record')
     remaining=max(0,level.seconds-ticks//TICK)
     return {'level':index+1,'name':level.name,'saved':saved,'ticks':ticks,
-            'points':saved*1000+remaining}
+            'points':saved*1000+remaining,'campaign':'Classic' if index<20 else 'Veteran','campaign_level':index%20+1,'medal':medal(level,saved)}
 
 def load_highscores(records):
     try:
@@ -334,12 +467,17 @@ def load_highscores(records):
     return best
 
 def save_highscores(best):
-    atomic_save({'version':1,'total_score':sum(e['points'] for e in best.values()),'levels':best},SCORES)
+    latest=load_highscores({})
+    for key,e in latest.items():
+        if key not in best or (e['points'],-e['ticks'])>(best[key]['points'],-best[key]['ticks']): best[key]=e
+    atomic_save({'version':2,'total_score':sum(e['points'] for e in best.values()),'campaign_totals':{name:sum(e['points'] for e in best.values() if e['campaign']==name) for name in ('Classic','Veteran')},'levels':best},SCORES)
 
 def scaled_cover(img,size,opacity=100):
     w,h=size; iw,ih=img.get_size(); z=max(w/iw,h/ih)
-    s=pg.transform.smoothscale(img,(max(1,round(iw*z)),max(1,round(ih*z))))
-    out=pg.Surface(size); out.fill(BG); s.set_alpha(opacity); out.blit(s,((w-s.get_width())//2,(h-s.get_height())//2)); return out
+    cw,ch=min(iw,max(1,round(w/z))),min(ih,max(1,round(h/z)))
+    crop=img.subsurface(((iw-cw)//2,(ih-ch)//2,cw,ch))
+    scaled=pg.transform.smoothscale(crop,size); scaled.set_alpha(opacity)
+    out=pg.Surface(size); out.fill(BG); out.blit(scaled,(0,0)); return out
 
 def sprite(mode,frame):
     """Draw original tiny, articulated pixel sprites. Facing right, feet at (8,18)."""
@@ -350,8 +488,8 @@ def sprite(mode,frame):
     ink=(19,30,44); skin=(244,192,128); shade=(186,114,76); lit=(255,226,169)
     hair=(79,179,73); hair_hi=(157,231,96); hair_lo=(36,103,54)
     coat=(67,113,196); coat_hi=(106,157,238); coat_lo=(37,65,123); shoe=(42,43,60)
-    walking=mode in ('walk','climb','build','bash','mine','dig'); k=frame%4
-    bob=1 if mode in ('walk','build') and k in (1,3) else 0
+    walking=mode in ('walk','climb','build','bash','mine','dig'); k=(frame//2)%4; phase=frame%8
+    bob=1 if mode in ('walk','build') and phase in (2,3,6,7) else 0
     # Hair silhouette, face and body are deliberately asymmetrical and layered.
     if mode=='float':
         poly(ink,[(0,5),(2,2),(5,0),(11,0),(14,2),(15,5)])
@@ -362,6 +500,9 @@ def sprite(mode,frame):
     # legs and shoes, animated in a proper alternating stride
     if mode=='walk':
         pairs=[((5,15),(3,18),(11,15),(12,18)),((6,15),(6,18),(10,15),(8,18)),((5,15),(8,18),(11,15),(5,18)),((6,15),(6,18),(10,15),(11,18))][k]
+        if phase%2:
+            nxt=[((5,15),(3,18),(11,15),(12,18)),((6,15),(6,18),(10,15),(8,18)),((5,15),(8,18),(11,15),(5,18)),((6,15),(6,18),(10,15),(11,18))][(k+1)%4]
+            pairs=tuple(((a[0]+b[0]+1)//2,(a[1]+b[1])//2) for a,b in zip(pairs,nxt))
     elif mode=='climb': pairs=[((6,14),(4,17),(10,14),(12,15)),((6,14),(5,15),(10,14),(12,18))][k%2]
     elif mode in ('fall','float'): pairs=((5,15),(3,17),(10,15),(12,17))
     else: pairs=((5,15),(4,18),(10,15),(11,18))
@@ -385,9 +526,9 @@ def sprite(mode,frame):
     elif mode=='climb':
         line(coat,(10,11),(13,8-k%2*3),2); rect(skin,13,6-k%2*2,2,2)
     elif mode=='build':
-        line(coat,(10,11),(13,13),2); rect(skin,13,12,2,2); rect((180,125,65),10,14,6,2); rect((240,185,99),10,14,6,1)
+        line(coat,(10,11),(13,13),2); rect(skin,13,12,2,2); rect((180,125,65),10,13+phase%3,6,2); rect((240,185,99),10,13+phase%3,6,1)
     elif mode in ('bash','mine','dig'):
-        tip=(15,5+k*2) if mode=='bash' else ((13,17) if k%2 else (14,5))
+        tip=(15,5+phase) if mode=='bash' else ((13,5+min(12,phase*3)) if mode=='dig' else (14,5+min(12,phase*3)))
         line(coat,(10,11),(12,10),2); rect(skin,12,10,2,2); line((171,119,63),(12,11),tip); line((196,211,220),(max(0,tip[0]-2),tip[1]),(min(15,tip[0]+1),min(19,tip[1]+1)),2)
     elif mode in ('fall','float'):
         line(coat,(5,11),(2,8),2); rect(skin,1,7,2,2); line(coat,(10,11),(13,8),2); rect(skin,13,7,2,2)
@@ -397,15 +538,17 @@ def sprite(mode,frame):
 
 class Art:
     def __init__(self):
-        self.frames={}; self.objects={}; self.tiles={}; self.world_frames={}
+        self.frames={}; self.objects={}; self.tiles={}; self.world_frames={}; self.zoom_cache={}; self.native_cache={}; self.custom_modes=set()
         for mode in ('walk','fall','climb','float','block','build','bash','mine','dig'):
-            self.frames[mode]=self.load_frames(mode) or [sprite(mode,i) for i in range(4)]
+            external=self.load_frames(mode)
+            if external: self.custom_modes.add(mode)
+            self.frames[mode]=external or [sprite(mode,i) for i in range(8)]
         for mode,seq in self.frames.items():
             right=[pg.transform.scale(im,(12,15)) for im in seq]
             self.world_frames[mode]=(right,[pg.transform.flip(im,True,False) for im in right])
         for name in ('entrance','exit','water','lava'):
             self.objects[name]=self.load_image(ASSETS/'objects'/f'{name}.png')
-        for mat,name in ((EARTH,'dirt'),(ROCK,'rock'),(STEEL,'steel'),(BRICK,'brick'),(STEP,'step')):
+        for mat,name in ((EARTH,'dirt'),(ROCK,'rock'),(STEEL,'steel'),(BRICK,'brick'),(STEP,'step'),(RIGHT,'right'),(LEFT,'left')):
             tile=self.load_image(ASSETS/'terrain'/f'{name}.png')
             self.tiles[mat]=pg.transform.scale(tile,(16,16)) if tile else self.tile(mat)
     def load_image(self,path):
@@ -432,6 +575,7 @@ class Art:
         return [pg.transform.smoothscale(s,(min(128,w),min(160,h)))]
     def tile(self,mat):
         colors={EARTH:((97,62,38),(137,91,49),(67,43,34)),ROCK:((83,92,105),(120,132,142),(53,62,75)),STEEL:((76,105,126),(150,181,190),(39,59,76)),BRICK:((137,68,51),(192,109,75),(75,43,43)),STEP:((157,103,50),(225,170,82),(94,60,37))}
+        colors[RIGHT]=colors[LEFT]=((75,111,113),(139,207,181),(40,75,82))
         mid,light,dark=colors[mat]; s=pg.Surface((16,16)); s.fill(mid); rng=random.Random(mat*71)
         if mat in (EARTH,ROCK):
             for i in range(65):
@@ -440,6 +584,9 @@ class Art:
                 for x,y in ((1,1),(9,2),(4,9),(12,12)):
                     pg.draw.polygon(s,dark,[(x,y),(min(15,x+5),y),(min(15,x+6),min(15,y+4)),(x,min(15,y+5))],1)
                     pg.draw.line(s,light,(x+1,y+1),(min(15,x+4),y+1))
+        elif mat in (RIGHT,LEFT):
+            d=1 if mat==RIGHT else -1
+            pg.draw.line(s,light,(8-5*d,8),(8+5*d,8),2); pg.draw.lines(s,light,False,[(8+1*d,4),(8+5*d,8),(8+1*d,12)],2)
         elif mat==STEEL:
             pg.draw.rect(s,light,(0,0,16,16),1); pg.draw.line(s,dark,(1,14),(14,14)); pg.draw.line(s,dark,(14,1),(14,14))
             for p in ((2,2),(12,2),(2,12),(12,12)): pg.draw.rect(s,dark,(*p,2,2)); s.set_at(p,light)
@@ -447,10 +594,21 @@ class Art:
             for y in (0,8):
                 pg.draw.line(s,dark,(0,y),(15,y)); pg.draw.line(s,light,(0,y+1),(15,y+1)); x=0 if y==0 else 8; pg.draw.line(s,dark,(x,y),(x,y+7))
         return s
-    def character(self,a):
+    def native_character(self,a,zoom,scale):
         mode='float' if a.mode=='fall' and a.float and a.fall>=12 else a.mode
-        seq=self.world_frames.get(mode,self.world_frames['walk'])[int(a.d<0)]
-        return seq[(a.age//3)%len(seq)]
+        if mode not in self.custom_modes: return None
+        seq=self.frames[mode]; i=(a.age//2)%len(seq); size=(max(1,round(12*zoom*scale)),max(1,round(15*zoom*scale)))
+        key=(mode,i,a.d,size)
+        if key not in self.native_cache:
+            if len(self.native_cache)>=256: self.native_cache.clear()
+            im=pg.transform.smoothscale(seq[i],size); self.native_cache[key]=pg.transform.flip(im,True,False) if a.d<0 else im
+        return self.native_cache[key]
+    def character(self,a,zoom=1):
+        mode='float' if a.mode=='fall' and a.float and a.fall>=12 else a.mode
+        seq=self.frames.get(mode,self.frames['walk']); i=(a.age//2)%len(seq); key=(mode,i,a.d,zoom)
+        if key not in self.zoom_cache:
+            im=pg.transform.scale(seq[i],(round(12*zoom),round(15*zoom))); self.zoom_cache[key]=pg.transform.flip(im,True,False) if a.d<0 else im
+        return self.zoom_cache[key]
 
 class TerrainArt:
     def __init__(self,terrain,art):
@@ -465,9 +623,15 @@ class TerrainArt:
         t=self.t
         if not t.dirty: return
         self.revision+=1
-        # Merge nearby changes into one bounded dirty region per simulation update.
-        x0=min(r[0] for r in t.dirty); y0=min(r[1] for r in t.dirty)
-        x1=max(r[0]+r[2] for r in t.dirty); y1=min(WORLD_H,max(r[1]+r[3] for r in t.dirty)+1); t.dirty.clear()
+        # Repaint only touched 32-pixel chunks, including the edge below edits.
+        chunks=set()
+        for x,y,w,h in t.dirty:
+            for cy in range(y//32,(min(WORLD_H-1,y+h))//32+1):
+                for cx in range(x//32,(x+w-1)//32+1): chunks.add((cx,cy))
+        t.dirty.clear()
+        for cx,cy in sorted(chunks): self.repaint(cx*32,cy*32,min(t.width,(cx+1)*32),min(WORLD_H,(cy+1)*32))
+    def repaint(self,x0,y0,x1,y1):
+        t=self.t
         self.s.fill((0,0,0,0),(x0,y0,x1-x0,y1-y0))
         for y in range(y0,y1):
             row=t.rows[y]; x=x0
@@ -477,7 +641,7 @@ class TerrainArt:
                 if m:
                     self.s.blit(self.patterns[m],(x,y),(x,y,end-x,1))
                     # Thin top edge: grass/dirt, mineral glint, metal or staircase lip.
-                    edge={EARTH:(107,156,67),ROCK:(155,168,173),STEEL:(176,208,215),BRICK:(218,144,99),STEP:(246,201,112)}[m]
+                    edge={EARTH:(107,156,67),ROCK:(155,168,173),STEEL:(176,208,215),BRICK:(218,144,99),STEP:(246,201,112),RIGHT:(139,207,181),LEFT:(139,207,181)}[m]
                     if y==0: pg.draw.line(self.s,edge,(x,y),(end-1,y))
                     else:
                         prev=t.rows[y-1]; j=x
@@ -512,8 +676,11 @@ class Game:
             self.progress['first_frame_revision']=2; self.progress['records']=self.records; atomic_save(self.progress)
         self.highscores=load_highscores(self.records); self.last_score=0; self.new_best=False
         save_highscores(self.highscores)
-        try: self.unlocked=max(0,min(len(LEVELS)-1,int(self.progress.get('unlocked',0))))
+        try: self.unlocked=max(0,min(19,int(self.progress.get('unlocked',0))))
         except (ValueError,TypeError): self.unlocked=0
+        try: self.veteran_unlocked=max(20,min(39,int(self.progress.get('veteran_unlocked',20))))
+        except (ValueError,TypeError): self.veteran_unlocked=20
+        self.campaign=0; self.score_campaign=0; self.zoom=1; self.camera_y=0
         self.sound_on=self.progress.get('sound',True) is not False; self.hints_on=self.progress.get('hints',True) is not False; self.sounds={}; self.init_sound()
         self.bg_opacity=self.progress.get('bg_opacity',40)
         if self.bg_opacity not in (0,15,40,60,100): self.bg_opacity=40
@@ -523,7 +690,7 @@ class Game:
             except OSError: pass
             if self.bgfiles: break
         self.bgpath=None; self.bg=self.make_background(0); self.index=0; self.state='menu'; self.running=True; self.buttons=[]; self.sim=None; self.camera=0; self.speed=1; self.paused=False; self.sel='Build'; self.acc=0.; self.notice=''; self.notice_until=0; self.particles=[]; self.page=0; self.fullscreen=False; self.last_size=size; self.help_return='menu'; self.visual_time=0.; self.dragging=False
-        self.tutorial=None; self.minimized=False; self.confirm_action=None; self.confirm_return='play'; self.score_return='menu'; self.settings_return='menu'; self.direction=0; self.mini_key=None; self.mini=None
+        self.tutorial=None; self.native_draw=[]; self.effects=[]; self.win_time=0.; self.minimized=False; self.confirm_action=None; self.confirm_return='play'; self.score_return='menu'; self.settings_return='menu'; self.direction=0; self.mini_key=None; self.mini=None
     def init_sound(self):
         try:
             import array
@@ -548,7 +715,7 @@ class Game:
             try: self.sounds[name].play()
             except pg.error: pass
     def persist(self):
-        self.progress.update(unlocked=self.unlocked,records=self.records,sound=self.sound_on,hints=self.hints_on,bg_opacity=self.bg_opacity); atomic_save(self.progress)
+        self.progress.update(unlocked=self.unlocked,veteran_unlocked=self.veteran_unlocked,records=self.records,sound=self.sound_on,hints=self.hints_on,bg_opacity=self.bg_opacity); atomic_save(self.progress)
     def make_background(self,index):
         files=list(self.bgfiles); rng=random.Random(index*379+11)
         if files:
@@ -575,11 +742,12 @@ class Game:
         self.start(self.index,tutorial=self.tutorial)
     def start(self,index,tutorial=None):
         self.tutorial=tutorial
-        self.mini_key=None; self.mini=None; self.buttons=[]; self.direction=0
-        self.index=max(0,min(len(LEVELS)-1,index)); self.sim=Simulation(LEVELS[self.index] if tutorial is None else TUTORIALS[tutorial]); self.terrain_art=TerrainArt(self.sim.terrain,self.art); self.bg=self.make_background(self.index); self.state='play'; self.camera=0; self.speed=1; self.paused=False; self.acc=0.; self.particles=[]; self.notice=''; self.notice_until=0; self.sel=next((k for k in SKILLS if self.sim.stock[k]),'Build'); self.dragging=False
+        self.mini_key=None; self.mini=None; self.buttons=[]; self.direction=0; self.effects=[]
+        self.index=max(0,min(len(LEVELS)-1,index)); self.campaign=self.index//20; self.zoom=1; self.camera_y=0; self.sim=Simulation(LEVELS[self.index] if tutorial is None else TUTORIALS[tutorial]); self.terrain_art=TerrainArt(self.sim.terrain,self.art); self.bg=self.make_background(self.index); self.state='play'; self.camera=0; self.speed=1; self.paused=False; self.acc=0.; self.particles=[]; self.notice=''; self.notice_until=0; self.sel=next((k for k in SKILLS if self.sim.stock[k]),'Build'); self.dragging=False
+        if self.sim.level.spawn[2]<0: self.cam(self.sim.level.width-W)
         if tutorial is not None: self.paused=True; self.bg=self.make_background(tutorial)
     def end_level(self):
-        s=self.sim; self.state='result'; self.paused=True; self.dragging=False
+        s=self.sim; self.state='result'; self.paused=True; self.dragging=False; self.win_time=self.visual_time
         self.last_score=0; self.new_best=False
         if self.tutorial is not None:
             if s.result=='won': self.play_sound('win')
@@ -594,7 +762,9 @@ class Game:
             try: old_saved=int(old.get('saved',0)); old_time=int(old.get('ticks',10**9))
             except (TypeError,ValueError): old_saved=0; old_time=10**9
             if s.saved>old_saved or (s.saved==old_saved and s.tick<old_time): self.records[key]={'saved':s.saved,'ticks':s.tick}
-            self.unlocked=max(self.unlocked,min(len(LEVELS)-1,self.index+1)); self.persist(); self.play_sound('win')
+            if self.index<20: self.unlocked=max(self.unlocked,min(19,self.index+1))
+            else: self.veteran_unlocked=max(self.veteran_unlocked,min(39,self.index+1))
+            self.persist(); self.play_sound('win')
     def toast(self,msg): self.notice=msg; self.notice_until=self.visual_time+3
     def pos(self,pos=None):
         w,h=self.screen.get_size(); scale=min(w/W,h/H); sw,sh=max(1,int(W*scale)),max(1,int(H*scale)); x,y=pos if pos is not None else pg.mouse.get_pos()
@@ -613,9 +783,18 @@ class Game:
         if enabled: self.buttons.append((r,action))
     def panel(self,rect): pg.draw.rect(self.canvas,PANEL,rect,border_radius=4); pg.draw.rect(self.canvas,LINE,rect,1,border_radius=4)
     def cam(self,x):
-        if self.sim: self.camera=max(0,min(self.sim.level.width-W,int(x)))
-    def map_click(self,x):
-        if self.sim: self.cam((x-486)/146*self.sim.level.width-W/2)
+        if self.sim: self.camera=max(0,min(self.sim.level.width-int(W/self.zoom),int(x)))
+    def map_click(self,x,y=None):
+        if self.sim:
+            self.cam((x-486)/146*self.sim.level.width-W/self.zoom/2)
+            if y is not None: self.camera_y=max(0,min(WORLD_H-int(WORLD_H/self.zoom),int((y-315)/26*WORLD_H-WORLD_H/self.zoom/2)))
+    def cycle_zoom(self):
+        cx=self.camera+W/self.zoom/2; cy=self.camera_y+WORLD_H/self.zoom/2
+        self.zoom={1:1.5,1.5:2,2:1}[self.zoom]; self.cam(cx-W/self.zoom/2)
+        self.camera_y=max(0,min(WORLD_H-int(WORLD_H/self.zoom),int(cy-WORLD_H/self.zoom/2)))
+        self.toast(f'Zoom {self.zoom:g}x • Up/Down to pan vertically')
+    def select_campaign(self,c):
+        self.campaign=c; self.change_state('select')
     def toggle_fullscreen(self):
         try:
             if not self.fullscreen:
@@ -634,7 +813,7 @@ class Game:
     def confirm_no(self):
         self.confirm_action=None; self.change_state(self.confirm_return)
     def open_scores(self):
-        self.score_return=self.state; self.change_state('scores')
+        self.score_return=self.state; self.score_campaign=self.campaign; self.change_state('scores')
     def open_settings(self):
         self.settings_return=self.state; self.change_state('settings')
     def single_step(self):
@@ -669,13 +848,16 @@ class Game:
                 elif e.key==pg.K_LEFT: self.cam(self.camera-80)
                 elif e.key==pg.K_RIGHT: self.cam(self.camera+80)
                 elif e.key==pg.K_HOME: self.cam(0)
-                elif e.key==pg.K_END: self.cam(self.sim.level.width-W)
+                elif e.key==pg.K_END: self.cam(self.sim.level.width-W/self.zoom)
+                elif e.key==pg.K_z: self.cycle_zoom()
+                elif e.key in (pg.K_UP,pg.K_DOWN): self.camera_y=max(0,min(WORLD_H-int(WORLD_H/self.zoom),self.camera_y+(-32 if e.key==pg.K_UP else 32)))
+                elif e.key==pg.K_n: self.confirm('Nuke all remaining lemmings?',self.do_nuke)
                 elif e.key==pg.K_MINUS: self.sim.set_rate(self.sim.rate+8)
                 elif e.key in (pg.K_EQUALS,pg.K_PLUS,pg.K_KP_PLUS): self.sim.set_rate(self.sim.rate-8)
                 elif e.key==pg.K_h: self.help_return='play'; self.state='help'
                 elif e.key==pg.K_t: self.hints_on=not self.hints_on; self.persist(); self.toast('Hints '+('on' if self.hints_on else 'off'))
         if e.type==pg.MOUSEBUTTONUP and e.button==1: self.dragging=False
-        if e.type==pg.MOUSEMOTION and self.dragging and self.state=='play': self.map_click(self.pos(e.pos)[0])
+        if e.type==pg.MOUSEMOTION and self.dragging and self.state=='play': self.map_click(*self.pos(e.pos))
         if e.type==pg.MOUSEWHEEL and self.state=='play': self.cam(self.camera-e.y*64-e.x*64)
         if e.type!=pg.MOUSEBUTTONDOWN: return
         x,y=self.pos(e.pos)
@@ -685,9 +867,9 @@ class Game:
                     old=self.state; action()
                     if self.state!=old: self.buttons=[]
                     return
-            if self.state=='play' and 486<=x<=632 and 315<=y<=344: self.dragging=True; self.map_click(x); return
+            if self.state=='play' and 486<=x<632 and 315<=y<341: self.dragging=True; self.map_click(x,y); return
             if self.state=='play' and 0<=x<W and TOP<=y<TOP+WORLD_H:
-                wx,wy=x+self.camera,y-TOP; a=self.pick(wx,wy)
+                wx,wy=int(x/self.zoom)+self.camera,int((y-TOP)/self.zoom)+self.camera_y; a=self.pick(wx,wy)
                 if a:
                     ok,msg=self.sim.assign(a,self.sel); self.toast(msg)
                     if ok: self.consume_events()
@@ -704,15 +886,17 @@ class Game:
     def consume_events(self):
         s=self.sim
         for name,x,y in s.events:
-            if name in ('save','boom','fall','water','lava','build_done','assign'):
-                self.play_sound(name if name in self.sounds else ('fall' if name in ('water','lava') else 'click'))
-                if name in ('boom','save','fall','water','lava','build_done'):
-                    color={'boom':(255,174,79),'save':(139,237,131),'fall':(191,191,211),'water':(88,179,235),'lava':(255,101,64),'build_done':(225,170,82)}[name]
+            if name=='build_warn': self.toast('Builder has three bricks left!'); self.play_sound('click')
+            if name in ('save','boom','fall','water','lava','crusher','build_done','assign'):
+                self.play_sound(name if name in self.sounds else ('fall' if name in ('water','lava','crusher') else 'click'))
+                if name in ('fall','water','lava','crusher','save'): self.effects.append((name,x,y,self.visual_time))
+                if name in ('boom','save','fall','water','lava','crusher','build_done'):
+                    color={'boom':(255,174,79),'save':(139,237,131),'fall':(191,191,211),'water':(88,179,235),'lava':(255,101,64),'crusher':(192,190,204),'build_done':(225,170,82)}[name]
                     for i in range(24 if name=='boom' else 8):
                         ang=random.random()*math.tau; vel=random.uniform(10,55); self.particles.append([float(x),float(y-5),math.cos(ang)*vel,math.sin(ang)*vel-12,random.uniform(.25,.65),color])
         s.events.clear(); self.particles=self.particles[-300:]
     def update(self,dt):
-        self.visual_time+=dt
+        self.visual_time+=dt; self.effects=[e for e in self.effects if self.visual_time-e[3]<.65][-100:]
         if self.state!='play': return
         if self.paused: return
         self.acc+=dt*self.speed; steps=0
@@ -734,13 +918,13 @@ class Game:
             im=pg.transform.scale(img,(28,30)); s.blit(im,(x-14,y-29)); return
         if name=='entrance':
             pg.draw.rect(s,(24,27,42),(x-12,y-26,24,16),border_radius=2); pg.draw.rect(s,(131,148,169),(x-12,y-26,24,16),2,border_radius=2)
-            pg.draw.rect(s,(65,77,101),(x-9,y-23,18,8)); pg.draw.line(s,(211,204,170),(x-9,y-24),(x+8,y-24)); pg.draw.rect(s,(12,17,25),(x-7,y-17,14,5)); pg.draw.line(s,GOLD,(x-9,y-10),(x+9,y-10),2)
+            pg.draw.rect(s,(65,77,101),(x-9,y-23,18,8)); pg.draw.line(s,(211,204,170),(x-9,y-24),(x+8,y-24)); pg.draw.rect(s,(12,17,25),(x-7,y-17,14,5)); pg.draw.rect(s,(101,122,142),(x-7,y-17,14,max(1,int(3+2*math.sin(self.visual_time*5))))); pg.draw.line(s,GOLD,(x-9,y-10),(x+9,y-10),2)
             pg.draw.polygon(s,GOLD,[(x-3,y-8),(x+3,y-8),(x,y-3)])
         else:
             pg.draw.polygon(s,(42,35,51),[(x-13,y+1),(x-13,y-17),(x,y-29),(x+13,y-17),(x+13,y+1)])
             pg.draw.lines(s,(196,160,103),False,[(x-13,y),(x-13,y-17),(x,y-29),(x+13,y-17),(x+13,y)],3)
             pg.draw.rect(s,(7,21,28),(x-7,y-15,14,16),border_top_left_radius=5,border_top_right_radius=5)
-            pg.draw.line(s,(95,223,135),(x-7,y-1),(x+7,y-1),2)
+            glow=round(174+42*math.sin(self.visual_time*4)); pg.draw.line(s,(95,glow,135),(x-7,y-1),(x+7,y-1),2)
             for dx in (-9,9):
                 pg.draw.rect(s,(231,167,73),(x+dx-1,y-14,3,4)); pg.draw.rect(s,(255,230,131),(x+dx,y-14,1,2))
     def draw_world(self):
@@ -750,25 +934,52 @@ class Game:
             if xx+w<0 or xx>W: continue
             c=(33,96,142) if kind=='water' else (161,53,30); highlight=(95,194,225) if kind=='water' else (255,171,55)
             im=self.art.objects.get(kind)
-            if im: v.blit(pg.transform.scale(im,(w,h)),(xx,y))
+            if kind=='crusher':
+                closed=s.tick%90<42; hh=h if closed else 5
+                pg.draw.rect(v,(109,120,139),(xx,y,w,hh)); pg.draw.rect(v,(223,179,73),(xx,y,w,hh),1)
+                for j in range(0,w,8): pg.draw.line(v,(35,41,50),(xx+j,y),(xx+min(w-1,j+4),y+hh-1),2)
+            elif im: v.blit(pg.transform.scale(im,(w,h)),(xx,y))
             else:
                 pg.draw.rect(v,c,(xx,y,w,h)); t=int(self.visual_time*9)
                 for j in range(0,w,5): pg.draw.line(v,highlight,(xx+j,y+(j+t)%4),(xx+min(w-1,j+4),y+(j+t+2)%4),1)
-        ex,ey=s.level.exit; sx,sy,_=s.level.spawn; self.draw_gate(v,sx-cam,sy,'entrance'); self.draw_gate(v,ex-cam,ey,'exit')
+                if kind=='lava' and h>8:
+                    for j in range(5,w,13):
+                        by=y+4+(j+t*2)%max(1,h-5); pg.draw.circle(v,highlight,(xx+j,by),1)
+        for sx,sy,_ in (s.level.spawn,)+s.level.extra_spawns: self.draw_gate(v,sx-cam,sy,'entrance')
+        for ex,ey in (s.level.exit,)+s.level.extra_exits: self.draw_gate(v,ex-cam,ey,'exit')
+        vw,vh=int(W/self.zoom),int(WORLD_H/self.zoom)
+        if self.zoom!=1: v=pg.transform.scale(v.subsurface((0,self.camera_y,vw,vh)),(W,WORLD_H))
         for a in s.active:
-            x=a.x-cam
-            if not -15<=x<W+15: continue
-            im=self.art.character(a); v.blit(im,(x-6,a.y-13))
-            if a.fuse: self.text(str((a.fuse+TICK-1)//TICK),x-3,a.y-29,self.small,GOLD,surface=v)
-            if a.climb: pg.draw.rect(v,(102,208,241),(x-5,a.y-19,2,2))
-            if a.float: pg.draw.rect(v,(248,184,100),(x+3,a.y-19,2,2))
+            x=round((a.x-cam)*self.zoom); y=round((a.y-self.camera_y)*self.zoom)
+            if not -25<=x<W+25 or not -25<=y<WORLD_H+30: continue
+            im=self.art.character(a,self.zoom)
+            mode='float' if a.mode=='fall' and a.float and a.fall>=12 else a.mode
+            # Defer external art to the final display resolution, but keep the collision box unchanged.
+            if self.state=='play' and mode in self.art.custom_modes and (self.tutorial is None or y>55): self.native_draw.append((a,x,y))
+            else: v.blit(im,(x-im.get_width()//2,y-round(13*self.zoom)))
+            if a.fuse: self.text(str((a.fuse+TICK-1)//TICK),x-3,y-round(29*self.zoom),self.small,GOLD,surface=v)
+            if a.climb: pg.draw.rect(v,(102,208,241),(x-5,y-round(19*self.zoom),2,2))
+            if a.float: pg.draw.rect(v,(248,184,100),(x+3,y-round(19*self.zoom),2,2))
+            if a.mode=='build' and a.steps>=9: self.text('!',x+5,y-round(21*self.zoom),self.small,GOLD,surface=v)
+        for kind,x,y,created in self.effects:
+            age=self.visual_time-created; px=round((x-cam)*self.zoom); py=round((y-self.camera_y)*self.zoom)
+            if not 0<=px<W or not 0<=py<WORLD_H: continue
+            if kind=='save':
+                pg.draw.circle(v,(133,236,132),(px,py-6),max(1,int(12*age)),1)
+            elif kind in ('water','lava'):
+                col=(100,192,241) if kind=='water' else (255,155,64)
+                pg.draw.ellipse(v,col,(px-6,py-3,12,max(1,round(6*(1-age)))),1)
+            else:
+                seq=self.art.frames['fall']; im=pg.transform.scale(seq[0],(max(1,round(12*self.zoom)),max(1,round(15*self.zoom*(1-age)))))
+                v.blit(im,(px-im.get_width()//2,py-im.get_height()+2))
         for x,y,vx,vy,life,col in self.particles:
-            if -2<=x-cam<W+2 and 0<=y<WORLD_H: pg.draw.rect(v,col,(int(x-cam),int(y),2,2))
+            px,py=int((x-cam)*self.zoom),int((y-self.camera_y)*self.zoom)
+            if -2<=px<W+2 and 0<=py<WORLD_H: pg.draw.rect(v,col,(px,py,2,2))
         self.canvas.blit(v,(0,TOP))
         if self.tutorial is not None and self.state=='play':
             target={1:120,2:239,3:230,4:130,5:150,8:258}.get(self.tutorial)
             if target is not None:
-                tx=target-cam; ty={4:129,5:149}.get(self.tutorial,199)+TOP
+                tx=round((target-cam)*self.zoom); ty=round(({4:129,5:149}.get(self.tutorial,199)-self.camera_y)*self.zoom)+TOP
                 if 8<tx<W-8:
                     pg.draw.line(self.canvas,GOLD,(tx,ty-35),(tx,ty-19),2)
                     pg.draw.polygon(self.canvas,GOLD,[(tx-4,ty-22),(tx+4,ty-22),(tx,ty-15)])
@@ -777,14 +988,14 @@ class Game:
             for i,line in enumerate(lines): self.text(line,15,TOP+10+i*13,self.small,GOLD if i==0 else TEXT)
             self.text('Space / Play to continue • Retry anytime',15,TOP+36,self.tiny,MUTED)
 
-        mx,my=self.pos(); a=self.pick(mx+cam,my-TOP) if TOP<=my<TOP+WORLD_H and self.state=='play' else None
+        mx,my=self.pos(); a=self.pick(int(mx/self.zoom)+cam,int((my-TOP)/self.zoom)+self.camera_y) if TOP<=my<TOP+WORLD_H and self.state=='play' else None
         if a:
-            x=a.x-cam; y=a.y+TOP; pg.draw.rect(self.canvas,GOLD,(x-9,y-21,18,23),1); self.text(f'#{a.id} {a.mode.upper()}',max(2,min(W-95,x-22)),max(TOP,y-32),self.tiny,GOLD)
+            x=round((a.x-cam)*self.zoom); y=round((a.y-self.camera_y)*self.zoom)+TOP; pg.draw.rect(self.canvas,GOLD,(x-round(9*self.zoom),y-round(21*self.zoom),round(18*self.zoom),round(23*self.zoom)),1); self.text(f'#{a.id} {a.mode.upper()}',max(2,min(W-95,x-22)),max(TOP,y-32),self.tiny,GOLD)
         if self.paused and self.state=='play':
             r=pg.Rect(470 if self.tutorial is not None else 246,TOP+8,148,22); pg.draw.rect(self.canvas,(20,29,44),r,border_radius=4); self.text('PAUSED • Assign skills',*r.center,self.small,GOLD,True)
     def draw_play(self):
         s=self.sim; self.draw_world(); self.canvas.fill(PANEL,(0,0,W,TOP)); pg.draw.line(self.canvas,LINE,(0,31),(W,31))
-        self.text(f'{self.index+1:02}  {s.level.name}' if self.tutorial is None else f'ACADEMY {self.tutorial+1}/{len(TUTORIALS)}',7,3,self.font); self.text(f'{s.level.category}  |  In {s.spawned}/{s.level.total}  Lost {s.lost}',7,17,self.small,MUTED)
+        self.text(f'{"C" if self.index<20 else "V"}{self.index%20+1:02}  {s.level.name}' if self.tutorial is None else f'ACADEMY {self.tutorial+1}/{len(TUTORIALS)}',7,3,self.font); self.text(f'{s.level.category}  |  In {s.spawned}/{s.level.total}  Lost {s.lost}',7,17,self.small,MUTED)
         self.text(f'SAVED {s.saved}/{s.level.required}',260,5,self.medium,GREEN if s.saved>=s.level.required else TEXT)
         self.text(f'{s.remaining//60:02}:{s.remaining%60:02}',382,5,self.medium,GOLD if s.remaining<30 else TEXT)
         self.button('Pause' if not self.paused else 'Play',(435,3,45,24),lambda:setattr(self,'paused',not self.paused),self.paused)
@@ -807,18 +1018,22 @@ class Game:
         self.text(str(105-s.rate),567,305,self.small,center=True)
         self.button('+',(582,298,19,15),lambda:s.set_rate(s.rate-8),font=self.tiny)
         self.button('End',(605,298,29,15),self.finish_now,enabled=s.saved>=s.level.required,font=self.tiny)
+        self.button('Nuke',(436,342,36,16),lambda:self.confirm('Nuke all remaining lemmings?',self.do_nuke),font=self.tiny)
+        self.button(f'Z {self.zoom:g}x',(478,342,48,16),self.cycle_zoom,font=self.tiny)
         # Minimap is a lightweight material silhouette, not a second render of the scene.
         r=pg.Rect(486,315,146,26); pg.draw.rect(self.canvas,(13,20,31),r); tw=s.level.width
         key=(self.terrain_art,self.terrain_art.revision)
         if key!=self.mini_key: self.mini=pg.transform.scale(self.terrain_art.s,(r.w,r.h)); self.mini_key=key
         self.canvas.blit(self.mini,r)
-        pg.draw.rect(self.canvas,(192,218,237),(r.x+int(self.camera*r.w/tw),r.y,max(1,int(W*r.w/tw)),r.h),1)
+        pg.draw.rect(self.canvas,(192,218,237),(r.x+int(self.camera*r.w/tw),r.y+int(self.camera_y*r.h/WORLD_H),max(1,int(W/self.zoom*r.w/tw)),max(1,int(r.h/self.zoom))),1)
         for a in s.active: pg.draw.rect(self.canvas,GREEN,(r.x+int(a.x*r.w/tw),r.y+int(a.y*r.h/WORLD_H),1,1))
         pg.draw.rect(self.canvas,LINE,r,1)
         hover=next((skill for i,skill in enumerate(SKILLS) if pg.Rect(4+i*58,299,55,42).collidepoint(self.pos())),None)
         hint=DESCRIPTIONS[SKILLS.index(hover)] if hover else (self.notice if self.notice_until>self.visual_time else (s.level.hint if self.hints_on else 'Hints off • T to toggle hints'))
-        self.text(hint,7,346,self.small,GOLD if hover or self.notice_until>self.visual_time else MUTED)
+        self.text(hint[:76],7,346,self.tiny,GOLD if hover or self.notice_until>self.visual_time else MUTED)
     def show_help(self): self.help_return=self.state; self.state='help'; self.dragging=False
+    def do_nuke(self):
+        self.sim.nuke(); self.change_state('play'); self.paused=False
     def finish_now(self):
         if self.sim.saved>=self.sim.level.required: self.sim.finish(); self.end_level()
     def draw_menu(self):
@@ -828,28 +1043,28 @@ class Game:
         # A little marching crew; full sprites, not placeholder dots.
         for i in range(12):
             seq=self.art.frames['walk']; im=seq[(int(self.visual_time*7)+i)%len(seq)]; self.canvas.blit(pg.transform.scale(im,(32,40)),(111+i*33,83))
-        self.panel((153,125,334,209)); self.text(f'{len(self.records)} / {len(LEVELS)} levels completed',320,140,self.small,MUTED,True)
-        self.button(f'Continue • Level {self.unlocked+1}',(183,155,274,25),lambda:self.start(self.unlocked),font=self.medium)
-        self.button('Select Level',(183,184,274,25),lambda:setattr(self,'state','select'),font=self.font)
-        self.button('Tutorial / Academy',(183,213,274,25),self.start_tutorial,font=self.font)
-        self.button('How to Play',(183,242,134,22),self.show_help,font=self.font)
-        self.button('Sound: '+('On' if self.sound_on else 'Off'),(323,242,134,22),self.toggle_sound,font=self.font)
-        self.button('Fullscreen',(183,268,134,22),self.toggle_fullscreen,font=self.font)
-        self.button('Hints: '+('On' if self.hints_on else 'Off'),(323,268,134,22),self.toggle_hints,font=self.font)
-        self.button('High Scores',(183,292,134,26),self.open_scores,font=self.font)
-        self.button('Exit',(323,292,134,26),lambda:setattr(self,'running',False),font=self.font)
-        self.text('15 original puzzles • eight skills • destructible terrain',320,344,self.small,MUTED,True)
+        self.panel((123,125,394,209)); self.text(f'{len(self.highscores)} / 40 levels completed',320,140,self.small,MUTED,True)
+        self.button('Classic Campaign • 20 levels',(145,153,350,28),lambda:self.select_campaign(0),font=self.medium)
+        self.button('Veteran Campaign • 20 levels',(145,185,350,28),lambda:self.select_campaign(1),font=self.medium)
+        self.button('Tutorial / Academy',(145,217,350,25),self.start_tutorial,font=self.font)
+        self.button('How to Play',(145,246,170,22),self.show_help,font=self.font)
+        self.button('Settings',(325,246,170,22),self.open_settings,font=self.font)
+        self.button('High Scores',(145,274,170,28),self.open_scores,font=self.font)
+        self.button('Exit',(325,274,170,28),lambda:setattr(self,'running',False),font=self.font)
+        self.text('40 puzzles • 2 campaigns • 9 Academy lessons',320,344,self.small,MUTED,True)
     def toggle_hints(self): self.hints_on=not self.hints_on; self.persist()
     def toggle_sound(self): self.sound_on=not self.sound_on; self.persist(); self.play_sound('click')
     def draw_select(self):
-        self.canvas.fill(BG); self.text('SELECT LEVEL',12,9,self.big,GOLD); self.button('Back',(565,9,65,24),lambda:setattr(self,'state','menu'))
-        for i,l in enumerate(LEVELS):
-            col=i//5; row=i%5; x=8+col*210; y=49+row*56
-            enabled=i<=self.unlocked; r=(x,y,202,51); self.panel(r); rec=self.records.get(str(i),{})
-            if not isinstance(rec,dict): rec={}
-            self.text(f'{i+1:02}  {l.category}',x+6,y+4,self.small,GREEN if rec else MUTED)
-            self.text(l.name,x+6,y+17,self.font,TEXT if enabled else MUTED)
-            self.text((f'Best: {rec.get("saved",0)}/{l.total}' if rec else f'Rescue {l.required}/{l.total}') if enabled else 'LOCKED',x+6,y+34,self.small,MUTED)
+        self.canvas.fill(BG); name=('CLASSIC','VETERAN')[self.campaign]; base=self.campaign*20
+        self.text(name+' CAMPAIGN',12,9,self.big,GOLD); self.button('Back',(565,9,65,24),lambda:self.change_state('menu'))
+        unlocked=self.unlocked if not self.campaign else self.veteran_unlocked
+        self.button(f'Continue {unlocked%20+1:02}',(445,9,112,24),lambda:self.start(unlocked))
+        for j in range(20):
+            i=base+j; l=LEVELS[i]; col=j//5; row=j%5; x=8+col*158; y=49+row*56
+            enabled=i<=unlocked; r=(x,y,150,51); self.panel(r); rec=self.highscores.get(str(i),{})
+            self.text(f'{j+1:02}  {l.category}',x+5,y+4,self.small,GREEN if rec else MUTED)
+            self.text(l.name[:23],x+5,y+17,self.small,TEXT if enabled else MUTED)
+            self.text((f'{rec["medal"]} {rec["saved"]}/{l.total}' if rec else f'Rescue {l.required}/{l.total}') if enabled else 'LOCKED',x+5,y+34,self.small,GOLD if rec else MUTED)
             if enabled:
                 self.buttons.append((pg.Rect(r),lambda i=i:self.start(i)))
                 if pg.Rect(r).collidepoint(self.pos()): pg.draw.rect(self.canvas,GOLD,r,1,border_radius=4)
@@ -857,17 +1072,20 @@ class Game:
     def draw_scores(self):
         self.canvas.fill(BG); self.text('HIGH SCORES',12,9,self.big,GOLD)
         self.button('Back',(565,9,65,24),lambda:self.change_state(self.score_return))
-        total=sum(e['points'] for e in self.highscores.values())
-        self.text(f'Total: {total:,} points  |  {len(self.highscores)}/{len(LEVELS)} levels',12,43,self.medium,GREEN)
-        self.text('LEVEL',12,69,self.small,MUTED); self.text('RESCUED',410,69,self.small,MUTED); self.text('TIME',490,69,self.small,MUTED); self.text('POINTS',565,69,self.small,MUTED)
-        for i,level in enumerate(LEVELS):
-            y=84+i*16; e=self.highscores.get(str(i))
-            if i%2==0: pg.draw.rect(self.canvas,PANEL,(8,y-1,624,16))
-            self.text(f'{i+1:02}  {level.name}',12,y,self.small,TEXT if e else MUTED)
+        self.button('Classic',(320,9,110,24),lambda:setattr(self,'score_campaign',0),active=self.score_campaign==0)
+        self.button('Veteran',(437,9,110,24),lambda:setattr(self,'score_campaign',1),active=self.score_campaign==1)
+        base=self.score_campaign*20; entries=[e for k,e in self.highscores.items() if base<=int(k)<base+20]
+        total=sum(e['points'] for e in entries); perfect=sum(e['medal']=='Gold' for e in entries)
+        self.text(f'{total:,} points | {len(entries)}/20 complete | {perfect} perfect',12,39,self.medium,GREEN)
+        self.text('LEVEL',12,61,self.small,MUTED); self.text('MEDAL',322,61,self.small,MUTED); self.text('RESCUED',402,61,self.small,MUTED); self.text('TIME',490,61,self.small,MUTED); self.text('POINTS',565,61,self.small,MUTED)
+        for j in range(20):
+            i=base+j; level=LEVELS[i]; y=76+j*13; e=self.highscores.get(str(i))
+            if j%2==0: pg.draw.rect(self.canvas,PANEL,(8,y-1,624,13))
+            self.text(f'{j+1:02}  {level.name}',12,y,self.small,TEXT if e else MUTED)
             if e:
-                self.text(f"{e['saved']}/{level.total}",410,y,self.small); self.text(f"{e['ticks']//TICK}s",490,y,self.small); self.text(f"{e['points']:,}",565,y,self.small,GOLD)
+                self.text(e['medal'],322,y,self.small,GOLD); self.text(f"{e['saved']}/{level.total}",402,y,self.small); self.text(f"{e['ticks']//TICK}s",490,y,self.small); self.text(f"{e['points']:,}",565,y,self.small,GOLD)
             else: self.text('—',565,y,self.small,MUTED)
-        self.text('1,000 per rescue + seconds remaining. Best result per level counts.',320,344,self.small,MUTED,True)
+        self.text('1,000 per rescue + seconds remaining. Gold = all rescued.',320,347,self.small,MUTED,True)
     def draw_help(self):
         self.canvas.fill(BG); self.text('HOW TO PLAY',12,8,self.big,GOLD); self.button('Back',(565,9,65,24),lambda:setattr(self,'state',self.help_return))
         self.text('Guide the crew from the entrance to the exit. Rescue the required number.',12,43,self.font)
@@ -876,11 +1094,20 @@ class Game:
             y=84+i*22; pg.draw.rect(self.canvas,PANEL,(8,y,624,20),border_radius=2); self.text(f'{i+1}',17,y+4,self.font,GOLD); self.text(desc,40,y+4,self.font)
         self.text('Space/P: tactical pause   Esc: menu   .: single tick   D: direction',12,270,self.small)
         self.text('Arrows / wheel / minimap: scroll   +/-: release rate   F11: fullscreen',12,286,self.small)
-        self.text('Steel is indestructible. Water, lava and long falls are dangerous. T: hints.',12,302,self.small,MUTED)
-        self.text('End becomes available when the rescue quota is reached; retry anytime.',12,318,self.small,MUTED)
+        self.text('Z: zoom  Up/Down: vertical pan  N: nuke  T: hints. Follow arrows on teal walls.',12,302,self.small,MUTED)
+        self.text('End when quota is met; Nuke needs confirmation. Gold = rescue everyone.',12,318,self.small,MUTED)
         self.text('Progress saves automatically after a successful level.',12,334,self.small,MUTED)
     def draw_result(self):
         self.draw_world(); shade=pg.Surface((W,H),pg.SRCALPHA); shade.fill((5,9,16,195)); self.canvas.blit(shade,(0,0)); s=self.sim
+        if s.result=='won' and self.visual_time-self.win_time<3:
+            age=self.visual_time-self.win_time
+            for cx,cy,delay in ((55,85,0),(585,95,.35),(72,250,.7),(565,245,1.05)):
+                t=age-delay
+                if 0<t<1.6:
+                    radius=round(8+38*t)
+                    for i in range(16):
+                        ang=i*math.tau/16; color=(GOLD,GREEN,(124,173,241))[i%3]
+                        pg.draw.circle(self.canvas,color,(round(cx+math.cos(ang)*radius),round(cy+math.sin(ang)*radius+8*t*t)),max(1,round(3-t)))
         self.panel((117,58,406,243)); self.text('LEVEL COMPLETE!' if s.result=='won' else 'TRY AGAIN',320,85,self.big,GREEN if s.result=='won' else (243,127,126),True)
         self.text(s.level.name,320,112,self.medium,center=True); self.text(f'Rescued {s.saved}/{s.level.total}   Required {s.level.required}',320,139,self.font,center=True)
         self.text(f'Lost {s.lost}   Time {s.tick//TICK}s',320,157,self.small,MUTED,True)
@@ -893,14 +1120,16 @@ class Game:
             self.button('Main menu',(167,260,306,27),lambda:self.change_state('menu'),font=self.font)
             return
         if s.result=='won':
-            self.text(f'Score: {self.last_score:,}'+('  |  NEW BEST!' if self.new_best else ''),320,169,self.small,GOLD,True)
-            label='Next level' if self.index+1<len(LEVELS) else 'All levels complete!'
-            self.button(label,(167,181,306,30),lambda:self.start(self.index+1) if self.index+1<len(LEVELS) else setattr(self,'state','select'),font=self.medium)
+            self.text(f'{medal(s.level,s.saved)} medal | Score: {self.last_score:,}'+(' | NEW BEST!' if self.new_best else ''),320,169,self.small,GOLD,True)
+            label='Next level' if self.index%20<19 else 'Campaign complete!'
+            self.button(label,(167,181,306,30),lambda:self.start(self.index+1) if self.index%20<19 else self.change_state('select'),font=self.medium)
         else: self.text(s.level.hint[:76] if self.hints_on else 'Try a different route or skill combination.',320,193,self.small,GOLD,True)
         self.button('Replay',(167,222,145,30),self.restart,font=self.font); self.button('Level select',(328,222,145,30),lambda:setattr(self,'state','select'),font=self.font)
         self.button('Main menu',(167,260,306,27),lambda:setattr(self,'state','menu'),font=self.font)
     def overlay(self,title):
-        self.draw_world(); shade=pg.Surface((W,H),pg.SRCALPHA); shade.fill((5,9,16,185)); self.canvas.blit(shade,(0,0)); self.panel((155,15,330,330)); self.text(title,320,36,self.big,GOLD,True)
+        if self.sim is not None and (self.state!='settings' or self.settings_return!='menu'): self.draw_world()
+        else: self.canvas.blit(self.bg,(0,TOP))
+        shade=pg.Surface((W,H),pg.SRCALPHA); shade.fill((5,9,16,185)); self.canvas.blit(shade,(0,0)); self.panel((155,15,330,330)); self.text(title,320,36,self.big,GOLD,True)
     def draw_pause(self):
         self.overlay('GAME PAUSED'); self.text(self.sim.level.name,320,61,self.medium,center=True)
         items=[('Resume',lambda:self.change_state('play')),('Restart level',lambda:self.confirm('Restart this level?',self.restart)),('Settings',self.open_settings),('Controls & help',self.show_help),('High scores',self.open_scores),('Main menu',lambda:self.confirm('Abandon this level?',lambda:self.change_state('menu'))),('Exit game',lambda:self.confirm('Exit and abandon this level?',lambda:setattr(self,'running',False)))]
@@ -920,7 +1149,7 @@ class Game:
         self.button(f'Background: {self.bg_opacity}%',(190,210,260,32),self.cycle_background,font=self.medium)
         self.button('Back',(190,280,260,32),lambda:self.change_state(self.settings_return),font=self.medium)
     def draw(self):
-        self.buttons=[]; self.canvas.fill(BG)
+        self.buttons=[]; self.native_draw=[]; self.canvas.fill(BG)
         if self.state=='menu': self.draw_menu()
         elif self.state=='select': self.draw_select()
         elif self.state=='scores': self.draw_scores()
@@ -930,7 +1159,15 @@ class Game:
         elif self.state=='pause': self.draw_pause()
         elif self.state=='confirm': self.draw_confirm()
         elif self.state=='settings': self.draw_settings()
-        w,h=self.screen.get_size(); scale=min(w/W,h/H); sw,sh=max(1,int(W*scale)),max(1,int(H*scale)); self.screen.fill((6,10,15)); self.screen.blit(pg.transform.scale(self.canvas,(sw,sh)),((w-sw)//2,(h-sh)//2)); pg.display.flip()
+        w,h=self.screen.get_size(); scale=min(w/W,h/H); sw,sh=max(1,int(W*scale)),max(1,int(H*scale)); ox,oy=(w-sw)//2,(h-sh)//2
+        self.screen.fill((6,10,15)); self.screen.blit(pg.transform.scale(self.canvas,(sw,sh)),(ox,oy))
+        if self.native_draw:
+            oldclip=self.screen.get_clip(); self.screen.set_clip((ox,oy+round(TOP*scale),sw,round(WORLD_H*scale)))
+            for a,x,y in self.native_draw:
+                im=self.art.native_character(a,self.zoom,scale)
+                if im is not None: self.screen.blit(im,(ox+round(x*scale)-im.get_width()//2,oy+round((TOP+y-13*self.zoom)*scale)))
+            self.screen.set_clip(oldclip)
+        pg.display.flip()
     def run(self):
         try:
             while self.running:
@@ -940,11 +1177,35 @@ class Game:
                 if not self.minimized: self.draw()
         finally: pg.quit()
 
+def acquire_game_lock(path):
+    path.parent.mkdir(parents=True,exist_ok=True)
+    handle=path.open('a+b')
+    try:
+        handle.seek(0,os.SEEK_END)
+        if handle.tell()==0: handle.write(b'0'); handle.flush()
+        handle.seek(0)
+        if os.name=='nt':
+            import msvcrt
+            msvcrt.locking(handle.fileno(),msvcrt.LK_NBLCK,1)
+        else:
+            import fcntl
+            fcntl.flock(handle.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
+        return handle
+    except (OSError,ImportError):
+        handle.close(); return None
+
 def main():
     global pg
     if '--self-test' in sys.argv: return self_test()
     try: import pygame as pg
     except ImportError:
         print('FrameLemmings requires the same Pygame installation as FrameBubble.'); return 1
-    Game().run(); return 0
+    try: lock=acquire_game_lock(SAVE.parent/'framelemmings.lock')
+    except OSError as e:
+        print('FrameLemmings could not open its save folder:',e); return 1
+    if lock is None:
+        print('FrameLemmings is already running.'); return 0
+    try: Game().run()
+    finally: lock.close()
+    return 0
 if __name__=='__main__': raise SystemExit(main())

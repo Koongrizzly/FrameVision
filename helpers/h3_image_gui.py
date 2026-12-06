@@ -353,10 +353,22 @@ class GUI(QMainWindow):
             '4096 × 2304 16:9': (4096, 2304),
             '4096 × 3072 4:3': (4096, 3072),
             '4096 × 4096 Square': (4096, 4096),
+            '5120 × 2880 5K 16:9': (5120, 2880),
+            '6144 × 3456 6K 16:9': (6144, 3456),
+            '7168 × 4032 7K 16:9': (7168, 4032),
+            '7680 × 4320 8K UHD 16:9': (7680, 4320),
+            '8192 × 4608 8K 16:9': (8192, 4608),
             '864 × 1536 Portrait 9:16': (864, 1536),
             '1152 × 2048 Portrait 9:16': (1152, 2048),
             '1296 × 2304 Portrait 9:16': (1296, 2304),
             '1536 × 2736 Portrait 9:16': (1536, 2736),
+            '1728 × 3072 Portrait 9:16': (1728, 3072),
+            '2304 × 4096 Portrait 9:16': (2304, 4096),
+            '2880 × 5120 5K Portrait 9:16': (2880, 5120),
+            '3456 × 6144 6K Portrait 9:16': (3456, 6144),
+            '4032 × 7168 7K Portrait 9:16': (4032, 7168),
+            '4320 × 7680 8K UHD Portrait 9:16': (4320, 7680),
+            '4608 × 8192 8K Portrait 9:16': (4608, 8192),
             'Custom': None,
         }
         self.preset = Combo()
@@ -392,9 +404,9 @@ class GUI(QMainWindow):
         v.addWidget(self.hbox(self.enhanced_details, QLabel('Influence'), self.detail_influence))
         v.addStretch(1)
 
-        self.go = QPushButton('Generate image')
+        self.go = QPushButton('Add to queue' if self.framevision_embedded else 'Generate image')
         if self.framevision_embedded:
-            self.go.setToolTip('Run the H3 image backend directly now.')
+            self.go.setToolTip('Add this H3 image job to the FrameVision queue.')
         self.go.setMinimumHeight(42)
         self.go.clicked.connect(self.generate)
         self.queue_btn = QPushButton('Add to queue')
@@ -411,7 +423,8 @@ class GUI(QMainWindow):
         self.preview.setMinimumHeight(190)
         self.preview.setStyleSheet('background-color:#23272b;color:#dddddd;border:1px solid #555;')
         v.addWidget(self.preview, 3)
-        if self.owner is not None: self.preview.hide()
+        if self.owner is not None or self.framevision_embedded:
+            self.preview.hide()
         tabs.addTab(self.scroll(home), 'Generate / Edit')
 
         # Settings tab
@@ -476,7 +489,11 @@ class GUI(QMainWindow):
         reset = QPushButton('Clear displayed logs')
         reset.clicked.connect(self.logs.clear)
         lv.addWidget(reset)
-        tabs.addTab(logtab, 'Logs')
+        if not self.framevision_embedded:
+            tabs.addTab(logtab, 'Logs')
+        else:
+            logtab.setParent(self)
+            logtab.hide()
 
         self.action_row = self.hbox(self.go, self.open_folder_btn)
         self.action_row.setContentsMargins(0, 4, 0, 0)
@@ -580,7 +597,8 @@ class GUI(QMainWindow):
             self.log('Settings save failed: ' + str(e))
 
     def log(self, message):
-        self.logs.appendPlainText(f'[{time.strftime("%H:%M:%S")}] {message}')
+        if not self.framevision_embedded:
+            self.logs.appendPlainText(f'[{time.strftime("%H:%M:%S")}] {message}')
         p = ROOT / 'logs' / f'h3_image_gui_{time.strftime("%Y%m%d")}.log'
         p.parent.mkdir(exist_ok=True)
         with p.open('a', encoding='utf-8') as f:
@@ -595,7 +613,7 @@ class GUI(QMainWindow):
 
     def mode_update(self, mode):
         self.update_detail_controls()
-        self.go.setText('Edit image' if mode == 'Edit' else 'Generate image')
+        self.go.setText('Add to queue' if self.framevision_embedded else ('Edit image' if mode == 'Edit' else 'Generate image'))
         if self.owner is not None and hasattr(self.owner, 'gen'):
             self.owner._sync_main_generate_button()
         for widget in (self.ref_toolbar, self.images, self.ref_hint):
@@ -877,7 +895,6 @@ class GUI(QMainWindow):
             self.status.setText('Queued')
             self.log(f'Queued H3 image job: {qid}')
             self.log(f'Queue job: {request["mode"]} {request["width"]}×{request["height"]} | Seed: {request["seed"]} | Steps: {request["steps"]} | References: {len(request["references"])} | Low VRAM: {"ON" if request["lowvram"] else "OFF"} | Framing helper: {"ON" if request.get("smart_framing", True) else "OFF"}')
-            QMessageBox.information(self, 'Queued', 'MiniMax H3 Image job added to the FrameVision queue.')
         except Exception as e:
             self.log(str(e))
             QMessageBox.warning(self, 'Add to queue', str(e))
@@ -889,6 +906,9 @@ class GUI(QMainWindow):
         if not self.ensure_environment():
             return
         self.save()
+        if self.framevision_embedded:
+            self.add_to_queue()
+            return
         if self.owner is not None:
             self.owner._enqueue_image_job()
             return
