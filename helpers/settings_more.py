@@ -376,29 +376,6 @@ def _make_bubble_icon(size: int = 18) -> QtGui.QIcon:
     return QtGui.QIcon(pm)
 
 
-def _make_lemmings_icon(size: int = 18) -> QtGui.QIcon:
-    """Green-haired pixel-art character for FrameLemmings."""
-    pm = QtGui.QPixmap(size, size); pm.fill(Qt.transparent)
-    p = QtGui.QPainter(pm)
-    try:
-        p.scale(size / 18.0, size / 18.0)
-        p.setPen(Qt.NoPen)
-        for color, rects in (
-            ('#20783C', [(4,2,9,5),(3,4,3,5),(6,1,3,3)]),
-            ('#78D64B', [(5,2,7,3),(4,4,3,3)]),
-            ('#F4C99B', [(7,6,6,4),(12,7,2,2),(4,10,3,3),(12,11,3,2)]),
-            ('#253E88', [(6,10,6,5),(5,14,3,3),(10,14,3,3)]),
-            ('#5487ED', [(7,10,4,4)]),
-            ('#263238', [(11,6,1,1),(4,16,4,1),(10,16,4,1)]),
-        ):
-            p.setBrush(QtGui.QColor(color))
-            for x, y, w, h in rects:
-                p.drawRect(x, y, w, h)
-    finally:
-        p.end()
-    return QtGui.QIcon(pm)
-
-
 def _make_racecar_icon(size: int = 18) -> QtGui.QIcon:
     """Small racecar icon for 'FrameRacing'."""
     pm = QtGui.QPixmap(size, size); pm.fill(Qt.transparent)
@@ -737,6 +714,14 @@ EASTER_EGGS: List[Dict] = [
         "message": "GitHub Newspaper unlocked, check the Easter Eggs menu in Settings!",
     },
     {
+        "id": "crypto_chronicle",
+        "label": "Crypto Chronicle",
+        "icon_fn": lambda: _make_newspaper_icon(18),
+        "script": r"assets\news\crypto_server.py",
+        "unlock_seconds": 60 * 60 * 3,  # 3 hours
+        "message": "Crypto Chronicle unlocked, check the Easter Eggs menu in Settings!",
+    },
+    {
         "id": "framevision_audio_visualizer",
         "label": "FrameVision Audio Visualizer",
         "icon_fn": lambda: _make_visualizer_icon(18),
@@ -808,14 +793,6 @@ EASTER_EGGS: List[Dict] = [
         "script": r"helpers\framebubble.py",
         "unlock_seconds": 60 * 60 * 20,  # 20 hours
         "message": "FrameBubble unlocked, check the Easter Eggs menu in Settings!",
-    },
-    {
-        "id": "framelemmings",
-        "label": "FrameLemmings",
-        "icon_fn": lambda: _make_lemmings_icon(18),
-        "script": r"helpers\framelemmings.py",
-        "unlock_seconds": 60 * 60 * 48,  # 48 hours
-        "message": "FrameLemmings unlocked, check the Easter Eggs menu in Settings!",
     },
     # UPDATED: FrameRacing supports multiple filenames
     {
