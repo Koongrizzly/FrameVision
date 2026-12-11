@@ -424,6 +424,86 @@ def default_ideogram4_outdir():
     d = base / 'output' / 'image' / 'ideogram4'
     d.mkdir(parents=True, exist_ok=True)
     return str(d)
+def default_ideogram46_outdir(mode: str = 'generate'):
+    base = _base_root()
+    bucket = 'edits' if str(mode).lower().startswith('edit') else 'images'
+    d = base / 'output' / bucket / 'ideogram46'
+    d.mkdir(parents=True, exist_ok=True)
+    return str(d)
+
+def enqueue_ideogram46_generate(settings: dict, priority: int = 610):
+    """Queue one Ideogram 4.6 GGUF image generation/editing job for the FrameVision worker."""
+    root = _base_root()
+    data = dict(settings or {})
+
+    def _text(key: str, default: str = '') -> str:
+        try:
+            return str(data.get(key, default) or '')
+        except Exception:
+            return default
+
+    def _int(key: str, default: int) -> int:
+        try:
+            return int(data.get(key, default))
+        except Exception:
+            try:
+                return int(float(data.get(key, default)))
+            except Exception:
+                return int(default)
+
+    def _float(key: str, default: float) -> float:
+        try:
+            return float(data.get(key, default))
+        except Exception:
+            return float(default)
+
+    prompt = _text('prompt').strip()
+    if not prompt:
+        raise RuntimeError('Prompt is empty.')
+
+    mode = _text('mode', 'generate').strip().lower()
+    refs = data.get('refs') or data.get('reference_images') or []
+    if not isinstance(refs, list):
+        refs = []
+    refs = [str(x) for x in refs if str(x).strip()]
+
+    out_dir = Path(str(data.get('output_dir') or default_ideogram46_outdir(mode))).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    quant = _text('quant', 'Q4_K_M') or 'Q4_K_M'
+    diff_file = _text('gguf_diffusion_file') or ('ideogram_4.6-Q8_0.gguf' if quant == 'Q8_0' else 'ideogram_4.6-Q4_K_M.gguf')
+    llm_file = _text('gguf_llm_file') or 'qwen3-vl-8b-instruct-q4_k_m.gguf'
+    vae_file = _text('gguf_vae_file') or 'flux2-vae.safetensors'
+    stamp = _time.strftime('%Y%m%d_%H%M%S') + f"_{int((_time.time() % 1.0) * 1000):03d}"
+    out_file = str(out_dir / f'ideogram46_{stamp}.png')
+    preview = prompt.replace('\n', ' ').strip()[:80] or 'Ideogram 4.6 GGUF'
+    args = {
+        'label': 'Ideogram 4.6 GGUF: ' + preview,
+        'engine': 'ideogram46_gguf',
+        'mode': mode,
+        'prompt': prompt,
+        'width': _int('width', 1024),
+        'height': _int('height', 1024),
+        'steps': _int('steps', 12),
+        'cfg': _float('cfg', 1.0),
+        'seed': _int('seed', -1),
+        'quant': quant,
+        'offload': bool(data.get('offload', False)),
+        'reference_images': refs,
+        'refs': refs,
+        'used_original_resolution': bool(data.get('used_original_resolution', False)),
+        'gguf_dir': str(root / 'models' / 'ideogram4_gguf'),
+        'gguf_diffusion_file': diff_file,
+        'gguf_llm_file': llm_file,
+        'gguf_vae_file': vae_file,
+        'sd_cli_path': _text('sd_cli_path') or str(root / 'runtime' / 'fv_sdcpp' / 'ideogram46' / ('sd-cli.exe' if os.name == 'nt' else 'sd-cli')),
+        'output_dir': str(out_dir),
+        'out_file': out_file,
+        'outfile': out_file,
+        'aspect_preset': _text('aspect_preset'),
+        'resolution_preset': _text('resolution_preset'),
+    }
+    return enqueue_tool_job('ideogram46_generate', '', str(out_dir), args, priority=int(priority))
+
 def enqueue_ideogram4_generate(settings: dict, priority: int = 610):
     """Queue one Ideogram 4 GGUF image generation job for the FrameVision worker."""
     root = _base_root()

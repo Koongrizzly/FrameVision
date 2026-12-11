@@ -1135,6 +1135,14 @@ def _run_qwen2511_int4_fidelity(root: Path) -> Optional[Tuple[str, List[str], Pa
 
 
 
+def _run_ideogram46(root: Path, *quants: str) -> Optional[Tuple[str, List[str], Path]]:
+    script = root / "presets" / "extra_env" / "ideogram46.py"
+    py = _venv_python(root)
+    if not script.is_file() or py is None:
+        return None
+    return (str(py), ["-u", str(script), "--quant", *quants], root)
+
+
 def _find_ideogram4_gguf_installer(root: Path) -> Optional[Path]:
     """Return the Ideogram 4 GGUF installer script when present."""
     candidates = [
@@ -1976,6 +1984,18 @@ OptionalInstall(
             runner=_run_qwen2511_q8,
         ),
 
+        OptionalInstall(
+            key="ideogram46_q4",
+            title="Ideogram 4.6 Dev GGUF Q4_K_M (5.81 GB)",
+            description="Text to image and editing. Reuses the old encoder and VAE; installs an isolated CUDA runtime. Non-commercial license.",
+            runner=lambda root: _run_ideogram46(root, "Q4_K_M"),
+        ),
+        OptionalInstall(
+            key="ideogram46_q8",
+            title="Ideogram 4.6 Dev GGUF Q8_0 (10.1 GB)",
+            description="Higher precision model. Select either or both; shared files are reused. Non-commercial license.",
+            runner=lambda root: _run_ideogram46(root, "Q8_0"),
+        ),
         OptionalInstall(
             key="ideogram4_runtime",
             title="Ideogram 4 GGUF runtime / shared files",
@@ -2851,6 +2871,15 @@ class OptionalInstallsDialog(QtWidgets.QDialog):
                 _add_opt(opt, qwen_lay)
 
         opts_lay.addWidget(qwen_sec)
+
+        ideogram46_sec = _CollapsibleSection("Ideogram 4.6 Dev GGUF", start_collapsed=True)
+        ideogram46_lay = ideogram46_sec.layout_content()
+        _add_group_label("Models (select one or both)", ideogram46_lay)
+        for k in ("ideogram46_q4", "ideogram46_q8"):
+            opt = by_key.get(k)
+            if opt:
+                _add_opt(opt, ideogram46_lay)
+        opts_lay.addWidget(ideogram46_sec)
 
         # Ideogram 4 GGUF group (collapsible)
         ideogram4_sec = _CollapsibleSection("Ideogram 4 GGUF", start_collapsed=True)
@@ -3755,6 +3784,16 @@ class OptionalInstallsDialog(QtWidgets.QDialog):
         for opt in self.installs:
             if opt.key in checked_set:
                 ordered.append(opt)
+
+        if {"ideogram46_q4", "ideogram46_q8"}.issubset(checked_set):
+            keys = {"ideogram46_q4", "ideogram46_q8"}
+            idx = next(i for i, opt in enumerate(ordered) if opt.key in keys)
+            ordered = [opt for opt in ordered if opt.key not in keys]
+            ordered.insert(idx, OptionalInstall(
+                key="ideogram46_both", title="Ideogram 4.6 GGUF Q4 + Q8",
+                description="Install both models with a single shared runtime check.",
+                runner=lambda root: _run_ideogram46(root, "Q4_K_M", "Q8_0"),
+            ))
 
         # Both SDNQ checkboxes may be selected together. In that case run the
         # LTX installer once with its sdnq-both mode instead of repairing the

@@ -50,6 +50,7 @@ IMAGE_TOOLS = (
     ImageTool("zimage", "Z-Image Turbo (FP16)", "TXT2IMG", "txt2img", "Txt2ImgPane", ("zimage_turbo_fp16",), shared_page="legacy"),
     ImageTool("zimage_gguf", "Z-Image Turbo (GGUF Low VRAM)", "TXT2IMG + Editing", "txt2img", "Txt2ImgPane", ("zimage_turbo_gguf",), shared_page="legacy"),
     ImageTool("qwen2512", "Qwen Image 2512 (GGUF)", "TXT2IMG", "txt2img", "Txt2ImgPane", ("qwen_image_2512",), shared_page="legacy"),
+    ImageTool("ideogram46", "Ideogram 4.6 Dev (GGUF)", "TXT2IMG + Editing", "ideogram46", "Ideogram46Widget", ("ideogram46", "ideogram_46", "ideogram46_gguf", "ideogram46_q4", "ideogram46_q8"), (("parent", None),)),
     ImageTool("ideogram4_gguf", "Ideogram 4", "TXT2IMG", "ideogram4", "Ideogram4Widget", ("ideogram4_gguf", "ideogram4"), (("embedded", True),)),
     ImageTool("krea2", "Krea 2 GGUF", "TXT2IMG", "krea2", "Krea2Widget", ("krea2", "krea2_gguf"), (("parent", None),)),
     ImageTool("chroma", "Chroma", "TXT2IMG", "chroma", "ChromaWindow", ("chroma",)),

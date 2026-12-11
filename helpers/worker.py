@@ -6518,6 +6518,168 @@ def _hidream_runner_supports_option(runner_path: str, option: str) -> bool:
 
 
 
+def ideogram46_generate(job, cfg, mani):
+    """Run a queued Ideogram 4.6 GGUF image generation/editing job using sd-cli directly."""
+    try:
+        args = dict(job.get('args') or {})
+    except Exception:
+        args = {}
+
+    prompt = str(args.get('prompt') or '').strip()
+    if not prompt:
+        _mark_error(job, 'Ideogram 4.6 prompt is empty.')
+        return 2
+
+    mode = str(args.get('mode') or 'generate').strip().lower() or 'generate'
+    root = ROOT
+    model_dir = root / 'models' / 'ideogram4_gguf'
+    runtime_dir = root / 'runtime' / 'fv_sdcpp' / 'ideogram46'
+    quant = str(args.get('quant') or 'Q4_K_M')
+
+    def _resolve_path(value, default_dir):
+        p = Path(str(value or '')).expanduser()
+        if not str(p).strip():
+            return None
+        if not p.is_absolute():
+            p = default_dir / p
+        return p.resolve()
+
+    diff_name = str(args.get('gguf_diffusion_file') or ('ideogram_4.6-Q8_0.gguf' if quant == 'Q8_0' else 'ideogram_4.6-Q4_K_M.gguf'))
+    llm_name = str(args.get('gguf_llm_file') or 'qwen3-vl-8b-instruct-q4_k_m.gguf')
+    vae_name = str(args.get('gguf_vae_file') or 'flux2-vae.safetensors')
+    sd_cli_val = str(args.get('sd_cli_path') or '')
+    sd_cli = _resolve_path(sd_cli_val, runtime_dir) if sd_cli_val else (runtime_dir / ('sd-cli.exe' if os.name == 'nt' else 'sd-cli')).resolve()
+    diffusion_model = _resolve_path(diff_name, model_dir)
+    llm_model = _resolve_path(llm_name, model_dir)
+    vae_model = _resolve_path(vae_name, model_dir)
+
+    try:
+        out_dir = Path(str(job.get('out_dir') or args.get('output_dir') or (root / 'output' / ('edits' if mode.startswith('edit') else 'images') / 'ideogram46'))).resolve()
+    except Exception:
+        out_dir = (root / 'output' / ('edits' if mode.startswith('edit') else 'images') / 'ideogram46').resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_file = str(args.get('out_file') or args.get('outfile') or '').strip()
+    if out_file:
+        out_path = Path(out_file).resolve()
+    else:
+        stamp = _time.strftime('%Y%m%d_%H%M%S') + f"_{int((_time.time() % 1.0) * 1000):03d}"
+        out_path = out_dir / f'ideogram46_{stamp}.png'
+
+    refs = args.get('reference_images') or args.get('refs') or []
+    if not isinstance(refs, list):
+        refs = []
+    refs = [str(x) for x in refs if str(x).strip()]
+
+    title_mode = 'Edit' if mode.startswith('edit') or refs else 'Generate'
+    try:
+        title = str(args.get('label') or (f'Ideogram 4.6 {title_mode}: ' + prompt.replace('\n', ' ')[:80])).strip()
+        job['title'] = title
+        job['label'] = title
+        job['backend'] = 'ideogram46_gguf'
+        job['model'] = str(diffusion_model.name if diffusion_model else 'ideogram4.6 GGUF')
+        job['args'] = args
+    except Exception:
+        pass
+
+    missing = [str(p) for p in (sd_cli, diffusion_model, llm_model, vae_model) if not p or not Path(p).exists()]
+    if missing:
+        _mark_error(job, 'Ideogram 4.6 files missing: ' + ', '.join(missing))
+        return 2
+
+    cmd = [
+        str(sd_cli),
+        '--diffusion-model', str(diffusion_model),
+        '--llm', str(llm_model),
+        '--vae', str(vae_model),
+        '-p', prompt,
+        '-W', str(int(args.get('width') or 1024)),
+        '-H', str(int(args.get('height') or 1024)),
+        '--steps', str(int(args.get('steps') or 12)),
+        '--cfg-scale', str(float(args.get('cfg') or 1.0)),
+        '-s', str(int(args.get('seed') or -1)),
+        '-o', str(out_path),
+    ]
+    for ref in refs:
+        cmd.extend(['-r', str(ref)])
+    if bool(args.get('offload', False)):
+        cmd.append('--clip-on-cpu')
+
+    try:
+        _progress_set(2)
+        _patch_running_json({'stage': f'Ideogram 4.6 {title_mode.lower()} starting'})
+    except Exception:
+        pass
+
+    import re as _re
+    _ansi = _re.compile(r'\x1b\[[0-9;]*[A-Za-z]')
+    last_pct = 2
+    try:
+        print('[worker][ideogram46] cmd:', ' '.join(map(str, cmd)))
+    except Exception:
+        pass
+
+    try:
+        proc = subprocess.Popen(
+            cmd, cwd=str(runtime_dir if runtime_dir.exists() else out_dir), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, encoding='utf-8', errors='replace', bufsize=1,
+        )
+        try:
+            job['_pid'] = int(proc.pid)
+        except Exception:
+            pass
+        if proc.stdout is not None:
+            for raw_line in proc.stdout:
+                line = str(raw_line).rstrip('\r\n')
+                clean = _ansi.sub('', line)
+                try:
+                    print(f'[worker][ideogram46] {clean}')
+                except Exception:
+                    pass
+                matches = _re.findall(r'(\d+)\s*/\s*(\d+)', clean)
+                if matches:
+                    cur, total = matches[-1]
+                    try:
+                        cur = int(cur); total = int(total)
+                        if total > 0:
+                            pct = max(2, min(98, int(2 + (float(cur) / float(total)) * 96.0)))
+                            if pct != last_pct:
+                                last_pct = pct
+                                _progress_set(pct)
+                                _patch_running_json({'stage': f'Ideogram 4.6 {title_mode.lower()} {cur}/{total}', 'step': int(cur), 'steps_total': int(total)})
+                    except Exception:
+                        pass
+        code = proc.wait()
+        code = _salvage_nonzero_output(code, out_path, job, 'Ideogram 4.6 GGUF')
+    except Exception as exc:
+        try:
+            import traceback as _traceback
+            print('[worker][ideogram46] ERROR:', exc)
+            print(_traceback.format_exc())
+        except Exception:
+            pass
+        _mark_error(job, f'Ideogram 4.6 GGUF failed: {exc}')
+        return 1
+
+    if int(code) == 0 and out_path.is_file():
+        files = [str(out_path)]
+        job['files'] = files
+        job['produced'] = files[-1]
+        job['output'] = files[-1]
+        try:
+            _progress_set(100)
+            _patch_running_json({'stage': 'Ideogram 4.6 done', 'produced': files[-1]})
+        except Exception:
+            pass
+        try:
+            print('[worker][ideogram46] done:', files[-1])
+        except Exception:
+            pass
+        return 0
+
+    _mark_error(job, f'Ideogram 4.6 GGUF failed with exit code {code}')
+    return int(code or 1)
+
+
 def ideogram4_generate(job, cfg, mani):
     """Run a queued Ideogram 4 GGUF image generation job using helpers.ideogram4."""
     try:
@@ -7372,6 +7534,8 @@ def handle_job(jpath: Path):
             # SPARK.Chroma is queued as an isolated helper command using
             # environments/.images_models, so reuse the generic streaming runner.
             code = tools_ffmpeg(job, cfg, mani)
+        elif t in ('ideogram46_generate','ideogram46','ideogram46_gguf'):
+            code = ideogram46_generate(job, cfg, mani)
         elif t in ('ideogram4_generate','ideogram4','ideogram4_gguf'):
             code = ideogram4_generate(job, cfg, mani)
         elif t in ('krea2_generate','krea2','krea2_gguf'):
