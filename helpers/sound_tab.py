@@ -37,6 +37,7 @@ class SoundTool:
 
 
 TOOLS = (
+    SoundTool('ace_music_flash', 'ACE Music V1 Flash', 'ace_music_gui', 'AceMusicFlashContentPane', ('ace_music_flash',), '_ace_flash_widget', 'Create music'),
     SoundTool('ace_step_15', 'ACE-Step 1.5', 'ace_step_15', 'AceStep15ContentPane', ('ace_step_15',), '_ace_widget', 'Create music'),
     SoundTool('yue2', 'YuE2', 'yue2', 'Yue2Pane', ('yue2', 'yue_2'), '_yue_widget', 'Create music'),
     SoundTool('auk', 'AuK-Flash', 'auk_helper', 'AuKHelperWidget', ('auk',), '_auk_widget', 'Text to Speech / Audio Studio', 'model'),

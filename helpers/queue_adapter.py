@@ -825,6 +825,29 @@ def enqueue_mage_generate(settings: dict, priority: int = 610):
     return enqueue_tool_job('mage_generate', '', str(out_dir), args, priority=int(priority))
 
 
+def enqueue_ace_music_flash(*, prompt: str, lyrics: str, duration: int, seed: int,
+                            audio_format: str = "flac", score: bool = False, priority: int = 620):
+    """Dedicated Flash job; never routes to either legacy ACE engine."""
+    from pathlib import Path
+    import uuid
+    root = Path(__file__).resolve().parents[1]
+    out_dir = root / "output" / "audio" / "ace_music"
+    prompt = str(prompt).strip()
+    fmt = str(audio_format).lower()
+    if not prompt or fmt not in ("flac", "wav", "mp3") or not 15 <= int(duration) <= 600:
+        raise ValueError("Invalid Flash description, duration or output format")
+    if not 0 <= int(seed) <= 2147483647:
+        raise ValueError("Invalid Flash seed")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    token = uuid.uuid4().hex
+    args = {"label": "ACE Music Flash: " + prompt.replace("\n", " ")[:80],
+            "engine": "ace_music_flash", "queue_family": "ace_music_flash",
+            "prompt": prompt, "lyrics": str(lyrics), "duration": int(duration),
+            "seed": int(seed), "audio_format": fmt, "score": bool(score),
+            "request_id": token}
+    return enqueue_tool_job("ace_music_flash_generate", "", str(out_dir), args, priority=int(priority))
+
+
 def enqueue_ace_step15(cfg_path: str, out_dir: str, env_python: str, cli_py: str, project_root: str, label: str="Ace-Step 1.5", hide_console: bool=True, priority: int=620):
     """Convenience wrapper to enqueue an Ace-Step 1.5 job.
     The Ace-Step 1.5 UI writes a TOML config first, then enqueues the job so it is
@@ -2117,14 +2140,17 @@ def enqueue_minimax_h3_job(minimax_job: dict):
         raise RuntimeError('MiniMax job has no inference arguments.')
     root = _base_root()
     py = root / 'environments' / '.minimax_h3_int4' / 'python.exe'
-    if not py.is_file():
+    native = bool(src.get('native_tela'))
+    if native and (not Path(base_args[0]).is_file() or Path(base_args[0]).name.lower() != 'tela.exe'):
+        raise RuntimeError('Tela native executable is missing.')
+    if not native and not py.is_file():
         raise RuntimeError(f'MiniMax Python environment not found: {py}')
     out_file = str(src.get('output') or '').strip()
     if not out_file:
         raise RuntimeError('MiniMax job has no output path.')
     prompt = str(src.get('prompt') or '').strip()
     mode_name = str(src.get('mode_name') or 'MiniMax H3').strip()
-    label = 'MiniMax H3: ' + (prompt.replace('\n',' ')[:80] or mode_name)
+    label = ('MiniMax H3 / Tela: ' if native else 'MiniMax H3: ') + (prompt.replace('\n',' ')[:80] or mode_name)
     marker = Path(out_file).parent / f".minimax_h3_job_{src.get('id') or int(_time.time())}.txt"
     try:
         marker.parent.mkdir(parents=True, exist_ok=True)
@@ -2135,13 +2161,13 @@ def enqueue_minimax_h3_job(minimax_job: dict):
     args = {
         'label': label,
         'engine': 'minimax_h3',
-        'cmd': [str(py)] + base_args,
+        'native_tela': native,
         # MiniMax must run in its own isolated runtime even though the job is
         # executed by FrameVision's worker process.  worker.py uses this flag
         # to scrub inherited Python/Conda/DLL environment state before launch.
-        'clean_python_env': True,
-        'cmd': [str(py)] + base_args,
-        'cwd': str(root),
+        'clean_python_env': not native,
+        'cmd': base_args if native else [str(py)] + base_args,
+        'cwd': str(Path(base_args[0]).parent) if native else str(root),
         'outfile': out_file,
         'out_file': out_file,
         'prompt': prompt,
@@ -2172,7 +2198,7 @@ def enqueue_minimax_h3_job(minimax_job: dict):
         'music_recreated_to_new_name': bool(src.get('music_recreated_to_new_name')),
         'music_assembly': bool(src.get('music_assembly')),
         'runner': 'minimax_h3_exact_command',
-        'env': {'PYTHONIOENCODING':'utf-8','PYTHONUTF8':'1'},
+        'env': dict(src.get('native_env') or {}) if native else {'PYTHONIOENCODING':'utf-8','PYTHONUTF8':'1'},
     }
     # Keep the original MiniMax id as the FrameVision id so chained jobs can point
     # at the exact source before it has finished. make_job_json is expected to

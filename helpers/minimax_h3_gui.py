@@ -1417,6 +1417,17 @@ class MainWindow(QMainWindow):
         self.experimental_long_duration.toggled.connect(self._sync_long_duration_mode)
         self.steps = QSpinBox(); self.steps.setRange(1, 100); self.steps.setValue(15)
         self.seed = QSpinBox(); self.seed.setRange(-1, 98_999_999); self.seed.setValue(-1); self.seed.setSpecialValueText("-1 (random)")
+        self.inference_engine = QComboBox()
+        self.inference_engine.addItems(["Comfy / Python", "Tela — Native CUDA"])
+        self.inference_engine.setToolTip("Tela runs the existing generation form through a native CUDA engine. Comfy/Python remains available for advanced workflows.")
+        self.tela_spark = QCheckBox("Spark (fast attention)"); self.tela_spark.setChecked(True); self.tela_spark.hide()
+        self.tela_spark.setToolTip("Native sparse attention; uncheck for dense attention. Default: On.")
+        self.tela_note = QLabel("Tela: automatic VRAM and native codec/reference sizing. Comfy-only settings do not apply.")
+        self.tela_note.setWordWrap(True); self.tela_note.hide()
+        self.inference_engine.currentIndexChanged.connect(self._sync_tela_engine)
+        engine_row=QHBoxLayout(); engine_row.addWidget(self.inference_engine,1); engine_row.addWidget(self.tela_spark)
+        form.addRow("Inference engine", engine_row)
+        form.addRow(self.tela_note)
         form.addRow("Mode", self.mode)
         rr = QHBoxLayout(); rr.addWidget(self.res_class); rr.addWidget(self.widescreen_quality); rr.addWidget(self.aspect); rr.addWidget(self.resolved); rr.addWidget(self.lanczos_scale_2x); rr.addStretch(); form.addRow("Resolution", rr)
         form.addRow("Frames", self.frames); form.addRow("", self.experimental_long_duration); form.addRow("Steps", self.steps); form.addRow("Seed", self.seed)
@@ -3489,6 +3500,7 @@ class MainWindow(QMainWindow):
 
     def settings_dict(self):
         return {
+            "inference_engine": self.inference_engine.currentIndex(), "tela_spark": self.tela_spark.isChecked(),
             "mode": self.mode.currentIndex(), "aspect": self.aspect.currentText(), "resolution": self.res_class.currentText(), "widescreen_quality": self.widescreen_quality.currentText(), "lanczos_scale_2x": self.lanczos_scale_2x.isChecked(), "frames": self._frame_count(), "experimental_long_duration": self.experimental_long_duration.isChecked(),
             "steps": self.steps.value(), "seed": self.seed.value(), "prompt": self.prompt.toPlainText(), "first": self.first.path(), "last": self.last.path(),
             "continue_video": self.continue_video.path(), "continue_context_frames": int(self.continue_context.currentData() or 39),
@@ -3528,6 +3540,8 @@ class MainWindow(QMainWindow):
 
     def apply_settings(self, d):
         try:
+            self.inference_engine.setCurrentIndex(1 if d.get("inference_engine", 0)==1 else 0)
+            self.tela_spark.setChecked(bool(d.get("tela_spark",True)))
             self.mode.setCurrentIndex(int(d.get("mode", 0))); self.aspect.setCurrentText(d.get("aspect", "16:9"))
             saved_res = str(d.get("resolution", DEFAULT_RESOLUTION))
             saved_res = {"Low / test": "576 × 320", "480p": "832 × 480", "768p": "1344 × 768", "1080p": "1920 × 1088"}.get(saved_res, saved_res)
@@ -3625,6 +3639,8 @@ class MainWindow(QMainWindow):
         self.sol_attention_enabled.toggled.connect(self.save_last)
         self.sla_attention_enabled.toggled.connect(self.save_last)
         self.comfy_kitchen_enabled.toggled.connect(self.save_last)
+        self.inference_engine.currentIndexChanged.connect(self.save_last)
+        self.tela_spark.toggled.connect(self.save_last)
 
     def load_last(self):
         p = PRESET_DIR / "minimax_h3_gui_last.json"
@@ -4135,6 +4151,9 @@ class MainWindow(QMainWindow):
             self.install_minimax.setText("Please wait while installing")
             self.install_minimax_progress.setVisible(True)
             return
+        if self.inference_engine.currentIndex()==1:
+            self.install_minimax.hide(); self.install_minimax_progress.hide()
+            return
         ready = self._minimax_bootstrap_ready()
         self.install_minimax.setVisible(not ready)
         self.install_minimax.setEnabled(not ready)
@@ -4186,6 +4205,8 @@ class MainWindow(QMainWindow):
             return False
         # Never touch FrameVision's imported MiniMax helper/queue integration.
         if low == "helpers" or low.startswith("helpers/"):
+            return False
+        if low.startswith("runtime/fv_tela/") or low=="presets/extra_env/install_tela.bat":
             return False
         # Standalone launch/document/install files do not belong in FrameVision root.
         if "/" not in rel and low in {"readme.md", "start.bat", "install.bat"}:
@@ -4395,6 +4416,8 @@ print("FRAMEVISION_MINIMAX_ALL_DOWNLOADS_COMPLETE", flush=True)
             return False
         low = rel.lower()
         if low in {"presets/extra_env/install.bat", "presets/extra_env/install_mmh3.bat", "runtime/validate_models.py"}:
+            return False
+        if low.startswith("runtime/fv_tela/") or low=="presets/extra_env/install_tela.bat" or low in {"helpers/queue_adapter.py","helpers/worker.py"}:
             return False
         # FrameVision owns these GUI integration files. Never replace them
         # with standalone-repository copies during an application update.
@@ -4609,6 +4632,10 @@ print("FRAMEVISION_MINIMAX_ALL_DOWNLOADS_COMPLETE", flush=True)
                 QMessageBox.warning(self, "Restart", f"The update is installed, but the app could not restart automatically.\n\n{exc}\n\nPlease restart it manually.")
 
     def validate_install(self):
+        if self.inference_engine.currentIndex() == 1:
+            try: self._tela_backend().exe(); self.status.setText("Tela engine installed — Generate checks models")
+            except Exception: self.status.setText("Tela — Generate to install")
+            return
         if self._bootstrap_running:
             return
         previous = getattr(self, "_validator", None)
@@ -5046,7 +5073,157 @@ print("FRAMEVISION_MINIMAX_ALL_DOWNLOADS_COMPLETE", flush=True)
         proc.errorOccurred.connect(lambda error: finished(-1, None) if error == QProcess.ProcessError.FailedToStart else None)
         proc.start()
 
+    def _sync_tela_engine(self, *_):
+        native = self.inference_engine.currentIndex() == 1
+        self.tela_note.setVisible(native); self.tela_spark.setVisible(native)
+        if hasattr(self,"ref_size"):
+            self.ref_size.setEnabled(not native)
+        if hasattr(self,"scheduler"):
+            # Native schedule is a Tela-only choice, using the existing dropdown.
+            idx=self.scheduler.findText("native")
+            if native and idx<0: self.scheduler.addItem("native")
+            elif not native and idx>=0:
+                if self.scheduler.currentIndex()==idx: self.scheduler.setCurrentText("simple")
+                self.scheduler.removeItem(idx)
+        if hasattr(self,"install_minimax"): self._refresh_bootstrap_button()
+        # Do not change saved Comfy values when switching engines.
+        for name in ("sage_attention_enabled", "sol_attention_enabled", "sla_attention_enabled", "spectrum_enabled", "comfy_kitchen_enabled"):
+            widget = getattr(self, name, None)
+            if widget is not None: widget.setEnabled(not native)
+
+    def _tela_backend(self):
+        # Load the FrameVision-owned adapter, not an identically named module from another tool.
+        path = ROOT / "runtime" / "fv_tela" / "backend.py"
+        spec = importlib.util.spec_from_file_location("framevision_tela_backend", path)
+        if spec is None or spec.loader is None: raise RuntimeError("Tela adapter is missing.")
+        module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+        return module
+
+    def _install_tela_for_job(self, B, mode, checkpoint, text, missing):
+        current = getattr(self, "_tela_install_proc", None)
+        if current is not None and current.state() != QProcess.ProcessState.NotRunning:
+            QMessageBox.information(self, "Tela", "Tela installation is already running."); return
+        detail = "\n".join(item[2] for item in missing)
+        if QMessageBox.question(self, "Install Tela", "Install the native engine and only the missing compatible models?\n\n" + (detail or "Engine only") + "\n\nEngine files are stored in models/tela. Model downloads can be large. Tela is downloaded from its official GitHub release; the upstream license applies.", QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes: return
+        # Use the running FrameVision portable interpreter, not a new environment.
+        py = Path(sys.executable)
+        if py.name.lower() == "pythonw.exe" and py.with_name("python.exe").is_file(): py = py.with_name("python.exe")
+        if py.name.lower() != "python.exe":
+            py = PYTHON
+        if not py.is_file(): raise RuntimeError("FrameVision portable Python was not found.")
+        p = QProcess(self); self._tela_install_proc = p
+        p.setProgram(str(py)); p.setWorkingDirectory(str(ROOT))
+        p.setArguments(["-u", str(B.HOME / "backend.py"), "--prepare", mode, checkpoint, text])
+        p.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        log = LOG_DIR / ("tela_install_" + datetime.now().strftime("%Y%m%d_%H%M%S") + ".log")
+        self.gen.setEnabled(False); self.status.setText("Installing Tela — see log")
+        def drain():
+            data = bytes(p.readAllStandardOutput()).decode("utf-8", errors="replace")
+            if data:
+                try:
+                    with log.open("a", encoding="utf-8") as f: f.write(data)
+                except OSError: pass
+                self.append_log(data)
+                lines=[line.strip() for line in data.replace("\r","\n").splitlines() if line.strip()]
+                if lines: self.status.setText("Installing Tela — " + lines[-1][:120])
+        def finish(code, status):
+            drain(); self._tela_install_proc = None; self.gen.setEnabled(True); p.deleteLater()
+            ok = code == 0 and status == QProcess.ExitStatus.NormalExit
+            self.status.setText("Tela ready — click Generate" if ok else "Tela installation failed")
+            if not ok and not self._closing: QMessageBox.warning(self, "Tela installation", "Installation failed. See:\n" + str(log))
+        def failed(error):
+            if error == QProcess.ProcessError.FailedToStart:
+                self._tela_install_proc = None; self.gen.setEnabled(True); self.status.setText("Tela installer could not start"); p.deleteLater()
+        p.readyReadStandardOutput.connect(drain); p.finished.connect(finish); p.errorOccurred.connect(failed); p.start()
+
+    def _generate_tela(self):
+        try:
+            if not self._framevision_queue_mode(): raise ValueError("Tela integration is currently available in FrameVision's shared queue only.")
+            B = self._tela_backend()
+            mode = self.mode.currentIndex(); native_mode = ("Text2VA", "FL2VA", "Ref2VA")[mode]
+            prompt = self.prompt.toPlainText().strip()
+            if not prompt: raise ValueError("Enter a prompt.")
+            if mode == 0 and self.t2va_use_refmods.isChecked(): raise ValueError("Text-to-video RefMods require Comfy/Python in this release.")
+            if mode == 1 and (self.continue_video.path() or self.continue_last_result.isChecked() or self.glue_results.isChecked()): raise ValueError("Video continuation and glue require Comfy/Python in this release. Tela supports first and last frame images.")
+            if mode == 2 and (self.refpacks.paths() or self.refmods.paths()): raise ValueError("RefPacks and RefMods require Comfy/Python in this release.")
+            if mode == 2 and (self.lock_source_audio.isChecked() or any(c.currentData() for c in self.ref_audio_subjects[:len(self.ref_audios.paths())])): raise ValueError("Exact audio locking and automatic voice mapping require Comfy/Python in this release. Ordinary audio references are supported.")
+            sampler = self.sampler.currentText()
+            if sampler != "euler": raise ValueError("This Tela integration currently supports Euler. Select Euler or switch to Comfy/Python.")
+            scheduler = self.scheduler.currentText().lower()
+            if scheduler not in ("simple", "beta", "native"): raise ValueError("Tela supports Native, Simple and Beta in this integration. Select one or switch to Comfy/Python.")
+            w,h = self._current_resolution(); frames = self._frame_count()
+            if w%32 or h%32: raise ValueError("Tela requires width and height divisible by 32.")
+            if frames==480: frames=481  # 20-second preset, snap to the native H3 frame grid.
+            if frames>719: raise ValueError("This Tela integration supports single-pass clips up to 719 frames; longer continuation/windowing is not yet integrated.")
+            if frames < 5 or (frames-5)%17: raise ValueError("Tela requires 17n+5 frames (e.g. 124, 243, 362, 481).")
+            if mode == 1 and not (self.first.path() or self.last.path()): raise ValueError("Select a first or last frame image.")
+            refs = self.ref_images.paths()+self.ref_videos.paths()+self.ref_audios.paths() if mode == 2 else []
+            if mode == 2 and not refs: raise ValueError("Add at least one reference.")
+            if any(not Path(x).is_file() for x in refs): raise ValueError("A reference file is missing.")
+            cp = (self._find_hybrid_checkpoint() if self.use_hybrid_model.isChecked() else (self.ref2va_model.path() if mode==2 else self.fl2va_model.path()))
+            if self.use_hybrid_model.isChecked() and not cp: raise ValueError("Select a Hybrid checkpoint first.")
+            if cp and Path(cp).is_dir():
+                candidates=[str(x) for x in B.checkpoint_candidates([cp]) if B.checkpoint_info(x)[0] and not ('fl2va' in x.name.lower() and mode==2 or 'ref2va' in x.name.lower() and mode!=2)]
+                if not candidates: raise ValueError("No candidate checkpoint in the selected folder.")
+                if len(candidates)==1: cp=candidates[0]
+                else:
+                    cp, accepted=QInputDialog.getItem(self,"Tela checkpoint","Select the exact checkpoint",candidates,0,False)
+                    if not accepted: return
+                (self.ref2va_model if mode==2 else self.fl2va_model).edit.setText(cp)
+            cp = str(Path(cp).resolve()) if cp else B.native_checkpoint(native_mode)
+            hint, label, documented = B.checkpoint_info(cp)
+            if not hint: raise ValueError("Tela cannot determine this checkpoint's quantization. Choose a known INT4 or INT8 checkpoint.")
+            if hint in ("nvfp4", "nvfp4a8"): raise ValueError("Native NVFP4 requires Blackwell; this first integration supports INT4/INT8/BF16 video checkpoints.")
+            name=Path(cp).name.lower()
+            if ('ref2va' in name and mode!=2) or ('fl2va' in name and mode==2) or 'h3-image' in name or 'h3_image' in name:
+                raise ValueError("The selected checkpoint does not match the video generation mode.")
+            loras = [(row.path(), float(strength.value())) for row,strength in self.lora_rows if row.path() and float(strength.value())!=0]
+            if any(not Path(path).is_file() for path,_ in loras): raise ValueError("A selected LoRA is missing.")
+            text = B.native_text()
+            selected_text = self.text_encoder_model.path()
+            if selected_text:
+                chosen = Path(selected_text).resolve()
+                for q,name in (("w4a8",B.FILES[1][2]),("int8","text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors")):
+                    if chosen.name.casefold() == Path(name).name.casefold() and B.valid_model(chosen):
+                        text=q
+                        B.ensure_local_model(name)
+            missing = B.needed_models(native_mode, cp, text)
+            try: B.exe(); engine_ready=True
+            except FileNotFoundError: engine_ready=False
+            if missing or not engine_ready or (B.HOME/"bin").is_dir() or (B.HOME/"cache").is_dir():
+                self._install_tela_for_job(B,native_mode,cp,text,missing); return
+            # Cache the user's explicit approval of experimental checkpoint paths for this session.
+            if not documented and cp not in getattr(self,"_tela_approved_checkpoints",set()):
+                if QMessageBox.question(self,"Tela checkpoint compatibility",label+". Tela may reject this checkpoint at load time. Try it?",QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)!=QMessageBox.StandardButton.Yes: return
+                self._tela_approved_checkpoints = getattr(self,"_tela_approved_checkpoints",set()) | {cp}
+            # Native codec selection is intentionally separate from Python model overrides.
+            self.tela_note.setText("Tela: " + Path(cp).name + " · " + text.upper() + " text / INT8 VAE · automatic VRAM. Native reference sizing; Python codec overrides do not apply.")
+            if mode == 2 and self.ref_remove_backgrounds.isChecked() and self.ref_images.paths():
+                prepared=[]; notes=[]
+                for source in self.ref_images.paths():
+                    key=hashlib.sha256(str(Path(source).resolve()).casefold().encode("utf-8")).hexdigest()[:16]
+                    images, info = _prepare_ref2va_reference_images([source], self.current_output_dir()/"_ref2va_reference_cutouts"/key)
+                    prepared.extend(images); notes.extend(info)
+                refs = prepared + self.ref_videos.paths() + self.ref_audios.paths()
+                if notes: self.append_log("\n".join(notes)+"\n")
+            out = self.make_output_path(mode); base=out; n=2; used=self._framevision_reserved_outputs()
+            while out.exists() or str(out.resolve()).lower() in used:
+                out=base.with_name(f"{base.stem}_{n:03d}{base.suffix}"); n+=1
+            cfg=dict(mode=native_mode, checkpoint=cp, ref_checkpoint=cp, prompt=prompt, width=w,height=h,frames=frames,steps=self.steps.value(), seed=self.seed.value() if self.seed.value()>=0 else B.secrets.randbelow(self.seed.maximum()+1),cfg=self.cfg.value(),shift=f"{self.shift.value():g}/{self.audio_shift.value():g}", scheduler=scheduler.title(),sampler=sampler,quant=hint,experimental_checkpoint=True, text_quant=text, first=self.first.path() if mode==1 else "",last=self.last.path() if mode==1 else "",references=refs,lora=loras[0][0] if loras else "",ref_lora=loras[0][0] if loras else "",lora_strength=loras[0][1] if loras else 1.0,extra_loras=loras[1:],window=0,cache="reuse",output=str(out.parent),output_file=str(out),spark=self.tela_spark.isChecked())
+            cmd, out, seed = B.command(cfg)
+            self._unload_prompt_builder_llm_for_generation()
+            native_env=B.env(cfg)
+            overrides={k:native_env[k] for k in ("TELA_MODELS","COMFYUI_MODELS","TELA_CACHE","TELA_OUTPUT_DIR","NO_COLOR","TELA_OVERWRITE","PATH")}
+            job=dict(id=uuid.uuid4().hex,mode=mode,mode_name="Tela / "+self.mode.currentText(),model_label=Path(cp).name,output=str(out),seed=seed,frames=frames,steps=self.steps.value(),resolution=f"{w} × {h}",prompt=prompt,args=cmd,native_tela=True,native_env=overrides,lanczos_scale_2x=self.lanczos_scale_2x.isChecked())
+            qid=self._enqueue_framevision_minimax_job(job)
+            self.save_last(); self.status.setText(f"Tela job added to FrameVision queue ({qid}, {frames} frames)")
+        except Exception as exc:
+            QMessageBox.warning(self,"Tela generation",str(exc))
+
     def generate(self):
+        if self.inference_engine.currentIndex() == 1:
+            self._generate_tela(); return
         prompt=self.prompt.toPlainText().strip()
         if not prompt: QMessageBox.warning(self,"Prompt required","Enter a prompt before adding the job to the queue."); return
         if not PYTHON.is_file(): QMessageBox.critical(self,"Environment missing",f"Missing {PYTHON}"); return
@@ -5365,6 +5542,12 @@ print("FRAMEVISION_MINIMAX_ALL_DOWNLOADS_COMPLETE", flush=True)
     def closeEvent(self, e):
         self._leave_minimax_fullscreen()
         self._closing = True
+        install_proc=getattr(self,"_tela_install_proc",None)
+        if install_proc is not None and install_proc.state()!=QProcess.ProcessState.NotRunning:
+            pid=int(install_proc.processId())
+            if os.name=="nt" and pid: subprocess.run(["taskkill","/PID",str(pid),"/T","/F"],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            else: install_proc.kill()
+            install_proc.waitForFinished(2000)
         self._checkpoint_progress_timer.stop()
         self._checkpoint_download_queue.clear()
         self._aria2_pending_checkpoint_request = None

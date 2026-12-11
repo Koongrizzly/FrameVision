@@ -679,6 +679,13 @@ def _run_ace(root: Path) -> Optional[Tuple[str, List[str], Path]]:
     return _cmd_call_bat(script, root)
 
 
+def _run_ace_music_flash(root: Path) -> Optional[Tuple[str, List[str], Path]]:
+    script = root / "presets" / "extra_env" / "install_ace_music.bat"
+    if not script.exists():
+        return None
+    return _cmd_call_bat(script, root)
+
+
 def _run_ace15(root: Path) -> Optional[Tuple[str, List[str], Path]]:
     """Ace Step 1.5 Music Creation (turbo repo installer)."""
     script = root / "presets" / "extra_env" / "install_ace_step_15.bat"
@@ -2285,6 +2292,12 @@ OptionalInstall(
     runner=_run_klein9b_te_q8,
 ),
 OptionalInstall(
+            key="ace_music_flash",
+            title="ACE Music V1 Flash",
+            description="Local music generation; official Windows/CUDA CLI and model weights (~9.83 GiB on 24 GB configuration).",
+            runner=_run_ace_music_flash,
+        ),
+OptionalInstall(
             key="ace15",
             title="Ace Step 1.5 Music Creation",
             description=(
@@ -2360,6 +2373,7 @@ _ENV_DIR_BY_KEY = {
     "dotstts": Path("environments") / ".dots_tts",
     "auk": Path("environments") / ".auk",
     "whisper": Path("environments") / ".whisper",
+    "ace_music_flash": Path("environments") / "fv_ace_music",
     "ace15": Path("environments") / ".ace_15",
     "hunyuan15": Path("environments") / ".hunyuan15_official",
     "hiar": Path("environments") / ".hiar",
@@ -3008,7 +3022,7 @@ class OptionalInstallsDialog(QtWidgets.QDialog):
         # ---- Audio models
         opts_lay.addWidget(_mk_section_label("Audio models"))
 
-        for k in ("auk", "dotstts", "qwen3tts", "qwen3tts_models", "qwen3tts_flashattn", "ace15"):
+        for k in ("auk", "dotstts", "qwen3tts", "qwen3tts_models", "qwen3tts_flashattn", "ace15", "ace_music_flash"):
             opt = by_key.get(k)
             if opt:
                 _add_opt(opt, opts_lay)

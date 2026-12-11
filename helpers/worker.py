@@ -2172,6 +2172,13 @@ def tools_ffmpeg(job, cfg, mani):
         except Exception:
             outfile = None
 
+        # Tela writes the exact queued target, with overwrite disabled. Never silently
+        # accept an auto-bumped file or overwrite a previous result on retry.
+        native_tela = bool(args.get('native_tela'))
+        if native_tela and (not outfile or pathlib.Path(str(outfile)).exists()):
+            job['error'] = 'Tela output target is missing or already exists. Choose a new output name or remove the partial file before retrying.'
+            return 2
+
         # Record the normalized command for visibility
         try:
             job["cmd"] = " ".join(str(x) for x in cmd)
@@ -2240,6 +2247,7 @@ def tools_ffmpeg(job, cfg, mani):
                 last_touch = _time.time()
 
         def _idle_tick():
+            if native_tela: return  # Native CLI has no reliable per-step stream in this stage.
             # If we have no measurable progress, at least show "alive" movement.
             nonlocal last_touch
             now = _time.time()
@@ -2264,7 +2272,7 @@ def tools_ffmpeg(job, cfg, mani):
         _minimax_env_diag = ""
         try:
             _engine = str(args.get("engine") or job.get("engine") or "").strip().lower()
-            _clean_mm = bool(args.get("clean_python_env")) or _engine == "minimax_h3"
+            _clean_mm = (bool(args.get("clean_python_env")) or _engine == "minimax_h3") and not native_tela
             if _clean_mm and isinstance(cmd, (list, tuple)) and cmd:
                 _py = pathlib.Path(str(cmd[0])).resolve()
                 _prefix = _py.parent
@@ -2440,7 +2448,7 @@ def tools_ffmpeg(job, cfg, mani):
                 except _queue.Empty:
                     item = None
                 if item is None:
-                    if p.poll() is not None:
+                    if p.poll() is not None and not native_tela:
                         break
                     _idle_tick()
                     _time.sleep(0.35)
@@ -2460,6 +2468,7 @@ def tools_ffmpeg(job, cfg, mani):
                     if lf:
                         try:
                             lf.write(part + "\n")
+                            if native_tela: lf.flush()
                         except Exception:
                             pass
 
@@ -2479,6 +2488,18 @@ def tools_ffmpeg(job, cfg, mani):
                     except Exception:
                         pass
 
+                    if native_tela:
+                        # Resident blocks (50/50) and top-k (20%) are not sampling progress.
+                        # Stage labels only, no invented sampling percentage/ETA.
+                        stage=None
+                        if 'text_encoder prefix=' in part: stage='Tela: encoding prompt/references'
+                        elif 'codecs evicted text_encoder after encode' in part or 'dit_stream resident=' in part: stage='Tela: sampling'
+                        elif 'video_vae loaded' in part or 'decode video_vae:' in part: stage='Tela: decoding video/audio'
+                        elif 'clip i=' in part: stage='Tela: finalizing output'
+                        if stage:
+                            try: _patch_running_json({'stage':stage,'phase':stage})
+                            except Exception: pass
+                        continue
                     # Progress patterns
                     m = None
                     try:
@@ -2532,9 +2553,17 @@ def tools_ffmpeg(job, cfg, mani):
             except Exception:
                 pass
 
-        except Exception:
-            # Fallback to old behavior without streaming/progress.
-            code = run([str(x) for x in cmd])
+        except Exception as exc:
+            if native_tela:
+                # Do not relaunch a native render with a different environment on an I/O failure.
+                try:
+                    if p.poll() is None: _kill_process_tree(p.pid)
+                except Exception: pass
+                job['error'] = 'Tela process failed: '+str(exc)
+                code=2
+            else:
+                # Fallback to old behavior without streaming/progress.
+                code = run([str(x) for x in cmd])
 
         # Finalize progress
         try:
@@ -2552,7 +2581,7 @@ def tools_ffmpeg(job, cfg, mani):
         # For queue UX, it's more useful to mark these as DONE (with a warning) than FAILED.
         salvaged = False
         try:
-            if code_i not in (0, 130) and outfile:
+            if not native_tela and code_i not in (0, 130) and outfile:
                 op = pathlib.Path(str(outfile))
                 if op.exists():
                     try:
@@ -2584,6 +2613,13 @@ def tools_ffmpeg(job, cfg, mani):
                 pass
             code_i = 0
 
+        if native_tela and code_i==0:
+            op=pathlib.Path(str(outfile))
+            if not op.is_file() or op.stat().st_size<=0:
+                job['error']='Tela exited without producing the exact expected MP4.'
+                code_i=2
+                try: _progress_set(0,job['error'])
+                except Exception: pass
         if int(code_i) == 0:
             # Optional cleanup for temp inputs generated only to feed a queued tool job.
             try:
@@ -4072,6 +4108,140 @@ def yue2_generate(job, cfg, mani):
         outfile.unlink()
         final = mp3
     job["produced"] = str(final)
+    return 0
+
+
+def ace_music_flash_generate(job, cfg, mani):
+    """Run the official Flash CLI locally, releasing its service before the next GPU job."""
+    args = job.get("args") or {}
+    root = Path(BASE).resolve()
+    binary = root / "runtime" / "fv_ace_music" / "acemusic.exe"
+    models = root / "models" / "ace_music_v1_flash"
+    runtime = root / "runtime" / "fv_ace_music"
+    library = runtime / "library"
+    requests = runtime / "requests"
+    out = root / "output" / "audio" / "ace_music"
+    logs = root / "logs" / "ace_music"
+    config = root / "presets" / "setsave" / "ace_music_config"
+    env = os.environ.copy()
+    env.update({"ACEMUSIC_RUNTIME_DIR": str(root / "environments" / "fv_ace_music"),
+                "XDG_CONFIG_HOME": str(config),
+                "HF_HOME": str(root / "models" / ".hf_cache"),
+                "HF_HUB_CACHE": str(root / "models" / ".hf_cache" / "hub"),
+                "UV_CACHE_DIR": str(root / "environments" / ".uv_cache"),
+                "PIP_CACHE_DIR": str(root / "environments" / ".pip_cache")})
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    def fail(message):
+        _mark_error(job, message)
+        _patch_running_json({"error": message})
+        return 2
+    if not binary.is_file() or not models.is_dir():
+        return fail("ACE Music Flash not installed. Run install_ace_music.bat.")
+    try:
+        prompt = str(args.get("prompt") or "").strip()
+        lyrics = str(args.get("lyrics") or "")
+        duration, seed = int(args["duration"]), int(args["seed"])
+        fmt = str(args["audio_format"]).lower()
+        if not prompt or not 15 <= duration <= 600 or not 0 <= seed <= 2147483647 or fmt not in ("flac", "wav", "mp3"):
+            raise ValueError("Invalid Flash job settings")
+        for folder in (library, requests, out, logs):
+            folder.mkdir(parents=True, exist_ok=True)
+    except Exception as exc:
+        return fail(str(exc))
+    token = uuid.uuid4().hex
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    destination = out / f"ace_flash_{stamp}_{seed}_{token[:8]}.{fmt}"
+    lyric_file = requests / f"lyrics_{token}.txt"
+    log_path = logs / f"queue_{stamp}_{token[:8]}.log"
+    cancelled = False
+    service_attempted = False
+    error = None
+    cleanup_error = None
+    def run_cli(argv, progress, message, log, timeout=None, allow_cancel=True):
+        nonlocal cancelled
+        _progress_set(progress, message)
+        log.write("\n" + message + "\n"); log.flush()
+        proc = subprocess.Popen([str(binary), *argv], cwd=str(root), env=env,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                stdin=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace",
+                                creationflags=flags, start_new_session=(os.name != "nt"))
+        _patch_running_json({"active_pid": proc.pid, "active_cmd": str(binary) + " " + " ".join(argv[:2])})
+        q, reader = _start_proc_reader(proc)
+        started = time.monotonic()
+        try:
+            while True:
+                if allow_cancel and _cancel_requested():
+                    cancelled = True
+                    return 130
+                if timeout is not None and time.monotonic() - started > timeout:
+                    raise RuntimeError(message + " timed out")
+                try:
+                    line = q.get(timeout=0.25)
+                except _queue.Empty:
+                    if proc.poll() is not None and (reader is None or not reader.is_alive()):
+                        break
+                    continue
+                if line is _EOF:
+                    if proc.poll() is not None:
+                        break
+                    continue
+                log.write(line); log.flush()
+                print("[ACE FLASH]", line.rstrip(), flush=True)
+                if line.strip():
+                    _progress_set(progress, line.strip()[-300:])
+            return proc.wait(timeout=10)
+        finally:
+            if proc.poll() is None:
+                _kill_process_tree(proc.pid)
+                try: proc.wait(timeout=10)
+                except subprocess.TimeoutExpired: proc.kill()
+            _patch_running_json({"active_pid": 0, "active_cmd": ""})
+    with log_path.open("w", encoding="utf-8") as log:
+        try:
+            if _cancel_requested():
+                cancelled = True
+            else:
+                # The same local Flash service is used by standalone mode. Do not run both modes concurrently.
+                service_attempted = True
+                code = run_cli(["service", "start", "--models", str(models), "--out", str(library)],
+                               5, "Loading / compiling ACE Music Flash (first startup may take several minutes)", log, timeout=3600)
+                if code != 0:
+                    error = f"Flash service startup failed (exit {code})"
+                elif not cancelled:
+                    command = ["run", prompt, "--duration", str(duration), "--seed", str(seed), "-o", str(destination), "--json"]
+                    if lyrics.strip():
+                        lyric_file.write_text(lyrics, encoding="utf-8")
+                        command += ["--lyrics-file", str(lyric_file)]
+                    if args.get("score"):
+                        command.append("--abc")
+                    code = run_cli(command, 15, "Generating ACE Music Flash song", log)
+                    if code != 0:
+                        error = f"Flash generation failed (exit {code})"
+                    elif not destination.is_file() or destination.stat().st_size == 0:
+                        error = "Flash returned without the requested audio file"
+        except Exception as exc:
+            error = str(exc)
+        finally:
+            if service_attempted:
+                try:
+                    code = run_cli(["service", "stop"], 95, "Unloading ACE Music Flash", log, timeout=90, allow_cancel=False)
+                    if code != 0:
+                        cleanup_error = f"Flash service stop failed (exit {code}); check VRAM before next GPU job"
+                except Exception as exc:
+                    cleanup_error = f"Flash service cleanup failed: {exc}"
+            try: lyric_file.unlink(missing_ok=True)
+            except OSError: pass
+    if destination.is_file() and destination.stat().st_size > 0 and not cancelled and not error:
+        job["files"] = [str(destination)]
+        job["produced"] = str(destination)
+    if cleanup_error:
+        return fail(f"{error + '; ' if error else ''}{cleanup_error}. Log: {log_path}")
+    if cancelled or _cancel_requested():
+        _note_cancel("Cancelled by user")
+        return 130
+    if error:
+        return fail(f"{error}. Log: {log_path}")
+    _progress_set(100, "ACE Music Flash complete")
     return 0
 
 
@@ -7452,7 +7622,7 @@ def minimax_h3_generate(job, cfg, mani):
             _mark_error(job, scale_error)
             return 2
     try:
-        if Path(out).is_file():
+        if Path(out).is_file() and (code==0 or not args.get('native_tela')):
             job['produced'] = out
             job['files'] = [out]
     except Exception:
@@ -7564,6 +7734,8 @@ def handle_job(jpath: Path):
             code = hiar_generate(job, cfg, mani)
         elif t in ("yue2_generate", "yue2"):
             code = yue2_generate(job, cfg, mani)
+        elif t == "ace_music_flash_generate":
+            code = ace_music_flash_generate(job, cfg, mani)
         elif t in ("ace_step_15","ace_step15","ace15"):
             code = ace15_generate(job, cfg, mani)
         elif t in ("ace_text2music","ace_audio2audio","ace","ace_step","ace_music"):

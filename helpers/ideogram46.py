@@ -177,8 +177,9 @@ class ImagePreviewDialog(W.QDialog):
 
 
 class Ideogram46Widget(W.QWidget):
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, embedded=None):
         super().__init__(parent)
+        self.embedded_in_framevision = (not __name__ == "__main__") if embedded is None else bool(embedded)
         self.proc = None
         self.kind = ""
         self.output = None
@@ -346,6 +347,7 @@ class Ideogram46Widget(W.QWidget):
         self.queue_button.clicked.connect(self.queue_generation)
         self.cancel.clicked.connect(self.stop)
         self.open_folder.clicked.connect(self.open_output)
+        self.apply_host_button_visibility()
 
         self.timer = QtCore.QTimer(self)
         self.timer.setSingleShot(True)
@@ -388,6 +390,21 @@ class Ideogram46Widget(W.QWidget):
         self.update_seed_enabled()
         self.refresh()
         self.update_preview()
+
+    def apply_host_button_visibility(self):
+        """Show direct-generate controls only in standalone mode.
+
+        When embedded in FrameVision, the widget should use the queue system,
+        so only the queue button remains visible.
+        """
+        if self.embedded_in_framevision:
+            self.generate.hide()
+            self.cancel.hide()
+            self.queue_button.show()
+        else:
+            self.generate.show()
+            self.cancel.show()
+            self.queue_button.show()
 
     def _wrap_layout(self, layout: W.QLayout) -> W.QWidget:
         widget = W.QWidget(self)
@@ -881,12 +898,12 @@ Ideogram46GUI = Ideogram46Widget
 
 
 def create_widget(parent=None):
-    return Ideogram46Widget(parent)
+    return Ideogram46Widget(parent=parent, embedded=True)
 
 
 if __name__ == "__main__":
     app = W.QApplication(sys.argv)
-    widget = Ideogram46Widget()
+    widget = Ideogram46Widget(embedded=False)
     widget.setWindowTitle("FrameVision — Ideogram 4.6")
     widget.showMaximized()
     sys.exit(app.exec())
