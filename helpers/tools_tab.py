@@ -1060,8 +1060,7 @@ class InstantToolsPane(QWidget):
                 except Exception:
                     _upsc = None
 
-        # Wire the main-window "Upscale" button to this embedded Upscale tool.
-        # (This prevents the old legacy quick-upscale popup from firing.)
+        # Keep a reference to the shared Upscale tool for player shortcuts.
         try:
             self.upsc_pane = _upsc
         except Exception:
@@ -1071,38 +1070,8 @@ class InstantToolsPane(QWidget):
                 _upsc.set_main(self.main)
         except Exception:
             pass
-        # Deterministic re-wire: target the player's quick button by objectName if possible.
-        try:
-            from PySide6.QtWidgets import QPushButton as _FVQPushButton
-            _btnq = None
-            try:
-                _btnq = self.main.findChild(_FVQPushButton, "btn_upscale_quick")
-            except Exception:
-                _btnq = None
-            if _btnq is None:
-                try:
-                    _btnq = getattr(getattr(self.main, "video", None), "btn_upscale", None)
-                except Exception:
-                    _btnq = None
-            if _btnq is not None and _upsc is not None:
-                try:
-                    _btnq.clicked.disconnect()
-                except Exception:
-                    pass
-                def _fv_tools_upscale_quick():
-                    try:
-                        if hasattr(_upsc, "btn_upscale"):
-                            _upsc.btn_upscale.click()
-                        else:
-                            _upsc._do_single()
-                    except Exception:
-                        try:
-                            _upsc._do_single()
-                        except Exception:
-                            pass
-                _btnq.clicked.connect(_fv_tools_upscale_quick)
-        except Exception:
-            pass
+        # The player owns its media-aware Upscale shortcut. Do not disconnect
+        # or replace that handler with the legacy NCNN UpscPane button.
 
         if _upsc is not None:
             # Upscale and its embedded SeedVR2 own their settings JSON.

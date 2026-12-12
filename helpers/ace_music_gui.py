@@ -115,7 +115,11 @@ def write_library(path, data):
 
 def read_library(path, legacy, convert, default):
     if path.exists():
-        return convert(json.loads(path.read_text(encoding="utf-8-sig")))
+        original = json.loads(path.read_text(encoding="utf-8-sig"))
+        clean = convert(original)
+        if clean != original:
+            write_library(path, clean)
+        return clean
     data = convert(json.loads(legacy.read_text(encoding="utf-8-sig"))) if legacy.exists() else default
     write_library(path, data)
     return data
@@ -734,6 +738,12 @@ class AceMusicWindow(QMainWindow):
         opt.addRow("Score", self.score)
         self.instrumental = QCheckBox("Instrumental (ignore lyrics)")
         opt.addRow("Mode", self.instrumental)
+        self.keep_warm = QCheckBox("Keep models warm until another queue engine needs them")
+        self.keep_warm.setChecked(True)
+        self.keep_warm.setToolTip("Queue only. Retain Flash after successful songs; unload before any different job or when requested. Uses GPU memory while idle.")
+        opt.addRow(self.keep_warm)
+        self.keep_warm.setVisible(self.embedded)
+        self.keep_warm.toggled.connect(lambda _: self.save_settings())
         form.addWidget(box)
 
         self.status = QLabel()
@@ -742,6 +752,7 @@ class AceMusicWindow(QMainWindow):
         self.log.setReadOnly(True)
         self.log.setMaximumHeight(135)
         layout.addWidget(self.log)
+        self.log.setVisible(not self.embedded)
         buttons = QHBoxLayout()
         layout.addLayout(buttons)
         self.install_btn = QPushButton("Install / Repair")
@@ -756,14 +767,14 @@ class AceMusicWindow(QMainWindow):
         buttons.addWidget(self.stop_btn)
         self.shutdown_btn = QPushButton("Unload Models")
         self.shutdown_btn.setToolTip("Stops the local ACE Music service to free GPU VRAM.")
-        self.shutdown_btn.clicked.connect(lambda: self.execute("shutdown", ["service", "stop"]))
+        self.shutdown_btn.clicked.connect(self.request_unload)
         buttons.addWidget(self.shutdown_btn)
         self.queue_btn = QPushButton("Add to Queue")
-        self.queue_btn.setToolTip("Queue a Flash job in FrameVision. The worker loads and unloads the local engine.")
+        self.queue_btn.setToolTip("Queue a Flash job in FrameVision. The worker manages model residency and unloads before other engines.")
         self.queue_btn.clicked.connect(self.enqueue_generation)
         buttons.addWidget(self.queue_btn)
         self.queue_btn.setVisible(self.embedded)
-        for button in (self.start_btn, self.stop_btn, self.shutdown_btn):
+        for button in (self.start_btn, self.stop_btn):
             button.setVisible(not self.embedded)
         self.folder_btn = QPushButton("Output Folder")
         self.folder_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(OUTPUT_DIR))))
@@ -785,6 +796,7 @@ class AceMusicWindow(QMainWindow):
         return {"prompt": self.prompt.toPlainText().strip(), "instrumental": self.instrumental.isChecked(), "duration": self.duration.value()}
 
     def _flash_apply_preset_payload(self, data):
+        # Only musical fields may affect Flash; no legacy engine parameters.
         data = flash_payload(data)
         self.prompt.setPlainText(data["prompt"])
         if "duration" in data:
@@ -840,12 +852,15 @@ class AceMusicWindow(QMainWindow):
         self.format.setCurrentText(data.get("format", "flac"))
         self.score.setChecked(bool(data.get("score", False)))
         self.instrumental.setChecked(bool(data.get("instrumental", False)))
+        self.keep_warm.blockSignals(True)
+        self.keep_warm.setChecked(bool(data.get("keep_warm", True)))
+        self.keep_warm.blockSignals(False)
 
     def save_settings(self):
         data = dict(prompt=self.prompt.toPlainText(), lyrics=self.lyrics.toPlainText(),
                     duration=self.duration.value(), seed=self.seed.value(),
                     random_seed=self.random_seed.isChecked(), format=self.format.currentText(),
-                    score=self.score.isChecked(), instrumental=self.instrumental.isChecked())
+                    score=self.score.isChecked(), instrumental=self.instrumental.isChecked(), keep_warm=self.keep_warm.isChecked())
         tmp = SETTINGS.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
         tmp.replace(SETTINGS)
@@ -887,6 +902,17 @@ class AceMusicWindow(QMainWindow):
         self.proc.start()
         self.start_btn.setEnabled(False)
 
+    def request_unload(self):
+        if not self.embedded:
+            self.execute("shutdown", ["service", "stop"])
+            return
+        try:
+            from helpers.queue_adapter import enqueue_ace_music_flash_unload
+            enqueue_ace_music_flash_unload()
+            self.state("Unload added to FrameVision Queue")
+        except Exception as exc:
+            QMessageBox.warning(self, "Queue error", str(exc))
+
     def enqueue_generation(self):
         if not self.embedded:
             return
@@ -903,7 +929,7 @@ class AceMusicWindow(QMainWindow):
             seed = secrets.randbelow(2147483647) if self.random_seed.isChecked() else self.seed.value()
             lyrics = "" if self.instrumental.isChecked() else self.lyrics.toPlainText().strip()
             enqueue_ace_music_flash(prompt=prompt, lyrics=lyrics, duration=self.duration.value(),
-                                    seed=seed, audio_format=self.format.currentText(), score=self.score.isChecked())
+                                    seed=seed, audio_format=self.format.currentText(), score=self.score.isChecked(), keep_warm=self.keep_warm.isChecked())
             self.state("Added to FrameVision Queue")
             self.append("Queued ACE Music V1 Flash. Track progress and cancel in the Queue tab.")
         except Exception as exc:

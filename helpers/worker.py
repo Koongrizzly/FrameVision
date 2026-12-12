@@ -4111,10 +4111,162 @@ def yue2_generate(job, cfg, mani):
     return 0
 
 
+# Persistent engines are opt-in. The marker survives a worker restart so an
+# interrupted session is never silently handed off to a different engine.
+def _flash_root():
+    return Path(__file__).resolve().parents[1]
+
+
+def _flash_marker():
+    return _flash_root() / "runtime" / "fv_ace_music" / "queue_resident.json"
+
+
+def _flash_environment():
+    root = _flash_root()
+    env = os.environ.copy()
+    env.update({"ACEMUSIC_RUNTIME_DIR": str(root / "environments" / "fv_ace_music"),
+                "XDG_CONFIG_HOME": str(root / "presets" / "setsave" / "ace_music_config"),
+                "HF_HOME": str(root / "models" / ".hf_cache"),
+                "HF_HUB_CACHE": str(root / "models" / ".hf_cache" / "hub"),
+                "UV_CACHE_DIR": str(root / "environments" / ".uv_cache"),
+                "PIP_CACHE_DIR": str(root / "environments" / ".pip_cache")})
+    return env
+
+
+def _flash_log_dir():
+    path = _flash_root() / "logs" / "ace_music"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+_flash_log_positions = {}
+
+
+def _flash_sync_logs(emit=False):
+    """Mirror upstream diagnostics, never move or delete open runtime files."""
+    root = _flash_root()
+    sources = {"service.log": root / "presets" / "setsave" / "ace_music_config" / "acemusic" / "service.log"}
+    base = root / "runtime" / "fv_ace_music" / "library"
+    for name in ("lm.log", "audio.log", "dit.log", "decoder.log"):
+        candidates = [base / ".library" / "logs" / name, base / "logs" / name]
+        present = [x for x in candidates if x.is_file()]
+        if present:
+            sources[name] = max(present, key=lambda x: x.stat().st_mtime_ns)
+    for name, src in sources.items():
+        try:
+            st = src.stat()
+            dst = _flash_log_dir() / name
+            sig = (str(src), st.st_mtime_ns, st.st_size)
+            previous = _flash_log_positions.get(name)
+            if previous and previous[0] == sig and dst.exists():
+                continue
+            offset = previous[1] if previous and previous[0][0] == str(src) and st.st_size >= previous[1] else 0
+            # Snapshot, not a destructive relocation. Copy into a temporary file
+            # before replacement so a viewer cannot see a half-written snapshot.
+            tmp = dst.with_suffix(".log.tmp")
+            with src.open("rb") as inp, tmp.open("wb") as out:
+                shutil.copyfileobj(inp, out)
+            tmp.replace(dst)
+            if emit:
+                with src.open("rb") as inp:
+                    inp.seek(max(offset, st.st_size - 32768))
+                    for line in inp.read(32768).decode("utf-8", "replace").splitlines():
+                        low = line.lower()
+                        if any(word in low for word in ("error", "failed", "loading model", "warmup", "torch.compile", "capturing cuda", "generation", "samples", "shutdown")):
+                            print(f"[ACE FLASH {name}] {line[:500]}", flush=True)
+            _flash_log_positions[name] = (sig, st.st_size)
+        except OSError:
+            # Upstream may briefly lock a file on Windows. Retry on next poll.
+            continue
+
+
+def _flash_active_processes():
+    """Windows process inspection scoped to this exact Flash installation.
+    Failure to inspect is an error, not evidence that VRAM was released.
+    """
+    if os.name != "nt":
+        raise RuntimeError("Flash residency verification requires Windows")
+    root = _flash_root()
+    binary = str(root / "runtime" / "fv_ace_music" / "acemusic.exe").casefold()
+    envdir = str(root / "environments" / "fv_ace_music").casefold() + "\\"
+    cmd = ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+           "$ErrorActionPreference='Stop'; @(Get-CimInstance Win32_Process | Select-Object ProcessId,ExecutablePath,CommandLine,Name) | ConvertTo-Json -Compress"]
+    result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=25,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if result.returncode or not result.stdout.strip():
+        raise RuntimeError("Could not inspect Flash processes: " + result.stderr[-400:])
+    rows = json.loads(result.stdout)
+    if isinstance(rows, dict): rows = [rows]
+    if not isinstance(rows, list): raise RuntimeError("Invalid process inspection result")
+    found = []
+    for row in rows:
+        exe = str(row.get("ExecutablePath") or "").casefold().replace("/", "\\")
+        line = str(row.get("CommandLine") or "").casefold().replace("/", "\\")
+        name = str(row.get("Name") or "").casefold()
+        if exe == binary or (name.startswith("python") and (exe.startswith(envdir) or envdir in line)):
+            found.append(int(row["ProcessId"]))
+    return found
+
+
+def _flash_stop_resident():
+    """Do not clear ownership until the stop command AND process check succeed."""
+    root = _flash_root()
+    logs = _flash_log_dir()
+    binary = root / "runtime" / "fv_ace_music" / "acemusic.exe"
+    print("[ACE FLASH] Unloading resident models", flush=True)
+    with (logs / "residency.log").open("a", encoding="utf-8") as log:
+        log.write(time.strftime("%Y-%m-%d %H:%M:%S") + " Unloading Flash\n"); log.flush()
+        try:
+            result = subprocess.run([str(binary), "service", "stop"], cwd=str(root), env=_flash_environment(),
+                                    stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, timeout=90,
+                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            # Some versions return nonzero when already stopped; verify processes regardless.
+            deadline = time.monotonic() + 30
+            while True:
+                remaining = _flash_active_processes()
+                if not remaining: break
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(f"Flash processes still running: {remaining}")
+                time.sleep(1)
+            log.write(f"Stop exit={result.returncode}; no matching Flash processes remain.\n")
+            _flash_marker().unlink(missing_ok=True)
+            print("[ACE FLASH] Resident service released", flush=True)
+        except Exception as exc:
+            log.write(f"Unload verification failed: {exc}\n")
+            raise
+        finally:
+            _flash_sync_logs(emit=True)
+
+
+def _resident_before_job(kind):
+    """Central extension point: add other persistent engines here later."""
+    marker = _flash_marker()
+    if not marker.exists(): return
+    try:
+        owner = json.loads(marker.read_text(encoding="utf-8"))
+    except Exception:
+        owner = {}
+    if kind == "ace_music_flash_generate" and owner.get("worker_pid") == os.getpid() and owner.get("ready") is True:
+        return
+    _flash_stop_resident()
+
+
+def _flash_unload_job(job, cfg, mani):
+    try:
+        _progress_set(10, "Unloading ACE Music Flash")
+        if _flash_marker().exists(): _flash_stop_resident()
+        _progress_set(100, "ACE Music Flash unloaded")
+        return 0
+    except Exception as exc:
+        message = str(exc)
+        _mark_error(job, message); _patch_running_json({"error": message})
+        return 2
+
+
 def ace_music_flash_generate(job, cfg, mani):
-    """Run the official Flash CLI locally, releasing its service before the next GPU job."""
+    """Run the official Flash CLI locally, with optional queue-owned residency."""
     args = job.get("args") or {}
-    root = Path(BASE).resolve()
+    root = _flash_root()
     binary = root / "runtime" / "fv_ace_music" / "acemusic.exe"
     models = root / "models" / "ace_music_v1_flash"
     runtime = root / "runtime" / "fv_ace_music"
@@ -4123,15 +4275,18 @@ def ace_music_flash_generate(job, cfg, mani):
     out = root / "output" / "audio" / "ace_music"
     logs = root / "logs" / "ace_music"
     config = root / "presets" / "setsave" / "ace_music_config"
-    env = os.environ.copy()
-    env.update({"ACEMUSIC_RUNTIME_DIR": str(root / "environments" / "fv_ace_music"),
-                "XDG_CONFIG_HOME": str(config),
-                "HF_HOME": str(root / "models" / ".hf_cache"),
-                "HF_HUB_CACHE": str(root / "models" / ".hf_cache" / "hub"),
-                "UV_CACHE_DIR": str(root / "environments" / ".uv_cache"),
-                "PIP_CACHE_DIR": str(root / "environments" / ".pip_cache")})
+    env = _flash_environment()
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    logs.mkdir(parents=True, exist_ok=True)
+    token = uuid.uuid4().hex
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    log_path = logs / f"queue_{stamp}_{token[:8]}.log"
+    log_path.write_text(f"Flash job {job.get('id', '?')}\n", encoding="utf-8")
     def fail(message):
+        with log_path.open("a", encoding="utf-8") as diag:
+            diag.write(str(message) + "\n")
+        print("[ACE FLASH] ERROR:", message, flush=True)
+        _flash_sync_logs()
         _mark_error(job, message)
         _patch_running_json({"error": message})
         return 2
@@ -4148,13 +4303,11 @@ def ace_music_flash_generate(job, cfg, mani):
             folder.mkdir(parents=True, exist_ok=True)
     except Exception as exc:
         return fail(str(exc))
-    token = uuid.uuid4().hex
-    stamp = time.strftime("%Y%m%d_%H%M%S")
     destination = out / f"ace_flash_{stamp}_{seed}_{token[:8]}.{fmt}"
     lyric_file = requests / f"lyrics_{token}.txt"
-    log_path = logs / f"queue_{stamp}_{token[:8]}.log"
     cancelled = False
-    service_attempted = False
+    service_attempted = _flash_marker().exists()
+    keep_warm = args.get("keep_warm", True) is True
     error = None
     cleanup_error = None
     def run_cli(argv, progress, message, log, timeout=None, allow_cancel=True):
@@ -4168,8 +4321,12 @@ def ace_music_flash_generate(job, cfg, mani):
         _patch_running_json({"active_pid": proc.pid, "active_cmd": str(binary) + " " + " ".join(argv[:2])})
         q, reader = _start_proc_reader(proc)
         started = time.monotonic()
+        next_sync = started
         try:
             while True:
+                if time.monotonic() >= next_sync:
+                    _flash_sync_logs(emit=True)
+                    next_sync = time.monotonic() + 2
                 if allow_cancel and _cancel_requested():
                     cancelled = True
                     return 130
@@ -4196,13 +4353,19 @@ def ace_music_flash_generate(job, cfg, mani):
                 try: proc.wait(timeout=10)
                 except subprocess.TimeoutExpired: proc.kill()
             _patch_running_json({"active_pid": 0, "active_cmd": ""})
-    with log_path.open("w", encoding="utf-8") as log:
+    with log_path.open("a", encoding="utf-8") as log:
         try:
             if _cancel_requested():
                 cancelled = True
             else:
                 # The same local Flash service is used by standalone mode. Do not run both modes concurrently.
                 service_attempted = True
+                marker = _flash_marker()
+                was_warm = marker.exists()
+                marker.parent.mkdir(parents=True, exist_ok=True)
+                marker.write_text(json.dumps({"worker_pid": os.getpid(), "ready": False}), encoding="utf-8")
+                print("[ACE FLASH] Checking resident service" if was_warm else "[ACE FLASH] Loading models", flush=True)
+                # Upstream start is also the readiness check; do not skip it based on a marker.
                 code = run_cli(["service", "start", "--models", str(models), "--out", str(library)],
                                5, "Loading / compiling ACE Music Flash (first startup may take several minutes)", log, timeout=3600)
                 if code != 0:
@@ -4224,11 +4387,16 @@ def ace_music_flash_generate(job, cfg, mani):
         finally:
             if service_attempted:
                 try:
-                    code = run_cli(["service", "stop"], 95, "Unloading ACE Music Flash", log, timeout=90, allow_cancel=False)
-                    if code != 0:
-                        cleanup_error = f"Flash service stop failed (exit {code}); check VRAM before next GPU job"
+                    if keep_warm and not error and not cancelled and not _cancel_requested() and destination.is_file() and destination.stat().st_size:
+                        _flash_marker().write_text(json.dumps({"worker_pid": os.getpid(), "ready": True}), encoding="utf-8")
+                        log.write("Models kept warm for next Flash job.\n")
+                        print("[ACE FLASH] Models kept warm in VRAM", flush=True)
+                    else:
+                        _progress_set(95, "Unloading ACE Music Flash")
+                        _flash_stop_resident()
                 except Exception as exc:
                     cleanup_error = f"Flash service cleanup failed: {exc}"
+            _flash_sync_logs(emit=True)
             try: lyric_file.unlink(missing_ok=True)
             except OSError: pass
     if destination.is_file() and destination.stat().st_size > 0 and not cancelled and not error:
@@ -7674,7 +7842,9 @@ def handle_job(jpath: Path):
         pass
 
     try:
-        if t=="upscale_video": code = upscale_video(job, cfg, mani)
+        _resident_before_job(t)
+        if t == "ace_music_flash_unload": code = _flash_unload_job(job, cfg, mani)
+        elif t=="upscale_video": code = upscale_video(job, cfg, mani)
         elif t=="upscale_photo": code = upscale_photo(job, cfg, mani)
         elif t=='tools_ffmpeg': code = tools_ffmpeg(job, cfg, mani)
         elif t in ('ostris_lora_train', 'ostris_train', 'lora_train'):
@@ -8205,3 +8375,7 @@ if __name__ == "__main__":
             print("[worker main] fatal error caught:", e)
         except Exception:
             pass
+    finally:
+        if _flash_marker().exists():
+            try: _flash_stop_resident()
+            except Exception as exc: print("[ACE FLASH] Shutdown verification failed:", exc, flush=True)

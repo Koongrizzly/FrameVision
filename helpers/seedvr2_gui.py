@@ -793,7 +793,7 @@ class SeedVR2Window(QMainWindow):
 
         # ---------------- Simple tab ----------------
         intro = QLabel(
-            "Community SeedVR2: choose the input/output, native scale factor and seed here. "
+            "SeedVR2: choose the inference backend, input/output, scale and seed here. "
             "Less frequently changed quality and memory controls are kept out of the way on the other tabs."
         )
         intro.setWordWrap(True)
@@ -803,19 +803,43 @@ class SeedVR2Window(QMainWindow):
         io = QGridLayout(io_group)
         self.input_edit = QLineEdit()
         self.output_edit = QLineEdit()
+        self.output_folder_edit = QLineEdit(str(self._default_output_folder()))
+        self.output_folder_edit.setToolTip("Persistent destination for automatic output names, batch jobs and player shortcuts. The Output file field can override it for one job.")
         for r, (name, edit, handler) in enumerate([
             ("Input video / image", self.input_edit, self._pick_input),
-            ("Output", self.output_edit, self._pick_output),
+            ("Output folder", self.output_folder_edit, self._pick_output_folder),
+            ("Output file", self.output_edit, self._pick_output),
         ]):
             io.addWidget(QLabel(name), r, 0)
             io.addWidget(edit, r, 1)
             b = QPushButton("Browse…"); b.clicked.connect(handler); io.addWidget(b, r, 2)
+        reset_folder = QPushButton("Reset output folder")
+        reset_folder.clicked.connect(self._reset_output_folder)
+        io.addWidget(reset_folder, 3, 2)
+        self.output_folder_edit.editingFinished.connect(self._output_folder_changed)
+        self.input_edit.textChanged.connect(self._refresh_output_filename)
         simple.addWidget(io_group)
 
         basic = QGroupBox("Basic settings")
         bg = QGridLayout(basic)
-        self.backend = QComboBox(self); self.backend.addItem("Community SeedVR2")
-        self.backend.setToolTip("Community SeedVR2 only")
+        self.backend = QComboBox(self)
+        self.backend.addItems(["Tela — Native CUDA", "Community SeedVR2 — Python"])
+        self.backend.setToolTip("Tela runs the existing native executable; Python remains a separate fallback.")
+        self.tela_model = QComboBox()
+        self.tela_model.addItems(["7B INT8 ConvRot", "7B FP16", "3B BF16"])
+        self.tela_quant = QComboBox(); self.tela_quant.addItems(["int8", "bf16"])
+        self.tela_color = QComboBox(); self.tela_color.addItems(["lab", "wavelet", "adain", "off"])
+        self.tela_batch = QComboBox(); self.tela_batch.addItem("Auto", 0)
+        for n in range(1,82,4): self.tela_batch.addItem(str(n), n)
+        self.tela_overlap = QSpinBox(); self.tela_overlap.setRange(0,16); self.tela_overlap.setValue(2)
+        self.tela_tile = QSpinBox(); self.tela_tile.setRange(0,4096); self.tela_tile.setSingleStep(64); self.tela_tile.setSpecialValueText("Auto")
+        self.tela_tile_overlap = QSpinBox(); self.tela_tile_overlap.setRange(0,512); self.tela_tile_overlap.setValue(64)
+        self.tela_budget = QComboBox(); self.tela_budget.addItems(["auto", "6gb", "8gb", "12gb", "16gb", "20gb", "24gb"])
+        self.tela_noise = QDoubleSpinBox(); self.tela_noise.setRange(0, 2); self.tela_noise.setSingleStep(0.1); self.tela_noise.setValue(1)
+        self.tela_model.currentIndexChanged.connect(lambda i: self._tela_model_changed(i))
+        self._tela_model_changed(0)
+        self.tela_model.setToolTip("Uses existing models/seedvr2 checkpoints. No copies or automatic downloads.")
+        self.tela_budget.setToolTip("Auto leaves memory management to Tela. Explicit budgets are passed to Tela, not guaranteed VRAM caps.")
         self.community_scale = QComboBox()
         for val, label in [(1, "1×"), (2, "2×"), (3, "3×"), (4, "4×")]:
             self.community_scale.addItem(label, val)
@@ -827,7 +851,7 @@ class SeedVR2Window(QMainWindow):
         self.scale_preview = QLabel("Select an input to see the scaled output resolution.")
         self.scale_preview.setWordWrap(True)
         basic_items = [
-            ("Native scale", self.community_scale), ("Seed", self.seed), ("Output FPS", self.fps),
+            ("Backend", self.backend), ("Native scale", self.community_scale), ("Seed", self.seed), ("Output FPS (Python)", self.fps),
         ]
         for i, (label, widget) in enumerate(basic_items):
             row, col = divmod(i, 3)
@@ -835,7 +859,7 @@ class SeedVR2Window(QMainWindow):
         preview_cell = QVBoxLayout()
         preview_cell.addWidget(QLabel("Scaled output resolution"))
         preview_cell.addWidget(self.scale_preview)
-        bg.addLayout(preview_cell, 1, 0, 1, 3)
+        bg.addLayout(preview_cell, 2, 0, 1, 3)
         simple.addWidget(basic)
 
         run_group = QGroupBox("Run")
@@ -915,6 +939,18 @@ class SeedVR2Window(QMainWindow):
             pf.addWidget(QLabel(name), r, 0); pf.addWidget(edit, r, 1)
             b = QPushButton("Browse…"); b.clicked.connect(handler); pf.addWidget(b, r, 2)
         advanced.addWidget(model_group)
+        self.python_model_group = model_group
+        self.tela_group = QGroupBox("Tela native SeedVR2 settings")
+        tg = QGridLayout(self.tela_group)
+        for i, (label, control) in enumerate([
+            ("Model", self.tela_model), ("Quantization", self.tela_quant),
+            ("Color correction", self.tela_color), ("Temporal batch", self.tela_batch),
+            ("Temporal overlap", self.tela_overlap), ("VAE tile (pixels)", self.tela_tile),
+            ("VAE tile overlap", self.tela_tile_overlap), ("VRAM budget", self.tela_budget),
+            ("Noise scale", self.tela_noise)]):
+            cell = QVBoxLayout(); cell.addWidget(QLabel(label)); cell.addWidget(control)
+            tg.addLayout(cell, i//3, i%3)
+        advanced.addWidget(self.tela_group)
 
         dl_group = QGroupBox("SeedVR2 safetensor model files")
         dl = QGridLayout(dl_group)
@@ -928,6 +964,7 @@ class SeedVR2Window(QMainWindow):
         dl.addWidget(self.download_btn, 1, 0, 1, 2); dl.addWidget(self.download_cancel_btn, 1, 2)
         dl.addWidget(self.download_progress, 2, 0, 1, 4); dl.addWidget(self.download_status, 3, 0, 1, 4)
         advanced.addWidget(dl_group)
+        self.python_download_group = dl_group
 
         community = QGroupBox("Community quality / temporal settings")
         cg = QGridLayout(community)
@@ -987,6 +1024,7 @@ class SeedVR2Window(QMainWindow):
         eg.addWidget(QLabel("Python environment"), 0, 0); eg.addWidget(self.python_edit, 0, 1); eg.addWidget(py_browse, 0, 2)
         eg.addWidget(self.install_deps_btn, 1, 0, 1, 3); eg.addWidget(self.env_status, 2, 0, 1, 3)
         system.addWidget(env_group)
+        self.python_env_group = env_group
 
         machine = QGroupBox("Machine / VRAM settings")
         mg = QGridLayout(machine)
@@ -1001,6 +1039,7 @@ class SeedVR2Window(QMainWindow):
             cell = QVBoxLayout(); cell.addWidget(QLabel(label)); cell.addWidget(widget); mg.addLayout(cell, 0, i)
         mg.addWidget(self.cpu_offload, 1, 0, 1, 2)
         system.addWidget(machine)
+        self.python_machine_group = machine
 
         log_group = QGroupBox("Log")
         lg = QVBoxLayout(log_group)
@@ -1015,7 +1054,7 @@ class SeedVR2Window(QMainWindow):
         self._backend_changed()
         # These legacy compatibility widgets must NEVER become top-level children
         # covering the tabs (especially on Windows or after style changes).
-        for unused_control in (self.backend, self.community_max_resolution,
+        for unused_control in (self.community_max_resolution,
                                self.width, self.height, self.repo_edit):
             unused_control.setParent(official_adv)
             unused_control.hide()
@@ -1144,10 +1183,50 @@ class SeedVR2Window(QMainWindow):
         if p: self.community_repo_edit.setText(p)
 
     def _backend_changed(self):
-        # Community-only build; never select or validate the Official backend.
-        self.backend.setCurrentIndex(0)
-        self.community_group.setEnabled(True)
-        self._autofill_ckpts()
+        native = self._is_tela()
+        for group in (self.python_model_group, self.python_download_group, self.community_group,
+                      self.python_env_group, self.python_machine_group):
+            group.setVisible(not native)
+        self.tela_group.setVisible(native)
+        self.fps.setEnabled(not native)
+        if not native:
+            self._autofill_ckpts()
+        self._refresh_output_filename()
+
+    def _tela_model_changed(self, index):
+        if index == 0: self.tela_quant.setCurrentText("int8")
+        self.tela_quant.setEnabled(index != 0)
+
+    def _is_tela(self):
+        return self.backend.currentIndex() == 0
+
+    def _tela_adapter(self):
+        import importlib.util
+        path = self._app_root() / "runtime" / "fv_tela" / "backend.py"
+        if not path.is_file():
+            raise RuntimeError("Tela adapter missing. Install Tela through FrameVision first.")
+        spec = importlib.util.spec_from_file_location("fv_seedvr2_tela_adapter", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def _tela_command(self, input_path, output_path):
+        adapter = self._tela_adapter()
+        program, args = adapter.seedvr2_command(
+            input_path, output_path, model=self.tela_model.currentIndex(),
+            quant=self.tela_quant.currentText(), scale=self._combo_int_value(self.community_scale, 2),
+            color=self.tela_color.currentText(), batch=self._combo_int_value(self.tela_batch, 0),
+            overlap=self.tela_overlap.value(), tile=self.tela_tile.value(),
+            tile_overlap=self.tela_tile_overlap.value(), budget=self.tela_budget.currentText(),
+            noise=self.tela_noise.value(), seed=self.seed.value())
+        return program, args
+
+    def _job_environment(self):
+        if self._is_tela():
+            adapter = self._tela_adapter()
+            e = adapter.env()
+            return {k: e[k] for k in ("PATH", "TELA_MODELS", "COMFYUI_MODELS", "TELA_CACHE", "TELA_OUTPUT_DIR", "NO_COLOR", "TELA_OVERWRITE")}
+        return {"PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
 
     def _community_runner_path(self):
         return Path(__file__).resolve().with_name("seedvr2_community_runner.py")
@@ -1364,9 +1443,36 @@ class SeedVR2Window(QMainWindow):
         # Practically unreachable, but a timestamp guarantees a unique fallback.
         return path.with_name(f"{stem}_{int(time.time())}{suffix}")
 
+    def _default_output_folder(self) -> Path:
+        return self._app_root() / "output" / "upscales"
+
+    def _output_folder(self) -> Path:
+        raw = self.output_folder_edit.text().strip()
+        p = Path(raw).expanduser() if raw else self._default_output_folder()
+        return p if p.is_absolute() else self._app_root() / p
+
+    def _refresh_output_filename(self, *_args):
+        inp = self.input_edit.text().strip()
+        self.output_edit.setText(str(self._suggest_output_for_input(inp)) if inp else "")
+
+    def _output_folder_changed(self):
+        self.output_folder_edit.setText(str(self._output_folder()))
+        self._refresh_output_filename()
+        self._user_edited_settings()
+
+    def _pick_output_folder(self):
+        p = QFileDialog.getExistingDirectory(self, "SeedVR2 output folder", str(self._output_folder()))
+        if p:
+            self.output_folder_edit.setText(p)
+            self._output_folder_changed()
+
+    def _reset_output_folder(self):
+        self.output_folder_edit.setText(str(self._default_output_folder()))
+        self._output_folder_changed()
+
     def _suggest_output_for_input(self, input_path: str) -> Path:
         src = Path(input_path)
-        base = src.with_name(src.stem + "_seedvr2" + (src.suffix.lower() if src.suffix.lower() in IMAGE_SUFFIXES else ".mp4"))
+        base = self._output_folder() / (src.stem + ("_seedvr2_tela" if self._is_tela() else "_seedvr2") + ((".png" if self._is_tela() else src.suffix.lower()) if src.suffix.lower() in IMAGE_SUFFIXES else ".mp4"))
         return self._next_available_output(base)
 
     def _ensure_unique_output_path(self):
@@ -1395,7 +1501,7 @@ class SeedVR2Window(QMainWindow):
             self.output_edit.setText(str(self._suggest_output_for_input(p)))
     def _pick_output(self):
         source_is_image = Path(self.input_edit.text().strip()).suffix.lower() in IMAGE_SUFFIXES
-        filters = "PNG (*.png);;JPEG (*.jpg *.jpeg);;WebP (*.webp);;BMP (*.bmp);;TIFF (*.tif *.tiff)" if source_is_image else "MP4 (*.mp4)"
+        filters = "PNG (*.png)" if source_is_image and self._is_tela() else "PNG (*.png);;JPEG (*.jpg *.jpeg);;WebP (*.webp);;BMP (*.bmp);;TIFF (*.tif *.tiff)" if source_is_image else "MP4 (*.mp4)"
         default_path = self.output_edit.text() or ("seedvr2_output.png" if source_is_image else "seedvr2_output.mp4")
         p, selected_filter = QFileDialog.getSaveFileName(self, "Output", default_path, filters)
         if p:
@@ -1403,7 +1509,7 @@ class SeedVR2Window(QMainWindow):
             if source_is_image:
                 suffix_by_filter = {"PNG": ".png", "JPEG": ".jpg", "WebP": ".webp", "BMP": ".bmp", "TIFF": ".tif"}
                 target_suffix = next((ext for key, ext in suffix_by_filter.items() if selected_filter.startswith(key)), ".png")
-                if candidate.suffix.lower() not in IMAGE_SUFFIXES:
+                if self._is_tela() or candidate.suffix.lower() not in IMAGE_SUFFIXES:
                     candidate = candidate.with_suffix(target_suffix)
             elif candidate.suffix.lower() != ".mp4":
                 candidate = candidate.with_suffix(".mp4")
@@ -1471,6 +1577,19 @@ class SeedVR2Window(QMainWindow):
                     self.vae_edit.setText(str(q)); break
 
     def _validate(self, show=True, *, input_path=None, output_path=None, success_message=True):
+        if self._is_tela():
+            inp = self.input_edit.text().strip() if input_path is None else str(input_path)
+            out = self.output_edit.text().strip() if output_path is None else str(output_path)
+            try:
+                self._tela_command(inp, out)
+                self._job_environment()
+                Path(out).resolve().parent.mkdir(parents=True, exist_ok=True)
+            except Exception as exc:
+                if show: QMessageBox.critical(self, "Tela SeedVR2", str(exc))
+                return False
+            if show and success_message:
+                QMessageBox.information(self, "Validation", "Tela executable, model and output settings look valid.")
+            return True
         errors = []
         py = Path(self.python_edit.text().strip())
         dit = Path(self.dit_edit.text().strip())
@@ -1517,6 +1636,11 @@ class SeedVR2Window(QMainWindow):
             errors.append("Select a valid color correction mode.")
         if input_path and output_path and Path(input_path).resolve() == Path(output_path).resolve():
             errors.append("Input and output must be different files.")
+        if not errors:
+            try:
+                Path(output_path).resolve().parent.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                errors.append(f"Cannot create output folder: {exc}")
         if errors:
             if show: QMessageBox.critical(self, "Validation failed", "\n".join(errors))
             return False
@@ -1541,6 +1665,8 @@ class SeedVR2Window(QMainWindow):
     def _command(self, input_path=None, output_path=None):
         input_path = self.input_edit.text().strip() if input_path is None else str(input_path)
         output_path = self.output_edit.text().strip() if output_path is None else str(output_path)
+        if self._is_tela():
+            return self._tela_command(input_path, output_path)
         seed = self.seed.value()
         if seed < 0:
             import secrets
@@ -1579,13 +1705,13 @@ class SeedVR2Window(QMainWindow):
         program, args = self._command(input_path, output_path)
         cmd = [str(program)] + [str(x) for x in args]
         return {
-            "name": "SeedVR2", "label": "SeedVR2", "category": "upscale",
-            "engine": "seedvr2", "seedvr2_backend": "community",
+            "name": "SeedVR2 (Tela)" if self._is_tela() else "SeedVR2", "label": "SeedVR2 (Tela)" if self._is_tela() else "SeedVR2", "category": "upscale",
+            "engine": "seedvr2", "seedvr2_backend": "tela" if self._is_tela() else "community",
             "input": str(input_path), "output": str(output_path),
             "outfile": str(output_path),
             "out_dir": str(Path(output_path).resolve().parent),
-            "cmd": cmd, "cwd": str(Path(__file__).resolve().parent),
-            "env": {"PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"},
+            "cmd": cmd, "cwd": str(self._app_root() if self._is_tela() else Path(__file__).resolve().parent),
+            "env": self._job_environment(),
         }
 
     @staticmethod
@@ -1648,8 +1774,8 @@ class SeedVR2Window(QMainWindow):
             if key(src) in seen:
                 continue
             seen.add(key(src))
-            suffix = src.suffix.lower() if src.suffix.lower() in IMAGE_SUFFIXES else ".mp4"
-            base = src.with_name(src.stem + "_seedvr2" + suffix)
+            suffix = (".png" if self._is_tela() else src.suffix.lower()) if src.suffix.lower() in IMAGE_SUFFIXES else ".mp4"
+            base = self._output_folder() / (src.stem + ("_seedvr2_tela" if self._is_tela() else "_seedvr2") + suffix)
             out = base
             if conflict == "skip" and (out.exists() or key(out) in reserved or key(out) in sources):
                 skipped += 1
@@ -1657,7 +1783,7 @@ class SeedVR2Window(QMainWindow):
             # Even in overwrite mode, never overwrite another selected input or
             # give two jobs in this batch the same output path.
             n = 2
-            while key(out) in reserved or key(out) in sources or (conflict == "version" and out.exists()):
+            while key(out) in reserved or key(out) in sources or ((conflict == "version" or self._is_tela()) and out.exists()):
                 out = base.with_name(f"{base.stem}_{n:03d}{base.suffix}")
                 n += 1
             reserved.add(key(out))
@@ -1699,9 +1825,10 @@ class SeedVR2Window(QMainWindow):
         # The community SeedVR2 backend prints Unicode/emoji during imports.
         # Force UTF-8 in the child process so Windows cp1252 cannot crash it.
         env = QProcessEnvironment.systemEnvironment()
-        env.insert("PYTHONUTF8", "1")
-        env.insert("PYTHONIOENCODING", "utf-8")
+        for key, value in self._job_environment().items():
+            env.insert(key, str(value))
         self.proc.setProcessEnvironment(env)
+        if self._is_tela(): self.proc.setWorkingDirectory(str(self._app_root()))
         self.proc.setProcessChannelMode(QProcess.MergedChannels)
         self.proc.readyReadStandardOutput.connect(self._read_output)
         self.proc.finished.connect(self._finished)
@@ -1734,8 +1861,13 @@ class SeedVR2Window(QMainWindow):
             self.log.append("\nCancelled by user.")
 
     def open_output_folder(self):
-        p = Path(self.output_edit.text().strip()).parent
-        if p.exists(): QDesktopServices.openUrl(QUrl.fromLocalFile(str(p)))
+        raw = self.output_edit.text().strip()
+        p = Path(raw).resolve().parent if raw else self._output_folder()
+        try:
+            p.mkdir(parents=True, exist_ok=True)
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(p)))
+        except OSError as exc:
+            QMessageBox.warning(self, "Output folder", str(exc))
 
     def _apply_embedded_defaults(self):
         """Conservative starting defaults; existing saved preferences are preserved."""
@@ -1817,18 +1949,31 @@ class SeedVR2Window(QMainWindow):
             self._apply_embedded_defaults()
             return
 
-        # Paths / I/O.
+        # Paths / I/O. Output directory is persistent; output filename is per-job.
+        self.output_folder_edit.setText(str(self.settings.value("output_folder", "") or self._default_output_folder()))
+        if self._output_folder().resolve() == (self._app_root() / "output" / "upscale").resolve():
+            self.output_folder_edit.setText(str(self._default_output_folder()))
         for edit, key in [
             (self.community_repo_edit,"community_repo"),
             (self.python_edit,"python"), (self.dit_edit,"dit"), (self.vae_edit,"vae"),
-            (self.input_edit,"input"), (self.output_edit,"output")
+            (self.input_edit,"input")
         ]:
             v = self.settings.value(key, "")
             if key in self.settings.data:
                 edit.setText(str(v or ""))
 
+        self._refresh_output_filename()
+
         # Simple tab.
-        self.backend.setCurrentIndex(0)
+        self.backend.setCurrentIndex(1 if self.settings.value("inference_backend", "tela") == "community" else 0)
+        self.tela_model.setCurrentIndex(max(0,min(2,int(self.settings.value("tela_model",0)))))
+        for combo, key, default in ((self.tela_quant,"tela_quant","int8"), (self.tela_color,"tela_color","lab"), (self.tela_budget,"tela_budget","auto")):
+            combo.setCurrentText(str(self.settings.value(key,default)))
+        self._tela_model_changed(self.tela_model.currentIndex())
+        self._set_combo_int_value(self.tela_batch,int(self.settings.value("tela_batch",0)),default_value=0)
+        for spin,key,default in ((self.tela_overlap,"tela_overlap",2),(self.tela_tile,"tela_tile",0),(self.tela_tile_overlap,"tela_tile_overlap",64),(self.tela_noise,"tela_noise",1.0)):
+            spin.setValue(self.settings.value(key,default))
+        self._backend_changed()
         self._set_combo_int_value(self.community_scale, int(self.settings.value("community_scale", 2)), default_value=2)
         self.community_max_resolution.setValue(0)
         self.width.setValue(int(self.settings.value("width", 1920)))
@@ -1884,14 +2029,14 @@ class SeedVR2Window(QMainWindow):
         self._settings_save_timer.setSingleShot(True)
         self._settings_save_timer.setInterval(500)
         self._settings_save_timer.timeout.connect(self._autosave_if_dirty)
-        for combo in (self.community_scale, self.batch_size,
+        for combo in (self.community_scale, self.batch_size, self.backend, self.tela_model, self.tela_quant, self.tela_color, self.tela_batch, self.tela_budget,
                       self.color_correction, self.attention_mode):
             combo.activated.connect(self._user_edited_settings)
         for checkbox in (self.uniform_batch, self.crash_safe,
                          self.vae_encode_tiled, self.vae_decode_tiled,
                          self.cpu_offload):
             checkbox.clicked.connect(self._user_edited_settings)
-        for spin in (self.seed, self.fps, self.chunk_size,
+        for spin in (self.seed, self.fps, self.tela_overlap, self.tela_tile, self.tela_tile_overlap, self.tela_noise, self.chunk_size,
                      self.temporal_overlap, self.prepend_frames,
                      self.vae_encode_tile_size, self.vae_encode_overlap,
                      self.vae_decode_tile_size, self.vae_decode_overlap,
@@ -1910,11 +2055,20 @@ class SeedVR2Window(QMainWindow):
         self.settings._batch = True
         for key in ("repo", "width", "height", "model_size", "steps", "cfg", "cfg_rescale", "sp_size", "color_fix", "backend"):
             self.settings.data.pop(key, None)
-        self.settings.setValue("settings_schema_version", 3)
+        self.settings.setValue("settings_schema_version", 5)
+        self.settings.setValue("inference_backend", "tela" if self._is_tela() else "community")
+        self.settings.setValue("tela_model", self.tela_model.currentIndex())
+        for combo,key in ((self.tela_quant,"tela_quant"),(self.tela_color,"tela_color"),(self.tela_budget,"tela_budget")):
+            self.settings.setValue(key,combo.currentText())
+        self.settings.setValue("tela_batch",self._combo_int_value(self.tela_batch,0))
+        for spin,key in ((self.tela_overlap,"tela_overlap"),(self.tela_tile,"tela_tile"),(self.tela_tile_overlap,"tela_tile_overlap"),(self.tela_noise,"tela_noise")):
+            self.settings.setValue(key,spin.value())
+        self.settings.setValue("output_folder", str(self._output_folder()))
+        self.settings.data.pop("output", None)
         for edit, key in [
             (self.community_repo_edit,"community_repo"),
             (self.python_edit,"python"), (self.dit_edit,"dit"), (self.vae_edit,"vae"),
-            (self.input_edit,"input"), (self.output_edit,"output")
+            (self.input_edit,"input")
         ]:
             self.settings.setValue(key, edit.text())
 

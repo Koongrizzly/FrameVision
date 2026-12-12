@@ -826,7 +826,7 @@ def enqueue_mage_generate(settings: dict, priority: int = 610):
 
 
 def enqueue_ace_music_flash(*, prompt: str, lyrics: str, duration: int, seed: int,
-                            audio_format: str = "flac", score: bool = False, priority: int = 620):
+                            audio_format: str = "flac", score: bool = False, priority: int = 620, keep_warm: bool = True):
     """Dedicated Flash job; never routes to either legacy ACE engine."""
     from pathlib import Path
     import uuid
@@ -844,8 +844,15 @@ def enqueue_ace_music_flash(*, prompt: str, lyrics: str, duration: int, seed: in
             "engine": "ace_music_flash", "queue_family": "ace_music_flash",
             "prompt": prompt, "lyrics": str(lyrics), "duration": int(duration),
             "seed": int(seed), "audio_format": fmt, "score": bool(score),
-            "request_id": token}
+            "request_id": token, "keep_warm": bool(keep_warm)}
     return enqueue_tool_job("ace_music_flash_generate", "", str(out_dir), args, priority=int(priority))
+
+
+def enqueue_ace_music_flash_unload(priority: int = 620):
+    from pathlib import Path
+    out = Path(__file__).resolve().parents[1] / "output" / "audio" / "ace_music"
+    return enqueue_tool_job("ace_music_flash_unload", "", str(out),
+                            {"label": "ACE Music Flash: unload models", "engine": "ace_music_flash", "queue_family": "ace_music_flash"}, priority=int(priority))
 
 
 def enqueue_ace_step15(cfg_path: str, out_dir: str, env_python: str, cli_py: str, project_root: str, label: str="Ace-Step 1.5", hide_console: bool=True, priority: int=620):

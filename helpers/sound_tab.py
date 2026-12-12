@@ -177,14 +177,28 @@ class SoundGenerationPane(QWidget):
                 if any(t.category == 'tool' for t in visible):
                     if self.engine_combo.count():
                         self.engine_combo.insertSeparator(self.engine_combo.count())
-                    self.engine_combo.addItem('Tools', None)
-                    heading = self.engine_combo.model().item(self.engine_combo.count() - 1)
-                    heading.setText('— TOOLS —')
-                    heading.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                    font = heading.font()
-                    font.setBold(True)
-                    heading.setFont(font)
-                    heading.setFlags(Qt.ItemFlag.NoItemFlags)
+                    self.engine_combo.addItem('— TOOLS —', None)
+                    # FrameVision can expose either the model or its root item.
+                    # Decoration is optional; never let it prevent the tab loading.
+                    row_index = self.engine_combo.count() - 1
+                    try:
+                        model = self.engine_combo.model()
+                        item_at = getattr(model, 'item', None)
+                        child_at = getattr(model, 'child', None)
+                        heading = (item_at(row_index, 0) if callable(item_at)
+                                   else child_at(row_index, 0) if callable(child_at)
+                                   else None)
+                        if heading is not None:
+                            heading.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                            font = heading.font()
+                            font.setBold(True)
+                            heading.setFont(font)
+                            heading.setFlags(Qt.ItemFlag.NoItemFlags)
+                        else:
+                            self.engine_combo.removeItem(row_index)
+                    except Exception:
+                        # Keep a separator even if the custom dropdown cannot style headings.
+                        self.engine_combo.removeItem(row_index)
                     for t in visible:
                         if t.category == 'tool':
                             self.engine_combo.addItem(t.label, t.key)

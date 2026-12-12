@@ -965,6 +965,44 @@ class VideoPane(QWidget):
                 hook(self.player)
         except Exception:
             pass
+    def _player_action_menu(self, button, entries):
+        """Use a compact popup without adding controls to the player bar."""
+        from PySide6.QtWidgets import QMenu
+        menu = QMenu(button)
+        actions = {menu.addAction(label): value for label, value in entries}
+        return actions.get(menu.exec(button.mapToGlobal(button.rect().bottomLeft())))
+
+    def _activate_player_workspace(self, pane):
+        tabs = self.window().tabs
+        index = tabs.indexOf(pane) if pane is not None else -1
+        if index < 0 and pane is not None:
+            for i in range(tabs.count()):
+                if tabs.widget(i).isAncestorOf(pane):
+                    index = i
+                    break
+        if index < 0:
+            raise RuntimeError("The requested workspace is not available.")
+        if not tabs.isTabVisible(index):
+            tabs.setTabVisible(index, True)
+        tabs.setCurrentIndex(index)
+        if tabs.currentIndex() != index:
+            raise RuntimeError("The requested workspace could not be activated.")
+
+    def _open_chat_choice(self):
+        choice = self._player_action_menu(self.btn_ask, (
+            ("Ask Framie — legacy chatbot / screenshot analysis", "legacy"),
+            ("LLM Chat — new chatbot with agentic skills", "llm"),
+        ))
+        if choice == "legacy":
+            self._open_ask_popup()
+        elif choice == "llm":
+            try:
+                main = self.window()
+                self._activate_player_workspace(getattr(main, "llm_chat", None))
+                main._load_startup_lazy_tab(main.tabs.currentIndex())
+            except Exception as exc:
+                QMessageBox.warning(self, "LLM Chat", str(exc))
+
     def _open_ask_popup(self):
         """Open the Ask chat popup (lazy-create)."""
         if not hasattr(self, "_ask_popup") or self._ask_popup is None:
@@ -1501,9 +1539,9 @@ class VideoPane(QWidget):
         self.btn_stop=QPushButton("■"); self.btn_stop.setToolTip(""); self.btn_info=QPushButton("ℹ"); self.btn_info.setToolTip(""); self.btn_fs=QPushButton("⛶"); self.btn_fs.setToolTip("")
         self.btn_ratio = None  # removed; # ratio button removed
         for b in [self.btn_open, self.btn_play, self.btn_stop, self.btn_info, self.btn_fs]: bar.addWidget(b)
-        self.btn_compare = QPushButton("▷│◁"); self.btn_compare.setToolTip(""); bar.addWidget(self.btn_compare)
+        self.btn_compare = QPushButton("▷│◁"); self.btn_compare.setToolTip("Open Advanced Compare — images and video"); bar.addWidget(self.btn_compare)
         # Quick Upscale button
-        self.btn_upscale = QPushButton("Upscale"); self.btn_upscale.setToolTip("")
+        self.btn_upscale = QPushButton("Upscale"); self.btn_upscale.setToolTip("Queue current image with SeedVR2; video with NVIDIA VSR or RelayVSR. Uses the selected tool settings.")
         self.btn_upscale.setObjectName("btn_upscale_quick")
         try:
             self.btn_upscale.setStyleSheet(
@@ -1515,6 +1553,7 @@ class VideoPane(QWidget):
         bar.addWidget(self.btn_upscale)
         # --- Ask button (opens chat popup) ---  # ASK_INSERTED
         self.btn_ask = QPushButton("Ask Framie")
+        self.btn_ask.setToolTip("Choose legacy Ask Framie or the new LLM Chat")
         self.btn_ask.setObjectName("btn_ask_chat")
         self.btn_ask.setStyleSheet(
             "QPushButton#btn_ask_chat { padding:4px 14px; background:#f59e0b; color:black; border-radius:8px; font-weight:600; }"
@@ -1578,7 +1617,7 @@ class VideoPane(QWidget):
             self.btn_repeat.clicked.connect(self._toggle_repeat, Qt.ConnectionType.UniqueConnection)
         except Exception:
             pass
-        self.btn_ask.clicked.connect(self._open_ask_popup, Qt.ConnectionType.UniqueConnection)
+        self.btn_ask.clicked.connect(self._open_chat_choice, Qt.ConnectionType.UniqueConnection)
 
         # --- Toolbar styling: uniform height, transparent, larger glyphs ---
         try:
@@ -1663,7 +1702,7 @@ class VideoPane(QWidget):
             self.btn_compare.clicked.connect(self._open_compare_dialog, Qt.ConnectionType.UniqueConnection)
         except Exception:
             pass
-        self.btn_upscale.clicked.connect(self.quick_upscale, Qt.ConnectionType.UniqueConnection); self.btn_fs.clicked.connect(self.toggle_fullscreen, Qt.ConnectionType.UniqueConnection)
+        self.btn_fs.clicked.connect(self.toggle_fullscreen, Qt.ConnectionType.UniqueConnection)
         self.is_fullscreen=False
         # Ratio modes: 0=Center, 1=Fit, 2=Fill, 3=Full(stretch)
         self.ratio_mode = 1  # force FIT
@@ -2744,49 +2783,75 @@ class VideoPane(QWidget):
             except Exception:
                 pass
 
+    def _bind_media_upscale_shortcut(self):
+        """The media player is the sole owner of its quick upscale action."""
+        try:
+            self.btn_upscale.clicked.disconnect()
+        except (RuntimeError, TypeError):
+            pass
+        self.btn_upscale.clicked.connect(self.quick_upscale)
+
     def quick_upscale(self):
-        """Queue a quick 4x upscale of the current media using RealESRGAN-general-x4v3."""
+        """Queue the displayed media using the existing dedicated tool."""
         try:
             main = self.window()
-            p = getattr(main, "current_path", None)
-            if not p:
-                try:
-                    from PySide6.QtWidgets import QMessageBox
-                    QMessageBox.information(self, "Upscale", "No media loaded.")
-                except Exception:
-                    pass
+            raw = getattr(main, "current_path", None)
+            if not raw or not Path(raw).is_file():
+                QMessageBox.information(self, "Upscale", "Open an existing image or video first.")
                 return
-            from pathlib import Path as _P
-            p = _P(str(p))
-            try:
-                try:
-                    from helpers.queue_adapter import enqueue, default_outdir
-                except Exception:
-                    from queue_adapter import enqueue, default_outdir
-                outdir = default_outdir(True, 'upscale')
-                enqueue('upscale_video', str(p), outdir, 4, 'RealESRGAN-general-x4v3')
-                # Notify
-                try:
-                    try:
-                        from helpers.toast import Toast
-                    except Exception:
-                        Toast = None
-                    if Toast:
-                        Toast("Queued for upscale", 2000).show_at(main)
-                    else:
-                        from PySide6.QtWidgets import QMessageBox
-                        QMessageBox.information(self, "Upscale", "Queued for upscale.")
-                except Exception:
-                    pass
-            except Exception as e:
-                try:
-                    from PySide6.QtWidgets import QMessageBox
-                    QMessageBox.warning(self, "Upscale error", str(e))
-                except Exception:
-                    pass
-        except Exception:
-            pass
-
+            source = Path(raw).resolve()
+            from helpers.advanced_compare import media_kind
+            kind = media_kind(str(source))
+            if kind == "image":
+                from helpers.seedvr2_gui import IMAGE_SUFFIXES
+                if source.suffix.lower() not in IMAGE_SUFFIXES:
+                    QMessageBox.information(self, "Upscale", "This image format is not supported by SeedVR2.")
+                    return
+                tools = self.window().tools
+                self._activate_player_workspace(tools)
+                if not tools.select_tool("upscale"):
+                    raise RuntimeError("Upscale is not registered in Tools.")
+                pane = getattr(tools, "upsc_pane", None)
+                seed = getattr(pane, "seedvr2_tab", None)
+                if seed is None:
+                    raise RuntimeError("SeedVR2 is unavailable. Check its installation in Tools.")
+                pane.upscale_backend_tabs.setCurrentWidget(seed)
+                seed.input_edit.setText(str(source))
+                # Never reuse another file's output path or write over the source.
+                from uuid import uuid4
+                outdir = seed._output_folder()
+                outdir.mkdir(parents=True, exist_ok=True)
+                suggested = seed._suggest_output_for_input(str(source))
+                output = outdir / f"{suggested.stem}_{uuid4().hex[:8]}{suggested.suffix}"
+                seed.output_edit.setText(str(output))
+                seed.queue_run()
+            elif kind == "video":
+                choice = self._player_action_menu(self.btn_upscale, (
+                    ("NVIDIA VSR — fast", "nvidia_vsr"),
+                    ("RelayVSR — quality / more detail", "relayvsr"),
+                ))
+                if choice is None:
+                    return
+                video_tab = getattr(main, "video_tab", None)
+                if video_tab is None or video_tab.engine_combo.findData("video_vsr") < 0:
+                    raise RuntimeError("Video VSR is not available in the Video workspace.")
+                self._activate_player_workspace(video_tab)
+                video_tab.select_engine("video_vsr")
+                video_tab._load_selected()
+                vsr = getattr(video_tab, "_vsr_widget", None)
+                if vsr is None or video_tab._error_page is not None:
+                    raise RuntimeError("The VSR tool could not be loaded. See the Video tab for details.")
+                vsr.tabs.setCurrentIndex(0)
+                vsr.engine.setCurrentIndex(1 if choice == "relayvsr" else 0)
+                vsr.input_edit.setText(str(source))
+                # Empty output uses the existing unique output/upscale filename logic.
+                vsr.output_edit.clear()
+                vsr.update_dimensions()
+                vsr.start_job()
+            else:
+                QMessageBox.information(self, "Upscale", "Only supported images and videos can be upscaled.")
+        except Exception as exc:
+            QMessageBox.warning(self, "Upscale", str(exc))
 
     def toggle_fullscreen(self):
         """Fullscreen ONLY the video label with an overlay control bar (slider + time played/left). Press Esc to exit."""
@@ -3372,27 +3437,14 @@ class VideoPane(QWidget):
         except Exception:
             pass
     def _open_compare_dialog(self):
+        """Open the shared Advanced Compare workspace instead of the legacy dialog."""
         try:
-            from PySide6.QtWidgets import QDialog
-            from helpers.compare_dialog import ComparePickDialog
-            start_dir = ""
-            try:
-                start_dir = str(config.get("last_open_dir", ""))
-            except Exception:
-                start_dir = ""
-            dlg = ComparePickDialog(self, start_dir=start_dir)
-            if dlg.exec() != QDialog.Accepted:
-                return
-            left, right, kind, scale_mode = dlg.get_selection()
-            if not left or not right or not kind:
-                return
-            try:
-                self._compare_scale_mode_default = str(scale_mode or "fill")
-            except Exception:
-                self._compare_scale_mode_default = "fill"
-            self.open_compare(left, right, kind, scale_mode=scale_mode)
-        except Exception:
-            pass
+            tools = self.window().tools
+            self._activate_player_workspace(tools)
+            if not tools.select_tool("advanced_compare"):
+                raise RuntimeError("Advanced Compare is not registered in Tools.")
+        except Exception as exc:
+            QMessageBox.warning(self, "Advanced Compare", str(exc))
 
     def _on_compare_wipe_moved(self, v):
         try:
@@ -5113,6 +5165,9 @@ class MainWindow(QMainWindow):
         set_banner_group(self.edit, 'edit')
         _checkpoint("Initializing Tools")
         self.tools = InstantToolsPane(self)
+        # Bind only after the Tools constructor has finished. Older Tools builds
+        # replace this button's clicked signal with their classic NCNN shortcut.
+        self.video._bind_media_upscale_shortcut()
         _checkpoint("Initializing Describe")
         self.describe = DescribePane(self)
         # Production children are constructed only when selected.
