@@ -5086,7 +5086,7 @@ class MainWindow(QMainWindow):
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle(APP_NAME + " V2.6 " + TAGLINE)
+        self.setWindowTitle(APP_NAME + " V2.6.1  " + TAGLINE)
         self.resize(1280, 800)
         self.setMinimumSize(700, 500)
         self.current_path = None
