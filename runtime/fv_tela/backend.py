@@ -402,6 +402,44 @@ def logged_install(args):
             else: proc.terminate()
             return 130
 
+def ensure_shared_engine():
+    # Model installs reuse an existing engine without querying GitHub or replacing it.
+    try:
+        executable = exe()
+    except FileNotFoundError:
+        install(models=False, run_doctor=False)
+        executable = exe()
+    else:
+        print('Reusing Tela engine:', executable, flush=True)
+    subprocess.run([str(executable), 'doctor'], cwd=executable.parent, env=env({}), check=True)
+
+
+def install_minimax_models():
+    ensure_shared_engine()
+    for repo, remote, local in needed_models('Text2VA', native_checkpoint('Text2VA'), native_text()):
+        install_model_file(repo, remote, MODELS/local)
+
+
+def install_model_file(repo, remote, target):
+    if valid_model(target):
+        print('Reusing', target, flush=True)
+        return
+    if target.exists():
+        raise RuntimeError('Existing incomplete or invalid model; move it aside: '+str(target))
+    print('Downloading', target.name, flush=True)
+    download('https://huggingface.co/'+repo+'/resolve/main/'+remote, target)
+    if not valid_model(target):
+        raise RuntimeError('Invalid downloaded model: '+str(target))
+
+
+def install_seedvr2_int8():
+    ensure_shared_engine()
+    folder = ROOT/'models/seedvr2'
+    install_model_file('Comfy-Org/SeedVR2', 'diffusion_models/seedvr2_7b_int8_convrot.safetensors', folder/'seedvr2_7b_int8_convrot.safetensors')
+    install_model_file('numz/SeedVR2_comfyUI', 'ema_vae_fp16.safetensors', folder/'ema_vae_fp16.safetensors')
+    print('SeedVR2 Tela 7B INT8 ready.', flush=True)
+
+
 if __name__=='__main__':
     if '--install-log' in sys.argv:
         sys.exit(logged_install([x for x in sys.argv[1:] if x!='--install-log']))
@@ -410,6 +448,8 @@ if __name__=='__main__':
             migrate_legacy()
             if '--prepare' in sys.argv:
                 i=sys.argv.index('--prepare'); prepare(*sys.argv[i+1:i+4])
+            elif '--seedvr2-int8' in sys.argv: install_seedvr2_int8()
+            elif '--minimax-models' in sys.argv: install_minimax_models()
             elif '--ref-only' in sys.argv: install_ref()
             else: install('--runtime-only' not in sys.argv,latest='--latest' in sys.argv)
     except Exception as e: print('ERROR:',e,flush=True); sys.exit(1)
