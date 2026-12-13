@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Optional, List, Tuple
 
 from PySide6.QtCore import Qt, QTimer, QRect, QRectF, QSize, Signal, QObject, QEvent, QThread, QPropertyAnimation, QUrl, qInstallMessageHandler
-from PySide6.QtGui import QPixmap, QImage, QPainter, QColor, QFont, QKeySequence, QShortcut
+from PySide6.QtGui import QPixmap, QImage, QPainter, QColor, QFont, QKeySequence, QShortcut, QDesktopServices
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QFileDialog, QGraphicsOpacityEffect, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QMenu, QMessageBox, QPushButton, QVBoxLayout, QWidget
 )
@@ -1724,6 +1724,7 @@ class MusicOverlay(QWidget):
             menu.addSeparator()
             a_rm = menu.addAction('Remove from playlist')
             a_info = menu.addAction('Show info')
+            a_folder = menu.addAction('Open source folder')
             a_del = menu.addAction('Delete from disk…')
             act = menu.exec(global_pos)
             if act is None:
@@ -1740,6 +1741,8 @@ class MusicOverlay(QWidget):
                 self._remove_item(row)
             elif act == a_info:
                 self._show_track_info(row)
+            elif act == a_folder:
+                self._open_source_folder(row)
             elif act == a_del:
                 self._delete_track_from_disk(row)
         except Exception:
@@ -1796,6 +1799,19 @@ class MusicOverlay(QWidget):
                 print(msg)
         except Exception:
             pass
+    def _open_source_folder(self, row: int):
+        if not (0 <= row < len(self._tracks)):
+            return
+        try:
+            folder = Path(self._tracks[row].path).absolute().parent
+            if not folder.is_dir():
+                QMessageBox.warning(self, "Open source folder", f"Folder not found:\n{folder}")
+                return
+            if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder))):
+                QMessageBox.warning(self, "Open source folder", f"Could not open folder:\n{folder}")
+        except Exception as exc:
+            QMessageBox.warning(self, "Open source folder", f"Could not open folder:\n{exc}")
+
     def _delete_track_from_disk(self, row: int):
         try:
             if not (0 <= row < len(self._tracks)):

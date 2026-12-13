@@ -78,7 +78,8 @@ from PySide6.QtWidgets import (
 AUDIO_EXTS = (".wav", ".mp3", ".flac", ".m4a", ".ogg")
 TEMPLATE_CHOICES = [
     ("TTS / voice clone", "tts"),
-    ("Instruction TTS", "instruction_tts"),
+    ("Instruction TTS (legacy template)", "instruction_tts"),
+    ("Speech Editor V1.1", "speech_edit"),
     ("Text to audio", "text_to_audio"),
     ("Interleave", "tts_interleave"),
 ]
@@ -535,6 +536,7 @@ class DotsTtsTab(QWidget):
         self.text_edit.textChanged.connect(self._schedule_save_settings)
         text_layout.addWidget(self.text_edit)
         layout.addWidget(text_group)
+        self.speech_text_group = text_group
 
         transcript_group = QGroupBox("Reference transcript")
         transcript_group.setToolTip("Optional transcript for the reference audio. Keep this near the text area because it is text input, while the audio picker is placed near the waveform preview.")
@@ -546,6 +548,31 @@ class DotsTtsTab(QWidget):
         self.prompt_text_edit.textChanged.connect(self._schedule_save_settings)
         transcript_layout.addWidget(self.prompt_text_edit)
         layout.addWidget(transcript_group)
+        self.edit_group = QGroupBox("Speech editing instruction")
+        edit_layout = QVBoxLayout(self.edit_group)
+        hint = QLabel("Choose the source WAV in Reference voice below. Enter its exact transcript above for simple style editing, or provide a complete tagged instruction below.")
+        hint.setWordWrap(True)
+        edit_layout.addWidget(hint)
+        self.edit_style = QTextEdit()
+        self.edit_style.setPlaceholderText("Describe the delivery, e.g. calm, warm voice with an audible smile")
+        self.edit_style.setFixedHeight(75)
+        self.edit_style.textChanged.connect(self._schedule_save_settings)
+        edit_layout.addWidget(QLabel("Voice style (simple)"))
+        edit_layout.addWidget(self.edit_style)
+        self.edit_instruction = QTextEdit()
+        self.edit_instruction.setPlaceholderText('Optional advanced tagged instruction, e.g. Hello <sub targ="small">brave</sub> world.')
+        self.edit_instruction.setMinimumHeight(85)
+        self.edit_instruction.textChanged.connect(self._schedule_save_settings)
+        edit_layout.addWidget(QLabel("Advanced tagged instruction (overrides simple style)"))
+        edit_layout.addWidget(self.edit_instruction)
+        self.edit_steps = QSpinBox()
+        self.edit_steps.setRange(10, 32)
+        self.edit_steps.setValue(10)
+        self.edit_steps.valueChanged.connect(self._schedule_save_settings)
+        edit_layout.addWidget(QLabel("Edit sampling steps"))
+        edit_layout.addWidget(self.edit_steps)
+        layout.addWidget(self.edit_group)
+        self.edit_group.hide()
 
         output_group = QGroupBox("Output")
         output_group.setToolTip("Where generated WAV files are saved. Use 'auto' for a timestamped filename.")
@@ -645,6 +672,7 @@ class DotsTtsTab(QWidget):
         for label, value in TEMPLATE_CHOICES:
             self.template_combo.addItem(label, value)
         self.template_combo.currentIndexChanged.connect(self._schedule_save_settings)
+        self.template_combo.currentIndexChanged.connect(self._mode_changed)
         self.language_combo = QComboBox()
         self.language_combo.setToolTip("Language hint. CLI default is none. Use Auto detect or a specific language code when pronunciation/language detection needs help.")
         for label, value in LANGUAGE_CHOICES:
@@ -714,7 +742,16 @@ class DotsTtsTab(QWidget):
         self.preview_vertical_splitter.splitterMoved.connect(self._schedule_save_settings)
         layout.addWidget(self.preview_vertical_splitter)
         layout.addStretch(1)
+        self._mode_changed()
 
+    def _mode_changed(self, *_):
+        editing = self.template_combo.currentData() == "speech_edit"
+        self.edit_group.setVisible(editing)
+        self.speech_text_group.setVisible(not editing)
+        self.steps_spin.setEnabled(not editing)
+        self.language_combo.setEnabled(not editing)
+        if hasattr(self, "env_python_edit"):
+            self._refresh_status()
 
     def _build_advanced_page(self, layout: QVBoxLayout) -> None:
         install_group = QGroupBox("Install paths")
@@ -859,6 +896,9 @@ class DotsTtsTab(QWidget):
     def _settings_dict(self) -> dict[str, Any]:
         return {
             "text": self.text_edit.toPlainText(),
+            "edit_style": self.edit_style.toPlainText(),
+            "edit_instruction": self.edit_instruction.toPlainText(),
+            "edit_steps": self.edit_steps.value(),
             "prompt_audio": self.prompt_audio_edit.text(),
             "prompt_text": self.prompt_text_edit.toPlainText(),
             "output_dir": self.output_dir_edit.text(),
@@ -896,6 +936,9 @@ class DotsTtsTab(QWidget):
             if not isinstance(data, dict):
                 data = {}
             self.text_edit.setPlainText(str(data.get("text", "")))
+            self.edit_style.setPlainText(str(data.get("edit_style", "")))
+            self.edit_instruction.setPlainText(str(data.get("edit_instruction", "")))
+            self.edit_steps.setValue(int(data.get("edit_steps", 10)))
             self.prompt_audio_edit.setText(str(data.get("prompt_audio", "")))
             self.prompt_text_edit.setPlainText(str(data.get("prompt_text", "")))
             self.output_dir_edit.setText(str(data.get("output_dir", self.paths.output_dir)))
@@ -1054,6 +1097,8 @@ class DotsTtsTab(QWidget):
         raw_name = self.output_name_edit.text().strip()
         if not raw_name or raw_name.lower() == "auto":
             base = _slug(self.text_edit.toPlainText().strip().split("\n", 1)[0][:36], "dots_tts")
+            if self.template_combo.currentData() == "speech_edit":
+                base = _slug(Path(self.prompt_audio_edit.text()).stem, "speech") + "_edit"
             raw_name = f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{base}.wav"
         if not raw_name.lower().endswith(".wav"):
             raw_name += ".wav"
@@ -1069,15 +1114,19 @@ class DotsTtsTab(QWidget):
         prompt_audio = self.prompt_audio_edit.text().strip()
         prompt_text = self.prompt_text_edit.toPlainText().strip()
 
+        editing = self.template_combo.currentData() == "speech_edit"
+        if editing:
+            repo_dir = self.paths.root / "models" / "dots_tts" / "repo_edit"
+            model_dir = self.paths.root / "models" / "dots_tts" / "dots.tts.edit"
         if not python_exe.is_file():
             raise FileNotFoundError(f"dots.tts Python not found: {python_exe}")
         if not repo_dir.is_dir():
             raise FileNotFoundError(f"dots.tts repo folder not found: {repo_dir}")
-        if not (repo_dir / "src" / "dots_tts" / "cli.py").is_file():
+        if not (repo_dir / "src" / "dots_tts" / ("edit_cli.py" if editing else "cli.py")).is_file():
             raise FileNotFoundError(f"dots.tts cli.py not found under repo/src: {repo_dir}")
         if not model_dir.exists():
             raise FileNotFoundError(f"dots.tts model folder not found: {model_dir}")
-        if not text:
+        if not text and not editing:
             raise ValueError("Text to speak is empty.")
         if prompt_text and not prompt_audio:
             raise ValueError("Reference transcript requires reference audio.")
@@ -1122,12 +1171,30 @@ class DotsTtsTab(QWidget):
             args.extend(["--prompt-audio", prompt_audio])
         if prompt_text:
             args.extend(["--prompt-text", prompt_text])
-        if self.normalize_check.isChecked():
+        if editing:
+            from xml.sax.saxutils import escape, quoteattr
+            instruction = self.edit_instruction.toPlainText().strip()
+            if not prompt_audio:
+                raise ValueError("Speech Editor requires source audio in Reference voice.")
+            if not instruction:
+                style = self.edit_style.toPlainText().strip()
+                if not style or not prompt_text:
+                    raise ValueError("Enter a style and exact source transcript, or an advanced tagged instruction.")
+                instruction = "<emo desc=" + quoteattr(style) + ">" + escape(prompt_text) + "</emo>"
+            args = ["-m", "dots_tts.edit_cli", "--model-name-or-path", str(model_dir),
+                    "--source-audio", prompt_audio, "--instruction", instruction,
+                    "--output", str(output_path), "--precision", self.precision_combo.currentText(),
+                    "--seed", args[args.index("--seed") + 1], "--num-steps", str(self.edit_steps.value()),
+                    "--guidance-scale", str(self.guidance_spin.value()), "--speaker-scale", str(self.speaker_spin.value()),
+                    "--max-generate-length", str(self.max_len_spin.value()), "--cache-dir", str(cache_dir)]
+            if prompt_text:
+                args.extend(["--source-text", prompt_text])
+        if self.normalize_check.isChecked() and not editing:
             args.append("--normalize-text")
-        if self.profile_check.isChecked():
+        if self.profile_check.isChecked() and not editing:
             args.append("--profile-inference")
         extra = self.extra_args_edit.text().strip()
-        if extra:
+        if extra and not editing:
             import shlex
             args.extend(shlex.split(extra, posix=False))
 
@@ -1207,7 +1274,7 @@ class DotsTtsTab(QWidget):
             return
         try:
             exe, args, env, workdir = self._build_command()
-            output_path = self._output_path()
+            output_path = Path(args[args.index("--output") + 1])
             output_path.parent.mkdir(parents=True, exist_ok=True)
             self.paths.log_dir.mkdir(parents=True, exist_ok=True)
             self.paths.temp_dir.mkdir(parents=True, exist_ok=True)
@@ -1398,6 +1465,10 @@ class DotsTtsTab(QWidget):
         env_ok = Path(self.env_python_edit.text().strip() or str(self.paths.env_python)).is_file()
         repo_ok = (Path(self.repo_dir_edit.text().strip() or str(self.paths.repo_dir)) / "src" / "dots_tts" / "cli.py").is_file()
         model_ok = Path(self.model_dir_edit.text().strip() or str(self.paths.model_dir)).exists()
+        if self.template_combo.currentData() == "speech_edit":
+            base = self.paths.root / "models" / "dots_tts"
+            repo_ok = (base / "repo_edit/src/dots_tts/edit_cli.py").is_file()
+            model_ok = (base / "dots.tts.edit/config.json").is_file()
         checks.append("env ok" if env_ok else "env missing")
         checks.append("repo ok" if repo_ok else "repo missing")
         checks.append("model ok" if model_ok else "model missing")

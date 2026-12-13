@@ -43,6 +43,8 @@ TOOLS = (
     SoundTool('auk', 'AuK-Flash', 'auk_helper', 'AuKHelperWidget', ('auk',), '_auk_widget', 'Text to Speech / Audio Studio', 'model'),
     SoundTool('dotstts', 'dots.tts', 'dotstts', 'DotsTtsTab', ('dotstts',), '_dots_widget', 'Text to Speech', 'model'),
     SoundTool('qwentts', 'Qwen 3 TTS', 'qwentts_ui', 'MainWindow', ('qwentts', 'qwen3_tts'), '_qwentts_widget', 'Text to Speech', 'model'),
+    SoundTool('sfxgen', 'Stable Audio 3 Small-SFX', 'sfx_gen', 'SFXGen', ('sfxgen', 'sfx_gen'), '_sfxgen_widget', 'AI Sound Effects', 'model'),
+    SoundTool('sound_design_studio', 'Sound Design Studio', 'sound_design_studio', 'SoundDesignStudio', ('sound_design_studio',), '_sound_design_widget', 'Create & edit sounds', 'tool'),
     SoundTool('sound_edit', 'Sound Edit', '', '', (), '_sound_edit_widget', 'Mini Audacity-style editor', 'tool'),
     SoundTool('sound_mixer', 'Sound Mixer', '', '', (), '_sound_mixer_widget', 'Combine multiple sound sources with video', 'tool'),
     SoundTool('whisper', 'Whisper Lab', '', '', ('whisper',), '_whisper_widget', 'Speech to Text', 'model'),
@@ -228,6 +230,24 @@ class SoundGenerationPane(QWidget):
         index = self.engine_combo.findData(key)
         if index >= 0:
             self.engine_combo.setCurrentIndex(index)
+
+    def import_into_sound_studio(self, path):
+        from PySide6.QtWidgets import QMessageBox
+        key = 'sound_design_studio'
+        if self.engine_combo.findData(key) < 0:
+            QMessageBox.information(self, 'Sound Design Studio', 'Unhide Sound Design Studio first.')
+            return
+        self.select_engine(key)
+        self._load_selected()
+        entry = self._cache.get(key)
+        if entry is None:
+            QMessageBox.warning(self, 'Sound Design Studio', 'The studio could not be loaded.')
+            return
+        _, studio = entry
+        if studio.busy or studio.batch:
+            QMessageBox.information(self, 'Sound Design Studio', 'Wait for the current render to finish before importing.')
+            return
+        studio.import_files([path])
 
     def _selection_changed(self, *_):
         key = self.engine_combo.currentData()

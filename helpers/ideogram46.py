@@ -395,16 +395,18 @@ class Ideogram46Widget(W.QWidget):
         """Show direct-generate controls only in standalone mode.
 
         When embedded in FrameVision, the widget should use the queue system,
-        so only the queue button remains visible.
+        so direct generation controls and the local log panel are hidden.
         """
         if self.embedded_in_framevision:
             self.generate.hide()
             self.cancel.hide()
             self.queue_button.show()
+            self.logs.hide()
         else:
             self.generate.show()
             self.cancel.show()
             self.queue_button.show()
+            self.logs.show()
 
     def _wrap_layout(self, layout: W.QLayout) -> W.QWidget:
         widget = W.QWidget(self)
@@ -862,7 +864,7 @@ class Ideogram46Widget(W.QWidget):
             else:
                 self.status.setText(f"Generation stopped or failed ({code}). See logs.")
         else:
-            self.status.setText("Installer finished. Check installed models." if ok else f"Installation stopped or failed ({code}). See logs.")
+            self.status.setText("Installer finished. Check installed models." if ok else f"Installation stopped or failed ({code}). See the logs folder.")
             self.refresh()
         self.generate.setEnabled(True)
         self.queue_button.setEnabled(True)

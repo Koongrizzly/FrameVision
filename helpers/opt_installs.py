@@ -13,6 +13,7 @@ Intended usage:
 from __future__ import annotations
 
 import os
+import json
 import sys
 import shutil
 import stat
@@ -701,50 +702,6 @@ def _run_gfpgan(root: Path) -> Optional[Tuple[str, List[str], Path]]:
     return _cmd_call_bat(script, root)
 
 
-def _run_seedvr2_env(root: Path) -> Optional[Tuple[str, List[str], Path]]:
-    """Install / update SeedVR2 GGUF environment and dependencies (no model downloads)."""
-    script = root / "presets" / "extra_env" / "seedvr2_gguf_installer.py"
-    if not script.exists():
-        return None
-    py = _venv_python(root)
-    if py is None or (not py.exists()):
-        return None
-    args = ["-u", str(script), "--skip-models"]
-    return (str(py), args, root)
-
-
-def _run_seedvr2_gguf(root: Path, quant: str) -> Optional[Tuple[str, List[str], Path]]:
-    """Download SeedVR2 3B GGUF for a given quant (will create/reuse env as needed)."""
-    script = root / "presets" / "extra_env" / "seedvr2_gguf_installer.py"
-    if not script.exists():
-        return None
-    py = _venv_python(root)
-    if py is None or (not py.exists()):
-        return None
-    args = ["-u", str(script), "--quant", str(quant)]
-    return (str(py), args, root)
-
-
-def _run_seedvr2_q3(root: Path) -> Optional[Tuple[str, List[str], Path]]:
-    return _run_seedvr2_gguf(root, "Q3")
-
-
-def _run_seedvr2_q4(root: Path) -> Optional[Tuple[str, List[str], Path]]:
-    return _run_seedvr2_gguf(root, "Q4")
-
-
-def _run_seedvr2_q5(root: Path) -> Optional[Tuple[str, List[str], Path]]:
-    return _run_seedvr2_gguf(root, "Q5")
-
-
-def _run_seedvr2_q6(root: Path) -> Optional[Tuple[str, List[str], Path]]:
-    return _run_seedvr2_gguf(root, "Q6")
-
-
-def _run_seedvr2_q8(root: Path) -> Optional[Tuple[str, List[str], Path]]:
-    return _run_seedvr2_gguf(root, "Q8")
-
-
 def _run_hunyuan15(root: Path) -> Optional[Tuple[str, List[str], Path]]:
     """Install/update Hunyuan 1.5 using the portable conda-prefix installer.
 
@@ -898,15 +855,30 @@ def _run_qwen3tts(root: Path) -> Optional[Tuple[str, List[str], Path]]:
     return _cmd_call_bat(script, root)
 
 
-def _run_dotstts(root: Path) -> Optional[Tuple[str, List[str], Path]]:
-    """Install dots.tts conda environment + repo + turbo model."""
+def _run_dotstts_mode(root: Path, mode: str) -> Optional[Tuple[str, List[str], Path]]:
+    """Use explicit installer mode; never wait for console input in the GUI."""
     script = root / "presets" / "extra_env" / "dottstts_install.py"
-    if not script.exists():
-        return None
     py = _venv_python(root)
-    if py is None or (not py.exists()):
+    if not script.is_file() or py is None or not py.is_file():
         return None
-    return (str(py), ["-u", str(script), "--root", str(root)], root)
+    return (str(py), ["-u", str(script), "--mode", mode], root)
+
+
+def _run_dotstts(root: Path) -> Optional[Tuple[str, List[str], Path]]:
+    return _run_dotstts_mode(root, "mf")
+
+
+def _run_dotstts_edit(root: Path) -> Optional[Tuple[str, List[str], Path]]:
+    return _run_dotstts_mode(root, "edit")
+
+
+def _run_sfxgen(root: Path) -> Optional[Tuple[str, List[str], Path]]:
+    """Install or repair the standalone CUDA sound effects engine, no extra env."""
+    script = root / "presets" / "extra_env" / "install_sfxgen.py"
+    py = _venv_python(root)
+    if not script.is_file() or py is None or not py.is_file():
+        return None
+    return (str(py), ["-u", str(script)], root)
 
 
 def _run_auk(root: Path) -> Optional[Tuple[str, List[str], Path]]:
@@ -1575,9 +1547,95 @@ def _run_h3_image_backend(root: Path) -> Optional[Tuple[str, List[str], Path]]:
     return _run_h3_image(root, ["--backend"])
 
 
+def _run_mmh3_video(root: Path) -> Optional[Tuple[str, List[str], Path]]:
+    script = root / "presets" / "extra_env" / "install_mmh3.bat"
+    if not script.is_file():
+        return None
+    program, args, cwd = _cmd_call_bat(script, root)
+    return program, args + ["--optional-installs"], cwd
+
+
+def _run_tela_mode(root: Path, *flags: str) -> Optional[Tuple[str, List[str], Path]]:
+    script = root / "runtime" / "fv_tela" / "backend.py"
+    py = _venv_python(root)
+    if not script.is_file() or py is None:
+        return None
+    # Use the same backend as the BAT installer, with explicit non-interactive modes.
+    return str(py), ["-u", str(script), "--install-log", *flags], root
+
+
+def _run_tela_engine(root: Path) -> Optional[Tuple[str, List[str], Path]]:
+    return _run_tela_mode(root, "--runtime-only", "--latest")
+
+
+def _run_tela_minimax(root: Path) -> Optional[Tuple[str, List[str], Path]]:
+    return _run_tela_mode(root, "--minimax-models")
+
+
+def _run_seedvr2_tela(root: Path) -> Optional[Tuple[str, List[str], Path]]:
+    return _run_tela_mode(root, "--seedvr2-int8")
+
+
+def _run_vsr_installer(root: Path, filename: str, *args: str) -> Optional[Tuple[str, List[str], Path]]:
+    script = root / "presets" / "extra_env" / filename
+    py = _venv_python(root)
+    if not script.is_file() or py is None:
+        return None
+    return str(py), ["-u", str(script), *args], root
+
+
+def _run_fv_relayvsr(root: Path) -> Optional[Tuple[str, List[str], Path]]:
+    return _run_vsr_installer(root, "relayvsr_installer.py", "--models", "4")
+
+
+def _run_fv_nvidia_vsr(root: Path) -> Optional[Tuple[str, List[str], Path]]:
+    return _run_vsr_installer(root, "nvidia_vsr_installer.py")
+
+
 def _default_installs() -> List[OptionalInstall]:
     # Titles/descriptions copied from install_menu.bat "extra options" page.
     return [
+        OptionalInstall(
+            key="mmh3_video",
+            title="MiniMax H3 Video — runtime and required models",
+            description=("Installs or repairs the isolated MiniMax H3 INT4 W4A8 ConvRot runtime, "
+                         "text encoder, video VAE and audio VAE using the existing MiniMax installers. "
+                         "Choose FL2VA, Ref2VA, hybrid INT4/INT8 checkpoints and optional LoRAs in the MiniMax GUI. "
+                         "Diffusion checkpoints are not downloaded by this option."),
+            runner=_run_mmh3_video,
+        ),
+        OptionalInstall(
+            key="mmh3_video_tela",
+            title="MiniMax H3 Video — Tela CUDA + models",
+            description="Installs the shared Tela engine if missing and downloads the default MiniMax H3 FL2VA INT4 model, text encoder and VAEs. Reuses existing valid files.",
+            runner=_run_tela_minimax,
+        ),
+        OptionalInstall(
+            key="seedvr2_tela_int8",
+            title="SeedVR2 — Tela CUDA 7B INT8 ConvRot",
+            description="Installs the shared Tela engine only if missing, the 7B INT8 ConvRot checkpoint (~8.3 GB) and FP16 VAE into models/seedvr2. No MiniMax weights or separate Python environment required.",
+            runner=_run_seedvr2_tela,
+        ),
+        OptionalInstall(
+            key="tela_engine",
+            title="Tela — update engine only",
+            description="Installs or updates the shared Tela CUDA engine to the latest release. No model downloads.",
+            runner=_run_tela_engine,
+        ),
+        OptionalInstall(
+            key="fv_relayvsr",
+            title="RelayVSR — native INT8 video upscaling",
+            description=("Installs or repairs the dedicated CUDA environment, native ComfyUI backend, "
+                         "X4 INT8 checkpoint and Flash VAE. The checkpoint supports X2 and X4 output."),
+            runner=_run_fv_relayvsr,
+        ),
+        OptionalInstall(
+            key="fv_nvidia_vsr",
+            title="NVIDIA VSR — fast video upscaling",
+            description=("Installs or repairs NVIDIA's video super-resolution sample and isolated Python dependencies. "
+                         "The proprietary NVIDIA VFX SDK or models may require separate installation or license acceptance."),
+            runner=_run_fv_nvidia_vsr,
+        ),
         OptionalInstall(
             key="ostris_lora_trainer",
             title="Ostris AI Toolkit / LoRA Trainer",
@@ -1621,6 +1679,14 @@ def _default_installs() -> List[OptionalInstall]:
             runner=_run_qwen3tts,
         ),
         OptionalInstall(
+            key="sfxgen",
+            title="Stable Audio 3 Small-SFX — AI Sound Effects",
+            description=("Installs the standalone CUDA engine and five GGUF weights into models/sfxgen. "
+                         "Reuses existing downloads; no extra Python environment. "
+                         "Includes sound generation and editing. Model license: Stability AI Community License."),
+            runner=_run_sfxgen,
+        ),
+        OptionalInstall(
             key="auk",
             title="AuK-Flash Text to Speech / Audio Studio",
             description=("Installs the dedicated AuK environment, AuK-Flash checkpoint and Qwen2.5-Omni-3B encoder. "
@@ -1629,13 +1695,24 @@ def _default_installs() -> List[OptionalInstall]:
         ),
         OptionalInstall(
             key="dotstts",
-            title="dots.tts Text to Speech",
+            title="dots.tts MF — Text to Speech / Voice Clone",
             description=(
                 "Installs the dots.tts conda environment, repo and turbo model. "
                 "Total disk space is about 16 GB. Needs less than 8 GB VRAM for small text fragments, "
                 "but VRAM use can rise quickly when adding too much text."
             ),
             runner=_run_dotstts,
+        ),
+        OptionalInstall(
+            key="dotstts_edit",
+            title="dots.tts Edit V1.1 — Speech Editor",
+            description=(
+                "Adds or updates the speech editing checkpoint and separate backend. "
+                "Reuses the existing dots.tts environment; install MF first if missing. "
+                "Requires source audio for editing emotion, style and delivery. "
+                "Does not provide reference-free voice design."
+            ),
+            runner=_run_dotstts_edit,
         ),
         OptionalInstall(
             key="qwen3tts_models",
@@ -2312,26 +2389,8 @@ OptionalInstall(
             description="VRAM: optional (CPU works). Download <400MB; env uses ~5GiB disk.",
             runner=_run_gfpgan,
         ),
-        OptionalInstall(
-            key="seedvr2_env",
-            title="SeedVR2 (GGUF) environment install",
-            description="Installs the SeedVR2 GGUF environment + dependencies. Creates: environments/.seedvr2/",
-            runner=_run_seedvr2_env,
-        ),
 
-        OptionalInstall(
-            key="seedvr2_gguf_q4",
-            title="SeedVR2 3B GGUF (Q4_K_M)",
-            description="Balanced size/quality. Recommended starting point. If the env is missing, it will be installed first.",
-            runner=_run_seedvr2_q4,
-        ),
 
-        OptionalInstall(
-            key="seedvr2_gguf_q8",
-            title="SeedVR2 3B GGUF (Q8_0)",
-            description="Best quality / largest GGUF. If the env is missing, it will be installed first.",
-            runner=_run_seedvr2_q8,
-        ),
         OptionalInstall(
             key="whisper",
             title="Whisper (voice to text / subtitles / transcript)",
@@ -2381,7 +2440,6 @@ _ENV_DIR_BY_KEY = {
     "ltx23_fp8": Path("environments") / ".ltx23",
     "lens_turbo_u4": Path("environments") / ".lens_turbo_u4",
     "gfpgan": Path("models") / "gfpgan" / ".GFPGAN",
-    "seedvr2_env": Path("environments") / ".seedvr2",
     "wan22_turbo": Path("environments") / ".wan22_i2v",
     "zimage": Path("environments") / ".images_models",
     "chroma": Path("environments") / ".images_models",
@@ -2418,36 +2476,33 @@ class _OptionRow(QtWidgets.QWidget):
         self.opt = opt
 
         self.checkbox = QtWidgets.QCheckBox()
-        self.checkbox.stateChanged.connect(lambda s: self.toggled.emit(s == QtCore.Qt.Checked))
+        self.checkbox.toggled.connect(self.toggled.emit)
 
+        self.checkbox.setAccessibleName(opt.title)
         title = QtWidgets.QLabel(opt.title)
-        f = title.font()
-        f.setBold(True)
-        title.setFont(f)
-
+        title.setWordWrap(True)
+        title.setToolTip(opt.description)
+        title.mousePressEvent = lambda event: self.checkbox.click() if self.checkbox.isEnabled() and event.button() == QtCore.Qt.LeftButton else None
+        self.checkbox.setToolTip(opt.description)
+        self.details = QtWidgets.QToolButton()
+        self.details.setText("Details")
+        self.details.setCheckable(True)
+        self.details.setToolTip("Show full installation description")
         desc = QtWidgets.QLabel(opt.description)
         desc.setWordWrap(True)
         desc.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
-
-        left = QtWidgets.QVBoxLayout()
-        left.setContentsMargins(0, 0, 0, 0)
-        left.setSpacing(2)
-        left.addWidget(title)
-        left.addWidget(desc)
-
-        lay = QtWidgets.QHBoxLayout(self)
-        lay.setContentsMargins(10 + max(0, int(indent)), 8, 10, 8)
-        lay.setSpacing(10)
-        lay.addWidget(self.checkbox, 0, QtCore.Qt.AlignTop)
-        lay.addLayout(left, 1)
-
+        desc.hide()
+        self.details.toggled.connect(desc.setVisible)
+        line = QtWidgets.QHBoxLayout()
+        line.addWidget(self.checkbox, 0, QtCore.Qt.AlignTop)
+        line.addWidget(title, 1)
+        line.addWidget(self.details)
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.setContentsMargins(8, 3, 8, 3)
+        lay.setSpacing(3)
+        lay.addLayout(line)
+        lay.addWidget(desc)
         self.setObjectName("OptionalInstallRow")
-        self.setStyleSheet("""
-        QWidget#OptionalInstallRow {
-            border: 1px solid rgba(255,255,255,0.08);
-            border-radius: 10px;
-        }
-        """)
 
     def is_checked(self) -> bool:
         return self.checkbox.isChecked()
@@ -2521,7 +2576,7 @@ class _CollapsibleSection(QtWidgets.QWidget):
         self._content = QtWidgets.QWidget()
         self._content_lay = QtWidgets.QVBoxLayout(self._content)
         self._content_lay.setContentsMargins(12, 6, 0, 0)
-        self._content_lay.setSpacing(10)
+        self._content_lay.setSpacing(3)
 
         outer = QtWidgets.QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -2537,7 +2592,7 @@ class _CollapsibleSection(QtWidgets.QWidget):
         QWidget#CollapsibleSection {
             border: 1px solid rgba(255,255,255,0.06);
             border-radius: 12px;
-            padding: 10px;
+            padding: 4px;
         }
         QToolButton {
             border: none;
@@ -2566,7 +2621,9 @@ class OptionalInstallsDialog(QtWidgets.QDialog):
 
     def __init__(self, parent: Optional[QtWidgets.QWidget] = None, root_dir: Optional[Path] = None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Optional installs")
+        self.setWindowTitle("Optional installs - FrameVision")
+        self.setWindowFlags(self.windowFlags() | QtCore.Qt.WindowMinMaxButtonsHint)
+        self.setWindowState(self.windowState() | QtCore.Qt.WindowMaximized)
         self.setMinimumSize(820, 560)
         self.setModal(False)
         self.setWindowModality(QtCore.Qt.NonModal)
@@ -2598,68 +2655,21 @@ class OptionalInstallsDialog(QtWidgets.QDialog):
         self._proc_log_timer.timeout.connect(self._flush_proc_log_buffer)
 
 
-        # Header
-        title = QtWidgets.QLabel("Optional installs")
+        # Fixed header; use native window controls only.
+        title = QtWidgets.QLabel("FrameVision Model Manager")
         tf = title.font()
-        tf.setPointSize(tf.pointSize() + 6)
+        tf.setPointSize(max(14, tf.pointSize() + 2))
         tf.setBold(True)
         title.setFont(tf)
-
-        subtitle = QtWidgets.QLabel(
-            "Select extra installs for FrameVision. When you press Start, installs run one-by-one and the log appears below."
-        )
+        subtitle = QtWidgets.QLabel("Browse optional models and components, select variants, then review and install.")
         subtitle.setWordWrap(True)
 
-        # Header window controls (minimize / maximize / close)
-        header_row = QtWidgets.QWidget()
-        header_lay = QtWidgets.QHBoxLayout(header_row)
-        header_lay.setContentsMargins(0, 0, 0, 0)
-        header_lay.setSpacing(8)
-
-        header_lay.addWidget(title)
-        header_lay.addStretch(1)
-
-        def _mk_hdr_btn(std_icon: QtWidgets.QStyle.StandardPixmap, tooltip: str) -> QtWidgets.QPushButton:
-            btn = QtWidgets.QPushButton()
-            btn.setFlat(True)
-            btn.setToolTip(tooltip)
-            btn.setIcon(self.style().standardIcon(std_icon))
-            btn.setFixedSize(34, 28)
-            btn.setCursor(QtCore.Qt.PointingHandCursor)
-            btn.setFocusPolicy(QtCore.Qt.NoFocus)
-            return btn
-
-        self._btn_min = _mk_hdr_btn(QtWidgets.QStyle.SP_TitleBarMinButton, "Minimize")
-        self._btn_max = _mk_hdr_btn(QtWidgets.QStyle.SP_TitleBarMaxButton, "Maximize / Restore")
-        self._btn_x = _mk_hdr_btn(QtWidgets.QStyle.SP_TitleBarCloseButton, "Close")
-
-        self._btn_min.clicked.connect(self.showMinimized)
-        self._btn_max.clicked.connect(lambda: self.showNormal() if self.isMaximized() else self.showMaximized())
-        self._btn_x.clicked.connect(self.close)
-
-        header_lay.addWidget(self._btn_min, 0, QtCore.Qt.AlignTop)
-        header_lay.addWidget(self._btn_max, 0, QtCore.Qt.AlignTop)
-        header_lay.addWidget(self._btn_x, 0, QtCore.Qt.AlignTop)
-
-        # Light hover styling; close button gets a stronger hover
-        header_row.setStyleSheet("""
-            QPushButton { border: none; background: transparent; border-radius: 6px; }
-            QPushButton:hover { background: rgba(255,255,255,0.08); }
-            QPushButton:pressed { background: rgba(255,255,255,0.14); }
-        """)
-        self._btn_x.setStyleSheet("""
-            QPushButton { border: none; background: transparent; border-radius: 6px; }
-            QPushButton:hover { background: rgba(255, 60, 60, 0.55); }
-            QPushButton:pressed { background: rgba(255, 60, 60, 0.75); }
-        """)
-
-        
         # Options list (grouped)
         self.rows: List[_OptionRow] = []
         opts_box = QtWidgets.QWidget()
         opts_lay = QtWidgets.QVBoxLayout(opts_box)
         opts_lay.setContentsMargins(0, 0, 0, 0)
-        opts_lay.setSpacing(10)
+        opts_lay.setSpacing(5)
 
         row_by_key: Dict[str, _OptionRow] = {}
 
@@ -2679,7 +2689,6 @@ class OptionalInstallsDialog(QtWidgets.QDialog):
             is_qwen2511_extra = opt.key.startswith("qwen2511_")
             is_qwen_extra = is_qwen2512_extra or is_qwen2511_extra
             is_qwen3tts_extra = opt.key.startswith("qwen3tts_") and opt.key != "qwen3tts"
-            is_seedvr2_extra = opt.key.startswith("seedvr2_gguf_")
             is_hunyuan15_extra = opt.key.startswith("hunyuan15_") and opt.key != "hunyuan15"
             is_hidream_extra = opt.key.startswith("hidream_edit_")
             is_ideogram4_extra = opt.key.startswith("ideogram4_") and opt.key != "ideogram4_runtime"
@@ -2689,7 +2698,7 @@ class OptionalInstallsDialog(QtWidgets.QDialog):
 
             row = _OptionRow(
                 opt,
-                indent=(26 if (is_zimage_extra or is_qwen_extra or is_qwen3tts_extra or is_seedvr2_extra or is_hunyuan15_extra or is_hidream_extra or is_ideogram4_extra or is_boogu_extra or is_krea2_extra or is_mage_extra) else 0),
+                indent=0,
             )
 
             if is_zimage_extra:
@@ -2713,8 +2722,6 @@ class OptionalInstallsDialog(QtWidgets.QDialog):
             if opt.key.startswith("mage_flow_"):
                 row.toggled.connect(lambda checked, k=opt.key: self._on_mage_model_toggled(k, checked))
 
-            if is_seedvr2_extra:
-                row.toggled.connect(lambda checked, k=opt.key: self._on_seedvr2_model_toggled(k, checked))
             if is_hunyuan15_extra:
                 row.toggled.connect(lambda checked, k=opt.key: self._on_hunyuan15_extra_toggled(k, checked))
 
@@ -2722,326 +2729,73 @@ class OptionalInstallsDialog(QtWidgets.QDialog):
             row_by_key[opt.key] = row
             parent_lay.addWidget(row)
 
-        def _add_group_label(txt: str, parent_lay: QtWidgets.QVBoxLayout) -> None:
-            lbl = QtWidgets.QLabel(txt)
-            f = lbl.font()
-            f.setBold(True)
-            lbl.setFont(f)
-            lbl.setStyleSheet("color: rgba(255,255,255,0.88); padding: 4px 2px;")
-            parent_lay.addWidget(lbl)
-
-        # Build a quick lookup for installs by key
-        by_key = {i.key: i for i in self.installs}
-
-        # ---- Video models
-        opts_lay.addWidget(_mk_section_label("Video models"))
-
-        for k in (
-            "wan22_turbo",
-            "ltx25_w4a8",
-            "ltx25_int4",
-            "ltx25_fp16",
-            "ltx25_msr",
-            "ltx23",
-            "ltx23_fp8",
-            "ltx23_sdnq_int8",
-            "ltx23_sdnq_int4",
-            "hunyuan15",
-            "bernini_r_1p3b",
-            "hiar",
-        ):
-            opt = by_key.get(k)
-            if opt:
-                _add_opt(opt, opts_lay)
-
-        # ---- Image models
-        opts_lay.addWidget(_mk_section_label("Image models"))
-
-        # MiniMax H3 Image group (collapsible)
-        h3_sec = _CollapsibleSection("MiniMax H3 Image · Text to Image / Image Edit", start_collapsed=True)
-        self._h3_image_section = h3_sec
-        h3_lay = h3_sec.layout_content()
-        for k in ("h3_image_full", "h3_image_backend"):
-            _add_opt(by_key[k], h3_lay)
-        opts_lay.addWidget(h3_sec)
-
-        # Lens Turbo U4 group (collapsible)
-        lens_sec = _CollapsibleSection("Lens Turbo U4 Text to Image", start_collapsed=True)
-        lens_lay = lens_sec.layout_content()
-
-        _add_group_label("Environment and optional model cache", lens_lay)
-        for k in ("lens_turbo_u4", "lens_turbo_u4_model_cache"):
-            opt = by_key.get(k)
-            if opt:
-                _add_opt(opt, lens_lay)
-
-        opts_lay.addWidget(lens_sec)
-
-        # SPARK.Chroma group (collapsible)
-        chroma_sec = _CollapsibleSection("SPARK.Chroma Text to Image", start_collapsed=True)
-        chroma_lay = chroma_sec.layout_content()
-
-        _add_group_label("Environment and model", chroma_lay)
-        for k in ("chroma",):
-            opt = by_key.get(k)
-            if opt:
-                _add_opt(opt, chroma_lay)
-
-        opts_lay.addWidget(chroma_sec)
-
-        # Microsoft Mage-Flow group (collapsible)
-        mage_sec = _CollapsibleSection("Microsoft Mage-Flow Text to Image / Image Edit", start_collapsed=True)
-        mage_lay = mage_sec.layout_content()
-
-        _add_group_label("BF16 models sharing one Mage environment (select one or more)", mage_lay)
-        for k in ("mage_flow_turbo", "mage_flow_edit_turbo", "mage_flow_edit"):
-            opt = by_key.get(k)
-            if opt:
-                _add_opt(opt, mage_lay)
-
-        opts_lay.addWidget(mage_sec)
-
-        # Krea 2 Turbo GGUF group (collapsible)
-        krea2_sec = _CollapsibleSection("Krea 2 Turbo GGUF Text to Image", start_collapsed=True)
-        krea2_lay = krea2_sec.layout_content()
-
-        _add_group_label("Turbo GGUF model (choose one)", krea2_lay)
-        for k in ("krea2_gguf_q3ks", "krea2_gguf_q3km", "krea2_gguf_q4km", "krea2_gguf_q5ks", "krea2_gguf_q6k", "krea2_gguf_q8"):
-            opt = by_key.get(k)
-            if opt:
-                _add_opt(opt, krea2_lay)
-
-        opts_lay.addWidget(krea2_sec)
-
-        # Boogu Image GGUF group (collapsible)
-        boogu_sec = _CollapsibleSection("Boogu Image GGUF Text to Image / Image Edit", start_collapsed=True)
-        boogu_lay = boogu_sec.layout_content()
-
-        _add_group_label("Turbo V2 + Edit GGUF models (choose one)", boogu_lay)
-        for k in ("boogu_gguf_q4", "boogu_gguf_q5", "boogu_gguf_q8"):
-            opt = by_key.get(k)
-            if opt:
-                _add_opt(opt, boogu_lay)
-
-        _add_group_label("Edit-Turbo GGUF model (choose one)", boogu_lay)
-        for k in ("boogu_edit_turbo_gguf_q4", "boogu_edit_turbo_gguf_q5", "boogu_edit_turbo_gguf_q8"):
-            opt = by_key.get(k)
-            if opt:
-                _add_opt(opt, boogu_lay)
-
-        opts_lay.addWidget(boogu_sec)
-
-        # HiDream group (collapsible)
-        hidream_sec = _CollapsibleSection("HiDream", start_collapsed=True)
-        hidream_lay = hidream_sec.layout_content()
-
-        _add_group_label("BF16 models (choose one)", hidream_lay)
-        for k in ("hidream_edit_base", "hidream_edit_dev", "hidream_edit_dev_2604_bf16", "hidream_edit_both"):
-            opt = by_key.get(k)
-            if opt:
-                _add_opt(opt, hidream_lay)
-
-        _add_group_label("FP8 models (choose one)", hidream_lay)
-        for k in ("hidream_edit_base_fp8", "hidream_edit_dev_fp8", "hidream_edit_both_fp8"):
-            opt = by_key.get(k)
-            if opt:
-                _add_opt(opt, hidream_lay)
-
-        _add_group_label("Everything", hidream_lay)
-        for k in ("hidream_edit_all",):
-            opt = by_key.get(k)
-            if opt:
-                _add_opt(opt, hidream_lay)
-
-        opts_lay.addWidget(hidream_sec)
-
-        # Qwen group (collapsible)
-        qwen_sec = _CollapsibleSection("Qwen models", start_collapsed=True)
-        qwen_lay = qwen_sec.layout_content()
-
-        # Qwen Edit 2511
-        _add_group_label("Qwen Edit 2511 · Nunchaku INT4 (RTX 30XX / 40XX)", qwen_lay)
-        for k in (
-            "qwen2511_int4_recommended",
-            "qwen2511_int4_fastest",
-            "qwen2511_int4_best_low_step",
-            "qwen2511_int4_fidelity",
-        ):
-            opt = by_key.get(k)
-            if opt:
-                _add_opt(opt, qwen_lay)
-
-        _add_group_label("Qwen Edit 2511 · GGUF (choose this for RTX 50XX)", qwen_lay)
-        for k in ("qwen2511_q3", "qwen2511_q4km", "qwen2511_q5km", "qwen2511_q6k", "qwen2511_q8"):
-            opt = by_key.get(k)
-            if opt:
-                _add_opt(opt, qwen_lay)
-
-        # Qwen Image 2512
-        _add_group_label("Qwen Image 2512", qwen_lay)
-        for k in ("qwen2512_q2", "qwen2512_q3", "qwen2512_q4", "qwen2512_q5", "qwen2512_q6", "qwen2512_q8"):
-            opt = by_key.get(k)
-            if opt:
-                _add_opt(opt, qwen_lay)
-
-        opts_lay.addWidget(qwen_sec)
-
-        ideogram46_sec = _CollapsibleSection("Ideogram 4.6 Dev GGUF", start_collapsed=True)
-        ideogram46_lay = ideogram46_sec.layout_content()
-        _add_group_label("Models (select one or both)", ideogram46_lay)
-        for k in ("ideogram46_q4", "ideogram46_q8"):
-            opt = by_key.get(k)
-            if opt:
-                _add_opt(opt, ideogram46_lay)
-        opts_lay.addWidget(ideogram46_sec)
-
-        # Ideogram 4 GGUF group (collapsible)
-        ideogram4_sec = _CollapsibleSection("Ideogram 4 GGUF", start_collapsed=True)
-        ideogram4_lay = ideogram4_sec.layout_content()
-
-        _add_group_label("Runtime / shared files", ideogram4_lay)
-        for k in ("ideogram4_runtime",):
-            opt = by_key.get(k)
-            if opt:
-                _add_opt(opt, ideogram4_lay)
-
-        _add_group_label("Conditional model (choose one)", ideogram4_lay)
-        for k in ("ideogram4_cond_q5", "ideogram4_cond_q6", "ideogram4_cond_q8"):
-            opt = by_key.get(k)
-            if opt:
-                _add_opt(opt, ideogram4_lay)
-
-        _add_group_label("Unconditional model (choose one)", ideogram4_lay)
-        for k in ("ideogram4_uncond_q2", "ideogram4_uncond_q8"):
-            opt = by_key.get(k)
-            if opt:
-                _add_opt(opt, ideogram4_lay)
-
-        opts_lay.addWidget(ideogram4_sec)
-
-        # FireRed group (collapsible)
-        firered_sec = _CollapsibleSection("FireRed 1.1 edit 20B GGUF", start_collapsed=True)
-        firered_lay = firered_sec.layout_content()
-
-        _add_group_label("Main model (choose one)", firered_lay)
-        for k in (
-            "firered_q3km",
-            "firered_q3ks",
-            "firered_q4_0",
-            "firered_q4_1",
-            "firered_q4ks",
-            "firered_q4km",
-            "firered_q5_0",
-            "firered_q5_1",
-            "firered_q5ks",
-            "firered_q5km",
-            "firered_q6k",
-            "firered_q8",
-        ):
-            opt = by_key.get(k)
-            if opt:
-                _add_opt(opt, firered_lay)
-
-        opts_lay.addWidget(firered_sec)
-
-        # Z-Image group (collapsible)
-        zimg_sec = _CollapsibleSection("Z-Image models", start_collapsed=True)
-        zimg_lay = zimg_sec.layout_content()
-
-        _add_group_label("Z-Image Turbo (full 16-bit)", zimg_lay)
-        for k in ("zimage", "zimage_fp16"):
-            opt = by_key.get(k)
-            if opt:
-                _add_opt(opt, zimg_lay)
-
-        _add_group_label("Z-Image Turbo GGUF (low VRAM)", zimg_lay)
-        for k in ("zimage_gguf4", "zimage_gguf5", "zimage_gguf6", "zimage_gguf8"):
-            opt = by_key.get(k)
-            if opt:
-                _add_opt(opt, zimg_lay)
-
-        opts_lay.addWidget(zimg_sec)
-
-        # Flux Klein edit 4B group (collapsible)
-        klein_sec = _CollapsibleSection("Flux Klein edit 4B", start_collapsed=True)
-        klein_lay = klein_sec.layout_content()
-
-        _add_group_label("UNet GGUF (choose one)", klein_lay)
-        for k in ("klein4b_unet_q2k", "klein4b_unet_q3kl", "klein4b_unet_q4km", "klein4b_unet_q5km", "klein4b_unet_q6k", "klein4b_unet_q8"):
-            opt = by_key.get(k)
-            if opt:
-                _add_opt(opt, klein_lay)
-
-        _add_group_label("Text encoder (choose one)", klein_lay)
-        for k in ("klein4b_te_comfy", "klein4b_te_qwen_gguf_q4km", "klein4b_te_qwen_gguf_q5km", "klein4b_te_qwen_gguf_q8", "klein4b_te_cordux"):
-            opt = by_key.get(k)
-            if opt:
-                _add_opt(opt, klein_lay)
-
-        opts_lay.addWidget(klein_sec)
-
-
-        # Flux Klein edit 9B group (collapsible)
-        klein9_sec = _CollapsibleSection("Flux Klein edit 9B", start_collapsed=True)
-        klein9_lay = klein9_sec.layout_content()
-
-        _add_group_label("UNet GGUF (choose one)", klein9_lay)
-        for k in ("klein9b_unet_q2k", "klein9b_unet_q3km", "klein9b_unet_q4km", "klein9b_unet_q5km", "klein9b_unet_q6k", "klein9b_unet_q8"):
-            opt = by_key.get(k)
-            if opt:
-                _add_opt(opt, klein9_lay)
-
-        _add_group_label("Text encoder (choose one)", klein9_lay)
-        for k in ("klein9b_te_q2k", "klein9b_te_q4km", "klein9b_te_q5km", "klein9b_te_q6k", "klein9b_te_q8"):
-            opt = by_key.get(k)
-            if opt:
-                _add_opt(opt, klein9_lay)
-
-        opts_lay.addWidget(klein9_sec)
-
-
-
-        # Other image-related installs
-        # Keep SeedVR2 close to GFPGAN (requested: "bottom" grouping).
-        for k in (
-            "bgrem_inpaint",
-            "sdxl_inpaint_env",
-            "sdxljugg",
-            "gfpgan",
-            "seedvr2_env",
-            "seedvr2_gguf_q3",
-            "seedvr2_gguf_q4",
-            "seedvr2_gguf_q5",
-            "seedvr2_gguf_q6",
-            "seedvr2_gguf_q8",
-        ):
-            opt = by_key.get(k)
-            if opt:
-                _add_opt(opt, opts_lay)
-
-        # ---- Audio models
-        opts_lay.addWidget(_mk_section_label("Audio models"))
-
-        for k in ("auk", "dotstts", "qwen3tts", "qwen3tts_models", "qwen3tts_flashattn", "ace15", "ace_music_flash"):
-            opt = by_key.get(k)
-            if opt:
-                _add_opt(opt, opts_lay)
-
-        # ---- AI training
-        opts_lay.addWidget(_mk_section_label("AI training"))
-
-        for k in ("ostris_lora_trainer",):
-            opt = by_key.get(k)
-            if opt:
-                _add_opt(opt, opts_lay)
-
-        # ---- Utilities
-        opts_lay.addWidget(_mk_section_label("Utilities"))
-
-        for k in ("whisper",):
-            opt = by_key.get(k)
-            if opt:
-                _add_opt(opt, opts_lay)
+        # Catalogue metadata: prefix, category, family. New entries are picked
+        # up automatically; unknown families remain accessible under Tools.
+        families = [
+            ("mmh3_video", "Video", "MiniMax H3 Video"), ("tela_engine", "Tools", "Tela"),
+            ("fv_relayvsr", "Enhancement", "RelayVSR"), ("fv_nvidia_vsr", "Enhancement", "NVIDIA VSR"),
+            ("wan22", "Video", "WAN 2.2"), ("ltx25", "Video", "LTX 2.5"),
+            ("ltx23", "Video", "LTX 2.3"), ("hunyuan15", "Video", "HunyuanVideo 1.5"),
+            ("bernini", "Video", "Bernini-R"), ("hiar", "Video", "HiAR"),
+            ("h3_image", "Images", "MiniMax H3 Image"), ("lens", "Images", "Lens Turbo U4"),
+            ("chroma", "Images", "SPARK.Chroma"), ("mage", "Images", "Microsoft Mage-Flow"),
+            ("krea2", "Images", "Krea 2 Turbo"), ("boogu", "Images", "Boogu Image"),
+            ("hidream", "Images", "HiDream"), ("qwen2511", "Images", "Qwen Image Edit 2511"),
+            ("qwen2512", "Images", "Qwen Image 2512"), ("ideogram46", "Images", "Ideogram 4.6"),
+            ("ideogram4", "Images", "Ideogram 4"), ("firered", "Images", "FireRed Image Edit"),
+            ("zimage", "Images", "Z-Image"), ("klein4b", "Images", "FLUX Klein 4B"),
+            ("klein9b", "Images", "FLUX Klein 9B"), ("sdxljugg", "Images", "SDXL Juggernaut"),
+            ("sdxl_inpaint", "Images", "SDXL Inpainting"),
+            ("sfxgen", "Sound", "SFXGen"), ("auk", "Sound", "AuK-Flash"),
+            ("dotstts", "Sound", "Dots TTS"), ("qwen3tts", "Sound", "Qwen3-TTS"),
+            ("ace15", "Sound", "ACE Step 1.5"), ("ace_music", "Sound", "ACE Music"),
+            ("seedvr2", "Enhancement", "SeedVR2 Upscaling"), ("gfpgan", "Enhancement", "GFPGAN Face Restoration"),
+            ("ostris", "Training", "Ostris LoRA Trainer"),
+            ("bgrem", "Tools", "Background Removal"), ("whisper", "Tools", "Whisper Transcription"),
+        ]
+        categories = ["All models", "Images", "Video", "Sound", "Enhancement", "Training", "Tools"]
+        grouped = {}
+        for opt in self.installs:
+            category, family = next(((c, f) for prefix, c, f in families if opt.key == prefix or opt.key.startswith(prefix + "_")), ("Tools", opt.title))
+            grouped.setdefault((category, family), []).append(opt)
+        subgroups = {
+            "boogu_edit_turbo_gguf": "Edit-Turbo GGUF (choose one)",
+            "boogu_gguf": "Turbo V2 + Edit GGUF (choose one)",
+            "klein4b_unet": "UNet GGUF", "klein4b_te": "Text encoder",
+            "klein9b_unet": "UNet GGUF", "klein9b_te": "Text encoder",
+            "qwen2511_int4": "Nunchaku INT4 (RTX 30XX / 40XX)",
+            "qwen2511_q": "GGUF (RTX 50XX compatible)",
+            "ideogram4_runtime": "Runtime / shared files",
+            "ideogram4_cond": "Conditional model (choose one)",
+            "ideogram4_uncond": "Unconditional model (choose one)",
+            "zimage_gguf": "Turbo GGUF (choose one)",
+        }
+        self._catalogue = []
+        self._subgroup_labels = []
+        for (category, family), options in sorted(grouped.items(), key=lambda pair: (categories.index(pair[0][0]), pair[0][1].casefold())):
+            section = _CollapsibleSection(f"{family}  ({len(options)})", start_collapsed=True)
+            if family == "MiniMax H3 Image":
+                self._h3_image_section = section
+            rows = []
+            last_group = None
+            current_members = None
+            for opt in options:
+                subgroup = next((label for prefix, label in subgroups.items() if opt.key.startswith(prefix)), None)
+                if subgroup != last_group:
+                    current_members = None
+                    if subgroup:
+                        label = _mk_section_label(subgroup)
+                        section.layout_content().addWidget(label)
+                        current_members = []
+                        self._subgroup_labels.append((label, current_members))
+                    last_group = subgroup
+                _add_opt(opt, section.layout_content())
+                row = row_by_key[opt.key]
+                rows.append(row)
+                if current_members is not None:
+                    current_members.append(row)
+            opts_lay.addWidget(section)
+            self._catalogue.append((category, family, section, rows))
 
         self._row_by_key = row_by_key
 
@@ -3051,6 +2805,7 @@ class OptionalInstallsDialog(QtWidgets.QDialog):
         self._options_scroll = scroll
 
         scroll.setWidgetResizable(True)
+        scroll.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOn)
         scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
         scroll.setWidget(opts_box)
 
@@ -3121,18 +2876,101 @@ class OptionalInstallsDialog(QtWidgets.QDialog):
         btns.addWidget(self.continue_btn)
         btns.addWidget(self.close_btn)
 
-        # Layout
+        # Fixed navigation and three independent pages.
+        self.tabs = QtWidgets.QTabWidget()
+        browse = QtWidgets.QWidget()
+        browse_lay = QtWidgets.QVBoxLayout(browse)
+        self.search = QtWidgets.QLineEdit()
+        self.search.setPlaceholderText("Search all models, variants, GGUF, TTS, upscaling...")
+        self.search.setClearButtonEnabled(True)
+        browse_lay.addWidget(self.search)
+        self.results_lbl = QtWidgets.QLabel()
+        browse_lay.addWidget(self.results_lbl)
+        body = QtWidgets.QHBoxLayout()
+        self.categories = QtWidgets.QListWidget()
+        for category in categories:
+            count = sum(len(rows) for c, _, _, rows in self._catalogue if category == "All models" or c == category)
+            item = QtWidgets.QListWidgetItem(f"{category} ({count})")
+            item.setData(QtCore.Qt.UserRole, category)
+            self.categories.addItem(item)
+        self.categories.setMinimumWidth(155)
+        self.categories.setMaximumWidth(250)
+        self.categories.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+        body.addWidget(self.categories, 0)
+        body.addWidget(scroll, 1)
+        browse_lay.addLayout(body, 1)
+        self.tabs.addTab(browse, "Browse models")
+        review = QtWidgets.QWidget()
+        review_lay = QtWidgets.QVBoxLayout(review)
+        review_lay.addWidget(QtWidgets.QLabel("Review your selections. Required dependencies may be added automatically when starting."))
+        self.review_list = QtWidgets.QListWidget()
+        self.review_list.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOn)
+        review_lay.addWidget(self.review_list, 1)
+        review_buttons = QtWidgets.QHBoxLayout()
+        self.remove_btn = QtWidgets.QPushButton("Remove selected")
+        self.clear_btn = QtWidgets.QPushButton("Clear all selections")
+        back_btn = QtWidgets.QPushButton("Continue browsing")
+        back_btn.clicked.connect(lambda: self.tabs.setCurrentIndex(0))
+        self.remove_btn.clicked.connect(self._remove_review_item)
+        self.clear_btn.clicked.connect(self._clear_selection)
+        review_buttons.addWidget(back_btn)
+        review_buttons.addStretch(1)
+        review_buttons.addWidget(self.remove_btn)
+        review_buttons.addWidget(self.clear_btn)
+        review_lay.addLayout(review_buttons)
+        self.tabs.addTab(review, "Selected (0)")
+        logs = QtWidgets.QWidget()
+        logs_lay = QtWidgets.QVBoxLayout(logs)
+        logs_lay.addWidget(self.log, 1)
+        # Wrap controls into two rows to support large fonts.
+        log_tools.removeWidget(self.auto_continue_chk)
+        log_tools.removeWidget(self.save_log_chk)
+        logs_lay.addWidget(self.auto_continue_chk)
+        logs_lay.addWidget(self.save_log_chk)
+        copy_btn = QtWidgets.QPushButton("Copy logs")
+        copy_btn.clicked.connect(lambda: QtWidgets.QApplication.clipboard().setText(self.log.toPlainText()))
+        log_tools.insertWidget(0, copy_btn)
+        logs_lay.addLayout(log_tools)
+        self.tabs.addTab(logs, "Installation logs")
+        self.selection_lbl = QtWidgets.QLabel("0 selected")
+        self.disk_lbl = QtWidgets.QLabel()
+        footer = QtWidgets.QHBoxLayout()
+        footer.addWidget(self.selection_lbl)
+        footer.addStretch(1)
+        footer.addWidget(self.disk_lbl)
         top = QtWidgets.QVBoxLayout(self)
         top.setContentsMargins(14, 14, 14, 14)
-        top.setSpacing(10)
-        top.addWidget(header_row)
+        top.setSpacing(8)
+        top.addWidget(title)
         top.addWidget(subtitle)
-        top.addWidget(scroll, 2)
+        top.addWidget(self.tabs, 1)
+        top.addLayout(footer)
         top.addWidget(self.status_lbl)
         top.addWidget(self.progress)
-        top.addLayout(log_tools)
-        top.addWidget(self.log, 1)
         top.addLayout(btns)
+        self._ui_running = False
+        self._search_expansion = None
+        self._category_file = self.root_dir / "presets" / "setsave" / "optional_installs_ui.json"
+        try:
+            last_category = json.loads(self._category_file.read_text(encoding="utf-8")).get("category", "All models")
+        except Exception:
+            last_category = "All models"
+        self.categories.setCurrentRow(categories.index(last_category) if last_category in categories else 0)
+        self.search.textChanged.connect(self._filter_catalogue)
+        self.categories.currentRowChanged.connect(self._category_changed)
+        self.tabs.currentChanged.connect(self._refresh_selection)
+        for row in self.rows:
+            row.toggled.connect(self._refresh_selection)
+        self._find_shortcut = QtGui.QShortcut(QtGui.QKeySequence("Ctrl+F"), self)
+        self._find_shortcut.activated.connect(self._focus_search)
+        self._filter_catalogue()
+        self._refresh_selection()
+        self._refresh_disk()
+        self.cancel_btn.setEnabled(False)
+        self.close_btn.setEnabled(True)
+        for button in self.findChildren(QtWidgets.QPushButton):
+            button.setAutoDefault(False)
+            button.setDefault(False)
 
         # Nice default font size for log
         lf = self.log.font()
@@ -3148,6 +2986,83 @@ class OptionalInstallsDialog(QtWidgets.QDialog):
         self._toast_widget = _ToastWidget(self)
 
         self._append_line(f"Root: {self.root_dir}")
+
+    def _focus_search(self):
+        self.tabs.setCurrentIndex(0)
+        self.search.setFocus()
+        self.search.selectAll()
+
+    def _category_changed(self, *_):
+        self.search.clear()
+        self._filter_catalogue()
+        try:
+            self._category_file.parent.mkdir(parents=True, exist_ok=True)
+            self._category_file.write_text(json.dumps({"category": self.categories.currentItem().data(QtCore.Qt.UserRole)}), encoding="utf-8")
+        except Exception:
+            pass
+
+    def _filter_catalogue(self, *_):
+        query = self.search.text().casefold().strip()
+        tokens = query.split()
+        item = self.categories.currentItem()
+        category = item.data(QtCore.Qt.UserRole) if item else "All models"
+        if query and self._search_expansion is None:
+            self._search_expansion = [section._btn.isChecked() for _, _, section, _ in self._catalogue]
+        count = 0
+        for i, (cat, family, section, rows) in enumerate(self._catalogue):
+            matches = 0
+            for row in rows:
+                haystack = " ".join((cat, family, row.opt.key, row.opt.title, row.opt.description)).casefold()
+                visible = all(token in haystack for token in tokens) if query else category in ("All models", cat)
+                row.setVisible(visible)
+                matches += int(visible)
+            section.setVisible(bool(matches))
+            if query:
+                section._btn.setChecked(bool(matches))
+                section._on_toggled()
+            elif self._search_expansion is not None:
+                section._btn.setChecked(self._search_expansion[i])
+                section._on_toggled()
+            count += matches
+        for label, members in self._subgroup_labels:
+            label.setVisible(any(not row.isHidden() for row in members))
+        if not query:
+            self._search_expansion = None
+        self.results_lbl.setText(f"{count} matching options" if query else f"{category} — {count} options")
+        self._options_scroll.verticalScrollBar().setValue(0)
+
+    def _refresh_selection(self, *_):
+        checked = [row for row in self.rows if row.is_checked()]
+        self.tabs.setTabText(1, f"Selected ({len(checked)})")
+        self.selection_lbl.setText(f"{len(checked)} selected")
+        self.review_list.clear()
+        for row in checked:
+            item = QtWidgets.QListWidgetItem(row.opt.title)
+            item.setData(QtCore.Qt.UserRole, row.opt.key)
+            item.setToolTip(row.opt.description)
+            self.review_list.addItem(item)
+        enabled = bool(checked) and not self._ui_running
+        self.start_btn.setEnabled(enabled)
+        self.start_btn.setText("Review selections" if self.tabs.currentIndex() == 0 else "Start optional installs")
+        self.clear_btn.setEnabled(enabled)
+        self.remove_btn.setEnabled(enabled)
+
+    def _remove_review_item(self):
+        item = self.review_list.currentItem()
+        if item and not self._ui_running:
+            self._row_by_key[item.data(QtCore.Qt.UserRole)].set_checked(False)
+
+    def _clear_selection(self):
+        if not self._ui_running:
+            for row in self.rows:
+                row.set_checked(False)
+
+    def _refresh_disk(self):
+        try:
+            free = shutil.disk_usage(self.root_dir).free / (1024 ** 3)
+            self.disk_lbl.setText(f"Free space on app drive: {free:,.1f} GiB")
+        except OSError:
+            self.disk_lbl.setText("Free space unavailable")
 
     # ---- logging helpers
 
@@ -3350,7 +3265,7 @@ class OptionalInstallsDialog(QtWidgets.QDialog):
         """Return the environment folder for an optional install.
 
         Some optional installs share environments (e.g. Qwen2511 re-uses Qwen2512),
-        and some UI keys represent model downloads (qwen2512_q4, seedvr2_gguf_q4, ...)
+        and some UI keys represent model downloads (qwen2512_q4, ...)
         that still belong to a single environment.
 
         This function centralizes that mapping so the "keep / delete env" prompt always
@@ -3369,11 +3284,6 @@ class OptionalInstallsDialog(QtWidgets.QDialog):
         # They do not own a Python environment, so do not show an env delete/reinstall prompt.
         if k == "qwen2512" or k.startswith("qwen2512_") or k.startswith("qwen2511_"):
             return None
-
-        # SeedVR2: GGUF downloads use the SeedVR2 env.
-        if k.startswith("seedvr2_gguf_"):
-            rel_seed = _ENV_DIR_BY_KEY.get("seedvr2_env", Path("environments") / ".seedvr2")
-            return (self.root_dir / rel_seed).resolve()
 
         # Default: direct mapping.
         rel = _ENV_DIR_BY_KEY.get(k)
@@ -3527,40 +3437,6 @@ class OptionalInstallsDialog(QtWidgets.QDialog):
 
         self._toast("FireRed 1.1 files will be downloaded flat into models/FireRed-Image-Edit-1.1 when you press Start.")
 
-
-    def _on_seedvr2_model_toggled(self, key: str, checked: bool) -> None:
-        """Keep SeedVR2 GGUF selections sane and warn when prerequisites are missing."""
-        if not checked:
-            return
-
-        # Make GGUF quants mutually exclusive (big downloads).
-        if key.startswith("seedvr2_gguf_"):
-            try:
-                for k, row in getattr(self, "_row_by_key", {}).items():
-                    if k.startswith("seedvr2_gguf_") and k != key and row.is_checked():
-                        row.set_checked(False)
-            except Exception:
-                pass
-
-        # Prereqs for the installer.
-        script = self.root_dir / "presets" / "extra_env" / "seedvr2_gguf_installer.py"
-        if not script.exists():
-            self._toast(
-                "SeedVR2 installer missing: presets/extra_env/seedvr2_gguf_installer.py. "
-                "Update your FrameVision install or reinstall optional installs scripts."
-            )
-            return
-
-        py = _venv_python(self.root_dir)
-        if py is None or (not py.exists()):
-            self._toast("Python .venv not found. Run the main installer first so FrameVision creates .venv.")
-            return
-
-        env_dir = (self.root_dir / "environments" / ".seedvr2").resolve()
-        if not env_dir.exists():
-            self._toast("SeedVR2 environment not found — it will be installed first.")
-        else:
-            self._toast("SeedVR2 GGUF model will download when you press Start.")
 
     def _on_qwen2512_model_toggled(self, key: str, checked: bool) -> None:
         """Warn when Qwen2512 model prerequisites are missing."""
@@ -3943,33 +3819,6 @@ class OptionalInstallsDialog(QtWidgets.QDialog):
             pass
 
 
-        # SeedVR2 GGUF:
-        # If user selects a SeedVR2 GGUF quant without selecting the env toggle,
-        # silently add the env install when missing.
-        # (Requested behavior: if env isn't there, always install it even when only GGUF is selected.)
-        self._auto_added_seedvr2_env = False
-        try:
-            wants_seedvr2_models = any(k.startswith("seedvr2_gguf_") for k in checked_set)
-            if wants_seedvr2_models and ("seedvr2_env" not in checked_set):
-                env_dir = (self.root_dir / "environments" / ".seedvr2").resolve()
-                if not env_dir.exists():
-                    # Insert env install right before the first selected SeedVR2 model.
-                    first_idx = None
-                    for i, opt in enumerate(ordered):
-                        if opt.key.startswith("seedvr2_gguf_"):
-                            first_idx = i
-                            break
-                    for opt in self.installs:
-                        if opt.key == "seedvr2_env":
-                            if first_idx is None:
-                                ordered.insert(0, opt)
-                            else:
-                                ordered.insert(first_idx, opt)
-                            self._auto_added_seedvr2_env = True
-                            break
-        except Exception:
-            pass
-
         return ordered
 
     # ---- run control
@@ -3977,8 +3826,10 @@ class OptionalInstallsDialog(QtWidgets.QDialog):
     def _set_running_ui(self, running: bool) -> None:
         for r in self.rows:
             r.setEnabled(not running)
-        self.start_btn.setEnabled(not running)
-        self.cancel_btn.setEnabled(True)
+        self._ui_running = running
+        self._refresh_selection()
+        self._refresh_disk()
+        self.cancel_btn.setEnabled(running)
         # Enable manual "Send Enter" only while a process is expected to be running.
         try:
             self.continue_btn.setEnabled(running)
@@ -3987,6 +3838,11 @@ class OptionalInstallsDialog(QtWidgets.QDialog):
         self.close_btn.setEnabled(not running and (self._running is None) and (not self._queue))
 
     def _on_start(self) -> None:
+        if self._ui_running:
+            return
+        if self.tabs.currentIndex() == 0:
+            self.tabs.setCurrentIndex(1)
+            return
         selected = self.selected_installs()
         if not selected:
             QtWidgets.QMessageBox.information(self, "Optional installs", "No optional installs selected.")
@@ -4007,13 +3863,12 @@ class OptionalInstallsDialog(QtWidgets.QDialog):
         if getattr(self, "_auto_added_hunyuan15_env", False):
             self._append_line("[INFO] Hunyuan 1.5 env not found — installing it first because you selected FlashAttention.")
 
-        if getattr(self, "_auto_added_seedvr2_env", False):
-            self._append_line("[INFO] SeedVR2 env not found — installing it first because you selected a GGUF quant.")
 
         self.progress.setRange(0, len(selected))
         self.progress.setValue(0)
 
         self._set_running_ui(True)
+        self.tabs.setCurrentIndex(2)
         self._run_next()
 
     def _on_cancel(self) -> None:
@@ -4076,15 +3931,6 @@ class OptionalInstallsDialog(QtWidgets.QDialog):
         if decision == "keep" and self._running.key == "zimage":
             self._append_line("[INFO] Skipping shared image-model environment install (keeping existing env).")
             self._toast("Z-image env kept. Continuing to downloads…")
-            self.progress.setValue(idx_done + 1)
-            self._running = None
-            self._run_next()
-            return
-
-        # Same idea for SeedVR2 env: "keep" means do NOT rerun pip installs.
-        if decision == "keep" and self._running.key == "seedvr2_env":
-            self._append_line("[INFO] Skipping SeedVR2 environment install (keeping existing env).")
-            self._toast("SeedVR2 env kept. Continuing…")
             self.progress.setValue(idx_done + 1)
             self._running = None
             self._run_next()
@@ -4192,6 +4038,7 @@ def show_optional_installs(parent: Optional[QtWidgets.QWidget] = None, root_dir:
 
     dlg = OptionalInstallsDialog(parent=parent, root_dir=root_path)
     if focus_h3_image:
+        dlg.search.setText("MiniMax H3 Image")
         section = dlg._h3_image_section
         section._btn.setChecked(True)
         section._on_toggled()
@@ -4200,7 +4047,7 @@ def show_optional_installs(parent: Optional[QtWidgets.QWidget] = None, root_dir:
     # If we're running inside FrameVision already, show modeless so the main app stays usable.
     if not created_app:
         dlg.setAttribute(QtCore.Qt.WA_DeleteOnClose, True)
-        dlg.show()
+        dlg.showMaximized()
         dlg.raise_()
         dlg.activateWindow()
         return 0
