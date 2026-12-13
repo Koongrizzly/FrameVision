@@ -22,7 +22,7 @@ Create, Edit, Upscale, Play
     - Create full tracks, ABC and more with the new Ace Music V1
     - Genre Preset Manager and Saved Lyrics Manager with automatic import from the older ACE-Step 1.5.
     - Portable installer with Windows/CUDA compatibility fixes and live installation progress.
-  - Tela for Seedvr upscaler, up to 50% faster, depending on available vram
+  - Tela for Seedvr upscaler, up to 5x faster for high resolution upscaling of video with the 7B checkpoint, depending on available vram
   - Tela for Minimax H3, up to 2x faster, depending on chosen checkpoint and available vram
 - Improvements
   - updated media player controls
