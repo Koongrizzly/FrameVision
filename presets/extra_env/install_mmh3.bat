@@ -1,5 +1,10 @@
 @echo off
 setlocal EnableExtensions EnableDelayedExpansion
+set "FV_OPTIONAL_INSTALL=0"
+if /i "%~1"=="--optional-installs" (
+  set "FV_OPTIONAL_INSTALL=1"
+  set "MINIMAX_H3_GUI_INSTALL=1"
+)
 REM This installer lives in presets\extra_env. Resolve the FrameVision root
 REM from the installer location so it works regardless of the launch directory.
 for %%R in ("%~dp0..\..") do set "FRAMEVISION_ROOT=%%~fR"
@@ -34,8 +39,19 @@ REM ------------------------------------------------------------
 set "CONDA_CMD="
 set "CONDA_KIND="
 
+REM Prefer FrameVision's own portable Conda for optional-manager installs.
+if "%FV_OPTIONAL_INSTALL%"=="1" (
+  if exist "%FRAMEVISION_ROOT%\environments\miniconda3\Scripts\conda.exe" (
+    set "CONDA_CMD=%FRAMEVISION_ROOT%\environments\miniconda3\Scripts\conda.exe"
+    set "CONDA_KIND=exe"
+  ) else if exist "%FRAMEVISION_ROOT%\environments\miniconda3\condabin\conda.bat" (
+    set "CONDA_CMD=%FRAMEVISION_ROOT%\environments\miniconda3\condabin\conda.bat"
+    set "CONDA_KIND=bat"
+  )
+)
+
 REM 1) Reuse Conda's own environment variables when launched from a Conda prompt.
-if defined CONDA_EXE if exist "%CONDA_EXE%" (
+if not defined CONDA_CMD if defined CONDA_EXE if exist "%CONDA_EXE%" (
   set "CONDA_CMD=%CONDA_EXE%"
   set "CONDA_KIND=exe"
 )
@@ -294,6 +310,14 @@ echo.
 echo ============================================================
 echo RUNTIME INSTALL COMPLETE
 echo ============================================================
+if "%FV_OPTIONAL_INSTALL%"=="1" (
+  echo Downloading required MiniMax text encoder and VAEs without interactive prompts...
+  "%PY%" -u -c "from runtime import download_models as d; d.download(d.REMOTE_TE,d.TE,d.LOCAL_TE); d.download(d.REMOTE_VVAE,d.VVAE,d.LOCAL_VVAE); d.download(d.REMOTE_AVAE,d.AVAE,d.LOCAL_AVAE)"
+  if errorlevel 1 (echo REQUIRED MODEL DOWNLOAD FAILED & exit /b 1)
+  echo Required components installed. Choose diffusion checkpoints and LoRAs in MiniMax GUI Settings.
+  echo FRAMEVISION_MINIMAX_RUNTIME_COMPLETE
+  exit /b 0
+)
 if /i "%MINIMAX_H3_GUI_INSTALL%"=="1" (
   echo FrameVision automatic install mode: runtime complete.
   echo Model and LoRA downloads will be handled automatically by FrameVision.

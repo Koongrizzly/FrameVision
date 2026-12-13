@@ -3,7 +3,13 @@ import sys,subprocess,zipfile,urllib.request,shutil,tempfile,os
 from pathlib import Path
 _APP_ROOT = Path(__file__).resolve().parents[2]
 if str(_APP_ROOT) not in sys.path: sys.path.insert(0,str(_APP_ROOT))
-from runtime.nvidia_vsr.core import ROOT,repo,python_env
+from importlib import import_module
+_runtime_name = next((name for name in ('fv_nvidea_vsr', 'fv_nvidia_vsr', 'nvidia_vsr')
+                      if (_APP_ROOT / 'runtime' / name / 'core.py').is_file()), None)
+if _runtime_name is None:
+    raise RuntimeError('FrameVision NVIDIA VSR runtime/core.py not found.')
+_core = import_module('runtime.' + _runtime_name + '.core')
+ROOT, repo, python_env = _core.ROOT, _core.repo, _core.python_env
 
 def say(s):print(s,flush=True)
 def run(args,cwd=None):

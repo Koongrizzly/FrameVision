@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import shutil
@@ -142,6 +143,7 @@ def find_conda() -> Optional[Path]:
         home / "anaconda3" / "condabin" / "conda.bat",
         local_app_data / "miniconda3" / "condabin" / "conda.bat",
         local_app_data / "anaconda3" / "condabin" / "conda.bat",
+        ROOT / "environments" / "miniconda3" / "condabin" / "conda.bat",
         ROOT / "miniconda3" / "condabin" / "conda.bat",
         ROOT / "conda" / "condabin" / "conda.bat",
     ])
@@ -547,6 +549,57 @@ def write_manifest() -> None:
     log(f"Wrote manifest: {MANIFEST_FILE}")
 
 
+
+EDIT_REPO = MODELS_DIR / "repo_edit"
+EDIT_MODEL = MODELS_DIR / "dots.tts.edit"
+EDIT_ID = "dots-studio/dots.tts.edit"
+EDIT_ZIP = "https://github.com/studio-dots-ai/dots.tts/archive/refs/heads/main.zip"
+
+
+def install_edit():
+    """Keep the working MF source and CUDA installation untouched."""
+    if not env_python().is_file():
+        raise RuntimeError("Install the original MF environment first (menu option 1 or 3).")
+    archive = TEMP_DIR / "edit_main.zip"
+    stage = TEMP_DIR / "edit_source_stage"
+    if stage.exists():
+        shutil.rmtree(stage)
+    stage.mkdir()
+    download_file(EDIT_ZIP, archive)
+    try:
+        with zipfile.ZipFile(archive) as zf:
+            zf.extractall(stage)
+        candidates = [x for x in stage.iterdir() if (x / "src/dots_tts/edit_cli.py").is_file()]
+        if len(candidates) != 1:
+            raise RuntimeError("Downloaded source lacks the official edit CLI.")
+        source = candidates[0]
+        env = {"PYTHONPATH": os.pathsep.join([str(source / "src"), str(source)])}
+        run([str(env_python()), "-c", "import torch; assert torch.cuda.is_available(), 'CUDA unavailable'; from dots_tts.edit_runtime import DotsTtsEditRuntime; print('Edit runtime import OK')"], cwd=source, env=env)
+        run([str(env_python()), "-m", "dots_tts.edit_cli", "--help"], cwd=source, env=env)
+        # Download only the new model; Hugging Face resumes partial downloads.
+        EDIT_MODEL.mkdir(parents=True, exist_ok=True)
+        run([str(env_python()), "-c", "from huggingface_hub import snapshot_download; import sys; snapshot_download(repo_id=sys.argv[1], local_dir=sys.argv[2])", EDIT_ID, str(EDIT_MODEL)])
+        if not (EDIT_MODEL / "config.json").is_file() or not list(EDIT_MODEL.glob("*.safetensors")):
+            raise RuntimeError("Edit model snapshot appears incomplete.")
+        backup = MODELS_DIR / "repo_edit_previous"
+        if backup.exists():
+            shutil.rmtree(backup)
+        if EDIT_REPO.exists():
+            EDIT_REPO.rename(backup)
+        try:
+            shutil.move(str(source), str(EDIT_REPO))
+        except Exception:
+            if backup.exists() and not EDIT_REPO.exists():
+                backup.rename(EDIT_REPO)
+            raise
+        manifest = MODELS_DIR / "edit_install_manifest.json"
+        manifest.write_text(json.dumps({"model_id": EDIT_ID, "model_dir": str(EDIT_MODEL), "repo": str(EDIT_REPO), "installed_at": now()}, indent=2), encoding="utf-8")
+        log("DONE: Edit checkpoint installed; original MF environment and source preserved.")
+    finally:
+        archive.unlink(missing_ok=True)
+        shutil.rmtree(stage, ignore_errors=True)
+
+
 def main() -> int:
     ensure_dirs()
     if LOG_FILE.exists():
@@ -567,6 +620,23 @@ def main() -> int:
     log(f"Pip temp:  {PIP_TMP_DIR}")
     log("")
 
+    parser = argparse.ArgumentParser(description=APP_NAME)
+    parser.add_argument("--mode", choices=("mf", "edit", "both"),
+                        help="Select install mode without a console prompt.")
+    args = parser.parse_args()
+    if args.mode:
+        choice = {"mf": "1", "edit": "2", "both": "3"}[args.mode]
+    else:
+        print("1. Original MF install / repair\n2. Add or update Speech Editor V1.1 (reuse existing environment)\n3. Install both\n0. Exit")
+        default = "2" if env_python().is_file() else "3"
+        choice = input(f"Select [{default}]: ").strip() or default
+    if choice == "0":
+        return 0
+    if choice == "2":
+        install_edit()
+        return 0
+    if choice not in ("1", "3"):
+        raise RuntimeError("Invalid installer option.")
     conda_cmd = find_conda()
     if not conda_cmd:
         raise RuntimeError("Conda was not found. Install Miniconda/Anaconda first, or make sure conda.bat is available.")
@@ -578,6 +648,8 @@ def main() -> int:
     download_model()
     verify_install()
     write_manifest()
+    if choice == "3":
+        install_edit()
 
     log("")
     log("DONE: dots.tts installer finished successfully.")

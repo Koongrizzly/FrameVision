@@ -18,7 +18,10 @@ ROOT = Path(__file__).resolve().parents[2]
 ENV = ROOT / 'environments' / 'relayvsr'
 PYTHON = ENV / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
 COMFY = ROOT / 'models' / 'relayvsr' / 'native' / 'native_comfy'
-OLD_COMFY = ROOT / 'runtime' / 'relayvsr' / 'native_comfy'
+RUNTIME_DIR = next((ROOT / 'runtime' / name for name in ('fv_relayvsr', 'relayvsr')
+                    if (ROOT / 'runtime' / name / 'native_inference.py').is_file()),
+                   ROOT / 'runtime' / 'fv_relayvsr')
+OLD_COMFY = RUNTIME_DIR / 'native_comfy' 
 CONFIG = ROOT / 'presets' / 'setsave' / 'relayvsr.json'
 MODELS = ROOT / 'models' / 'relayvsr' / 'native'
 REPO_URL = 'https://github.com/Comfy-Org/ComfyUI/archive/2f89433.zip'
@@ -157,7 +160,7 @@ def save_config():
         if not isinstance(data, dict): data = {}
     except (OSError, ValueError):
         data = {}
-    new_command = [str(PYTHON), str(ROOT/'runtime/relayvsr/native_inference.py'),
+    new_command = [str(PYTHON), str(RUNTIME_DIR/'native_inference.py'),
                    '--input','{input}','--output','{output}','--scale','{scale}']
     old_command = data.get('command', [])
     # Migrate only the formerly generated bbaudio direct runner. Respect custom commands.
@@ -179,6 +182,8 @@ def main():
     parser.add_argument('--models', choices=['2','4','both','none'], default='4',
                         help='X4 INT8 is the default and supports both X4 and X2 output. Legacy X2 choice maps to X4.')
     args=parser.parse_args()
+    if not (RUNTIME_DIR / 'native_inference.py').is_file():
+        raise RuntimeError('FrameVision RelayVSR native_inference.py not found.')
     say('STAGE 1/5: Isolated Python environment')
     if not PYTHON.is_file():
         run([sys.executable, '-m', 'venv', str(ENV)])
@@ -207,7 +212,7 @@ def main():
         for remote, subfolder in SPECS[scale]:
             fetch_model(remote, subfolder)
     say('STAGE 5/5: Verify native node source, model files and queue integration')
-    verify=ROOT/'runtime/relayvsr/native_inference.py'
+    verify=RUNTIME_DIR/'native_inference.py'
     verify_cuda()
     run([PYTHON, str(verify), '--verify-imports'])
     run([PYTHON, '-m', 'pip', 'check'])
