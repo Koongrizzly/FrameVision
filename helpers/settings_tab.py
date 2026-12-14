@@ -382,7 +382,7 @@ def _force_theme_refresh(app: Optional[QtWidgets.QApplication]) -> None:
     except Exception:
         pass
 
-def _theme_row(page: QWidget) -> QWidget:
+def _theme_row(page: QWidget, main_window: QWidget) -> QWidget:
     container = QWidget(page)
     v = QVBoxLayout(container)
     v.setContentsMargins(0, 0, 0, 0)
@@ -538,6 +538,9 @@ def _theme_row(page: QWidget) -> QWidget:
 
             try:
                 save_config()
+                mgr = getattr(main_window, "_fv_wallpaper_manager", None)
+                if mgr is not None:
+                    mgr.reload()
             except Exception:
                 pass
         except Exception:
@@ -569,6 +572,13 @@ def _theme_row(page: QWidget) -> QWidget:
     h.addWidget(box)
     h.addWidget(btn)
     h.addWidget(safe_btn)
+    studio_btn = QPushButton("Theme studio")
+    studio_btn.setToolTip("Preview themes and configure optional workspace backgrounds without applying a global theme.")
+    def open_studio():
+        from helpers.personalization import show_dialog
+        show_dialog(main_window, box)
+    studio_btn.clicked.connect(open_studio)
+    h.addWidget(studio_btn)
     h.addStretch(1)
     v.addWidget(top)
 
@@ -2691,7 +2701,7 @@ def install_settings_tab(main_window: QWidget) -> None:
         footer_box.addWidget(actions)
         footer_layout.addWidget(footer, 0)
 
-        lay.addWidget(_theme_row(content))
+        lay.addWidget(_theme_row(content, main_window))
         lay.addWidget(_options_group(content))
         try:
             from PySide6.QtWidgets import QFrame
@@ -2724,6 +2734,8 @@ def install_settings_tab(main_window: QWidget) -> None:
         _banner_install_lifecycle_sync(main_window)
         from helpers.living_interface import install as install_living_interface
         install_living_interface(main_window)
+        from helpers.personalization import install as install_personalization
+        install_personalization(main_window)
 
         # Auto-apply font size from saved settings
         try:

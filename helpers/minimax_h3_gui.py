@@ -1356,7 +1356,7 @@ class MainWindow(QMainWindow):
             return
         host = self.window()
         shell = _MiniMaxFullscreenShell(self, host)
-        shell.setStyleSheet(self.styleSheet())
+        # The embedded fullscreen shell inherits its host theme.
         placeholder = QWidget(); layout = QVBoxLayout(placeholder)
         layout.addWidget(QLabel("MiniMax H3 is open in fullscreen."))
         back = QPushButton("Return MiniMax to FrameVision"); back.clicked.connect(self._leave_minimax_fullscreen); layout.addWidget(back); layout.addStretch()
@@ -2094,12 +2094,13 @@ class MainWindow(QMainWindow):
         t.header().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents); t.header().setStretchLastSection(True)
         # Do not rely on the native Windows palette here.  Some dark-theme combinations
         # produced a white viewport/header with near-white text, making real queue rows look empty.
-        t.setStyleSheet("""
-            QTreeWidget { background-color:#0b0f14; alternate-background-color:#101821; color:#e8eef6; border:1px solid #334556; }
-            QTreeWidget::item { color:#e8eef6; min-height:24px; padding:2px; }
-            QTreeWidget::item:selected { background:#176c89; color:#ffffff; }
-            QHeaderView::section { background:#18232e; color:#dce8f3; border:0; border-right:1px solid #334556; border-bottom:1px solid #334556; padding:5px; }
-        """)
+        if not self._embedded:
+            t.setStyleSheet("""
+                QTreeWidget { background-color:#0b0f14; alternate-background-color:#101821; color:#e8eef6; border:1px solid #334556; }
+                QTreeWidget::item { color:#e8eef6; min-height:24px; padding:2px; }
+                QTreeWidget::item:selected { background:#176c89; color:#ffffff; }
+                QHeaderView::section { background:#18232e; color:#dce8f3; border:0; border-right:1px solid #334556; border-bottom:1px solid #334556; padding:5px; }
+            """)
         return t
 
     def _job_by_id(self, jid):
@@ -2277,7 +2278,8 @@ class MainWindow(QMainWindow):
                         pb.setRange(0,0); pb.setFormat(f"{spin} {j.get('phase','Working…')}")
                     else:
                         pb.setRange(0,100); pb.setValue(int(p)); pb.setFormat(f"Sampling %p%")
-                    pb.setStyleSheet("QProgressBar{background:#111820;color:#e8eef6;border:1px solid #334556;text-align:center;} QProgressBar::chunk{background:#126680;}")
+                    if not self._embedded:
+                        pb.setStyleSheet("QProgressBar{background:#111820;color:#e8eef6;border:1px solid #334556;text-align:center;} QProgressBar::chunk{background:#126680;}")
                     self.running_tree.setItemWidget(item,3,pb)
                     self._apply_queue_dependency_tooltips(item,j,6,7)
                 elif state=="pending":
@@ -3318,6 +3320,10 @@ class MainWindow(QMainWindow):
         self.status.setText(f"Font size applied globally: {self._font_size_pt} pt")
 
     def _apply_style(self):
+        # Embedded widgets inherit FrameVision theme and personalization.
+        # Do not clear the host stylesheet or reapply standalone colors.
+        if self._embedded:
+            return
         base = max(5, min(15, int(getattr(self, "_font_size_pt", 10))))
         title = base + 7
         hud = base + 5
