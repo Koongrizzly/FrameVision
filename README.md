@@ -27,6 +27,12 @@ Create, Edit, Upscale, Play
 - **Queue notifications** — Separate configurable sounds for completed and failed jobs.
 - **Queue system** — Extended session statistics, job duplication and improved progress reporting.
 - **MiniMax Music Clip Creator** — ported from my Grizzlymax standalone : improved automated direction, camera controls, location selection, reference management and scene generation.
+- New GUI settings in the settings tab :
+  - replaced 4 boring button hover effects with 6 new ons
+  - Animated Tabs
+  - Dynamic banners (shows what checkpoint got loasded etc)
+  - Reactive ui accents : for example a failed job in queue will make part of the theme flash red for a couple of seconds, green can be job done
+  - more statistics in system monitor for people who like numbers
 - **Tela integration** — Improved backend integration and expanded generation controls. use the Tela update check button for newest updates and available model selections.
 - **Optional Downloads** — Redesigned interface with improved organization and easier navigation through available models and tools.
 - **Sound Mixer** — Redesigned interface with improved audio mixing, independent volume controls, preview functionality and audio-only mixing.
