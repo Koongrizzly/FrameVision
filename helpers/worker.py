@@ -7797,10 +7797,93 @@ def minimax_h3_generate(job, cfg, mani):
         pass
     return code
 
+# Phase 3: fixed-size worker-session totals, no history reads or new polling.
+_QUEUE_SESSION = {"started_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                  "completed": 0, "failed": 0, "cancelled": 0,
+                  "render_seconds": 0, "video_frames": 0, "video_seconds": 0.0,
+                  "images": 0, "video_jobs": 0, "video_frames_known": 0, "video_duration_known": 0}
+
+
+def _queue_session_write():
+    path = BASE / 'presets' / 'setsave' / 'queue_worker_session.json'
+    tmp = path.with_suffix('.tmp')
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(json.dumps(_QUEUE_SESSION), encoding='utf-8')
+        tmp.replace(path)
+    except OSError:
+        pass
+
+
+def _queue_terminal_event(job, code, current_running=None):
+    # Called only after terminal JSON is committed; never modify job state.
+    try:
+        a = job.get('args') or {}
+        cancelled = int(code) == 130 or bool(job.get('cancelled') or job.get('cancel_requested'))
+        key = 'cancelled' if cancelled else ('completed' if int(code) == 0 else 'failed')
+        _QUEUE_SESSION[key] += 1
+        _QUEUE_SESSION['render_seconds'] += max(0, int(job.get('duration_sec') or 0))
+        if key == 'completed':
+            outputs = job.get('files') or [job.get('produced') or a.get('outfile') or a.get('out_file')]
+            if not isinstance(outputs,(list,tuple)): outputs = [outputs]
+            extensions = {Path(str(x)).suffix.lower() for x in outputs if x}
+            if extensions & IMAGE_EXTS:
+                _QUEUE_SESSION['images'] += len({str(x) for x in outputs if x and Path(str(x)).suffix.lower() in IMAGE_EXTS})
+            if extensions & VIDEO_EXTS:
+                _QUEUE_SESSION['video_jobs'] += 1
+                def positive(*values):
+                    for v in values:
+                        try:
+                            n=float(v)
+                            if not isinstance(v,bool) and 0<n<1e9: return n
+                        except (TypeError,ValueError,OverflowError): pass
+                    return 0
+                frames = positive(a.get('frames'),a.get('num_frames'),a.get('num_output_frames'),job.get('frames'))
+                fps = positive(a.get('fps'),a.get('output_fps'),job.get('fps'))
+                cmd = a.get('cmd') or []
+                if isinstance(cmd,(list,tuple)):
+                    for i,t in enumerate(cmd):
+                        if t == '--fps' and i+1<len(cmd): fps = fps or positive(cmd[i+1])
+                        elif isinstance(t,str) and t.startswith('--fps='): fps = fps or positive(t.split('=',1)[1])
+                if frames:
+                    _QUEUE_SESSION['video_frames'] += int(frames)
+                    _QUEUE_SESSION['video_frames_known'] += 1
+                    if fps:
+                        _QUEUE_SESSION['video_seconds'] += frames/fps
+                        _QUEUE_SESSION['video_duration_known'] += 1
+        _queue_session_write()
+        settings_path = BASE / 'presets' / 'setsave' / 'queue_notifications.json'
+        try: settings = json.loads(settings_path.read_text(encoding='utf-8'))
+        except (OSError,ValueError): return
+        if not isinstance(settings,dict): return
+        # Failure takes precedence; a failed last job must not sound like success.
+        alert = 'failure' if key == 'failed' and settings.get('failure') else None
+        if settings.get('complete') and key == 'completed':
+            empty = not any(p != current_running and p.is_file() and not _is_queue_sidecar(p) for k in ('pending','running') for p in JOBS[k].glob('*.json'))
+            if empty: alert = 'complete'
+        if alert and os.name == 'nt':
+            import winsound
+            sound = str(settings.get(alert + '_sound', settings.get('sound') if alert == 'complete' else '') or '')
+            if sound and Path(sound).is_file() and Path(sound).suffix.lower()=='.wav':
+                winsound.PlaySound(sound, winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT)
+            else:
+                winsound.PlaySound('SystemHand' if alert == 'failure' else 'SystemAsterisk', winsound.SND_ALIAS | winsound.SND_ASYNC)
+    except Exception as exc:
+        print('[worker] queue statistics/notification skipped:', exc)
+
+
 def handle_job(jpath: Path):
-    job = json.loads(jpath.read_text(encoding="utf-8"))
-    cfg = load_config(); mani = manifest()
-    running = JOBS["running"] / jpath.name; jpath.rename(running)
+    # A pending record can be removed by Clear Pending while we select it.
+    if (BASE / "presets" / "setsave" / "queue_processing_paused.flag").is_file():
+        return
+    try:
+        job = json.loads(jpath.read_text(encoding="utf-8"))
+        cfg = load_config(); mani = manifest()
+        if (BASE / "presets" / "setsave" / "queue_processing_paused.flag").is_file():
+            return
+        running = JOBS["running"] / jpath.name; jpath.rename(running)
+    except FileNotFoundError:
+        return
 
     # progress sidecar path
     try:
@@ -7989,6 +8072,7 @@ def handle_job(jpath: Path):
         except Exception:
             pass
         (dest / running.name).write_text(json.dumps(job, indent=2), encoding="utf-8")
+        _queue_terminal_event(job, code, running)
         try:
             try:
                 mk = running.with_suffix(running.suffix + ".cancel")
@@ -8036,6 +8120,7 @@ def handle_job(jpath: Path):
             job["error"] = str(e)
             JOBS["failed"].mkdir(parents=True, exist_ok=True)
             (JOBS["failed"] / running.name).write_text(json.dumps(job, indent=2), encoding="utf-8")
+            _queue_terminal_event(job, 1, running)
             if running.exists():
                 running.unlink()
         except Exception:
@@ -8044,6 +8129,7 @@ def handle_job(jpath: Path):
 
 def main():
     print("FrameVision Worker V2.6.1 Waiting for jobs in", JOBS["pending"])
+    _queue_session_write()
     try:
         n = cleanup_stale_running_jobs(quiet=False)
         if n:
@@ -8059,6 +8145,9 @@ def main():
             cleanup_stale_running_jobs(quiet=True)
         except Exception:
             pass
+        if (BASE / "presets" / "setsave" / "queue_processing_paused.flag").is_file():
+            time.sleep(1.0)
+            continue
         items = []
         try:
             cand = [p for p in JOBS["pending"].glob("*.json") if p.is_file()]

@@ -1115,6 +1115,7 @@ class JobRowWidget(QWidget):
             menu.addAction(act_to_stale)
             menu.addSeparator()
             menu.addAction(act_info)
+            self._add_phase3_actions(menu, status)
 
             host = self._find_queue_pane()
             try:
@@ -1155,7 +1156,7 @@ class JobRowWidget(QWidget):
             act_down.triggered.connect(lambda: _defer(self._pending_move_down))
             act_bottom.triggered.connect(lambda: _defer(self._pending_move_bottom))
             act_info.triggered.connect(lambda: _defer(self._view_json))
-            act_del.triggered.connect(lambda: _defer(self._delete_job))
+            act_del.triggered.connect(lambda: _defer(self._remove_record_only))
 
             menu.addAction(act_up)
             menu.addAction(act_top)
@@ -1165,6 +1166,7 @@ class JobRowWidget(QWidget):
             menu.addSeparator()
             menu.addAction(act_info)
             menu.addAction(act_del)
+            self._add_phase3_actions(menu, status)
 
             host = self._find_queue_pane()
             try:
@@ -1201,7 +1203,14 @@ class JobRowWidget(QWidget):
         menu.addAction(act_del).setEnabled(term)
         menu.addSeparator()
         menu.addAction(act_view).setEnabled(True)
+        if term:
+            act_record = menu.addAction("Remove from history (keep media)")
+            act_record.triggered.connect(lambda: QTimer.singleShot(0, self._remove_record_only))
+        if status == "failed":
+            act_retry = menu.addAction("Retry job")
+            act_retry.triggered.connect(lambda: QTimer.singleShot(0, self._retry_record))
 
+        self._add_phase3_actions(menu, status)
         host = self._find_queue_pane()
         try:
             if host is not None:
@@ -1216,6 +1225,29 @@ class JobRowWidget(QWidget):
                     host._exit_context_menu()
             except Exception:
                 pass
+    def _add_phase3_actions(self, menu, status):
+        from helpers.queue_system import can_duplicate_job, queue_prompt
+        prompt = queue_prompt(self.data or {})
+        if prompt:
+            from PySide6.QtWidgets import QApplication
+            menu.addAction('Copy prompt').triggered.connect(lambda: QApplication.clipboard().setText(prompt))
+        if status in ('pending','done') and can_duplicate_job(self.data):
+            menu.addSeparator()
+            label = 'Run again (new output)' if status == 'done' else 'Duplicate job'
+            menu.addAction(label).triggered.connect(lambda: self._duplicate_phase3(False))
+            if can_duplicate_job(self.data, True):
+                menu.addAction('Run with new seed' if status == 'done' else 'Duplicate with new seed').triggered.connect(lambda: self._duplicate_phase3(True))
+
+    def _duplicate_phase3(self, new_seed):
+        from helpers.queue_system import QueueSystem
+        from PySide6.QtWidgets import QMessageBox
+        try:
+            path = Path(self.job_path)
+            QueueSystem(path.parent.parent.parent).duplicate_job(path, new_seed)
+            self._notify_queue_order_changed()
+        except Exception as exc:
+            QMessageBox.warning(self, 'Duplicate job', str(exc))
+
     # ---------- Queue operations (running/pending) ----------
     def _fallback_base_root(self) -> Path:
         try:
@@ -1967,73 +1999,76 @@ class JobRowWidget(QWidget):
     def _subtitle_text(self) -> str:
         d = self.data or {}
         args = d.get("args") if isinstance(d.get("args"), dict) else {}
-
         status = (self._status_from_fs() or self.status).lower()
-        try:
-            wait_msg = str(d.get("waiting_reason") or "").strip()
-            if wait_msg:
-                return wait_msg
-        except Exception:
-            pass
-        if status in ("done",):
-            jobname = self.job_path.stem
-            started = d.get("started_at")
-            finished = d.get("finished_at")
-            dur = d.get("duration_sec") or self._compute_elapsed(d)
-
-            s_txt = self._fmt_clock(started) if started else ""
-            e_txt = self._fmt_clock(finished) if finished else ""
-            dur_txt = self._fmt_dur(dur) if dur is not None else ""
-
-            timings = " ".join([p for p in [s_txt, f"({dur_txt})" if dur_txt else "", e_txt] if p])
-            if timings:
-                return f"{jobname}  |  {timings}"
-            return str(jobname)
-
-        # Informative subtitle for other states (NO timing here; timing is on its own line)
         parts = []
-        # sampler / steps / model (basename)
-        try:
-            smp = (args.get("sampler") or "").strip()
-            stp = args.get("steps")
-            mdl = None
-            try:
-                ek = str(args.get("engine") or d.get("backend") or d.get("engine") or "").lower().strip()
-            except Exception:
-                ek = ""
-            if ek == "zimage":
-                mdl = (d.get("model") or d.get("model_name") or args.get("model") or args.get("ai_model") or "Z-Image-Turbo")
-            else:
-                mdl = (d.get("model") or d.get("model_name") or args.get("model") or args.get("ai_model") or args.get("model_path"))
-            mdl = os.path.basename(str(mdl)) if mdl else None
-            if smp:
-                parts.append(str(smp))
-            try:
-                if stp:
-                    parts.append(f"{int(stp)} steps")
-            except Exception:
-                pass
-            if mdl:
-                parts.append(str(mdl))
-        except Exception:
-            pass
+        # Read only the existing job snapshot; never probe media or logs here.
+        cmd = args.get("cmd") or args.get("ffmpeg_cmd")
+        flags = {}
+        if isinstance(cmd, (list, tuple)):
+            for i, token in enumerate(cmd):
+                if not isinstance(token, str) or not token.startswith("--"):
+                    continue
+                key, sep, value = token.partition("=")
+                key = key[2:].replace("-", "_")
+                if key in ("width", "height", "frames", "num_frames", "num_output_frames", "frame_count", "resolution", "fps", "steps", "sampler"):
+                    flags[key] = value if sep else (cmd[i + 1] if i + 1 < len(cmd) else None)
+        def positive(*keys):
+            for source in (args, d, flags):
+                for key in keys:
+                    try:
+                        value = source.get(key)
+                        if isinstance(value, bool):
+                            continue
+                        n = float(value)
+                        if 0 < n < 1e9:
+                            return n
+                    except (TypeError, ValueError, OverflowError):
+                        pass
+            return None
 
-        src = d.get("input") or args.get("infile") or args.get("input")
-        if src:
-            base = Path(str(src)).name
-            parts.append(self._shorten_basename(base))
-
-        res = self._extract_resolution(d, args)
+        wait_msg = str(d.get("waiting_reason") or "").strip()
+        if wait_msg:
+            parts.append(wait_msg)
+        res = self._extract_resolution(d, {**flags, **{k: v for k, v in args.items() if v is not None and v != ""}})
         if res:
-            if parts:
-                parts[-1] = f"{parts[-1]} → {res}"
-            else:
-                parts.append(res)
-
-        model = d.get("model") or d.get("model_name") or args.get("model") or args.get("ai_model")
+            parts.append(res)
+        frames = positive("frames", "num_frames", "num_output_frames", "frame_count", "total_frames", "nb_frames")
+        if frames:
+            parts.append(f"{int(frames)} frames")
+        elif positive("frames_est"):
+            parts.append(f"~{int(positive('frames_est'))} frames")
+        fps = positive("fps", "output_fps")
+        if fps:
+            parts.append(f"{fps:g} fps")
+            if frames:
+                parts.append(f"{frames / fps:.2f} s clip")
+        steps = positive("steps", "num_inference_steps")
+        if steps:
+            parts.append(f"{int(steps)} steps")
+        if args.get("native_tela"):
+            parts.append("Tela")
+        sampler = args.get("sampler") or flags.get("sampler")
+        if isinstance(sampler, str) and sampler.strip() and not sampler.startswith("--"):
+            parts.append(sampler.strip())
+        model = d.get("model") or d.get("model_name") or args.get("model") or args.get("ai_model") or args.get("model_label") or args.get("model_path")
+        if not model and str(args.get("engine") or d.get("backend") or d.get("engine") or "").lower() == "zimage":
+            model = "Z-Image-Turbo"
         if model:
-            parts.append(str(model))
-
+            parts.append(str(model).replace("\\", "/").rsplit("/", 1)[-1])
+        if status == "done":
+            try:
+                render_seconds = float(d.get("duration_sec") or 0)
+                if frames and render_seconds > 0:
+                    parts.append(f"{frames / render_seconds:.2f} frames/s render")
+            except (TypeError, ValueError, OverflowError):
+                pass
+        else:
+            src = d.get("input") or args.get("infile") or args.get("input")
+            if src:
+                base = str(src).replace("\\", "/").rsplit("/", 1)[-1]
+                # Internal prompt markers are not useful source filenames.
+                if not base.startswith(".minimax_h3_job_"):
+                    parts.append(self._shorten_basename(base))
         return "  |  ".join(parts)
 
     def _time_text(self) -> str:
@@ -2078,6 +2113,10 @@ class JobRowWidget(QWidget):
             except Exception:
                 pass
 
+        if status == 'running':
+            stage = str(d.get('stage') or '')
+            if stage.startswith('Tela:'):
+                frag.append(stage)
         return " • ".join([x for x in frag if x])
 
     def _compute_elapsed(self, d: dict) -> Optional[int]:
@@ -2132,17 +2171,36 @@ class JobRowWidget(QWidget):
             return str(seconds)
 
     def _extract_resolution(self, d: dict, args: dict) -> Optional[str]:
-        w = d.get("in_w") or args.get("in_w") or args.get("width") or args.get("w")
-        h = d.get("in_h") or args.get("in_h") or args.get("height") or args.get("h")
-        scale = args.get("scale") or d.get("scale")
-        if w and h:
+        import re
+        def pair(w, h):
             try:
-                return f"{int(w)}x{int(h)}"
-            except Exception:
-                return f"{w}x{h}"
-        if scale:
-            return f"scale x{scale}"
-        return None
+                w, h = int(w), int(h)
+                if 0 < w <= 65536 and 0 < h <= 65536:
+                    return f"{w}×{h}"
+            except (TypeError, ValueError, OverflowError):
+                pass
+            return None
+        for source in (args, d):
+            res = source.get("resolution")
+            if isinstance(res, dict):
+                value = pair(res.get("width", res.get("w")), res.get("height", res.get("h")))
+            elif isinstance(res, (list, tuple)) and len(res) == 2:
+                value = pair(*res)
+            elif isinstance(res, str):
+                match = re.fullmatch(r"\s*(\d+)\s*[xX×*,]\s*(\d+)\s*", res)
+                value = pair(*match.groups()) if match else None
+                if not value and re.fullmatch(r"\d{3,4}[pP]", res.strip()):
+                    value = res.strip()
+            else:
+                value = None
+            if value:
+                return value
+            for wk, hk in (("out_w", "out_h"), ("output_width", "output_height"), ("width", "height"), ("w", "h"), ("in_w", "in_h"), ("src_w", "src_h")):
+                value = pair(source.get(wk), source.get(hk))
+                if value:
+                    return value
+        scale = args.get("scale") or d.get("scale")
+        return f"scale x{scale}" if scale else None
 
     def _status_color(self, status: str) -> str:
         s = (status or "").lower()
@@ -2276,7 +2334,12 @@ class JobRowWidget(QWidget):
                 self.bar.setRange(0, 100)
                 self.bar.setValue(int(pct))
                 self.bar.setTextVisible(True)
-                self.bar.setFormat("%p%")
+                # Generic percentages may be synthetic; only display an explicit
+                # backend-reported tqdm remaining time, not elapsed/pct guesses.
+                import re
+                msg = str(d.get('progress_text') or '')
+                m = re.search(r'(\d{1,3})%\|[^\n]*?\[\s*\d+(?::\d+){1,2}\s*<\s*(\d+(?::\d+){1,2})\s*,', msg)
+                self.bar.setFormat('%p%' + (' • stage ETA ~' + m.group(2) if m and int(m.group(1)) == int(pct) and pct < 100 else ''))
             else:
                 self.bar.setRange(0, 0)
                 self.bar.setTextVisible(False)
@@ -2446,6 +2509,29 @@ class JobRowWidget(QWidget):
                 QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.job_path)))
         except Exception:
             pass
+
+    def _remove_record_only(self):
+        path = Path(self.job_path)
+        if path.parent.name not in ("pending", "done", "failed"):
+            return
+        try:
+            path.unlink()
+        except OSError:
+            return
+        self._notify_queue_order_changed()
+
+    def _retry_record(self):
+        from PySide6.QtWidgets import QMessageBox
+        from helpers.queue_system import QueueSystem
+        path = Path(self.job_path)
+        if path.parent.name != "failed" or not path.is_file():
+            return
+        if QMessageBox.question(self, "Retry job", "Retry with the original settings and output path? A partial output may be overwritten.", QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        qs = QueueSystem(path.parent.parent.parent)
+        if not qs.retry_failed_paths([path]):
+            QMessageBox.warning(self, "Retry job", "Could not requeue this job. Check for a conflicting job record.")
+        self._notify_queue_order_changed()
 
     def _delete_job(self) -> None:
         d = self.data or {}

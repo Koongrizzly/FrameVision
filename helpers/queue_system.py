@@ -35,6 +35,138 @@ class QueueSystem:
             pass
         return False
 
+    @property
+    def pause_path(self):
+        return self.base / "presets" / "setsave" / "queue_processing_paused.flag"
+
+    def is_paused(self):
+        return self.pause_path.is_file()
+
+    def set_paused(self, paused):
+        if paused:
+            self.pause_path.parent.mkdir(parents=True, exist_ok=True)
+            self.pause_path.touch()
+        else:
+            self.pause_path.unlink(missing_ok=True)
+
+    def job_paths(self, status):
+        return [p for p in self.jobs[status].glob("*.json")
+                if p.is_file() and not p.name.startswith("_")
+                and not p.name.endswith((".progress.json", ".meta.json"))]
+
+    def clear_pending_paths(self, paths):
+        count = 0
+        for p in paths:
+            if p.parent != self.jobs["pending"]:
+                continue
+            try:
+                p.unlink()
+                count += 1
+            except OSError:
+                pass
+        return count
+
+    def retry_failed_paths(self, paths):
+        # Preserve original IDs and command arguments, including continuation links.
+        # Do not retry into a conflicting active/finished job name.
+        count = 0
+        for p in paths:
+            if p.parent != self.jobs["failed"]:
+                continue
+            target = self.jobs["pending"] / p.name
+            tmp = target.with_name("_retry_" + uuid.uuid4().hex + ".tmp")
+            try:
+                if any((self.jobs[k] / p.name).exists() for k in ("pending", "running", "done")):
+                    continue
+                data = json.loads(p.read_text(encoding="utf-8"))
+                if not isinstance(data, dict) or not data.get("type"):
+                    continue
+                for key in ("started_at", "finished_at", "ended_at", "completed_at", "duration_sec",
+                            "elapsed_sec", "eta_sec", "pct", "progress", "percent", "error", "warning",
+                            "exit_code", "worker_pid", "running_worker_pid", "framevision_worker_pid",
+                            "active_pid", "pid", "process_pid", "child_pid", "active_cmd", "cancel_requested",
+                            "cancelled", "canceled", "stage", "state", "progress_text", "status_text",
+                            "last_message", "produced", "files", "waiting_reason", "waiting_for", "waiting_since",
+                            "resolved_continue_source"):
+                    data.pop(key, None)
+                data["status"] = "pending"
+                tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+                # Preserve original queue order relative to other retries.
+                stamp = p.stat().st_mtime
+                os.utime(tmp, (stamp, stamp))
+                if target.exists():
+                    continue
+                tmp.rename(target)
+                try:
+                    p.unlink()
+                except OSError:
+                    # Pending record is already committed; do not delete it.
+                    pass
+                count += 1
+            except (OSError, ValueError, TypeError):
+                pass
+            finally:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        return count
+
+    def duplicate_job(self, source, new_seed=False):
+        """Publish a standalone generation with a fresh ID and output path."""
+        import secrets
+        source = Path(source)
+        if source.parent not in (self.jobs['pending'], self.jobs['done']):
+            raise ValueError('This job is no longer pending or finished.')
+        d = json.loads(source.read_text(encoding='utf-8'))
+        if not can_duplicate_job(d, new_seed):
+            raise ValueError('This job format cannot be safely duplicated.')
+        a = d['args']; uid = uuid.uuid4().hex
+        old = str(a.get('outfile') or a.get('out_file'))
+        op = Path(old)
+        new = str(op.with_name(op.stem[:100] + '_copy_' + uid[:12] + op.suffix))
+        if Path(new).exists():
+            raise ValueError('New output path already exists.')
+        seed = secrets.randbelow(2147483647) if new_seed else None
+        if new_seed and str(seed) == str(a.get('seed')):
+            seed = (seed + 1) % 2147483647
+        for key in ('cmd', 'ffmpeg_cmd'):
+            if key not in a:
+                continue
+            cmd = list(a[key])
+            for i, token in enumerate(cmd):
+                if token == old:
+                    cmd[i] = new
+                elif token.startswith('--') and token.partition('=')[2] == old:
+                    cmd[i] = token.partition('=')[0] + '=' + new
+                if new_seed:
+                    if token == '--seed' and i+1 < len(cmd):
+                        cmd[i+1] = str(seed)
+                    elif token.startswith('--seed='):
+                        cmd[i] = '--seed=' + str(seed)
+            a[key] = cmd
+        for key in ('outfile', 'out_file', 'output_path', 'save_path', 'output'):
+            if key in a or key == 'outfile':
+                if key == 'outfile' or str(a.get(key)) == old:
+                    a[key] = new
+        if new_seed:
+            a['seed'] = seed
+        if 'minimax_source_job_id' in a:
+            a['minimax_source_job_id'] = uid
+        for key in ('log_file', 'music_retry_attempt', 'music_retry_seed'):
+            a.pop(key, None)
+        # Construct a fresh envelope rather than copying stale runtime fields.
+        copy = {k: d[k] for k in ('type', 'input', 'out_dir', 'priority', 'title', 'label') if k in d}
+        copy.update(id=uid, args=a, status='pending', created_at=datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
+        target = self.jobs['pending'] / (uid + '.json')
+        tmp = target.with_suffix('.tmp')
+        try:
+            tmp.write_text(json.dumps(copy, ensure_ascii=False, indent=2), encoding='utf-8')
+            tmp.rename(target)
+        finally:
+            tmp.unlink(missing_ok=True)
+        return target
+
     # --- Worker ---
     def start_worker(self):
         py = sys.executable or "python"
@@ -672,3 +804,116 @@ def create_queue_monitor(owner, folders, resolver):
                 self.watch.removePaths(paths)
 
     return Monitor()
+
+
+def queue_workload_text(pending_rows, done_rows):
+    """Use cached manifests only. ETA is for pending jobs, not active renders."""
+    from statistics import median
+    def details(row):
+        d = row[1] or {}
+        a = d.get("args") or {}
+        if not isinstance(a, dict):
+            return None, 0, 0, 0
+        def number(v):
+            try:
+                x = float(v)
+                return x if 0 < x < 1e9 else 0
+            except (TypeError, ValueError):
+                return 0
+        frames = number(a.get("frames") or a.get("num_frames") or d.get("frames"))
+        fps = number(a.get("fps") or d.get("fps"))
+        res = a.get("resolution") or (a.get("width"), a.get("height"))
+        steps = number(a.get("steps"))
+        model = a.get("model_label") or a.get("model")
+        cmd = a.get("cmd") or []
+        if isinstance(cmd, (list, tuple)):
+            for i, t in enumerate(cmd[:-1]):
+                if t == "--fps" and not fps:
+                    fps = number(cmd[i+1])
+        # Only compare exact MiniMax settings with a known model, size and steps.
+        key = None
+        if d.get("type") == "minimax_h3_generate" and frames and steps and model and res and res != (None, None):
+            key = (str(res), frames, steps, str(model), bool(a.get("native_tela")), str(a.get("mode")))
+        return key, frames, fps, number(d.get("duration_sec"))
+    if not pending_rows:
+        return ""
+    samples = {}
+    for row in done_rows.values():
+        key, _, _, sec = details(row)
+        if key and sec:
+            samples.setdefault(key, []).append(sec)
+    frames = duration = eta = known = matched = timed = 0
+    for row in pending_rows.values():
+        key, f, fps, _ = details(row)
+        if f:
+            known += 1
+            frames += f
+            if fps:
+                duration += f/fps
+                timed += 1
+        if key and len(samples.get(key, ())) >= 2:
+            eta += median(samples[key])
+            matched += 1
+    parts = []
+    if known:
+        parts.append(f"{int(frames):,} pending frames" + (" (known)" if known < len(pending_rows) else ""))
+    if timed and timed == known == len(pending_rows):
+        parts.append(f"{duration:.1f}s video")
+    if matched == len(pending_rows):
+        parts.append(f"~{max(1, round(eta/60))} min pending")
+    return " | ".join(parts)
+
+
+def can_duplicate_job(d, new_seed=False):
+    """Only verified standalone formats; never clone batch/continuation jobs."""
+    if not isinstance(d, dict): return False
+    a = d.get('args')
+    if not isinstance(a, dict): return False
+    kind = d.get('type')
+    if kind not in ('minimax_h3_generate', 'ideogram46_generate', 'ideogram4_generate', 'krea2_generate'):
+        return False
+    if any(a.get(k) for k in ('continue_last_result','continue_from_job_id','manual_continue_video','glue_results','music_clip_job','music_assembly','music_project_output','music_prompt_file')):
+        return False
+    old = a.get('outfile') or a.get('out_file')
+    if not isinstance(old, str) or Path(old).suffix.lower() not in ('.mp4','.mkv','.mov','.webm','.png','.jpg','.jpeg','.webp'):
+        return False
+    for k in ('outfile','out_file','output_path','save_path','output'):
+        if a.get(k) and a[k] != old: return False
+    if kind == 'krea2_generate' and str(a.get('batch',1)) != '1': return False
+    commands = [a[k] for k in ('cmd','ffmpeg_cmd') if k in a]
+    if kind in ('minimax_h3_generate','krea2_generate') and not commands: return False
+    for cmd in commands:
+        if not isinstance(cmd,(list,tuple)) or not all(isinstance(t,str) for t in cmd): return False
+        if any(t in ('--continue-video','--glue-source') or t.startswith(('--continue-video=','--glue-source=')) for t in cmd): return False
+        # A known output path must be present in every executable command.
+        out_flags = ('-o','--output','--output-path','--output_path','--output-file','--output_file','--out','--out-file','--out_file','--outfile','--save-path','--save_path','--output-video','--output_video','--output-image','--output_image')
+        matches = [i for i,t in enumerate(cmd) if (t == old and i > 0 and cmd[i-1] in out_flags) or (t.partition('=')[0] in out_flags and t.partition('=')[2] == old)]
+        if len(matches) != 1 or sum(t == old or (t.startswith('--') and t.partition('=')[2] == old) for t in cmd) != 1: return False
+        if new_seed:
+            if sum((t == '--seed' and i+1 < len(cmd) and not cmd[i+1].startswith('--')) or t.startswith('--seed=') for i,t in enumerate(cmd)) != 1: return False
+    return not new_seed or a.get('seed') is not None or bool(commands)
+
+
+def queue_prompt(d):
+    a = d.get('args') or {}
+    if not isinstance(a,dict): return ''
+    for v in (a.get('prompt'), d.get('prompt'), a.get('positive_prompt')):
+        if isinstance(v,str) and v.strip(): return v
+    cmd = a.get('cmd') or a.get('ffmpeg_cmd') or []
+    if isinstance(cmd,(list,tuple)):
+        for i,t in enumerate(cmd):
+            if t in ('--prompt','-p') and i+1 < len(cmd): return str(cmd[i+1])
+            if isinstance(t,str) and t.startswith('--prompt='): return t.split('=',1)[1]
+    return ''
+
+
+def queue_notification_path(base):
+    return Path(base) / 'presets' / 'setsave' / 'queue_notifications.json'
+
+
+def play_queue_notification(path='', kind='complete'):
+    import winsound
+    if path and Path(path).is_file() and Path(path).suffix.lower() == '.wav':
+        winsound.PlaySound(str(path), winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT)
+    else:
+        winsound.PlaySound('SystemHand' if kind == 'failure' else 'SystemAsterisk', winsound.SND_ALIAS | winsound.SND_ASYNC)

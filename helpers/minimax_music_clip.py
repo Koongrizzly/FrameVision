@@ -7,7 +7,7 @@ A MiniMax-native music-video helper for FrameVision / standalone PySide6 use.
 Design rules:
 - Ref2VA is the generation path because it can condition on the song audio slice.
 - The master song timeline is authoritative; MiniMax frame counts are generation constraints.
-- MiniMax native frame counts are selected from the 17-frame grid (124 + n*17).
+- MiniMax native frame counts are selected from the 17-frame grid (73 + n*17).
 - Generated clips may include a small head/tail margin and are trimmed during assembly.
 - Lyric songs prefer Whisper phrase boundaries; instrumental songs use evenly distributed,
   beat-aware cuts without treating tiny timing mismatches as fatal.
@@ -97,6 +97,8 @@ HELPERS_DIR = ROOT / "helpers"
 OUTPUT_ROOT = ROOT / "output" / "videoclips" / "minimaxh3"
 SETTINGS_PATH = ROOT / "presets" / "minimax_music_clip_settings.json"
 AUTOSAVE_PATH = ROOT / "presets" / "setsave" / "minimax_music_clip.json"
+FOLDER_HISTORY_PATH = AUTOSAVE_PATH.with_name("minimax_music_clip_folders.json")
+AUTOSAVE_BACKUP_PATH = AUTOSAVE_PATH.with_suffix(".json.bak")
 ASSISTANT_HANDOFF_PATH = ROOT / "presets" / "setsave" / "minimax_music_clip_assistant_handoff.json"
 PROJECT_MANIFEST_NAME = "minimax_music_project.json"
 PROJECT_MARKER_NAME = ".minimax_music_project.json"
@@ -156,7 +158,7 @@ def _find_music_turbo_lora() -> Optional[Path]:
     return min(candidates, key=score).resolve() if candidates else None
 
 NORMAL_FRAME_MAX = 719
-MUSIC_FRAME_MIN = 124
+MUSIC_FRAME_MIN = 73
 MUSIC_FRAME_DEFAULT_MAX = 396
 MUSIC_FRAME_GRID = tuple(range(MUSIC_FRAME_MIN, MUSIC_FRAME_DEFAULT_MAX + 1, 17))
 FPS = 24.0
@@ -768,6 +770,11 @@ class MusicShot:
 
 @dataclass
 class MusicProject:
+    use_generation_refpacks: bool = False
+    use_generation_refmods: bool = False
+    advanced_reference_settings: Dict[str, Any] = field(default_factory=dict)
+    generation_reference_disabled: Dict[str, List[str]] = field(default_factory=dict)
+    generation_reference_removed: Dict[str, List[str]] = field(default_factory=dict)
     version: int = 2
     project_id: str = ""
     created_at: str = ""
@@ -790,6 +797,9 @@ class MusicProject:
     tail_padding: float = 0.45
     phrase_snap_tolerance: float = 1.25
     beat_sensitivity: int = 10
+    dance_timing: bool = False
+    random_seed_per_clip: bool = False
+    instrumental_dance_action: bool = False
     whisper_timing_enabled: bool = True
     visible_lyric_subtitles: bool = False
     job_seed: int = -1
@@ -830,9 +840,21 @@ class MusicProject:
     extra_lora2_path: str = ""
     extra_lora2_strength: float = 1.0
     randomize_reference_characters: bool = False
+    fixed_cast_prompt_mode: bool = False
+    help_avoid_duplicates: bool = False
+    single_character_reference_per_clip: bool = False
     unlimited_random_references: bool = False
     use_framevision_queue: bool = False
-    use_hypir_x1_upscale: bool = False
+    use_tela: bool = False
+    tela_settings_snapshot: Dict[str, Any] = field(default_factory=dict)
+    sampler: str = "Default"
+    scheduler: str = "Default"
+    sol_attention: bool = False
+    ref2va_model: str = ""
+    text_encoder_model: str = ""
+    video_vae_model: str = ""
+    audio_vae_model: str = ""
+    additional_loras: str = ""
     use_lanczos_x2_upsampling: bool = False
     reference_random_seed: int = -1
     references: List[ReferenceAsset] = field(default_factory=list)
@@ -874,6 +896,10 @@ def _apply_music_director_result(project: MusicProject, result: Dict[str, Any]) 
 
 
 def _assign_music_shot_references(project: MusicProject, shot: MusicShot) -> List[str]:
+    if _generation_reference_mode(project):
+        return []
+    if project.fixed_cast_prompt_mode or project.randomize_reference_characters:
+        return auto_assign_references(project, shot)
     return _shared_assign_music_shot_references(
         project, shot, normalize_ref_kind=_normalise_reference_kind,
         fallback_assign=auto_assign_references,
@@ -1182,6 +1208,83 @@ def _choose_next_instrumental_boundary(
         return min(in_range, key=lambda b: abs(float(b.time) - wanted)).time
     return min(hard_limit, cursor + min(max_edit, max(min_edit, 6.5)))
 
+def _dance_grid(beats: Sequence[Beat]) -> Tuple[float, float]:
+    """Estimate a steady dance pulse and phase from RMS peaks, not peak count."""
+    peaks = sorted((float(b.time), max(0.01, float(b.strength))) for b in beats
+                   if math.isfinite(float(b.time)))
+    if len(peaks) < 4:
+        return 0.0, 0.0
+    # Search 85–180 BPM; tolerate missed kicks and offbeat peaks. Prefer the
+    # stronger events and a typical dance tempo only as a weak tie-breaker.
+    peaks = peaks[:2400]
+    total = sum(w for _, w in peaks)
+    best = None
+    for bpm in range(850, 1801):
+        period = 600.0 / bpm
+        x = sum(w * math.cos(2 * math.pi * t / period) for t, w in peaks)
+        y = sum(w * math.sin(2 * math.pi * t / period) for t, w in peaks)
+        coherence = math.hypot(x, y) / total
+        score = coherence - 0.035 * abs(bpm / 10 - 125) / 55
+        if best is None or score > best[0]:
+            best = (score, period, math.atan2(y, x) * period / (2 * math.pi), coherence)
+    if best is None or best[3] < 0.20:
+        return 0.0, 0.0
+    return best[1], best[2] % best[1]
+
+
+def _choose_next_dance_boundary(cursor: float, hard_limit: float,
+                                project: MusicProject, grid: Tuple[float, float],
+                                lyric_bounds: Sequence[float],
+                                recent_frames: Sequence[int] = ()) -> float:
+    period, phase = grid
+    if period <= 0:
+        return _choose_next_instrumental_boundary(cursor, hard_limit,
+            project.analysis.sections, project.analysis.beats, project, project.max_frames)
+    if hard_limit >= project.analysis.duration - 0.001 and project.analysis.duration > 0:
+        if hard_limit - cursor <= 4 * period:
+            return hard_limit
+    # Keep a single track-wide pulse phase; do not restart the beat count after
+    # each clip. The initial partial beat is aligned to the inferred pulse.
+    start_tick = round((cursor - phase) / period)
+    section = _section_at(cursor + 0.05, project.analysis.sections)
+    preferred = {"intro": 16, "break": 16, "verse": 8, "chorus": 8,
+                 "drop": 8, "outro": 16}.get(section, 8)
+    bounds = [float(t) for sec in project.analysis.sections for t in (sec.start, sec.end)]
+    padding = min(cursor, project.head_padding) + project.tail_padding
+    choices = []
+    # Powers of two are preferences, not exclusive choices. Six, ten and
+    # twelve beats are useful when a full phrase cannot fit the frame budget.
+    counts = range(2, max(2, int((hard_limit - cursor) / period) + 2) + 1, 2)
+    peak = max((float(b.strength) for b in project.analysis.beats), default=1.0) or 1.0
+    local = [float(b.strength) / peak for b in project.analysis.beats
+             if cursor <= b.time <= cursor + 4 * period]
+    energy = sum(local) / len(local) if local else 0.5
+    preferred = preferred * (0.78 if energy >= 0.76 else 1.15 if energy <= 0.36 else 1.0)
+    # Fit the preference to the available budget without forcing the maximum.
+    preferred = min(preferred, max(2.0, (hard_limit - cursor) / period * 0.82))
+    for count in counts:
+        end = phase + (start_tick + count) * period
+        if not cursor + 1.25 < end <= hard_limit + 1e-7:
+            continue
+        frames = nearest_generation_frames(end - cursor + padding, project.max_frames)
+        score = abs(math.log2(count / preferred))
+        if count not in (2, 4, 8, 16, 32):
+            score += 0.24
+        # Favor musically meaningful alternatives over repetitive shot lengths.
+        score += sum(0.48 if f == frames else 0.0 for f in recent_frames[-3:])
+        if any(abs(end - t) <= period * 0.5 for t in bounds):
+            score -= 0.65
+        if project.whisper_timing_enabled and any(abs(end - t) <= period * 0.5 for t in lyric_bounds):
+            score -= 0.35
+        choices.append((score, end))
+    if choices:
+        return min(choices)[1]
+    # If even a two-beat grouping cannot fit, use the last usable beat.
+    tick = math.floor((hard_limit - phase) / period + 1e-8)
+    end = phase + tick * period
+    return end if end > cursor + 1.25 else hard_limit
+
+
 def _candidate_lyric_boundaries(lyrics: Sequence[LyricSegment], duration: float) -> List[float]:
     """Return lyric *line ends* as the primary physical edit anchors.
 
@@ -1287,6 +1390,20 @@ def _choose_next_lyric_boundary(
     return hard_limit
 
 
+def _assign_random_clip_seeds(shots: Sequence[MusicShot]) -> None:
+    """Assign distinct seeds to unset shots without changing saved/manual seeds."""
+    used = {shot.seed for shot in shots if shot.seed >= 0}
+    rng = random.SystemRandom()
+    for shot in shots:
+        if shot.seed >= 0:
+            continue
+        seed = rng.randint(1, 99_000_000)
+        while seed in used:
+            seed = rng.randint(1, 99_000_000)
+        shot.seed = seed
+        used.add(seed)
+
+
 def build_shot_plan(project: MusicProject) -> List[MusicShot]:
     duration = float(project.analysis.duration or probe_duration(project.audio_path))
     if duration <= 0.05:
@@ -1294,7 +1411,9 @@ def build_shot_plan(project: MusicProject) -> List[MusicShot]:
 
     max_frames = max(MUSIC_FRAME_MIN, int(project.max_frames))
     max_gen_seconds = max_frames / FPS
-    usable_edit_max = max(1.5, max_gen_seconds - project.head_padding - project.tail_padding)
+    usable_edit_max = max_gen_seconds - project.head_padding - project.tail_padding
+    if usable_edit_max < 0.25:
+        raise ValueError("Reduce head/tail padding or increase maximum generated shot length.")
     target_edit = usable_edit_max * 0.90
     lyrics = list(project.lyrics)
     use_lyric_timing = bool(project.whisper_timing_enabled and lyrics)
@@ -1304,10 +1423,18 @@ def build_shot_plan(project: MusicProject) -> List[MusicShot]:
 
     edit_ranges: List[Tuple[float, float]] = []
     cursor = 0.0
-    while cursor < duration - 0.04:
+    dance_recent_frames: List[int] = []
+    dance_grid = _dance_grid(project.analysis.beats) if project.dance_timing else (0.0, 0.0)
+    while cursor < duration - 0.0005:
         hard_limit = min(duration, cursor + usable_edit_max)
         target = min(duration, cursor + target_edit)
-        if use_lyric_timing:
+        if project.dance_timing and dance_grid[0] > 0:
+            end = _choose_next_dance_boundary(cursor, hard_limit, project, dance_grid, lyric_bounds, dance_recent_frames)
+            # Never extend a dance edit beyond its generation budget.
+            end = min(hard_limit, end)
+            if duration <= hard_limit + 1e-7 and duration - end < 1.25:
+                end = duration
+        elif use_lyric_timing:
             end = _choose_next_lyric_boundary(
                 cursor, hard_limit, lyric_bounds, lyric_starts, section_bounds,
                 project.analysis.beats, project, max_frames
@@ -1321,10 +1448,14 @@ def build_shot_plan(project: MusicProject) -> List[MusicShot]:
             )
             if end <= cursor + 1.25 or end > hard_limit + 0.05:
                 end = min(hard_limit, target)
-        if duration - end < 1.0:
+        end = min(hard_limit, end)
+        if duration - end < 1.0 and duration <= hard_limit + 1e-7:
             end = duration
         if end <= cursor + 0.20:
             end = min(duration, cursor + usable_edit_max)
+        if project.dance_timing:
+            dance_recent_frames.append(nearest_generation_frames(
+                end - cursor + min(cursor, project.head_padding) + project.tail_padding, max_frames))
         edit_ranges.append((round(cursor, 3), round(end, 3)))
         cursor = end
 
@@ -1334,7 +1465,7 @@ def build_shot_plan(project: MusicProject) -> List[MusicShot]:
         prev = edit_ranges[-2]
         merged = (prev[0], edit_ranges[-1][1])
         needed = merged[1] - merged[0] + project.head_padding + project.tail_padding
-        if needed <= max_gen_seconds + 0.05:
+        if needed <= max_gen_seconds + 1e-7:
             edit_ranges[-2:] = [merged]
 
     shots: List[MusicShot] = []
@@ -1350,7 +1481,7 @@ def build_shot_plan(project: MusicProject) -> List[MusicShot]:
         # shorter than the MiniMax generation. This is allowed; final trim remains authoritative.
         internal = [
             b for b in all_visual_boundaries
-            if edit_start + 0.30 < b < edit_end - 0.30
+            if frames >= 141 and edit_start + 0.30 < b < edit_end - 0.30
         ]
         lyric_text = _lyrics_overlapping(edit_start, edit_end, lyrics)
         section = _section_at((edit_start + edit_end) * 0.5, project.analysis.sections)
@@ -1368,6 +1499,8 @@ def build_shot_plan(project: MusicProject) -> List[MusicShot]:
                 internal_cuts=internal,
             )
         )
+    if project.random_seed_per_clip:
+        _assign_random_clip_seeds(shots)
     return shots
 
 
@@ -1656,7 +1789,11 @@ def build_h3_reference_prompt(
     sections.append("detailed_description:")
     style = re.sub(r"\s+", " ", project.style_theme.strip()) if project.style_theme.strip() else "cinematic music-video"
     directed_location = str(getattr(shot, "director_location", "") or "").strip()
-    if directed_location:
+    if project.fixed_cast_prompt_mode and backgrounds:
+        location, location_pool_count = backgrounds[0][2].name, 1
+    elif project.randomize_reference_characters and project.single_character_reference_per_clip and backgrounds:
+        location, location_pool_count = backgrounds[0][2].name, 1
+    elif directed_location:
         location, location_pool_count = directed_location, 1
     else:
         location, location_pool_count = _creative_pool_choice(project.locations_world, shot.index, allow_commas=True)
@@ -1672,6 +1809,8 @@ def build_h3_reference_prompt(
         sections.append(f"The target video uses a {style} style.")
 
     shot1: List[str] = ["[Shot 1]"]
+    if shot.frames < 141:
+        shot.internal_cuts = []
     if characters:
         if len(characters) == 1:
             shot1.append(f"The visible character is {labels(characters)}; preserve this character's identity and role.")
@@ -1789,10 +1928,56 @@ def build_h3_reference_prompt(
     else:
         sections.append("The supplied audio is directly reused as the complete music track for this shot. Do not add a separate score, voice, vocalization or replacement music.")
 
-    return "\n".join(x.strip() for x in sections if x and x.strip())
+    return _apply_duplicate_avoidance(project, _apply_phase1_prompt_rules(project, shot, "\n".join(x.strip() for x in sections if x and x.strip())))
+
+_SHORT_CLIP_RULE = "One continuous camera shot throughout the entire clip. No hard cuts, shot changes or scene transitions."
+_DANCE_ACTION_RULE = "Create energetic, natural dance action driven by the music in the referenced environment."
+
+
+def _apply_phase1_prompt_rules(project: MusicProject, shot: MusicShot, prompt: str) -> str:
+    """Apply timing constraints without rebuilding saved Director prompts."""
+    lines = prompt.splitlines()
+    # Remove only our own previously inserted dance rule, so disabling the option
+    # also works on restored prompts without discarding manual story edits.
+    lines = [line for line in lines if line.strip() not in (_DANCE_ACTION_RULE, _SHORT_CLIP_RULE)]
+    if shot.frames < 141:
+        shot.internal_cuts = []
+        # FrameVision's generated internal cut blocks occupy one line each.
+        lines = [line for line in lines if not re.match(r"^\s*\[Shot\s+(?:[2-9]|[1-9]\d+)\]", line, re.I)]
+    rules = []
+    if shot.frames < 141 and _SHORT_CLIP_RULE not in "\n".join(lines):
+        rules.append(_SHORT_CLIP_RULE)
+    if project.instrumental_dance_action and not _clean_whisper_lyric_text(shot.lyrics):
+        rules.append(_DANCE_ACTION_RULE)
+    if rules:
+        pos = next((i + 1 for i, line in enumerate(lines) if line.strip().lower() in ("detailed_description:", "[scene description]")), len(lines))
+        lines[pos:pos] = rules
+    return "\n".join(lines)
+
+
+_DUPLICATE_CALLOUTS = (
+    r"The visible characters? (?:is|are) <Subject \d+>(?:, <Subject \d+>)*; preserve (?:this character's identity and role|their identities and roles)\.",
+    r"Place the character action inside <Subject \d+>(?:, <Subject \d+>)* as the referenced background/location; preserve the environment but do not create a second person from it\.",
+    r"Use <Subject \d+>(?:, <Subject \d+>)* only as props/objects where relevant to the action\.",
+    r"Apply <Subject \d+>(?:, <Subject \d+>)* only as visual style/mood guidance\.",
+    r"Use <Picture \d+>(?:, <Picture \d+>)* for the specified composition/framing purpose\.",
+)
+
+
+def _apply_duplicate_avoidance(project, prompt):
+    if not project.help_avoid_duplicates:
+        return prompt
+    lines = prompt.splitlines()
+    for i, line in enumerate(lines):
+        if re.match(r"^\s*\[Shot\s+\d+\]", line, re.I):
+            for pattern in _DUPLICATE_CALLOUTS:
+                line = re.sub(pattern + r"[ \t]*", "", line, flags=re.I)
+            lines[i] = line
+    return "\n".join(lines)
+
 
 def build_default_prompt(project: MusicProject, shot: MusicShot) -> str:
-    return build_h3_reference_prompt(project, shot, _selected_refs_for_shot(project, shot))
+    return build_h3_reference_prompt(project, shot, [] if _generation_reference_mode(project) else _selected_refs_for_shot(project, shot))
 
 
 def _migrate_saved_creative_pool_prompt(project: MusicProject, shot: MusicShot, saved_prompt: str) -> str:
@@ -1842,12 +2027,12 @@ def build_generation_prompt(project: MusicProject, shot: MusicShot, selected_ref
     """
     saved_prompt = (shot.prompt or "").strip()
     if saved_prompt:
-        migrated_prompt = _migrate_saved_creative_pool_prompt(project, shot, saved_prompt)
+        migrated_prompt = _apply_phase1_prompt_rules(project, shot, _migrate_saved_creative_pool_prompt(project, shot, saved_prompt))
         if migrated_prompt != saved_prompt:
             # Persist the repaired prompt so the Director view, retries, queue sidecar
             # and subsequent saves all agree on the exact prompt used for generation.
             shot.prompt = migrated_prompt
-        return migrated_prompt
+        return _apply_duplicate_avoidance(project, migrated_prompt)
     prompt = build_h3_reference_prompt(project, shot, selected_refs)
     shot.prompt = prompt
     return prompt
@@ -1919,6 +2104,386 @@ def _randomized_character_reference_names(project: MusicProject, shot: MusicShot
     return stream[offset:offset + count]
 
 
+def _randomized_single_reference_per_kind_names(project: MusicProject, shot: MusicShot, names: Sequence[str], enabled: Sequence[ReferenceAsset]) -> List[str]:
+    """Pick one rotating/random reference for each represented role/type.
+
+    This is active only when both reference randomization and the one-ref-per-type
+    cap are enabled.  Each role gets its own deterministic shuffled deck, so a
+    Background / Location pool cycles through every candidate before repeating.
+    The saved reference_random_seed keeps rebuilds/retries reproducible.
+    """
+    ordered = []
+    for name in names:
+        if name and name not in ordered:
+            ordered.append(name)
+    if not (bool(getattr(project, "randomize_reference_characters", False)) and bool(getattr(project, "single_character_reference_per_clip", False))):
+        return ordered
+
+    kind_by_name = {r.name: _normalise_reference_kind(r.kind) for r in enabled if r.name}
+    try:
+        base_seed = int(getattr(project, "reference_random_seed", -1))
+    except Exception:
+        base_seed = -1
+    if base_seed < 0:
+        base_seed = random.SystemRandom().randint(0, 2_147_483_647)
+        try:
+            project.reference_random_seed = int(base_seed)
+        except Exception:
+            pass
+    try:
+        shot_index = max(1, int(getattr(shot, "index", 1) or 1))
+    except Exception:
+        shot_index = 1
+
+    by_kind: Dict[str, List[str]] = {}
+    kind_order: List[str] = []
+    for name in ordered:
+        kind = kind_by_name.get(name, "Other")
+        if kind not in by_kind:
+            by_kind[kind] = []
+            kind_order.append(kind)
+        if name not in by_kind[kind]:
+            by_kind[kind].append(name)
+
+    result: List[str] = []
+    offset = shot_index - 1
+    for kind in kind_order:
+        candidates = by_kind[kind]
+        if not candidates:
+            continue
+        if len(candidates) == 1:
+            result.append(candidates[0])
+            continue
+        round_no, position = divmod(offset, len(candidates))
+        deck = list(candidates)
+        random.Random(f"{base_seed}:role:{kind}:round:{round_no}:{len(candidates)}").shuffle(deck)
+        result.append(deck[position])
+    return result
+
+
+def _subject_key(path):
+    return os.path.normcase(os.path.abspath(str(path)))
+
+
+def _read_saved_subject_description(path):
+    """None means no valid saved description; an empty string is a saved clear."""
+    try:
+        data = json.loads(Path(path).with_suffix(".json").read_text(encoding="utf-8"))
+        if data.get("subject_description_asset", Path(path).name) != Path(path).name:
+            return None
+        value = data.get("subject_description")
+        return value if isinstance(value, str) else None
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def _read_subject_description(path):
+    return _read_saved_subject_description(path) or ""
+
+
+def _save_subject_description(path, description):
+    sidecar = Path(path).with_suffix(".json")
+    data = json.loads(sidecar.read_text(encoding="utf-8")) if sidecar.exists() else {}
+    if not isinstance(data, dict):
+        raise ValueError("Existing JSON is not an object; cannot safely update it.")
+    owner = data.get("subject_description_asset")
+    if owner and owner != Path(path).name:
+        raise ValueError(f"This JSON description already belongs to {owner}.")
+    data["subject_description_asset"] = Path(path).name
+    data["subject_description"] = description
+    tmp = sidecar.with_name(sidecar.name + ".subject.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, sidecar)
+
+
+def _generation_subject_rows(project, mode, paths):
+    if mode == "refpacks":
+        try:
+            from helpers.refpacks import expand, header
+        except ModuleNotFoundError:
+            from refpacks import expand, header
+        return [(str(p), header(p)[0]["role"]) for p in expand(paths)]
+    rows = []
+    for path in paths:
+        p = Path(path)
+        with p.open("rb") as f:
+            size = int.from_bytes(f.read(8), "little")
+            if not 0 < size <= 16 * 1024 * 1024:
+                raise ValueError(f"Invalid RefMod header: {path}")
+            meta = json.loads(f.read(size)).get("__metadata__", {})
+        raw = meta.get("refmod_meta") or meta.get("audio_refmod_meta")
+        info = json.loads(raw) if raw else json.loads(p.with_suffix(".json").read_text(encoding="utf-8"))
+        rows.append((str(p), "Audio" if info.get("kind") == "audio" else "Character"))
+    return rows
+
+
+def _generation_description_lines(project, mode, paths):
+    lines = []
+    if mode == "refpacks":
+        try:
+            from helpers.refpacks import plan
+        except ModuleNotFoundError:
+            from refpacks import plan
+        mapping, _, _ = plan(paths, "", False, False, 0, 0, 1)
+        rows = [(str(path), f"<{label}>" if label.startswith("Subject ") else ", ".join(markers))
+                for path, meta, entries, label, markers in mapping]
+    else:
+        counts = {"Subject": 0, "Audio": 0}
+        rows = []
+        for path, role in _generation_subject_rows(project, mode, paths):
+            alias = "Subject" if role == "Character" else "Audio"
+            counts[alias] += 1
+            rows.append((path, f"<{alias} {counts[alias]}>"))
+    for path, label in rows:
+        desc = _read_subject_description(path)
+        desc = re.sub(r"\s+", " ", desc).strip()
+        if desc:
+            lines.append(f"{label}: {desc}")
+    return lines
+
+
+def _insert_generation_descriptions(project, mode, paths, prompt):
+    # Separate managed section so manual Director subject definitions remain untouched.
+    prompt = re.sub(r"(?im)^\[SUBJECT DESCRIPTIONS\][ \t]*\n[\s\S]*?(?=^\[[^\n]+\][ \t]*$|\Z)", "", prompt)
+    lines = _generation_description_lines(project, mode, paths)
+    if not lines:
+        return prompt
+    return "[SUBJECT DESCRIPTIONS]\n" + "\n".join(lines) + "\n\n" + prompt
+
+
+def _generation_reference_mode(project: MusicProject) -> str:
+    if getattr(project, "use_generation_refpacks", False):
+        return "refpacks"
+    if getattr(project, "use_generation_refmods", False):
+        return "refmods"
+    return ""
+
+
+def _generation_asset_paths(project, mode, paths):
+    # Expand bundles before applying project-local selection so individual members
+    # can be disabled or removed without changing the original bundle.
+    if mode == "refpacks" and paths:
+        try:
+            from helpers.refpacks import expand
+        except ModuleNotFoundError:
+            from refpacks import expand
+        paths = [str(p) for p in expand(paths)]
+    excluded = set(project.generation_reference_disabled.get(mode, [])) | set(project.generation_reference_removed.get(mode, []))
+    return [str(p) for p in paths if _subject_key(p) not in excluded]
+
+
+def _randomized_generation_paths(project, shot, mode, paths):
+    """Resolve a repeatable shuffled turn-taking deck per role, before slot numbering."""
+    if project.fixed_cast_prompt_mode:
+        groups = {}
+        for path, role in _generation_subject_rows(project, mode, paths):
+            groups.setdefault(role, []).append(path)
+        locations = groups.get("Location", [])
+        if locations:
+            chosen = locations[(max(1, int(getattr(shot, "index", 1))) - 1) % len(locations)]
+            return [p for p in paths if p not in locations or p == chosen]
+        return paths
+    if not getattr(project, "randomize_reference_characters", False):
+        return paths
+    seed = int(getattr(project, "reference_random_seed", -1))
+    if seed < 0:
+        seed = random.SystemRandom().randint(0, 2_147_483_647)
+        project.reference_random_seed = seed
+    index = max(1, int(getattr(shot, "index", 1)))
+    single = bool(getattr(project, "single_character_reference_per_clip", False))
+    groups = {}
+    for path, role in _generation_subject_rows(project, mode, paths):
+        groups.setdefault(role, []).append(path)
+    chosen = set()
+    for role, pool in groups.items():
+        # Without the per-role cap, keep supporting locations, props, outfits and audio.
+        if role != "Character" and not single:
+            chosen.update(_subject_key(p) for p in pool)
+            continue
+        deck, round_no, picked = [], 0, []
+        for number in range(1, index + 1):
+            count = 1 if single or len(pool) == 1 else random.Random(f"{seed}:{mode}:{role}:count:{number}").randint(1, 2)
+            picked = []
+            while len(picked) < count:
+                if not deck:
+                    deck = list(pool)
+                    random.Random(f"{seed}:{mode}:{role}:round:{round_no}").shuffle(deck)
+                    round_no += 1
+                # At a round boundary do not select the same asset twice in one shot.
+                position = next(i for i, path in enumerate(deck) if path not in picked)
+                picked.append(deck.pop(position))
+        chosen.update(_subject_key(p) for p in picked)
+    # Preserve the pool's submission order. The compiler rebuilds local Subject/Picture/Audio IDs.
+    return [p for p in paths if _subject_key(p) in chosen]
+
+
+def _selected_generation_assets(project: MusicProject, shot=None):
+    mode = _generation_reference_mode(project)
+    cfg = project.advanced_reference_settings
+    if not mode:
+        return mode, [], 0
+    paths = [str(p) for p in (cfg.get(mode) or []) if str(p).strip()]
+    if not paths:
+        raise ValueError(f"Create/select {'RefPacks' if mode == 'refpacks' else 'RefMods'} using the Advanced references controls first.")
+    paths = _generation_asset_paths(project, mode, paths)
+    if not paths:
+        raise ValueError("No enabled references in Music Clip Creator. Restore or enable references, or turn off the reference mode.")
+    for path in paths:
+        if not Path(path).is_file():
+            raise ValueError(f"Selected reference is missing: {path}")
+    paths = list(dict.fromkeys(paths))
+    paths = _randomized_generation_paths(project, shot, mode, paths)
+    if mode == "refpacks":
+        try:
+            from helpers.refpacks import plan
+        except ModuleNotFoundError:
+            from refpacks import plan
+        _, _, counts = plan(paths, "", bool(cfg.get("refpack_auto_outfit", True)), False, 0, 0, 1)
+        return mode, paths, counts["audio"]
+    if len(paths) > 8:
+        raise ValueError("Select no more than 8 RefMods.")
+    voice_count = 0
+    for path in paths:
+        p = Path(path)
+        if p.suffix.lower() != ".safetensors":
+            raise ValueError(f"Invalid RefMod: {path}")
+        with p.open("rb") as f:
+            size = int.from_bytes(f.read(8), "little")
+            if not 0 < size <= 16 * 1024 * 1024:
+                raise ValueError(f"Invalid RefMod header: {path}")
+            meta = json.loads(f.read(size)).get("__metadata__", {})
+        raw = meta.get("refmod_meta") or meta.get("audio_refmod_meta")
+        if raw:
+            info = json.loads(raw)
+        elif p.with_suffix(".json").is_file():
+            info = json.loads(p.with_suffix(".json").read_text(encoding="utf-8"))
+        else:
+            raise ValueError(f"Missing RefMod metadata: {path}")
+        if info.get("kind") not in ("image", "video", "audio"):
+            raise ValueError(f"Unsupported RefMod kind: {path}")
+        voice_count += int(info.get("kind") == "audio")
+    if voice_count + 1 > 3:
+        raise ValueError("At most two audio RefMods can accompany the locked song.")
+    return mode, paths, voice_count
+
+
+def _apply_generation_cast_direction(project, shot, prompt, mode, paths):
+    """Bind this shot's selected cast to scene action using job-local subject IDs."""
+    subjects, extras = [], []
+    if mode == "refpacks":
+        try:
+            from helpers.refpacks import plan
+        except ModuleNotFoundError:
+            from refpacks import plan
+        mapping, _, _ = plan(paths, "", False, False, 0, 0, 1)
+        for path, meta, entries, label, markers in mapping:
+            role = meta["role"]
+            if role == "Character":
+                subjects.append(f"<{label}>")
+            elif role == "Location":
+                extras.append(f"Stage the scene inside {label}; preserve its environment and layout.")
+            elif role == "Motion":
+                extras.append(f"Use {label} for the requested movement, not its original identity or background.")
+            elif role == "Item":
+                extras.append(f"Integrate {label} as a physical object when appropriate to the scene.")
+    elif mode == "refmods":
+        for path in paths:
+            p = Path(path)
+            with p.open("rb") as f:
+                size = int.from_bytes(f.read(8), "little")
+                meta = json.loads(f.read(size)).get("__metadata__", {})
+            raw = meta.get("refmod_meta") or meta.get("audio_refmod_meta")
+            info = json.loads(raw) if raw else json.loads(p.with_suffix(".json").read_text(encoding="utf-8"))
+            if info.get("kind") in ("image", "video"):
+                # The worker numbers visual mods independently of audio mods.
+                name = re.sub(r"[<>\[\]\r\n]", " ", str(info.get("name") or p.stem)).strip()
+                subjects.append(f"<Subject {len(subjects)+1}> ({name})")
+    # Remove only our generated lines so rebuilding/queueing is idempotent.
+    prompt = re.sub(r"(?im)^Cast direction(?: \(automatic\))?[ \t]*:[^\n]*\n?", "", prompt)
+    header = re.search(r"(?im)^\[SCENE DESCRIPTION\][ \t]*$", prompt)
+    if not header:
+        return prompt
+    end = re.search(r"(?m)^\[[^\n]+\][ \t]*$", prompt[header.end():])
+    scene = prompt[header.end():header.end()+end.start()] if end else prompt[header.end():]
+    lines = []
+    if subjects and not re.search(r"(?i)<?\bSubject\s+\d+\b>?", scene):
+        cast = ", ".join(subjects)
+        action = "perform the requested dance action together" if (project.instrumental_dance_action and not _clean_whisper_lyric_text(shot.lyrics)) else "take part in the requested scene action in their appropriate roles"
+        if len(subjects) == 1:
+            action = "performs the requested dance action" if (project.instrumental_dance_action and not _clean_whisper_lyric_text(shot.lyrics)) else "takes part in the requested scene action"
+            lines.append(f"{cast} is the featured character and {action}. Preserve this character's distinct identity and appearance; integrate the character into the described setting instead of reproducing character reference backgrounds.")
+        else:
+            lines.append(f"{cast} are all present in the same scene and {action}. Preserve each distinct identity and appearance; integrate them into the described setting instead of reproducing character reference backgrounds.")
+        camera = re.search(r"(?im)^Camera choreography:\s*(.*)$", scene)
+        if len(subjects)>1 and not (camera and re.search(r"(?i)\b(wide|establishing|aerial|overhead|group shot)\b", camera.group(1))):
+            seed = f"{getattr(project, 'project_id', '')}:{getattr(shot, 'seed', -1)}:{shot.index}"
+            focus = random.Random(seed).choice(subjects)
+            lines.append(f"Give {focus} the main camera emphasis while the remaining cast continues the scene nearby; do not remove them from the setting. Respect the requested framing and camera movement.")
+    lines.extend(extras)
+    if lines:
+        prompt = prompt[:header.end()] + "\nCast direction: " + " ".join(lines) + prompt[header.end():]
+    return prompt
+
+
+def _music_reference_payload(project: MusicProject, prompt: str, selected, shot=None):
+    if _generation_reference_mode(project) and project.use_tela:
+        raise ValueError("Tela supports ordinary image references only. Select Comfy for RefPacks/RefMods.")
+    mode, paths, audio_offset = _selected_generation_assets(project, shot)
+    if not mode:
+        return prompt, [arg for ref in selected for arg in ("--ref-image", ref.path)]
+    # FrameVision uses colon-delimited sections; compile into GrizzlyMax format.
+    if re.search(r"(?i)<(?:Subject|Picture)\s+\d+>", prompt):
+        raise ValueError("Existing image/subject IDs may refer to a different cast. Rebuild prompts before using advanced references.")
+    prompt = re.sub(r"(?im)^subject_definitions:\s*$", "[SUBJECTS]", prompt)
+    # The empty-image FrameVision builder defines the song, not visual subjects.
+    prompt = re.sub(r"(?im)^\[SUBJECTS\][ \t]*\n([\s\S]*?)(?=^visual_text_policy:|^summary:|\Z)", lambda m: "[AUDIO AND PROJECT RULES]\n" + m.group(1), prompt)
+    prompt = re.sub(r"(?im)^detailed_description:\s*$", "[SCENE DESCRIPTION]", prompt)
+    prompt = re.sub(r"(?im)^(visual_text_policy|summary|retention_analysis|soundscape|audio_description):[ \t]*$", lambda m: "["+m.group(1).replace("_", " ").upper()+"]", prompt)
+    # Old image-mode Director prompts must not silently address different people.
+    # New pack/mod plans have empty image and subject sections by design.
+    pattern = r"(?im)^\[(?:REFERENCE IMAGES|REFERENCES|SUBJECTS)\][ \t]*\n(.*?)(?=^\[[^\n]+\][ \t]*$|\Z)"
+    pattern = pattern.replace("(.*?)", r"([\s\S]*?)")
+    if any(m.group(1).strip() for m in re.finditer(pattern, prompt)):
+        raise ValueError("This Director prompt contains existing reference definitions. Rebuild prompts for the selected reference mode, or remove the old reference/subject definitions manually.")
+    prompt = re.sub(pattern, "", prompt).strip()
+    if shot is not None:
+        prompt = _apply_generation_cast_direction(project, shot, prompt, mode, paths)
+    prompt = re.sub(r"(?im)^\[SUBJECT DESCRIPTIONS\][ \t]*\n[\s\S]*?(?=^\[[^\n]+\][ \t]*$|\Z)", "", prompt)
+    # Music Creator's Audio 1 always means the locked song, even if packs/voice mods precede it.
+    prompt = re.sub(r"(?i)<?\bAudio\s+1\b>?", f"<Audio {audio_offset + 1}>", prompt)
+    cfg = project.advanced_reference_settings
+    if mode == "refmods":
+        args = [arg for path in paths for arg in ("--refmod", path)]
+        if cfg.get("refmod_qwen_vision", False):
+            args.append("--refmod-qwen-vision")
+        return _insert_generation_descriptions(project, mode, paths, prompt).replace("[SUBJECT DESCRIPTIONS]", "[SUBJECTS]"), args
+    try:
+        from helpers.refpacks import plan
+    except ModuleNotFoundError:
+        from refpacks import plan
+    # Keep Music Creator's style, scene and soundscape blocks intact rather than
+    # nesting a complete structured prompt inside the compiler's scene block.
+    _, compiled, _ = plan(paths, prompt, bool(cfg.get("refpack_auto_outfit", True)), False, 0, 0, 1)
+    prefix, separator, body = compiled.partition("[SCENE DESCRIPTION]\n")
+    if separator and re.search(r"(?im)^\[SCENE DESCRIPTION\]", body):
+        compiled = prefix + body
+    for line in _generation_description_lines(project, mode, paths):
+        label, _, detail = line.partition(": ")
+        # Keep the compiler's explicit picture-to-subject bindings, adding the
+        # description to the same definition instead of defining subjects twice.
+        if label.startswith("<Subject "):
+            pattern = r"(?m)^" + re.escape(label) + r" is the character shown in [^\n]+$"
+            compiled, found = re.subn(pattern, lambda m: m.group(0) + " " + detail, compiled, count=1)
+            if found:
+                continue
+        compiled = compiled.replace("[SUBJECTS]\n", "[SUBJECTS]\n" + line + "\n", 1)
+    # Already compiled and validated; prevent the worker compiling it a second time.
+    plan(paths, compiled, False, True, 0, 0, 1)
+    return compiled, [arg for path in paths for arg in ("--refpack", path)] + ["--refpack-raw"]
+
+
+
+
 def auto_assign_references(project: MusicProject, shot: MusicShot) -> List[str]:
     """Conservative first-pass router with optional per-shot random character refs.
 
@@ -1931,6 +2496,15 @@ def auto_assign_references(project: MusicProject, shot: MusicShot) -> List[str]:
     source_refs = project.references if unlimited_pool else project.references[:9]
     enabled = [r for r in source_refs if r.enabled and Path(r.path).is_file()]
     randomize_chars = bool(getattr(project, "randomize_reference_characters", False))
+    if project.fixed_cast_prompt_mode:
+        backgrounds = [r.name for r in enabled if _normalise_reference_kind(r.kind) == "Background / Location"]
+        others = [r.name for r in enabled if _normalise_reference_kind(r.kind) != "Background / Location"]
+        chosen = list(dict.fromkeys(others))[:8 if backgrounds else 9]
+        if backgrounds:
+            chosen.append(backgrounds[(max(1, shot.index)-1) % len(backgrounds)])
+        return list(dict.fromkeys(chosen))[:9]
+    if randomize_chars and project.single_character_reference_per_clip:
+        return _randomized_single_reference_per_kind_names(project, shot, [r.name for r in enabled], enabled)[:9]
     blob = " ".join((shot.prompt, shot.lyrics, project.characters_subjects, project.main_idea)).lower()
     chosen: List[str] = []
     for ref in enabled:
@@ -2389,12 +2963,140 @@ def _recreate_output_path(raw_dir: Path, shot_index: int) -> Tuple[Path, bool]:
     return candidate, True
 
 
+def _music_tela_backend():
+    # Use FrameVision's existing native backend, including its model/quant validation.
+    path = ROOT / "runtime" / "fv_tela" / "backend.py"
+    if not path.is_file():
+        raise RuntimeError("FrameVision Tela backend missing: " + str(path))
+    spec = importlib.util.spec_from_file_location("fv_music_native_tela", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError("Could not load FrameVision Tela backend.")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _tela_snapshot(project):
+    backend = _music_tela_backend()
+    saved = dict(project.tela_settings_snapshot or {})
+    settings = {**backend.DEFAULT, **saved}
+    # Music project controls are authoritative, including for old snapshots.
+    settings.update(steps=int(project.steps), cfg=float(project.cfg),
+                    shift=f"{float(project.shift):g}/{float(project.audio_shift):g}")
+    if not saved.get("ref_checkpoint") or not Path(saved["ref_checkpoint"]).is_file():
+        if not saved.get("music_local_controls") or not saved.get("ref_checkpoint"):
+            settings["ref_checkpoint"] = backend.native_checkpoint("Ref2VA")
+    settings["scheduler"] = saved.get("scheduler", "Native") if saved.get("music_local_controls") else "Native"
+    settings["sampler"] = "euler"
+    settings["ref_lora"] = str(project.turbo_lora_path or "").strip()
+    settings["lora_strength"] = float(project.turbo_lora_strength)
+    if not settings["ref_lora"] and saved.get("auto_pika", True):
+        candidates = []
+        for folder in (LORA_MODELS_DIR, ROOT / "models/tela/models/loras", ROOT / "models/tela/models/lora"):
+            if folder.is_dir():
+                candidates.extend(x for x in folder.rglob("*.safetensors") if "pika" in x.name.lower() and "ref" in x.name.lower())
+        if candidates:
+            settings["ref_lora"] = str(sorted(candidates, key=lambda x: str(x).lower())[0].resolve())
+        else:
+            raise ValueError("Pika Ref2VA LoRA not found. Browse to it under Turbo / speed LoRA, or disable Auto Pika to render without it.")
+    settings["extra_loras"] = []
+    for path, weight in ((project.extra_lora1_path, project.extra_lora1_strength), (project.extra_lora2_path, project.extra_lora2_strength)):
+        if path and float(weight):
+            settings["extra_loras"].append((path, float(weight)))
+    settings["extra_loras"].extend(_music_additional_loras(project))
+    return settings
+
+
+def _music_additional_loras(project):
+    result = []
+    for line in project.additional_loras.splitlines():
+        if not line.strip():
+            continue
+        path, sep, strength = line.rpartition("|")
+        if not sep:
+            path, strength = line, "1"
+        path = Path(path.strip().strip('"')).expanduser()
+        weight = float(strength.strip())
+        if not math.isfinite(weight) or not -10 <= weight <= 10:
+            raise ValueError("Invalid LoRA strength: " + line)
+        if weight == 0:
+            continue
+        if not path.is_file():
+            raise ValueError("Missing additional LoRA: " + str(path))
+        result.append((str(path.resolve()), weight))
+    return result
+
+
+def _append_music_engine_options(args, project):
+    for key in ("sampler", "scheduler"):
+        value = getattr(project, key).strip()
+        if value and value != "Default":
+            args += ["--" + key, value]
+    for key, flag in (("text_encoder_model", "--text-encoder"), ("video_vae_model", "--video-vae"), ("audio_vae_model", "--audio-vae")):
+        value = getattr(project, key).strip()
+        if value:
+            path = Path(value)
+            if not path.is_file():
+                raise RuntimeError("Selected model missing: " + value)
+            args += [flag, str(path.resolve())]
+    if project.sol_attention:
+        args += ["--sol-attention"]
+    if project.sla_attention:
+        args += ["--sla-attention"]
+    if project.spectrum:
+        args += ["--spectrum"]
+
+
+def _append_more_music_loras(args, project):
+    for path, weight in _music_additional_loras(project):
+        args += ["--lora", path, "--lora-strength", str(weight)]
+
+
+def _music_explicit_checkpoint(project):
+    if project.ref2va_model.strip() and not project.use_hybrid_model:
+        path = Path(project.ref2va_model)
+        if not path.is_file():
+            raise RuntimeError("Selected Ref2VA checkpoint missing: " + str(path))
+        return path.resolve()
+    return None
+
+
+def _music_tela_command(project, shot, width, height, prompt, selected, audio_chunk, out_path):
+    backend = _music_tela_backend()
+    settings = _tela_snapshot(project)
+    if (shot.frames - 5) % 17 or width % 32 or height % 32:
+        raise ValueError("Tela requires 17k+5 frames and dimensions divisible by 32.")
+    refs = [str(Path(ref.path).resolve()) for ref in selected]
+    audio = str(Path(audio_chunk).resolve())
+    # The source song is Audio 1, both a Ref2VA reference and the target audio.
+    # Keep one native render per music shot, with no overlapping temporal windows.
+    settings.update(mode="Ref2VA", prompt=prompt, width=width, height=height,
+                    frames=shot.frames, seed=shot.seed, references=refs + [audio],
+                    reference_sizes={}, audio=audio, window=0, overlap=0,
+                    output=str(out_path.parent), output_file=str(out_path))
+    settings["extra_loras"] = list(settings.get("extra_loras") or [])
+    cmd, actual_out, seed = backend.command(settings)
+    if Path(actual_out).resolve() != out_path.resolve() or int(seed) != int(shot.seed):
+        raise RuntimeError("Tela command output/seed mismatch.")
+    if cmd.count("--ref") != len(refs) + 1:
+        raise RuntimeError("Tela reference count mismatch.")
+    env = backend.env(settings)
+    ff = ffmpeg_path(); fp = ffprobe_path()
+    if not ff or not fp:
+        raise RuntimeError("FFmpeg and FFprobe required for Tela music generation.")
+    env["PATH"] = os.pathsep.join([str(Path(ff).resolve().parent), str(Path(fp).resolve().parent), env.get("PATH", "")])
+    env["TELA_OUTPUT_DIR"] = str(out_path.parent)
+    return cmd, env, int(settings.get("steps", backend.DEFAULT["steps"]))
+
+
 def _generation_task(progress, project: MusicProject, shot_indices: List[int]) -> List[Dict[str, Any]]:
     global _ACTIVE_GENERATION_PROCESS
     _GENERATION_CANCEL.clear()
-    if not MINIMAX_PY.is_file():
+    if project.use_tela:
+        _tela_snapshot(project)
+    if not project.use_tela and not MINIMAX_PY.is_file():
         raise RuntimeError(f"MiniMax environment Python not found. Checked: {MINIMAX_ENV / 'python.exe'} and {MINIMAX_ENV / 'Scripts' / 'python.exe'}")
-    if not GENERATE_REF.is_file():
+    if not project.use_tela and not GENERATE_REF.is_file():
         raise RuntimeError("MiniMax Ref2VA launcher not found: helpers/generate_ref.py")
     if not Path(project.audio_path).is_file():
         raise RuntimeError("The project song file is missing.")
@@ -2409,7 +3111,7 @@ def _generation_task(progress, project: MusicProject, shot_indices: List[int]) -
     width, height = RESOLUTION_PRESETS[project.resolution][project.aspect]
     refs_by_name = {r.name: r for r in project.references if r.enabled and Path(r.path).is_file()}
     hybrid_checkpoint: Optional[Path] = None
-    if project.use_hybrid_model:
+    if not project.use_tela and project.use_hybrid_model:
         hybrid = Path(str(project.hybrid_model_path or "").strip())
         if hybrid.is_file():
             hybrid_checkpoint = hybrid.resolve()
@@ -2419,12 +3121,14 @@ def _generation_task(progress, project: MusicProject, shot_indices: List[int]) -
                 progress(f"Music clip: saved hybrid path unavailable; using detected hybrid {hybrid_checkpoint.name}")
             else:
                 progress(f"__MINIMAX_HYBRID_FALLBACK__|{hybrid}")
-    else:
+    elif not project.use_tela:
         # New SparseRef/hybrid checkpoints are valid Ref2VA music backends even though
         # the legacy Ref2VA filename validator does not recognize them. Prefer one when present.
         hybrid_checkpoint = _find_music_hybrid_checkpoint()
         if hybrid_checkpoint is not None:
             progress(f"Music clip: using detected hybrid Ref2VA checkpoint {hybrid_checkpoint.name}")
+    if not project.use_tela:
+        hybrid_checkpoint = _music_explicit_checkpoint(project) or hybrid_checkpoint
     results: List[Dict[str, Any]] = []
     targets = [s for s in project.shots if s.index in shot_indices]
     for pos, shot in enumerate(targets, start=1):
@@ -2448,65 +3152,74 @@ def _generation_task(progress, project: MusicProject, shot_indices: List[int]) -
             # Last-resort safety: Ref2VA music shots should not silently ignore all images.
             selected_names = [next(iter(refs_by_name))]
         selected = [refs_by_name[n] for n in selected_names[:9]]
-        selected, ref_cleanup_notes = _prepare_music_generation_references(project, selected, out_dir)
+        selected, ref_cleanup_notes = ([], []) if _generation_reference_mode(project) else _prepare_music_generation_references(project, selected, out_dir)
         for note in ref_cleanup_notes:
             progress(f"Shot {shot.index}: {note}")
+        if _generation_reference_mode(project):
+            selected = []
         generation_prompt = build_generation_prompt(project, shot, selected)
+        generation_prompt, reference_args = _music_reference_payload(project, generation_prompt, selected, shot)
         shot.generation_prompt = generation_prompt
         (raw_dir / f"shot_{shot.index:03d}_prompt.txt").write_text(generation_prompt, encoding="utf-8")
         _persist_project_manifest(project, snapshot_assets=False)
-        cmd = [
-            str(MINIMAX_PY), "-u", str(GENERATE_REF),
-            "--prompt", generation_prompt,
-            "--width", str(width), "--height", str(height),
-            "--frames", str(shot.frames), "--steps", "10",
-            "--cfg", str(project.cfg), "--seed", str(shot.seed),
-            "--shift", str(project.shift), "--audio-shift", str(project.audio_shift),
-            "--ref-image-size", project.ref_image_size,
-            "--ref-audio", str(audio_chunk),
-            "--lock-source-audio-index", "1",
-            "--output", str(out_path),
-        ]
-        if hybrid_checkpoint is not None:
-            cmd += ["--ref2va-checkpoint", str(hybrid_checkpoint)]
-        if project.vram_manager_enabled:
-            cmd += ["--vram-manager-auto" if project.vram_auto_bypass else "--vram-manager"]
-            cmd += [
-                "--vram-residency-engine", str(project.vram_residency_engine or "static"),
-                "--vram-runtime-free-gb", str(float(project.vram_runtime_free_gb)),
-                "--vram-text-headroom-gb", str(float(project.vram_text_headroom_gb)),
-                "--vram-diffusion-headroom-gb", str(float(project.vram_diffusion_headroom_gb)),
-                "--vram-offload-chunk-mb", str(int(project.vram_offload_chunk_mb)),
-                "--vram-max-resident-weights-gb", str(float(project.vram_max_resident_weights_gb)),
-                "--vram-block-check-interval", str(int(project.vram_block_check_interval)),
-                "--vram-async-streams", str(int(project.vram_async_streams)),
-                "--vram-video-vae-reserve-gb", str(float(project.vram_video_vae_reserve_gb)),
-                "--vram-audio-vae-reserve-gb", str(float(project.vram_audio_vae_reserve_gb)),
-                "--vram-residency-target-free-gb", str(float(project.vram_residency_target_free_gb)),
-                "--vram-residency-warmup-blocks", str(int(project.vram_residency_warmup_blocks)),
-                "--vram-residency-refill-interval", str(int(project.vram_residency_refill_interval)),
+        launch_env = os.environ.copy()
+        launch_cwd = ROOT
+        if project.use_tela:
+            cmd, launch_env, _ = _music_tela_command(project, shot, width, height, generation_prompt, selected, audio_chunk, out_path)
+            launch_cwd = Path(cmd[0]).parent
+        else:
+            cmd = [
+                str(MINIMAX_PY), "-u", str(GENERATE_REF),
+                "--prompt", generation_prompt,
+                "--width", str(width), "--height", str(height),
+                "--frames", str(shot.frames), "--steps", str(project.steps),
+                "--cfg", str(project.cfg), "--seed", str(shot.seed),
+                "--shift", str(project.shift), "--audio-shift", str(project.audio_shift),
+                "--ref-image-size", project.ref_image_size,
+                "--ref-audio", str(audio_chunk),
+                "--lock-source-audio-index", "1",
+                "--output", str(out_path),
             ]
-            cmd += ["--vram-residency-fill" if project.vram_residency_fill else "--no-vram-residency-fill"]
-        if project.sage_attention:
-            cmd += ["--sage-attention"]
-        # Music workflow quality preset: Turbo at 10 steps with SLA + Spectrum Forecasting.
-        cmd += ["--sla-attention", "--spectrum"]
-        turbo_lora = str(project.turbo_lora_path or "").strip()
-        turbo_path = Path(turbo_lora) if turbo_lora else None
-        if turbo_path is None or not turbo_path.is_file():
-            detected_turbo = _find_music_turbo_lora()
-            if detected_turbo is not None:
-                turbo_path = detected_turbo
-                project.turbo_lora_path = str(detected_turbo)
-                progress(f"Music clip: using detected Turbo LoRA {detected_turbo.name}")
-            elif turbo_lora:
-                raise RuntimeError(f"Turbo LoRA not found: {turbo_lora}")
-        if turbo_path is not None and turbo_path.is_file():
-            cmd += ["--lora", str(turbo_path.resolve()), "--lora-strength", str(float(project.turbo_lora_strength))]
-        _append_optional_music_loras(cmd, project)
-        for ref in selected:
-            cmd += ["--ref-image", ref.path]
+            if hybrid_checkpoint is not None:
+                cmd += ["--ref2va-checkpoint", str(hybrid_checkpoint)]
+            if project.vram_manager_enabled:
+                cmd += ["--vram-manager-auto" if project.vram_auto_bypass else "--vram-manager"]
+                cmd += [
+                    "--vram-residency-engine", str(project.vram_residency_engine or "static"),
+                    "--vram-runtime-free-gb", str(float(project.vram_runtime_free_gb)),
+                    "--vram-text-headroom-gb", str(float(project.vram_text_headroom_gb)),
+                    "--vram-diffusion-headroom-gb", str(float(project.vram_diffusion_headroom_gb)),
+                    "--vram-offload-chunk-mb", str(int(project.vram_offload_chunk_mb)),
+                    "--vram-max-resident-weights-gb", str(float(project.vram_max_resident_weights_gb)),
+                    "--vram-block-check-interval", str(int(project.vram_block_check_interval)),
+                    "--vram-async-streams", str(int(project.vram_async_streams)),
+                    "--vram-video-vae-reserve-gb", str(float(project.vram_video_vae_reserve_gb)),
+                    "--vram-audio-vae-reserve-gb", str(float(project.vram_audio_vae_reserve_gb)),
+                    "--vram-residency-target-free-gb", str(float(project.vram_residency_target_free_gb)),
+                    "--vram-residency-warmup-blocks", str(int(project.vram_residency_warmup_blocks)),
+                    "--vram-residency-refill-interval", str(int(project.vram_residency_refill_interval)),
+                ]
+                cmd += ["--vram-residency-fill" if project.vram_residency_fill else "--no-vram-residency-fill"]
+            if project.sage_attention:
+                cmd += ["--sage-attention"]
+            _append_music_engine_options(cmd, project)
+            turbo_lora = str(project.turbo_lora_path or "").strip()
+            turbo_path = Path(turbo_lora) if turbo_lora else None
+            if turbo_path is None or not turbo_path.is_file():
+                detected_turbo = _find_music_turbo_lora()
+                if detected_turbo is not None:
+                    turbo_path = detected_turbo
+                    project.turbo_lora_path = str(detected_turbo)
+                    progress(f"Music clip: using detected Turbo LoRA {detected_turbo.name}")
+                elif turbo_lora:
+                    raise RuntimeError(f"Turbo LoRA not found: {turbo_lora}")
+            if turbo_path is not None and turbo_path.is_file():
+                cmd += ["--lora", str(turbo_path.resolve()), "--lora-strength", str(float(project.turbo_lora_strength))]
+            _append_optional_music_loras(cmd, project)
+            _append_more_music_loras(cmd, project)
+            cmd += reference_args
         # Ref2VA only requires at least one reference. The song chunk already fills that requirement.
+        out_path.with_suffix(".generation.json").write_text(json.dumps({"backend": "Tela" if project.use_tela else "Comfy", "command": cmd}, ensure_ascii=False, indent=2), encoding="utf-8")
         stamp = time.strftime("%Y%m%d_%H%M%S")
         log_path = logs_dir / f"minimax_music_clip_{stamp}_shot{shot.index:03d}.log"
         original_seed = int(shot.seed)
@@ -2517,7 +3230,7 @@ def _generation_task(progress, project: MusicProject, shot_indices: List[int]) -
         cancelled_attempt = False
 
         with log_path.open("w", encoding="utf-8", errors="replace") as log:
-            log.write("MiniMax Music Clip Creator - Ref2VA shot log\n")
+            log.write(f"MiniMax Music Clip Creator - {'Tela' if project.use_tela else 'Comfy'} Ref2VA shot log\n")
             log.write(f"Shot: {shot.index}\n")
             log.write(f"MiniMax Python: {MINIMAX_PY}\n")
             log.write(f"Working directory: {ROOT}\n")
@@ -2545,13 +3258,15 @@ def _generation_task(progress, project: MusicProject, shot_indices: List[int]) -
                     progress(f"Shot {shot.index}: first attempt failed; retrying once with random seed {attempt_seed}...")
                     log.write(f"\n===== AUTOMATIC RETRY 1/1 | new seed {attempt_seed} =====\n")
 
+                if attempt == 2:
+                    out_path.with_suffix(".generation.json").write_text(json.dumps({"backend": "Tela" if project.use_tela else "Comfy", "command": cmd}, ensure_ascii=False, indent=2), encoding="utf-8")
                 log.write(f"Attempt {attempt}/2 seed: {attempt_seed}\n")
                 log.write("Command: " + subprocess.list2cmdline(cmd) + "\n\n")
                 log.flush()
                 cp = subprocess.Popen(
                     cmd,
-                    cwd=str(ROOT),
-                    env=os.environ.copy(),
+                    cwd=str(launch_cwd),
+                    env=launch_env,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
                     text=True, encoding="utf-8", errors="replace",
@@ -2615,7 +3330,7 @@ def _generation_task(progress, project: MusicProject, shot_indices: List[int]) -
                 if _GENERATION_CANCEL.is_set():
                     cancelled_attempt = True
                     break
-                if rc == 0 and out_path.is_file():
+                if rc == 0 and out_path.is_file() and out_path.stat().st_size > 0:
                     success = True
                     break
 
@@ -2797,7 +3512,8 @@ def _assembly_task(progress, project: MusicProject) -> str:
     cmd = [
         ffmpeg, "-y", "-i", str(video_only), "-i", project.audio_path,
         "-map", "0:v:0", "-map", "1:a:0",
-        "-c:v", "copy", "-c:a", "aac", "-b:a", "256k",
+        *(["-vf", "scale=iw*2:ih*2:flags=lanczos", "-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p"] if project.use_lanczos_x2_upsampling else ["-c:v", "copy"]),
+        "-c:a", "aac", "-b:a", "256k",
         str(final),
     ]
     cp = subprocess.run(
@@ -2806,22 +3522,6 @@ def _assembly_task(progress, project: MusicProject) -> str:
     )
     if cp.returncode != 0 or not final.is_file():
         raise RuntimeError("Final mux failed:\n" + (cp.stderr or cp.stdout or ""))
-
-    if bool(getattr(project, "use_hypir_x1_upscale", False)) or bool(getattr(project, "use_lanczos_x2_upsampling", False)):
-        try:
-            try:
-                from helpers.musicclip_postprocess import postprocess_music_video
-            except Exception:
-                from musicclip_postprocess import postprocess_music_video
-            postprocess_music_video(
-                str(final),
-                use_hypir_x1=bool(getattr(project, "use_hypir_x1_upscale", False)),
-                use_lanczos_x2=bool(getattr(project, "use_lanczos_x2_upsampling", False)),
-                ffmpeg=ffmpeg,
-                progress=progress,
-            )
-        except Exception as exc:
-            raise RuntimeError(f"Final video upscale/restoration failed: {exc}") from exc
 
     progress(f"Saved final music video: {final}")
     # The WAV chunks are permanent project assets now: they are required to reopen
@@ -2854,6 +3554,13 @@ class MiniMaxMusicClipWidget(QWidget):
         self.project_path = ""
         self.worker: Optional[FunctionWorker] = None
         self._autosave_last_text = ""
+        self._autosave_ready = False
+        self._folder_history = {}
+        try:
+            data = json.loads(_read_text_tolerant(FOLDER_HISTORY_PATH))
+            if isinstance(data, dict): self._folder_history = data
+        except Exception:
+            pass
         self._one_click_active = False
         self._assistant_emitted_clip_paths = set()
         self._hybrid_fallback_announced = False
@@ -2902,7 +3609,7 @@ class MiniMaxMusicClipWidget(QWidget):
         # key-based project state after that pass, before the 1.5 s autosave can
         # accidentally persist values injected into the wrong controls.
         QTimer.singleShot(0, self._startup_reassert_project_state)
-        QTimer.singleShot(250, self._startup_reassert_project_state)
+        QTimer.singleShot(250, self._finish_startup_restore)
 
     def _emit_music_clip_event(self, event_type: str, **payload) -> None:
         """Best-effort event bridge for assistant/hidden launches."""
@@ -3055,9 +3762,15 @@ class MiniMaxMusicClipWidget(QWidget):
             "edit_camera": "minimax_music_camera_choreography",
             "check_auto_fill_locations": "minimax_music_auto_fill_locations",
             "check_auto_fill_camera": "minimax_music_auto_fill_camera",
+            "check_fixed_cast_prompt": "minimax_music_fixed_cast_prompt_mode",
+            "check_help_avoid_duplicates": "minimax_music_help_avoid_duplicates",
+            "check_single_character_ref": "minimax_music_single_character_reference_per_clip",
             "check_randomize_ref_characters": "minimax_music_randomize_ref_characters",
             "check_unlimited_random_refs": "minimax_music_unlimited_random_refs",
             "spin_sensitivity": "minimax_music_beat_sensitivity",
+            "check_dance_timing": "minimax_music_dance_timing",
+            "check_random_seed_per_clip": "minimax_music_random_seed_per_clip",
+            "check_instrumental_dance_action": "minimax_music_instrumental_dance_action",
             "check_whisper_timing": "minimax_music_whisper_timing",
             "check_visible_lyric_subtitles": "minimax_music_visible_lyrics",
             "combo_resolution": "minimax_music_resolution",
@@ -3067,6 +3780,28 @@ class MiniMaxMusicClipWidget(QWidget):
             "spin_tail": "minimax_music_tail_padding",
             "spin_snap": "minimax_music_phrase_snap",
             "spin_steps": "minimax_music_steps",
+            "check_tela": "minimax_music_use_tela",
+            "combo_tela_scheduler": "minimax_music_combo_tela_scheduler",
+            "edit_tela_knots": "minimax_music_edit_tela_knots",
+            "check_tela_spark": "minimax_music_check_tela_spark",
+            "combo_tela_cache": "minimax_music_combo_tela_cache",
+            "check_tela_pika": "minimax_music_check_tela_pika",
+            "edit_tela_checkpoint": "minimax_music_edit_tela_checkpoint",
+            "check_tela_experimental": "minimax_music_check_tela_experimental",
+            "advanced_mode": "minimax_music_advanced_mode",
+            "advanced_paths": "minimax_music_advanced_paths",
+            "advanced_auto_outfit": "minimax_music_advanced_auto_outfit",
+            "advanced_qwen": "minimax_music_advanced_qwen",
+            "refs_table": "minimax_music_refs_table",
+
+            "combo_sampler": "minimax_music_sampler",
+            "combo_scheduler": "minimax_music_scheduler",
+            "check_sol": "minimax_music_sol_attention",
+            "edit_additional_loras": "minimax_music_additional_loras",
+            "edit_ref2va_model": "minimax_music_ref2va_model",
+            "edit_text_encoder_model": "minimax_music_text_encoder_model",
+            "edit_video_vae_model": "minimax_music_video_vae_model",
+            "edit_audio_vae_model": "minimax_music_audio_vae_model",
             "spin_cfg": "minimax_music_cfg",
             "spin_shift": "minimax_music_shift",
             "spin_audio_shift": "minimax_music_audio_shift",
@@ -3084,7 +3819,6 @@ class MiniMaxMusicClipWidget(QWidget):
             "check_sage": "minimax_music_sage_attention",
             "check_sla": "minimax_music_sla_attention",
             "check_spectrum": "minimax_music_spectrum",
-            "check_hypir_x1_upscale": "minimax_music_hypir_x1",
             "check_lanczos_x2_upsampling": "minimax_music_lanczos_x2",
             "check_framevision_queue": "minimax_music_framevision_queue",
         }
@@ -3102,6 +3836,47 @@ class MiniMaxMusicClipWidget(QWidget):
             self._sync_ui_from_project()
         except Exception:
             pass
+
+    def _finish_startup_restore(self):
+        self._startup_reassert_project_state()
+        self._autosave_ready = True
+        self._write_autosave(force=True)
+
+    def _dialog_start(self, key, fallback=""):
+        for value in (self._folder_history.get(key), fallback, str(ROOT)):
+            if not value: continue
+            path = Path(str(value)).expanduser()
+            if path.is_file(): path = path.parent
+            if path.is_dir(): return str(path)
+        return str(ROOT)
+
+    def _remember_dialog(self, key, selected, directory=False):
+        if not selected: return
+        path = Path(selected) if directory else Path(selected).parent
+        if not path.is_dir(): return
+        self._folder_history[key] = str(path)
+        try:
+            FOLDER_HISTORY_PATH.parent.mkdir(parents=True, exist_ok=True)
+            tmp = FOLDER_HISTORY_PATH.with_name(FOLDER_HISTORY_PATH.name + "." + uuid.uuid4().hex + ".tmp")
+            tmp.write_text(json.dumps(self._folder_history, indent=2, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, FOLDER_HISTORY_PATH)
+        except OSError as exc:
+            print(f"[music clip] Folder history save failed: {exc}", file=sys.stderr)
+
+    def _pick_file(self, key, title, fallback, filters):
+        result = QFileDialog.getOpenFileName(self, title, self._dialog_start(key, fallback), filters)
+        self._remember_dialog(key, result[0])
+        return result
+
+    def _pick_files(self, key, title, fallback, filters):
+        result = QFileDialog.getOpenFileNames(self, title, self._dialog_start(key, fallback), filters)
+        if result[0]: self._remember_dialog(key, result[0][0])
+        return result
+
+    def _pick_directory(self, key, title, fallback):
+        result = QFileDialog.getExistingDirectory(self, title, self._dialog_start(key, fallback))
+        self._remember_dialog(key, result, directory=True)
+        return result
 
     # ---- UI construction ----
     def _build_ui(self) -> None:
@@ -3360,20 +4135,55 @@ class MiniMaxMusicClipWidget(QWidget):
             body,
         )
         info.setWordWrap(True); lay.addWidget(info)
+        advanced = QGroupBox("Advanced references (Comfy only)", body)
+        adv = QVBoxLayout(advanced)
+        self.advanced_mode = QComboBox(advanced)
+        self.advanced_mode.addItems(["Ordinary images", "RefPacks", "RefMods"])
+        adv.addWidget(self.advanced_mode)
+        self.advanced_paths = QPlainTextEdit(advanced)
+        self.advanced_paths.setPlaceholderText("One enabled asset path per line. Ordinary images are kept separately.")
+        self.advanced_paths.setMaximumHeight(110)
+        adv.addWidget(self.advanced_paths)
+        buttons = QHBoxLayout()
+        for text, callback in (("Add packs/mods…", self._add_advanced_refs), ("Restore from Generation…", self._restore_advanced_refs), ("Validate", self._validate_advanced_refs)):
+            button = QPushButton(text, advanced)
+            button.clicked.connect(callback)
+            buttons.addWidget(button)
+        adv.addLayout(buttons)
+        self.advanced_auto_outfit = QCheckBox("RefPack automatic outfit", advanced)
+        self.advanced_auto_outfit.setChecked(True)
+        self.advanced_qwen = QCheckBox("RefMod Qwen vision", advanced)
+        adv.addWidget(self.advanced_auto_outfit)
+        adv.addWidget(self.advanced_qwen)
+        hint = QLabel("Choose Comfy, then rebuild prompts after changing reference mode or assets. Tela cannot consume packs/mods. Remove a path to exclude it from this project; original files are untouched.", advanced)
+        hint.setWordWrap(True)
+        adv.addWidget(hint)
+        lay.addWidget(advanced)
+        self.advanced_mode.currentIndexChanged.connect(self._advanced_mode_changed)
+        self.check_fixed_cast_prompt = QCheckBox("Fixed cast", body)
+        self.check_fixed_cast_prompt.setToolTip("Keep every enabled cast/prop/style reference, rotate one location per shot. Overrides automatic Director reference selection and randomization; rebuild prompts to apply.")
+        lay.addWidget(self.check_fixed_cast_prompt)
+        self.check_help_avoid_duplicates = QCheckBox("Help avoid duplicates", body)
+        self.check_help_avoid_duplicates.setToolTip("Remove repeated generated reference callouts from shot descriptions while retaining subject definitions and lyric directions. Rebuild prompts after disabling.")
+        lay.addWidget(self.check_help_avoid_duplicates)
         self.check_randomize_ref_characters = QCheckBox("Randomize reference characters per clip", body)
         self.check_randomize_ref_characters.setToolTip(
-            "When enabled, each shot automatically picks a random subset of enabled Character references. "
+            "When enabled, automatic reference selection overrides the Director reference assignments. Each shot picks a random subset of enabled Character references. "
             "The shot uses either 1 or 2 character refs at a time (or fewer when fewer are available). "
-            "When disabled, character references are still rotated in a stable round-robin order so later references are not ignored. "
+            "When disabled, the existing Director assignments or fallback round-robin selection are retained. "
             "Backgrounds, style refs and other non-character references keep their normal behavior. Rebuild prompts or create a new plan to refresh assignments."
         )
 
         lay.addWidget(self.check_randomize_ref_characters)
+        self.check_single_character_ref = QCheckBox("Use only 1 ref per role per clip", body)
+        self.check_single_character_ref.setToolTip("With randomization enabled, cycle through one reference per role (Character, Location, Prop, Style, etc.). Overrides Director reference selection. Rebuild prompts to apply.")
+        lay.addWidget(self.check_single_character_ref)
+        self.check_fixed_cast_prompt.toggled.connect(self._update_unlimited_random_ref_controls)
         self.check_unlimited_random_refs = QCheckBox("Unlimited random refs", body)
         self.check_unlimited_random_refs.setToolTip(
             "Only available while random reference characters are enabled. Removes the 9-image project-pool limit, "
             "allows loading a whole folder, and cycles through the complete enabled Character pool without repeats "
-            "before starting a newly shuffled round. Each individual MiniMax shot still receives only 1 or 2 random Character refs."
+            "before starting a newly shuffled round. Each individual MiniMax shot receives at most 9 images; normally 1 or 2 random Character refs, or one per role with the new option."
         )
         self.check_unlimited_random_refs.setVisible(False)
         lay.addWidget(self.check_unlimited_random_refs)
@@ -3387,11 +4197,11 @@ class MiniMaxMusicClipWidget(QWidget):
             "If MODNet is unavailable the helper falls back to BiRefNet. Background / Location and Style / Mood refs stay untouched."
         )
         lay.addWidget(self.check_remove_ref_backgrounds)
-        self.refs_table = QTableWidget(0, 6, body)
+        self.refs_table = QTableWidget(0, 7, body)
         # Put the useful editable fields first. Long filenames/paths are supporting
         # metadata and must never consume the reference tab at the expense of role
         # and identity/purpose descriptions.
-        self.refs_table.setHorizontalHeaderLabels(["Use", "Preview", "Reference role", "Character / image description", "Name", "Path"])
+        self.refs_table.setHorizontalHeaderLabels(["Use", "Preview", "Reference role", "Character / image description", "Name", "Path", "Save"])
         header = self.refs_table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.ResizeToContents)
         header.setSectionResizeMode(1, QHeaderView.Fixed)
@@ -3403,6 +4213,8 @@ class MiniMaxMusicClipWidget(QWidget):
         header.resizeSection(4, 180)
         header.setSectionResizeMode(5, QHeaderView.Fixed)
         header.resizeSection(5, 150)
+        header.setSectionResizeMode(6, QHeaderView.ResizeToContents)
+        self.refs_table.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.refs_table.setWordWrap(True)
         self.refs_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.refs_table.setMinimumHeight(320)
@@ -3413,11 +4225,101 @@ class MiniMaxMusicClipWidget(QWidget):
         self.btn_add_ref_folder.setToolTip("Add every supported image in a folder to the unlimited random Character reference pool.")
         self.btn_add_ref_folder.setVisible(False)
         self.btn_remove_ref = QPushButton("Remove selected", self.page_refs)
-        row.addWidget(self.btn_add_ref); row.addWidget(self.btn_add_ref_folder); row.addWidget(self.btn_remove_ref); row.addStretch(1)
+        row.addWidget(self.btn_add_ref); row.addWidget(self.btn_add_ref_folder); row.addWidget(self.btn_remove_ref)
+        self.btn_select_all_refs = QPushButton("Select all", self.page_refs)
+        self.btn_clear_refs = QPushButton("Clear list", self.page_refs)
+        self.btn_restore_descriptions = QPushButton("Reload saved descriptions", self.page_refs)
+        self.btn_select_all_refs.clicked.connect(self.refs_table.selectAll)
+        self.btn_clear_refs.clicked.connect(self._clear_reference_list)
+        self.btn_restore_descriptions.clicked.connect(self._reload_reference_descriptions)
+        for button in (self.btn_select_all_refs, self.btn_clear_refs, self.btn_restore_descriptions):
+            row.addWidget(button)
+        row.addStretch(1)
         outer.addLayout(row)
         self.btn_add_ref.clicked.connect(self._add_reference)
         self.btn_add_ref_folder.clicked.connect(self._add_reference_folder)
         self.btn_remove_ref.clicked.connect(self._remove_reference)
+
+    def _pull_advanced_refs(self):
+        mode = ("", "refpacks", "refmods")[self.advanced_mode.currentIndex()]
+        cfg = self.project.advanced_reference_settings
+        previous = _generation_reference_mode(self.project)
+        if previous:
+            cfg[previous] = list(dict.fromkeys(x.strip() for x in self.advanced_paths.toPlainText().splitlines() if x.strip()))
+        self.project.use_generation_refpacks = mode == "refpacks"
+        self.project.use_generation_refmods = mode == "refmods"
+        cfg["refpack_auto_outfit"] = self.advanced_auto_outfit.isChecked()
+        cfg["refmod_qwen_vision"] = self.advanced_qwen.isChecked()
+
+    def _sync_advanced_refs(self):
+        mode = _generation_reference_mode(self.project)
+        self.advanced_mode.blockSignals(True)
+        self.advanced_mode.setCurrentIndex(("", "refpacks", "refmods").index(mode))
+        self.advanced_mode.blockSignals(False)
+        cfg = self.project.advanced_reference_settings
+        self.advanced_paths.setPlainText("\n".join(cfg.get(mode, [])))
+        self.advanced_paths.setEnabled(bool(mode))
+        self.advanced_auto_outfit.setChecked(bool(cfg.get("refpack_auto_outfit", True)))
+        self.advanced_qwen.setChecked(bool(cfg.get("refmod_qwen_vision", False)))
+
+    def _advanced_mode_changed(self, *_):
+        self._pull_advanced_refs()
+        self._sync_advanced_refs()
+
+    def _add_advanced_refs(self):
+        self._pull_advanced_refs()
+        mode = _generation_reference_mode(self.project)
+        if not mode:
+            QMessageBox.information(self, "Advanced references", "Select RefPacks or RefMods first.")
+            return
+        paths, _ = self._pick_files(mode, "Select advanced reference assets", str(ROOT / "models"), "All files (*)" if mode == "refpacks" else "RefMods (*.safetensors)")
+        if paths:
+            cfg = self.project.advanced_reference_settings
+            cfg[mode] = list(dict.fromkeys(cfg.get(mode, []) + paths))
+            self._sync_advanced_refs()
+            self._write_autosave()
+
+    def _restore_advanced_refs(self):
+        self._pull_advanced_refs()
+        mode = _generation_reference_mode(self.project)
+        if not mode:
+            QMessageBox.information(self, "Advanced references", "Select RefPacks or RefMods first.")
+            return
+        default = ROOT / "presets" / "setsave" / "minimax_h3_gui_last.json"
+        path, _ = self._pick_file("generation_settings", "Select Generation settings JSON", str(default), "JSON (*.json)")
+        if not path:
+            return
+        try:
+            data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+            paths = data.get(mode)
+            if not isinstance(paths, list) or not paths or not all(isinstance(p, str) for p in paths):
+                raise ValueError("No valid " + mode + " path list in this settings file.")
+            cfg = self.project.advanced_reference_settings
+            cfg[mode] = list(dict.fromkeys(paths))
+            for key in ("refpack_auto_outfit", "refmod_qwen_vision"):
+                if key in data: cfg[key] = bool(data[key])
+            self.project.generation_reference_disabled.pop(mode, None)
+            self.project.generation_reference_removed.pop(mode, None)
+            self._sync_advanced_refs()
+            self._write_autosave()
+        except Exception as exc:
+            QMessageBox.warning(self, "Restore advanced references", str(exc))
+
+    def _validate_advanced_refs(self):
+        self._pull_ui()
+        try:
+            if not _generation_reference_mode(self.project):
+                raise ValueError("Select RefPacks or RefMods first.")
+            if self.project.use_tela:
+                raise ValueError("Select Comfy for advanced references.")
+            shots = self.project.shots or [None]
+            for shot in shots:
+                mode, paths, count = _selected_generation_assets(self.project, shot)
+                if shot is not None:
+                    _music_reference_payload(self.project, build_generation_prompt(self.project, shot, []), [], shot)
+            QMessageBox.information(self, "Advanced references", f"Validated {len(shots)} selection(s). Last selection: {len(paths)} assets, {count} additional audio references.")
+        except Exception as exc:
+            QMessageBox.warning(self, "Advanced reference validation", str(exc))
 
     def _build_analysis_tab(self) -> None:
         outer, body, lay = self._scrollable_tab_body(self.page_analysis)
@@ -3426,6 +4328,12 @@ class MiniMaxMusicClipWidget(QWidget):
         self.spin_sensitivity = QSpinBox(box); self.spin_sensitivity.setRange(0, 20); self.spin_sensitivity.setValue(10)
         self.spin_sensitivity.setToolTip("Beat detector sensitivity. 0 = strict/fewer peaks, 10 = normal, 20 = loose/more peaks.")
         form.addRow("Beat sensitivity:", self.spin_sensitivity)
+        self.check_dance_timing = QCheckBox("Dance / beat-priority timing", box)
+        self.check_dance_timing.setToolTip("Prefer a steady beat grid, musical phrasing and varied shot lengths. Falls back to normal planning if no reliable pulse is detected. Rebuild the shot plan to apply.")
+        form.addRow("Music timing:", self.check_dance_timing)
+        self.check_instrumental_dance_action = QCheckBox("Dance action in instrumental clips", box)
+        self.check_instrumental_dance_action.setToolTip("Optional: add dance direction to clips without lyrics. Leave off for cinematic or narrative music videos. Check lyric timing before enabling.")
+        form.addRow("Performance:", self.check_instrumental_dance_action)
         self.check_whisper_timing = QCheckBox("Use Whisper lyrics for shot timing", box)
         self.check_whisper_timing.setChecked(True)
         self.check_whisper_timing.setToolTip(
@@ -3508,9 +4416,13 @@ class MiniMaxMusicClipWidget(QWidget):
 
     def _build_generate_tab(self) -> None:
         outer, body, lay = self._scrollable_tab_body(self.page_generate)
+        self.check_random_seed_per_clip = QCheckBox("Random seed for every clip", body)
+        self.check_random_seed_per_clip.setToolTip("New shots receive distinct random seeds. Saved/manual seeds are preserved; enter -1 to assign a fresh seed before generation. Rebuild the plan for all-new seeds.")
+        lay.addWidget(self.check_random_seed_per_clip)
         self.label_job_seed = QLabel("Job seed: auto (first generation locks one random seed for the whole job). Edit a shot's Seed value below to override it for retries.", body)
         self.label_job_seed.setWordWrap(True)
         lay.addWidget(self.label_job_seed)
+        self.check_random_seed_per_clip.toggled.connect(self._random_seed_mode_changed)
         self.review_table = QTableWidget(0, 6, body)
         self.review_table.setHorizontalHeaderLabels(["#", "Status", "Frames", "Edit range", "Output", "Seed"])
         self.review_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
@@ -3549,6 +4461,26 @@ class MiniMaxMusicClipWidget(QWidget):
         outer, body, lay = self._scrollable_tab_body(self.page_settings)
         gen = QGroupBox("MiniMax generation", body)
         form = QFormLayout(gen)
+        self.check_tela = QCheckBox("Use Tela native backend", gen)
+        self.check_tela.setToolTip("Use FrameVision's installed Tela runtime with editable music project settings. Comfy model and acceleration controls below apply only when Tela is off.")
+        form.addRow("Generation engine:", self.check_tela)
+        self.tela_controls = QGroupBox("Tela native settings", gen)
+        tf = QFormLayout(self.tela_controls)
+        self.combo_tela_scheduler = QComboBox(gen); self.combo_tela_scheduler.addItems(["Native", "Simple", "Beta", "Custom"])
+        self.edit_tela_knots = QLineEdit(gen); self.edit_tela_knots.setPlaceholderText("1,...,0 (Custom only)")
+        self.check_tela_spark = QCheckBox("Enable Spark", gen); self.check_tela_spark.setChecked(True)
+        self.combo_tela_cache = QComboBox(gen); self.combo_tela_cache.addItems(["off", "reuse"])
+        self.check_tela_pika = QCheckBox("Auto-select Pika Ref2VA if Turbo LoRA is empty", gen); self.check_tela_pika.setChecked(True)
+        self.edit_tela_checkpoint = QLineEdit(gen); self.edit_tela_checkpoint.setPlaceholderText("Auto: installed native Ref2VA checkpoint")
+        tr = QHBoxLayout(); tr.addWidget(self.edit_tela_checkpoint, 1)
+        tb = QPushButton("Browse...", gen); tb.clicked.connect(lambda: self._browse_music_model(self.edit_tela_checkpoint, "Tela Ref2VA checkpoint")); tr.addWidget(tb)
+        tc = QPushButton("Clear", gen); tc.clicked.connect(self.edit_tela_checkpoint.clear); tr.addWidget(tc)
+        self.check_tela_experimental = QCheckBox("Allow experimental checkpoints", gen)
+        tf.addRow("Ref2VA checkpoint:", tr); tf.addRow(self.check_tela_experimental)
+        tf.addRow("Tela scheduler:", self.combo_tela_scheduler); tf.addRow("Custom knots:", self.edit_tela_knots)
+        tf.addRow(self.check_tela_spark); tf.addRow("Step cache:", self.combo_tela_cache); tf.addRow(self.check_tela_pika)
+        self.label_tela_snapshot = QLabel("Tela uses the shared steps, CFG, shifts and LoRA controls below.", gen); self.label_tela_snapshot.setWordWrap(True)
+        tf.addRow(self.label_tela_snapshot); form.addRow(self.tela_controls)
         self.combo_resolution = QComboBox(gen); self.combo_resolution.addItems(list(RESOLUTION_PRESETS.keys())); self.combo_resolution.setCurrentText("832 × 480")
         self.combo_aspect = QComboBox(gen); self.combo_aspect.addItems(["16:9", "9:16", "1:1"])
         form.addRow("Resolution:", self.combo_resolution); form.addRow("Aspect ratio:", self.combo_aspect)
@@ -3573,6 +4505,18 @@ class MiniMaxMusicClipWidget(QWidget):
         self.spin_shift = QDoubleSpinBox(gen); self.spin_shift.setRange(0.0, 30.0); self.spin_shift.setValue(12.0); self.spin_shift.setDecimals(2)
         self.spin_audio_shift = QDoubleSpinBox(gen); self.spin_audio_shift.setRange(0.0, 20.0); self.spin_audio_shift.setValue(3.0); self.spin_audio_shift.setDecimals(2)
         form.addRow("Steps:", self.spin_steps); form.addRow("CFG:", self.spin_cfg); form.addRow("Shift:", self.spin_shift); form.addRow("Audio shift:", self.spin_audio_shift)
+        self.combo_sampler = QComboBox(gen); self.combo_sampler.addItems(["Default", "euler", "euler_ancestral", "heun", "dpmpp_2m"]); self.combo_sampler.setEditable(True)
+        self.combo_scheduler = QComboBox(gen); self.combo_scheduler.addItems(["Default", "beta", "simple", "normal", "karras", "sgm_uniform"]); self.combo_scheduler.setEditable(True)
+        form.addRow("Comfy sampler:", self.combo_sampler); form.addRow("Comfy scheduler:", self.combo_scheduler)
+        self._music_model_buttons = []
+        for key, label in (("ref2va_model", "Ref2VA checkpoint"), ("text_encoder_model", "Text encoder"), ("video_vae_model", "Video VAE"), ("audio_vae_model", "Audio VAE")):
+            row = QHBoxLayout(); edit = QLineEdit(gen); edit.setPlaceholderText("Default model if empty")
+            setattr(self, "edit_" + key, edit)
+            browse = QPushButton("Browse...", gen); clear = QPushButton("Clear", gen)
+            self._music_model_buttons.extend([browse, clear])
+            browse.clicked.connect(lambda checked=False, e=edit, l=label: self._browse_music_model(e, l))
+            clear.clicked.connect(edit.clear)
+            row.addWidget(edit, 1); row.addWidget(browse); row.addWidget(clear); form.addRow(label + ":", row)
         self.combo_ref_size = QComboBox(gen); self.combo_ref_size.addItems(["match", "max"]); form.addRow("Reference image size:", self.combo_ref_size)
         lora_row = QHBoxLayout()
         self.edit_turbo_lora = QLineEdit(gen)
@@ -3584,7 +4528,7 @@ class MiniMaxMusicClipWidget(QWidget):
         form.addRow("Turbo / speed LoRA:", lora_row)
         self.btn_turbo_lora.clicked.connect(self._browse_turbo_lora)
 
-        extra_note = QLabel("Two optional MiniMax H3 LoRAs can be stacked on top of the existing Turbo / 4-step LoRA. Maximum total: 3 LoRAs. Strength 0 disables an extra slot.", gen)
+        extra_note = QLabel("Two optional MiniMax H3 LoRAs can be stacked on top of the existing Turbo / 4-step LoRA. More LoRAs can be added below. Strength 0 disables an extra slot.", gen)
         extra_note.setWordWrap(True)
         form.addRow(extra_note)
 
@@ -3611,6 +4555,10 @@ class MiniMaxMusicClipWidget(QWidget):
         self.btn_clear_extra_lora2.clicked.connect(self.edit_extra_lora2.clear)
 
         self.check_hybrid_model = QCheckBox("Use hybrid model", gen)
+        self.edit_additional_loras = QPlainTextEdit(gen)
+        self.edit_additional_loras.setPlaceholderText("Optional extra LoRAs: one path | strength per line")
+        self.edit_additional_loras.setMaximumHeight(100)
+        form.addRow("More LoRAs:", self.edit_additional_loras)
         self.check_hybrid_model.setToolTip("Use one hybrid MiniMax H3 diffusion checkpoint for these Ref2VA music clips instead of the normal Ref2VA checkpoint. This choice is remembered after restart.")
         hybrid_row = QHBoxLayout()
         self.edit_hybrid_model = QLineEdit(gen); self.edit_hybrid_model.setPlaceholderText("Hybrid MiniMax H3 checkpoint (.safetensors)")
@@ -3628,23 +4576,15 @@ class MiniMaxMusicClipWidget(QWidget):
         self.check_sage = QCheckBox("SageAttention", gen)
         self.check_sla = QCheckBox("SLA Attention", gen); self.check_sla.setChecked(True)
         self.check_spectrum = QCheckBox("Spectrum Forecasting", gen); self.check_spectrum.setChecked(True)
-        flags = QHBoxLayout(); flags.addWidget(self.check_vram_manager); flags.addWidget(self.check_vram_auto_bypass); flags.addWidget(self.check_sage); flags.addWidget(self.check_sla); flags.addWidget(self.check_spectrum); flags.addStretch(1)
+        self.check_sol = QCheckBox("SOL Attention", gen)
+        flags = QHBoxLayout(); flags.addWidget(self.check_vram_manager); flags.addWidget(self.check_vram_auto_bypass); flags.addWidget(self.check_sage); flags.addWidget(self.check_sla); flags.addWidget(self.check_spectrum); flags.addWidget(self.check_sol); flags.addStretch(1)
         form.addRow("Acceleration / VRAM:", flags)
 
         post = QGroupBox("Final video upscale / restoration", body)
         post_lay = QVBoxLayout(post)
-        self.check_hypir_x1_upscale = QCheckBox("Use HyPiR x1 Upscale", post)
-        self.check_hypir_x1_upscale.setToolTip("Runs HyPiR at 1x on the assembled final music video. This restores/enhances detail without changing resolution, but it may slightly change face details.")
-        hypir_note = QLabel("May slightly change face details.", post)
-        hypir_note.setWordWrap(True)
         self.check_lanczos_x2_upsampling = QCheckBox("Use Lanczos x2 upsampling", post)
         self.check_lanczos_x2_upsampling.setToolTip("Upsamples the assembled final music video to 2x width and 2x height with FFmpeg Lanczos scaling.")
-        order_note = QLabel("If both are enabled: HyPiR x1 runs first, then Lanczos x2.", post)
-        order_note.setWordWrap(True)
-        post_lay.addWidget(self.check_hypir_x1_upscale)
-        post_lay.addWidget(hypir_note)
         post_lay.addWidget(self.check_lanczos_x2_upsampling)
-        post_lay.addWidget(order_note)
 
         lay.addWidget(gen)
         lay.addWidget(post)
@@ -3655,6 +4595,8 @@ class MiniMaxMusicClipWidget(QWidget):
         ); explanation.setWordWrap(True); lay.addWidget(explanation); lay.addStretch(1)
         self.slider_frames.valueChanged.connect(self._update_frame_label)
         self._update_frame_label()
+        self.check_tela.toggled.connect(self._sync_music_engine_controls)
+        self._sync_music_engine_controls(self.check_tela.isChecked())
 
     # ---- state conversion ----
     def _commit_selected_shot_prompt(self) -> None:
@@ -3676,6 +4618,7 @@ class MiniMaxMusicClipWidget(QWidget):
                 self.shot_table.blockSignals(False)
 
     def _pull_ui(self) -> None:
+        self._pull_advanced_refs()
         # The Director prompt editor is authoritative. Commit it before ANY save,
         # queue, generation, restart autosave, or project-state snapshot.
         self._commit_selected_shot_prompt()
@@ -3690,6 +4633,9 @@ class MiniMaxMusicClipWidget(QWidget):
         self.project.auto_fill_locations = bool(getattr(self, "check_auto_fill_locations", None) and self.check_auto_fill_locations.isChecked())
         self.project.auto_fill_camera = bool(getattr(self, "check_auto_fill_camera", None) and self.check_auto_fill_camera.isChecked())
         self.project.beat_sensitivity = self.spin_sensitivity.value()
+        self.project.dance_timing = self.check_dance_timing.isChecked()
+        self.project.instrumental_dance_action = self.check_instrumental_dance_action.isChecked()
+        self.project.random_seed_per_clip = self.check_random_seed_per_clip.isChecked()
         self.project.whisper_timing_enabled = self.check_whisper_timing.isChecked()
         self.project.visible_lyric_subtitles = self.check_visible_lyric_subtitles.isChecked()
         self.project.resolution = self.combo_resolution.currentText()
@@ -3698,9 +4644,21 @@ class MiniMaxMusicClipWidget(QWidget):
         self.project.head_padding = self.spin_head.value()
         self.project.tail_padding = self.spin_tail.value()
         self.project.phrase_snap_tolerance = self.spin_snap.value()
-        self.project.steps = 10
-        if self.spin_steps.value() != 10:
-            self.spin_steps.setValue(10)
+        self.project.steps = self.spin_steps.value()
+        self.project.use_tela = self.check_tela.isChecked()
+        if hasattr(self, "combo_tela_scheduler"):
+            self.project.tela_settings_snapshot = {**(self.project.tela_settings_snapshot or {}),
+                "music_local_controls": True, "scheduler": self.combo_tela_scheduler.currentText(),
+                "custom_knots": self.edit_tela_knots.text().strip(), "spark": self.check_tela_spark.isChecked(),
+                "cache": self.combo_tela_cache.currentText(), "auto_pika": self.check_tela_pika.isChecked(),
+                "ref_checkpoint": self.edit_tela_checkpoint.text().strip(),
+                "experimental_checkpoint": self.check_tela_experimental.isChecked()}
+        self.project.sampler = self.combo_sampler.currentText().strip() or "Default"
+        self.project.scheduler = self.combo_scheduler.currentText().strip() or "Default"
+        self.project.sol_attention = self.check_sol.isChecked()
+        for key in ("ref2va_model", "text_encoder_model", "video_vae_model", "audio_vae_model"):
+            setattr(self.project, key, getattr(self, "edit_" + key).text().strip())
+        self.project.additional_loras = self.edit_additional_loras.toPlainText().strip()
         self.project.cfg = self.spin_cfg.value()
         self.project.shift = self.spin_shift.value()
         self.project.audio_shift = self.spin_audio_shift.value()
@@ -3717,18 +4675,19 @@ class MiniMaxMusicClipWidget(QWidget):
         self.project.vram_manager_enabled = self.check_vram_manager.isChecked()
         self.project.vram_auto_bypass = self.check_vram_auto_bypass.isChecked()
         self.project.sage_attention = self.check_sage.isChecked()
-        self.project.sla_attention = True
-        self.project.spectrum = True
-        self.check_sla.setChecked(True)
-        self.check_spectrum.setChecked(True)
+        self.project.sla_attention = self.check_sla.isChecked()
+        self.project.spectrum = self.check_spectrum.isChecked()
+        self.project.fixed_cast_prompt_mode = bool(self.check_fixed_cast_prompt.isChecked())
+        self.project.help_avoid_duplicates = bool(self.check_help_avoid_duplicates.isChecked())
+        self.project.single_character_reference_per_clip = bool(self.check_single_character_ref.isChecked())
         self.project.randomize_reference_characters = bool(self.check_randomize_ref_characters.isChecked())
-        self.project.unlimited_random_references = bool(self.project.randomize_reference_characters and self.check_unlimited_random_refs.isChecked())
+        self.project.unlimited_random_references = bool(self.check_unlimited_random_refs.isChecked())
         self.project.use_framevision_queue = bool(self.check_framevision_queue.isChecked())
-        self.project.use_hypir_x1_upscale = bool(getattr(self, "check_hypir_x1_upscale", None) and self.check_hypir_x1_upscale.isChecked())
         self.project.use_lanczos_x2_upsampling = bool(getattr(self, "check_lanczos_x2_upsampling", None) and self.check_lanczos_x2_upsampling.isChecked())
         self.project.references = self._refs_from_table()
 
     def _sync_ui_from_project(self) -> None:
+        self._sync_advanced_refs()
         p = self.project
         self.edit_audio.setText(p.audio_path); self.edit_output.setText(p.output_dir or str(OUTPUT_ROOT)); self.edit_title.setText(p.title)
         self.edit_idea.setPlainText(p.main_idea); self.edit_style.setText(p.style_theme); self.edit_subjects.setPlainText(p.characters_subjects); self.edit_world.setText(p.locations_world); self.edit_camera.setText(p.camera_choreography)
@@ -3737,6 +4696,11 @@ class MiniMaxMusicClipWidget(QWidget):
         if getattr(self, "check_auto_fill_camera", None) is not None:
             self.check_auto_fill_camera.setChecked(bool(getattr(p, "auto_fill_camera", False)))
         self.spin_sensitivity.setValue(p.beat_sensitivity)
+        self.check_dance_timing.setChecked(bool(p.dance_timing))
+        self.check_instrumental_dance_action.setChecked(bool(p.instrumental_dance_action))
+        self.check_random_seed_per_clip.blockSignals(True)
+        self.check_random_seed_per_clip.setChecked(bool(p.random_seed_per_clip))
+        self.check_random_seed_per_clip.blockSignals(False)
         self.check_whisper_timing.setChecked(bool(getattr(p, "whisper_timing_enabled", True)))
         self.check_visible_lyric_subtitles.setChecked(bool(getattr(p, "visible_lyric_subtitles", False)))
         self.combo_resolution.setCurrentText(p.resolution if p.resolution in RESOLUTION_PRESETS else "832 × 480")
@@ -3744,6 +4708,21 @@ class MiniMaxMusicClipWidget(QWidget):
         nearest_idx = min(range(len(MUSIC_FRAME_GRID)), key=lambda i: abs(MUSIC_FRAME_GRID[i] - int(p.max_frames or MUSIC_FRAME_DEFAULT_MAX)))
         self.slider_frames.setValue(nearest_idx)
         self.spin_head.setValue(p.head_padding); self.spin_tail.setValue(p.tail_padding); self.spin_snap.setValue(p.phrase_snap_tolerance)
+        self.check_tela.setChecked(bool(p.use_tela))
+        self.combo_sampler.setCurrentText(p.sampler); self.combo_scheduler.setCurrentText(p.scheduler)
+        self.check_sol.setChecked(bool(p.sol_attention))
+        for key in ("ref2va_model", "text_encoder_model", "video_vae_model", "audio_vae_model"):
+            getattr(self, "edit_" + key).setText(getattr(p, key))
+        self.edit_additional_loras.setPlainText(p.additional_loras)
+        cfg = p.tela_settings_snapshot or {}
+        self.combo_tela_scheduler.setCurrentText(cfg.get("scheduler", "Native"))
+        self.edit_tela_knots.setText(str(cfg.get("custom_knots", "")))
+        self.check_tela_spark.setChecked(bool(cfg.get("spark", True)))
+        self.combo_tela_cache.setCurrentText(cfg.get("cache", "off"))
+        self.check_tela_pika.setChecked(bool(cfg.get("auto_pika", True)))
+        self.edit_tela_checkpoint.setText(str(cfg.get("ref_checkpoint", "")) if cfg.get("music_local_controls") else "")
+        self.check_tela_experimental.setChecked(bool(cfg.get("experimental_checkpoint", False)))
+        self._show_music_tela_snapshot()
         self.spin_steps.setValue(p.steps); self.spin_cfg.setValue(p.cfg); self.spin_shift.setValue(p.shift); self.spin_audio_shift.setValue(p.audio_shift)
         self.combo_ref_size.setCurrentText(p.ref_image_size if p.ref_image_size in ("match", "max") else "match")
         self.edit_turbo_lora.setText(p.turbo_lora_path or "")
@@ -3755,14 +4734,15 @@ class MiniMaxMusicClipWidget(QWidget):
         self.check_hybrid_model.setChecked(bool(getattr(p, "use_hybrid_model", False)))
         self.edit_hybrid_model.setText(str(getattr(p, "hybrid_model_path", "") or ""))
         self.check_vram_manager.setChecked(bool(p.vram_manager_enabled)); self.check_vram_auto_bypass.setChecked(bool(p.vram_auto_bypass)); self.check_sage.setChecked(p.sage_attention); self.check_sla.setChecked(bool(getattr(p, "sla_attention", True))); self.check_spectrum.setChecked(p.spectrum)
+        self.check_fixed_cast_prompt.setChecked(bool(getattr(p, "fixed_cast_prompt_mode", False)))
+        self.check_help_avoid_duplicates.setChecked(bool(getattr(p, "help_avoid_duplicates", False)))
+        self.check_single_character_ref.setChecked(bool(getattr(p, "single_character_reference_per_clip", False)))
         self.check_randomize_ref_characters.setChecked(bool(getattr(p, "randomize_reference_characters", False)))
         self.check_unlimited_random_refs.setChecked(bool(getattr(p, "unlimited_random_references", False)))
         self._update_unlimited_random_ref_controls()
         if getattr(self, "check_remove_ref_backgrounds", None) is not None:
             self.check_remove_ref_backgrounds.setChecked(bool(getattr(p, "remove_reference_backgrounds", True)))
         self.check_framevision_queue.setChecked(bool(getattr(p, "use_framevision_queue", False)))
-        if getattr(self, "check_hypir_x1_upscale", None) is not None:
-            self.check_hypir_x1_upscale.setChecked(bool(getattr(p, "use_hypir_x1_upscale", False)))
         if getattr(self, "check_lanczos_x2_upsampling", None) is not None:
             self.check_lanczos_x2_upsampling.setChecked(bool(getattr(p, "use_lanczos_x2_upsampling", False)))
         self._populate_refs(); self._populate_analysis(); self._populate_shots(); self._populate_review(); self._update_frame_label()
@@ -3778,15 +4758,15 @@ class MiniMaxMusicClipWidget(QWidget):
         for key in simple_fields:
             if key in data:
                 setattr(p, key, data[key])
-        p.references = [ReferenceAsset(**x) for x in data.get("references", []) if isinstance(x, dict)]
-        p.lyrics = [LyricSegment(**x) for x in data.get("lyrics", []) if isinstance(x, dict)]
+        p.references = [ReferenceAsset(**{k: v for k, v in x.items() if k in ReferenceAsset.__dataclass_fields__}) for x in data.get("references", []) if isinstance(x, dict)]
+        p.lyrics = [LyricSegment(**{k: v for k, v in x.items() if k in LyricSegment.__dataclass_fields__}) for x in data.get("lyrics", []) if isinstance(x, dict)]
         a = data.get("analysis") if isinstance(data.get("analysis"), dict) else {}
         p.analysis = AnalysisResult(
             duration=float(a.get("duration", 0.0) or 0.0),
             beats=[Beat(**x) for x in a.get("beats", []) if isinstance(x, dict)],
             sections=[Section(**x) for x in a.get("sections", []) if isinstance(x, dict)],
         )
-        p.shots = [MusicShot(**x) for x in data.get("shots", []) if isinstance(x, dict)]
+        p.shots = [MusicShot(**{k: v for k, v in x.items() if k in MusicShot.__dataclass_fields__}) for x in data.get("shots", []) if isinstance(x, dict)]
         return p
 
     def _ensure_project_output_folder(self, reset_generated_state: bool = True) -> Path:
@@ -3877,6 +4857,7 @@ class MiniMaxMusicClipWidget(QWidget):
         old = self.project
         self.project = MusicProject(output_dir=str(OUTPUT_ROOT))
         for name in (
+            'use_tela', 'tela_settings_snapshot', 'sampler', 'scheduler', 'sol_attention', 'ref2va_model', 'text_encoder_model', 'video_vae_model', 'audio_vae_model', 'additional_loras',
             "resolution", "aspect", "max_frames", "head_padding", "tail_padding",
             "phrase_snap_tolerance", "steps", "cfg", "shift", "audio_shift",
             "ref_image_size", "remove_reference_backgrounds", "turbo_lora_path", "turbo_lora_strength",
@@ -3887,8 +4868,8 @@ class MiniMaxMusicClipWidget(QWidget):
             "vram_offload_chunk_mb", "vram_max_resident_weights_gb", "vram_block_check_interval",
             "vram_async_streams", "vram_video_vae_reserve_gb", "vram_audio_vae_reserve_gb",
             "vram_residency_fill", "vram_residency_target_free_gb", "vram_residency_warmup_blocks",
-            "vram_residency_refill_interval", "sage_attention", "sla_attention", "spectrum", "beat_sensitivity", "whisper_timing_enabled", "visible_lyric_subtitles",
-            "randomize_reference_characters", "unlimited_random_references",
+            "vram_residency_refill_interval", "sage_attention", "sla_attention", "spectrum", "beat_sensitivity", "whisper_timing_enabled", "visible_lyric_subtitles", "dance_timing", "random_seed_per_clip", "instrumental_dance_action",
+            "randomize_reference_characters", "unlimited_random_references", "fixed_cast_prompt_mode", "help_avoid_duplicates", "single_character_reference_per_clip",
         ):
             setattr(self.project, name, getattr(old, name))
         self.project.project_id = ""
@@ -3913,7 +4894,7 @@ class MiniMaxMusicClipWidget(QWidget):
         self._write_autosave(force=True)
 
     def _browse_audio(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "Select master song", "", "Audio (*.wav *.mp3 *.flac *.m4a *.aac *.ogg);;All files (*.*)")
+        path, _ = self._pick_file("song", "Select master song", self.edit_audio.text(), "Audio (*.wav *.mp3 *.flac *.m4a *.aac *.ogg);;All files (*.*)")
         if path:
             self.edit_audio.setText(path)
             if not self.edit_title.text().strip(): self.edit_title.setText(Path(path).stem)
@@ -3937,7 +4918,7 @@ class MiniMaxMusicClipWidget(QWidget):
             self.label_duration.setText(f"Duration: {_fmt_time(dur)} ({dur:.2f} s)" if dur else "Duration: unknown")
 
     def _browse_output(self) -> None:
-        path = QFileDialog.getExistingDirectory(self, "Select project output folder", self.edit_output.text().strip() or str(OUTPUT_ROOT))
+        path = self._pick_directory("output", "Select project output folder", self.edit_output.text().strip() or str(OUTPUT_ROOT))
         if path: self.edit_output.setText(path)
 
     def _save_project(self, force_as: bool = False) -> None:
@@ -3953,7 +4934,7 @@ class MiniMaxMusicClipWidget(QWidget):
 
     def _open_project(self) -> None:
         start_dir = self.project.output_dir if self.project.output_dir and Path(self.project.output_dir).is_dir() else str(OUTPUT_ROOT)
-        folder = QFileDialog.getExistingDirectory(self, "Load MiniMax music job folder", start_dir)
+        folder = self._pick_directory("project", "Load MiniMax music job folder", start_dir)
         if not folder:
             return
         try:
@@ -3981,6 +4962,8 @@ class MiniMaxMusicClipWidget(QWidget):
     def _update_unlimited_random_ref_controls(self, *_args) -> None:
         random_on = bool(getattr(self, "check_randomize_ref_characters", None) and self.check_randomize_ref_characters.isChecked())
         unlimited_on = bool(random_on and getattr(self, "check_unlimited_random_refs", None) and self.check_unlimited_random_refs.isChecked())
+        if getattr(self, "check_single_character_ref", None) is not None:
+            self.check_single_character_ref.setEnabled(random_on and not self.check_fixed_cast_prompt.isChecked())
         if getattr(self, "check_unlimited_random_refs", None) is not None:
             self.check_unlimited_random_refs.setVisible(random_on)
         if getattr(self, "btn_add_ref_folder", None) is not None:
@@ -4003,7 +4986,7 @@ class MiniMaxMusicClipWidget(QWidget):
             norm = os.path.normcase(os.path.abspath(path))
             if norm in existing:
                 continue
-            current.append(ReferenceAsset(name=Path(path).stem, kind="Character", path=str(path)))
+            current.append(ReferenceAsset(name=Path(path).stem, kind="Character", path=str(path), description=_read_subject_description(path)))
             existing.add(norm)
             added += 1
         self.project.references = current
@@ -4012,9 +4995,10 @@ class MiniMaxMusicClipWidget(QWidget):
             self.status.setText("Reference pool is limited to 9. Enable Randomize reference characters and Unlimited random refs to load more.")
         elif added:
             self.status.setText(f"Added {added} reference image{'s' if added != 1 else ''}.")
+        if added: self._write_autosave()
 
     def _add_reference(self) -> None:
-        paths, _ = QFileDialog.getOpenFileNames(self, "Add MiniMax reference images", "", "Images (*.png *.jpg *.jpeg *.webp *.bmp);;All files (*.*)")
+        paths, _ = self._pick_files("reference_images", "Add MiniMax reference images", "", "Images (*.png *.jpg *.jpeg *.webp *.bmp);;All files (*.*)")
         if not paths:
             return
         self._append_reference_paths(paths)
@@ -4022,7 +5006,7 @@ class MiniMaxMusicClipWidget(QWidget):
     def _add_reference_folder(self) -> None:
         if not self._unlimited_random_refs_enabled():
             return
-        folder = QFileDialog.getExistingDirectory(self, "Add random reference folder", "")
+        folder = self._pick_directory("reference_folder", "Add random reference folder", self._folder_history.get("reference_images", ""))
         if not folder:
             return
         root = Path(folder)
@@ -4035,6 +5019,50 @@ class MiniMaxMusicClipWidget(QWidget):
     def _remove_reference(self) -> None:
         rows = sorted({i.row() for i in self.refs_table.selectedIndexes()}, reverse=True)
         for row in rows: self.refs_table.removeRow(row)
+        self.project.references = self._refs_from_table()
+        self._write_autosave()
+
+    def _clear_reference_list(self):
+        if self.refs_table.rowCount() and QMessageBox.question(self, "Clear reference list", "Remove all references from this project? Original images and saved descriptions are kept.", QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes:
+            self.project.references = []
+            self._populate_refs()
+            self.status.setText("References cleared. Rebuild the shot prompts before generating.")
+            self._write_autosave()
+
+    def _reload_reference_descriptions(self):
+        self.project.references = self._refs_from_table()
+        for ref in self.project.references:
+            saved = _read_saved_subject_description(ref.path)
+            if saved is not None:
+                ref.description = saved
+        self._populate_refs()
+        self.status.setText("Saved descriptions reloaded. Rebuild prompts to apply.")
+
+    def _save_reference_row(self, button):
+        for row in range(self.refs_table.rowCount()):
+            if self.refs_table.cellWidget(row, 6) is button:
+                try:
+                    path = self.refs_table.item(row, 5).text()
+                    if not Path(path).is_file():
+                        raise ValueError("Reference image does not exist.")
+                    desc = self.refs_table.item(row, 3).text().strip()
+                    _save_subject_description(path, desc)
+                    self.project.references = self._refs_from_table()
+                    self.status.setText(f"Saved subject description: {Path(path).with_suffix('.json')}")
+                except (OSError, ValueError) as exc:
+                    QMessageBox.warning(self, "Could not save subject description", str(exc))
+                return
+
+    def _reference_role_changed(self, combo, role):
+        source = next((r for r in range(self.refs_table.rowCount()) if self.refs_table.cellWidget(r, 2) is combo), -1)
+        selected = {i.row() for i in self.refs_table.selectedIndexes()}
+        if source in selected:
+            for row in selected - {source}:
+                widget = self.refs_table.cellWidget(row, 2)
+                if isinstance(widget, QComboBox):
+                    widget.blockSignals(True)
+                    widget.setCurrentText(role)
+                    widget.blockSignals(False)
         self.project.references = self._refs_from_table()
 
     def _populate_refs(self) -> None:
@@ -4049,6 +5077,7 @@ class MiniMaxMusicClipWidget(QWidget):
                 preview.setToolTip(ref.path)
             else:
                 preview.setText("No preview")
+                preview.setToolTip("Missing or unreadable reference: " + str(ref.path))
             self.refs_table.setCellWidget(row, 1, preview)
             role_combo = QComboBox(self.refs_table)
             role_combo.addItems(list(REFERENCE_TYPES))
@@ -4058,12 +5087,17 @@ class MiniMaxMusicClipWidget(QWidget):
                 "Style / Mood = visual treatment. Picture / Composition anchor = use the image itself as framing/keyframe/shot-planning guidance."
             )
             self.refs_table.setCellWidget(row, 2, role_combo)
+            role_combo.currentTextChanged.connect(lambda role, combo=role_combo: self._reference_role_changed(combo, role))
             desc_item = QTableWidgetItem(ref.description)
             desc_item.setToolTip(ref.description or "For characters: describe the individual appearance/identity traits that should stay distinct from other refs.")
             self.refs_table.setItem(row, 3, desc_item)
             name_item = QTableWidgetItem(ref.name); name_item.setToolTip(ref.name)
             path_item = QTableWidgetItem(ref.path); path_item.setToolTip(ref.path)
             self.refs_table.setItem(row, 4, name_item); self.refs_table.setItem(row, 5, path_item)
+            save_button = QPushButton("Save", self.refs_table)
+            save_button.setToolTip("Save description beside the image for reuse in other projects.")
+            save_button.clicked.connect(lambda checked=False, button=save_button: self._save_reference_row(button))
+            self.refs_table.setCellWidget(row, 6, save_button)
         self.refs_table.blockSignals(False)
 
     def _refs_from_table(self) -> List[ReferenceAsset]:
@@ -4090,8 +5124,8 @@ class MiniMaxMusicClipWidget(QWidget):
 
         audio = self.edit_audio.text().strip()
         if not audio or not Path(audio).is_file():
-            path, _ = QFileDialog.getOpenFileName(
-                self, "Select master song for the video clip", "",
+            path, _ = self._pick_file(
+                "song", "Select master song for the video clip", self.edit_audio.text(),
                 "Audio (*.wav *.mp3 *.flac *.m4a *.aac *.ogg);;All files (*.*)"
             )
             if not path:
@@ -4390,6 +5424,8 @@ class MiniMaxMusicClipWidget(QWidget):
         dur = a.duration or (probe_duration(self.project.audio_path) if self.project.audio_path else 0.0)
         self.label_duration.setText(f"Duration: {_fmt_time(dur)} ({dur:.2f} s)" if dur else "Duration: not analyzed")
         mode = "Whisper lyric timing" if (self.project.whisper_timing_enabled and self.project.lyrics) else ("Lyrics loaded / default timing" if self.project.lyrics else "Instrumental/default timing")
+        if self.project.dance_timing:
+            mode = "Dance / beat-priority timing"
         self.analysis_summary.setText(f"{mode} • {len(a.beats)} beat candidates • {len(a.sections)} energy sections • {len(self.project.lyrics)} cleaned Whisper phrases")
         self.lyrics_table.setRowCount(0)
         for seg in self.project.lyrics:
@@ -4497,6 +5533,10 @@ class MiniMaxMusicClipWidget(QWidget):
     def _selected_shot_prompt_changed(self) -> None:
         self._commit_selected_shot_prompt()
 
+    def _random_seed_mode_changed(self, checked: bool) -> None:
+        self.project.random_seed_per_clip = bool(checked)
+        self._update_job_seed_label()
+
     def _next_job_seed(self) -> int:
         return random.SystemRandom().randint(0, 2_147_483_647)
 
@@ -4511,6 +5551,9 @@ class MiniMaxMusicClipWidget(QWidget):
         return current
 
     def _prepare_generation_seeds(self, shot_indices: Sequence[int]) -> int:
+        if self.project.random_seed_per_clip:
+            _assign_random_clip_seeds(self.project.shots)
+            return -1
         base_seed = self._ensure_job_seed()
         target_set = {int(x) for x in shot_indices}
         for shot in self.project.shots:
@@ -4537,7 +5580,7 @@ class MiniMaxMusicClipWidget(QWidget):
             self.review_table.blockSignals(True)
             item.setText(str(shot.seed))
             self.review_table.blockSignals(False)
-            QMessageBox.warning(self, "Invalid seed", "Seed must be an integer. Use -1 to follow the job seed.")
+            QMessageBox.warning(self, "Invalid seed", "Seed must be an integer. Use -1 to reset to the current seed mode.")
             return
         if value < -1:
             self.review_table.blockSignals(True)
@@ -4549,11 +5592,14 @@ class MiniMaxMusicClipWidget(QWidget):
         if value >= 0:
             self.status.setText(f"Shot {shot.index} seed override set to {value}.")
         else:
-            self.status.setText(f"Shot {shot.index} will follow the job seed.")
+            self.status.setText(f"Shot {shot.index} will receive a new random seed before generation." if self.project.random_seed_per_clip else f"Shot {shot.index} will follow the job seed.")
         self._update_job_seed_label()
         self._write_autosave(force=True)
 
     def _update_job_seed_label(self) -> None:
+        if self.project.random_seed_per_clip:
+            self.label_job_seed.setText("Random seed for every clip: ON (1–99,000,000). Saved seeds stay fixed; enter -1 for a new seed before generation.")
+            return
         base = getattr(self.project, "job_seed", -1)
         if base is None or int(base) < 0:
             text = "Job seed: auto (first generation locks one random seed for the whole job). Edit a shot's Seed value below to override it for retries."
@@ -4580,6 +5626,8 @@ class MiniMaxMusicClipWidget(QWidget):
                 if shot.status != "Generated":
                     shot.status = "Generated"
                 found += 1
+                continue
+            if shot.status == "Queued" and current is not None:
                 continue
             if expected.is_file():
                 shot.output_path = str(expected)
@@ -4716,9 +5764,11 @@ class MiniMaxMusicClipWidget(QWidget):
         # A retry/recreate must use what is visible in Director right now, not a
         # regenerated project-Idea prompt and not a stale autosave copy.
         self._commit_selected_shot_prompt()
-        if not MINIMAX_PY.is_file():
+        if self.project.use_tela:
+            _tela_snapshot(self.project)
+        if not self.project.use_tela and not MINIMAX_PY.is_file():
             raise RuntimeError(f"MiniMax environment Python not found: {MINIMAX_PY}")
-        if not GENERATE_REF.is_file():
+        if not self.project.use_tela and not GENERATE_REF.is_file():
             raise RuntimeError("MiniMax Ref2VA launcher not found: helpers/generate_ref.py")
         if not Path(self.project.audio_path).is_file():
             raise RuntimeError("The project song file is missing.")
@@ -4728,9 +5778,12 @@ class MiniMaxMusicClipWidget(QWidget):
         audio_dir = out_dir / "audio_chunks"
         raw_dir.mkdir(parents=True, exist_ok=True)
         audio_dir.mkdir(parents=True, exist_ok=True)
-        audio_chunk = audio_dir / f"shot_{shot.index:03d}.wav"
+        audio_chunk = audio_dir / (f"shot_{shot.index:03d}_{uuid.uuid4().hex}.wav" if self.project.use_tela else f"shot_{shot.index:03d}.wav")
         _extract_audio_slice(self.project.audio_path, audio_chunk, shot.generation_start, shot.frames / FPS)
         out_path, used_retry_name = _recreate_output_path(raw_dir, shot.index)
+        if self.project.use_tela and (shot.status == "Queued" or out_path.with_suffix(".generation.json").exists()):
+            out_path = raw_dir / f"shot_{shot.index:03d}_retry_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:8]}.mp4"
+            used_retry_name = True
         if used_retry_name:
             self.status.setText(
                 f"Shot {shot.index}: recreation uses a new output file {out_path.name} so the existing clip can stay open."
@@ -4742,10 +5795,13 @@ class MiniMaxMusicClipWidget(QWidget):
         if not selected_names and refs_by_name:
             selected_names = [next(iter(refs_by_name))]
         selected = [refs_by_name[n] for n in selected_names[:9]]
-        selected, ref_cleanup_notes = _prepare_music_generation_references(self.project, selected, out_dir)
+        selected, ref_cleanup_notes = ([], []) if _generation_reference_mode(self.project) else _prepare_music_generation_references(self.project, selected, out_dir)
         for note in ref_cleanup_notes:
             self.status.setText(f"Shot {shot.index}: {note}")
+        if _generation_reference_mode(self.project):
+            selected = []
         generation_prompt = build_generation_prompt(self.project, shot, selected)
+        generation_prompt, reference_args = _music_reference_payload(self.project, generation_prompt, selected, shot)
         shot.generation_prompt = generation_prompt
 
         # Persist the exact text handed to MiniMax for audit/debugging. This makes it
@@ -4755,68 +5811,79 @@ class MiniMaxMusicClipWidget(QWidget):
         _persist_project_manifest(self.project, snapshot_assets=False)
 
         width, height = RESOLUTION_PRESETS[self.project.resolution][self.project.aspect]
-        args = [
-            "helpers/generate_ref.py",
-            "--prompt", generation_prompt,
-            "--width", str(width), "--height", str(height),
-            "--frames", str(shot.frames), "--steps", "10",
-            "--cfg", str(self.project.cfg), "--seed", str(shot.seed),
-            "--shift", str(self.project.shift), "--audio-shift", str(self.project.audio_shift),
-            "--ref-image-size", self.project.ref_image_size,
-            "--ref-audio", str(audio_chunk),
-            "--lock-source-audio-index", "1",
-            "--output", str(out_path),
-        ]
-        hybrid_override: Optional[Path] = None
-        if self.project.use_hybrid_model:
-            hybrid = Path(str(self.project.hybrid_model_path or "").strip())
-            if hybrid.is_file():
-                hybrid_override = hybrid.resolve()
+        actual_steps = int(self.project.steps)
+        if self.project.use_tela:
+            native, launch_env, actual_steps = _music_tela_command(self.project, shot, width, height, generation_prompt, selected, audio_chunk, out_path)
+            queue_dir = out_dir / "_queue"
+            queue_dir.mkdir(parents=True, exist_ok=True)
+            snapshot = queue_dir / f"tela_shot_{shot.index:03d}_{uuid.uuid4().hex}.json"
+            keys = ("TELA_MODELS", "COMFYUI_MODELS", "TELA_CACHE", "TELA_OUTPUT_DIR", "TELA_OVERWRITE", "NO_COLOR", "PATH")
+            snapshot.write_text(json.dumps({"command": native, "env": {k: launch_env[k] for k in keys if k in launch_env}, "output": str(out_path)}, ensure_ascii=False, indent=2), encoding="utf-8")
+            args = ["helpers/minimax_music_clip.py", "--queue-tela-shot", str(snapshot)]
+        else:
+            args = [
+                "helpers/generate_ref.py",
+                "--prompt", generation_prompt,
+                "--width", str(width), "--height", str(height),
+                "--frames", str(shot.frames), "--steps", str(self.project.steps),
+                "--cfg", str(self.project.cfg), "--seed", str(shot.seed),
+                "--shift", str(self.project.shift), "--audio-shift", str(self.project.audio_shift),
+                "--ref-image-size", self.project.ref_image_size,
+                "--ref-audio", str(audio_chunk),
+                "--lock-source-audio-index", "1",
+                "--output", str(out_path),
+            ]
+            hybrid_override: Optional[Path] = None
+            if self.project.use_hybrid_model:
+                hybrid = Path(str(self.project.hybrid_model_path or "").strip())
+                if hybrid.is_file():
+                    hybrid_override = hybrid.resolve()
+                else:
+                    hybrid_override = _find_music_hybrid_checkpoint()
+                    if hybrid_override is None:
+                        self._notify_hybrid_fallback(str(hybrid))
             else:
                 hybrid_override = _find_music_hybrid_checkpoint()
-                if hybrid_override is None:
-                    self._notify_hybrid_fallback(str(hybrid))
-        else:
-            hybrid_override = _find_music_hybrid_checkpoint()
-        if hybrid_override is not None:
-            args += ["--ref2va-checkpoint", str(hybrid_override)]
-        if self.project.vram_manager_enabled:
-            args += ["--vram-manager-auto" if self.project.vram_auto_bypass else "--vram-manager"]
-            args += [
-                "--vram-residency-engine", str(self.project.vram_residency_engine or "static"),
-                "--vram-runtime-free-gb", str(float(self.project.vram_runtime_free_gb)),
-                "--vram-text-headroom-gb", str(float(self.project.vram_text_headroom_gb)),
-                "--vram-diffusion-headroom-gb", str(float(self.project.vram_diffusion_headroom_gb)),
-                "--vram-offload-chunk-mb", str(int(self.project.vram_offload_chunk_mb)),
-                "--vram-max-resident-weights-gb", str(float(self.project.vram_max_resident_weights_gb)),
-                "--vram-block-check-interval", str(int(self.project.vram_block_check_interval)),
-                "--vram-async-streams", str(int(self.project.vram_async_streams)),
-                "--vram-video-vae-reserve-gb", str(float(self.project.vram_video_vae_reserve_gb)),
-                "--vram-audio-vae-reserve-gb", str(float(self.project.vram_audio_vae_reserve_gb)),
-                "--vram-residency-target-free-gb", str(float(self.project.vram_residency_target_free_gb)),
-                "--vram-residency-warmup-blocks", str(int(self.project.vram_residency_warmup_blocks)),
-                "--vram-residency-refill-interval", str(int(self.project.vram_residency_refill_interval)),
-            ]
-            args += ["--vram-residency-fill" if self.project.vram_residency_fill else "--no-vram-residency-fill"]
-        if self.project.sage_attention:
-            args += ["--sage-attention"]
-        # Music workflow quality preset: Turbo at 10 steps with SLA + Spectrum Forecasting.
-        args += ["--sla-attention", "--spectrum"]
-        turbo_lora = str(self.project.turbo_lora_path or "").strip()
-        turbo_path = Path(turbo_lora) if turbo_lora else None
-        if turbo_path is None or not turbo_path.is_file():
-            detected_turbo = _find_music_turbo_lora()
-            if detected_turbo is not None:
-                turbo_path = detected_turbo
-                self.project.turbo_lora_path = str(detected_turbo)
-                self.edit_turbo_lora.setText(str(detected_turbo))
-            elif turbo_lora:
-                raise RuntimeError(f"Turbo LoRA not found: {turbo_lora}")
-        if turbo_path is not None and turbo_path.is_file():
-            args += ["--lora", str(turbo_path.resolve()), "--lora-strength", str(float(self.project.turbo_lora_strength))]
-        _append_optional_music_loras(args, self.project)
-        for ref in selected:
-            args += ["--ref-image", ref.path]
+            hybrid_override = _music_explicit_checkpoint(self.project) or hybrid_override
+            if hybrid_override is not None:
+                args += ["--ref2va-checkpoint", str(hybrid_override)]
+            if self.project.vram_manager_enabled:
+                args += ["--vram-manager-auto" if self.project.vram_auto_bypass else "--vram-manager"]
+                args += [
+                    "--vram-residency-engine", str(self.project.vram_residency_engine or "static"),
+                    "--vram-runtime-free-gb", str(float(self.project.vram_runtime_free_gb)),
+                    "--vram-text-headroom-gb", str(float(self.project.vram_text_headroom_gb)),
+                    "--vram-diffusion-headroom-gb", str(float(self.project.vram_diffusion_headroom_gb)),
+                    "--vram-offload-chunk-mb", str(int(self.project.vram_offload_chunk_mb)),
+                    "--vram-max-resident-weights-gb", str(float(self.project.vram_max_resident_weights_gb)),
+                    "--vram-block-check-interval", str(int(self.project.vram_block_check_interval)),
+                    "--vram-async-streams", str(int(self.project.vram_async_streams)),
+                    "--vram-video-vae-reserve-gb", str(float(self.project.vram_video_vae_reserve_gb)),
+                    "--vram-audio-vae-reserve-gb", str(float(self.project.vram_audio_vae_reserve_gb)),
+                    "--vram-residency-target-free-gb", str(float(self.project.vram_residency_target_free_gb)),
+                    "--vram-residency-warmup-blocks", str(int(self.project.vram_residency_warmup_blocks)),
+                    "--vram-residency-refill-interval", str(int(self.project.vram_residency_refill_interval)),
+                ]
+                args += ["--vram-residency-fill" if self.project.vram_residency_fill else "--no-vram-residency-fill"]
+            if self.project.sage_attention:
+                args += ["--sage-attention"]
+            _append_music_engine_options(args, self.project)
+            turbo_lora = str(self.project.turbo_lora_path or "").strip()
+            turbo_path = Path(turbo_lora) if turbo_lora else None
+            if turbo_path is None or not turbo_path.is_file():
+                detected_turbo = _find_music_turbo_lora()
+                if detected_turbo is not None:
+                    turbo_path = detected_turbo
+                    self.project.turbo_lora_path = str(detected_turbo)
+                    self.edit_turbo_lora.setText(str(detected_turbo))
+                elif turbo_lora:
+                    raise RuntimeError(f"Turbo LoRA not found: {turbo_lora}")
+            if turbo_path is not None and turbo_path.is_file():
+                args += ["--lora", str(turbo_path.resolve()), "--lora-strength", str(float(self.project.turbo_lora_strength))]
+            _append_optional_music_loras(args, self.project)
+            _append_more_music_loras(args, self.project)
+            args += reference_args
+        out_path.with_suffix(".generation.json").write_text(json.dumps({"backend": "Tela" if self.project.use_tela else "Comfy", "command": native if self.project.use_tela else args}, ensure_ascii=False, indent=2), encoding="utf-8")
         shot.output_path = str(out_path)
         shot.status = "Queued"
         return {
@@ -4824,17 +5891,17 @@ class MiniMaxMusicClipWidget(QWidget):
             "output": str(out_path),
             "label": f"Music Clip Shot {shot.index}: {(self.project.title or _safe_stem(self.project.audio_path))}",
             "frames": int(shot.frames),
-            "steps": 10,
+            "steps": actual_steps,
+            "music_generation_backend": "Tela" if self.project.use_tela else "Comfy",
             "seed": int(shot.seed),
             "resolution": f"{width} × {height}",
             "prompt": generation_prompt,
             "music_prompt_file": str(prompt_sidecar),
             "music_clip_job": True,
             "music_shot_index": int(shot.index),
-            # The worker owns one immediate retry for Music Clip shots. Keeping the
-            # retry inside the same queue item preserves FIFO order: final assembly
-            # cannot overtake a retry and start while a required clip is still missing.
-            "music_retry_once": True,
+            # Comfy retry is owned by the worker; Tela wrapper retries internally.
+            # Both keep the retry inside the same queue item.
+            "music_retry_once": not self.project.use_tela,
             "music_project_output": str(out_dir),
             "music_recreated_to_new_name": bool(used_retry_name),
             "assistant_origin": str(getattr(self, "_assistant_origin", "desktop_ui") or "desktop_ui"),
@@ -4847,6 +5914,12 @@ class MiniMaxMusicClipWidget(QWidget):
         if not self._queue_mode_active():
             return
         self._pull_ui()
+        if self.project.use_tela:
+            try:
+                _tela_snapshot(self.project)
+                self._show_music_tela_snapshot()
+            except Exception as exc:
+                QMessageBox.critical(self, "Tela settings", str(exc)); return
         self._prepare_generation_seeds(list(indices))
         by_index = {s.index: s for s in self.project.shots}
         queued = 0
@@ -4949,10 +6022,18 @@ class MiniMaxMusicClipWidget(QWidget):
         self.btn_stop_generation.setEnabled(True)
         self._pull_ui()
         self._ensure_project_output_folder(reset_generated_state=True)
+        if self.project.use_tela:
+            try:
+                _tela_snapshot(self.project)
+                self._show_music_tela_snapshot()
+            except Exception as exc:
+                self.btn_stop_generation.setEnabled(False)
+                QMessageBox.critical(self, "Tela settings", str(exc)); return
         base_seed = self._prepare_generation_seeds(indices)
         selected_index = indices[0] if len(indices) == 1 else None
         self._populate_review(select_index=selected_index)
-        self._set_busy(f"Starting MiniMax Ref2VA generation... job seed {base_seed}")
+        seed_description = "individual clip seeds" if self.project.random_seed_per_clip else f"job seed {base_seed}"
+        self._set_busy(f"Starting MiniMax Ref2VA generation... {seed_description}")
         self._write_autosave(force=True)
         self._run_worker(_generation_task, self._generation_done, self.project, indices)
 
@@ -5038,17 +6119,34 @@ class MiniMaxMusicClipWidget(QWidget):
         path = self._ensure_project_output_folder(reset_generated_state=False)
         path.mkdir(parents=True, exist_ok=True); QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.resolve())))
 
-    def _sync_hybrid_model_controls(self, enabled: bool) -> None:
+    def _sync_music_engine_controls(self, enabled):
         enabled = bool(enabled)
+        for name in ("combo_sampler", "combo_scheduler", "combo_ref_size", "edit_ref2va_model", "edit_text_encoder_model", "edit_video_vae_model", "edit_audio_vae_model", "check_hybrid_model", "check_vram_manager", "check_vram_auto_bypass", "check_sage", "check_sla", "check_spectrum", "check_sol"):
+            getattr(self, name).setEnabled(not enabled)
+        for button in getattr(self, "_music_model_buttons", []):
+            button.setEnabled(not enabled)
+        self.tela_controls.setVisible(enabled)
+        self._sync_hybrid_model_controls(self.check_hybrid_model.isChecked())
+
+    def _sync_hybrid_model_controls(self, enabled: bool) -> None:
+        enabled = bool(enabled) and not bool(getattr(self, "check_tela", None) and self.check_tela.isChecked())
         self.edit_hybrid_model.setEnabled(enabled)
         self.btn_hybrid_model.setEnabled(enabled)
 
     def _browse_hybrid_model(self) -> None:
         start = self.edit_hybrid_model.text().strip() or str(ROOT / "models" / "minimax_h3")
-        path, _ = QFileDialog.getOpenFileName(self, "Select hybrid MiniMax H3 checkpoint", start, "SafeTensors (*.safetensors);;All files (*.*)")
+        path, _ = self._pick_file("hybrid_checkpoint", "Select hybrid MiniMax H3 checkpoint", start, "SafeTensors (*.safetensors);;All files (*.*)")
         if path:
             self.edit_hybrid_model.setText(path)
             self._pull_ui(); self._save_settings()
+
+    def _show_music_tela_snapshot(self):
+        self.label_tela_snapshot.setText("Tela uses Steps, CFG, Shift, Audio shift and LoRA controls below. Native sampler: Euler. Comfy attention controls do not apply.")
+
+    def _browse_music_model(self, edit, label):
+        path, _ = self._pick_file("model_" + label, "Select " + label, edit.text() or str(ROOT / "models" / "minimax_h3"), "SafeTensors (*.safetensors);;All files (*.*)")
+        if path:
+            edit.setText(path)
 
     def _browse_turbo_lora(self) -> None:
         start = self.edit_turbo_lora.text().strip()
@@ -5056,7 +6154,7 @@ class MiniMaxMusicClipWidget(QWidget):
             start = str(Path(start).parent)
         if not start:
             start = str(ROOT / "models" / "minimax_h3" / "loras")
-        path, _ = QFileDialog.getOpenFileName(self, "Select MiniMax Turbo / speed LoRA", start, "LoRA files (*.safetensors *.pt *.bin);;All files (*.*)")
+        path, _ = self._pick_file("turbo_lora", "Select MiniMax Turbo / speed LoRA", start, "LoRA files (*.safetensors *.pt *.bin);;All files (*.*)")
         if path:
             self.edit_turbo_lora.setText(path)
 
@@ -5067,7 +6165,7 @@ class MiniMaxMusicClipWidget(QWidget):
             start = str(Path(start).parent)
         if not start:
             start = str(ROOT / "models" / "minimax_h3" / "loras")
-        path, _ = QFileDialog.getOpenFileName(self, f"Select MiniMax Extra LoRA {int(slot)}", start, "LoRA files (*.safetensors *.pt *.bin);;All files (*.*)")
+        path, _ = self._pick_file(f"extra_lora_{int(slot)}", f"Select MiniMax Extra LoRA {int(slot)}", start, "LoRA files (*.safetensors *.pt *.bin);;All files (*.*)")
         if path:
             edit.setText(path)
             self._pull_ui(); self._save_settings()
@@ -5089,25 +6187,29 @@ class MiniMaxMusicClipWidget(QWidget):
         }
 
     def _load_autosave(self) -> bool:
-        try:
-            if not AUTOSAVE_PATH.is_file():
-                return False
-            data = json.loads(_read_text_tolerant(AUTOSAVE_PATH))
-            if not isinstance(data, dict):
-                return False
-            # Current format wraps the project so we can also remember the explicit
-            # project filename. Accept an old/direct project dict as a safe fallback.
-            project_data = data.get("project") if isinstance(data.get("project"), dict) else data
-            self.project = self._project_from_dict(project_data)
-            self.project_path = str(data.get("project_path") or "") if isinstance(data.get("project"), dict) else ""
-            # Critical: do NOT pull values from the not-yet-synchronised widgets here.
-            # Doing that used to replace restored fields with UI defaults on every start.
-            self._autosave_last_text = json.dumps(self._autosave_payload(pull_ui=False), ensure_ascii=False, sort_keys=True)
-            return True
-        except Exception:
-            return False
+        for source in (AUTOSAVE_PATH, AUTOSAVE_BACKUP_PATH):
+            if not source.is_file(): continue
+            try:
+                data = json.loads(_read_text_tolerant(source))
+                if not isinstance(data, dict): raise ValueError("Invalid session object")
+                project_data = data.get("project", data)
+                if not isinstance(project_data, dict) or not any(k in project_data for k in ("audio_path", "references", "shots")):
+                    raise ValueError("Invalid project payload")
+                project = self._project_from_dict(project_data)
+                self.project = project
+                self.project_path = str(data.get("project_path") or "")
+                self._autosave_last_text = json.dumps(self._autosave_payload(pull_ui=False), ensure_ascii=False, sort_keys=True)
+                self._autosave_primary_valid = source == AUTOSAVE_PATH
+                if source == AUTOSAVE_BACKUP_PATH:
+                    self.status.setText("Recovered previous Music Clip session from backup.")
+                return True
+            except Exception as exc:
+                print(f"[music clip] Cannot restore {source}: {exc}", file=sys.stderr)
+        self._autosave_primary_valid = False
+        return False
 
     def _write_autosave(self, force: bool = False) -> None:
+        if not self._autosave_ready: return
         try:
             self._commit_selected_shot_prompt()
             payload = self._autosave_payload()
@@ -5115,18 +6217,28 @@ class MiniMaxMusicClipWidget(QWidget):
             if not force and compare_text == self._autosave_last_text:
                 return
             AUTOSAVE_PATH.parent.mkdir(parents=True, exist_ok=True)
-            tmp = AUTOSAVE_PATH.with_suffix(AUTOSAVE_PATH.suffix + ".tmp")
+            if AUTOSAVE_PATH.is_file():
+                if self._autosave_primary_valid:
+                    if compare_text != self._autosave_last_text:
+                        backup_tmp = AUTOSAVE_BACKUP_PATH.with_name(AUTOSAVE_BACKUP_PATH.name + "." + uuid.uuid4().hex + ".tmp")
+                        shutil.copyfile(AUTOSAVE_PATH, backup_tmp)
+                        os.replace(backup_tmp, AUTOSAVE_BACKUP_PATH)
+                else:
+                    preserved = AUTOSAVE_PATH.with_name(AUTOSAVE_PATH.name + ".unrestored-" + uuid.uuid4().hex)
+                    shutil.copyfile(AUTOSAVE_PATH, preserved)
+            tmp = AUTOSAVE_PATH.with_name(AUTOSAVE_PATH.name + "." + uuid.uuid4().hex + ".tmp")
             tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
             os.replace(str(tmp), str(AUTOSAVE_PATH))
             self._autosave_last_text = compare_text
+            self._autosave_primary_valid = True
             # Once a real job folder exists, that folder owns a complete project manifest.
             # This makes Save / Save As unnecessary and lets Load Project reconstruct old jobs.
             _persist_project_manifest(self.project, snapshot_assets=True)
             # Generation preferences also survive deliberate New Project/session resets.
             self._save_settings()
-        except Exception:
-            # Autosave must never interrupt generation or normal GUI use.
-            pass
+        except Exception as exc:
+            print(f"[music clip] Session autosave failed: {exc}", file=sys.stderr)
+            self.status.setToolTip(f"Session autosave failed: {exc}")
 
     def _start_autosave(self) -> None:
         self._autosave_timer = QTimer(self)
@@ -5152,11 +6264,19 @@ class MiniMaxMusicClipWidget(QWidget):
         try:
             if SETTINGS_PATH.is_file():
                 data = json.loads(_read_text_tolerant(SETTINGS_PATH))
+                for key in ('use_tela', 'tela_settings_snapshot', 'sampler', 'scheduler', 'sol_attention', 'ref2va_model', 'text_encoder_model', 'video_vae_model', 'audio_vae_model', 'additional_loras'):
+                    if key in data:
+                        setattr(self.project, key, data[key])
+                for key in ("dance_timing", "random_seed_per_clip", "instrumental_dance_action"):
+                    setattr(self.project, key, bool(data.get(key, getattr(self.project, key))))
                 self.project.output_dir = str(data.get("output_dir") or self.project.output_dir)
                 self.project.resolution = str(data.get("resolution") or self.project.resolution)
                 self.project.aspect = str(data.get("aspect") or self.project.aspect)
                 self.project.max_frames = int(data.get("max_frames") or self.project.max_frames)
                 self.project.steps = int(data.get("steps") or self.project.steps)
+                for key in ("cfg", "shift", "audio_shift"):
+                    if key in data:
+                        setattr(self.project, key, float(data[key]))
                 self.project.turbo_lora_path = str(data.get("turbo_lora_path") or self.project.turbo_lora_path)
                 self.project.turbo_lora_strength = float(data.get("turbo_lora_strength", self.project.turbo_lora_strength))
                 self.project.extra_lora1_path = str(data.get("extra_lora1_path") or self.project.extra_lora1_path)
@@ -5185,11 +6305,14 @@ class MiniMaxMusicClipWidget(QWidget):
                 self.project.sage_attention = bool(data.get("sage_attention", self.project.sage_attention))
                 self.project.sla_attention = bool(data.get("sla_attention", getattr(self.project, "sla_attention", True)))
                 self.project.spectrum = bool(data.get("spectrum", self.project.spectrum))
+                self.project.fixed_cast_prompt_mode = bool(data.get("fixed_cast_prompt_mode", self.project.fixed_cast_prompt_mode))
+                self.project.help_avoid_duplicates = bool(data.get("help_avoid_duplicates", self.project.help_avoid_duplicates))
+                self.project.single_character_reference_per_clip = bool(data.get("single_character_reference_per_clip", self.project.single_character_reference_per_clip))
+                self.project.unlimited_random_references = bool(data.get("unlimited_random_references", False))
                 self.project.randomize_reference_characters = bool(data.get("randomize_reference_characters", self.project.randomize_reference_characters))
                 self.project.auto_fill_locations = bool(data.get("auto_fill_locations", getattr(self.project, "auto_fill_locations", False)))
                 self.project.auto_fill_camera = bool(data.get("auto_fill_camera", getattr(self.project, "auto_fill_camera", False)))
                 self.project.use_framevision_queue = bool(data.get("use_framevision_queue", getattr(self.project, "use_framevision_queue", False)))
-                self.project.use_hypir_x1_upscale = bool(data.get("use_hypir_x1_upscale", getattr(self.project, "use_hypir_x1_upscale", False)))
                 self.project.use_lanczos_x2_upsampling = bool(data.get("use_lanczos_x2_upsampling", getattr(self.project, "use_lanczos_x2_upsampling", False)))
         except Exception:
             pass
@@ -5200,6 +6323,20 @@ class MiniMaxMusicClipWidget(QWidget):
             data = {
                 "output_dir": self.project.output_dir, "resolution": self.project.resolution, "aspect": self.project.aspect,
                 "max_frames": self.project.max_frames, "steps": self.project.steps,
+                "cfg": self.project.cfg, "shift": self.project.shift, "audio_shift": self.project.audio_shift,
+                "use_tela": self.project.use_tela,
+                "tela_settings_snapshot": self.project.tela_settings_snapshot,
+                "sampler": self.project.sampler,
+                "scheduler": self.project.scheduler,
+                "sol_attention": self.project.sol_attention,
+                "ref2va_model": self.project.ref2va_model,
+                "text_encoder_model": self.project.text_encoder_model,
+                "video_vae_model": self.project.video_vae_model,
+                "audio_vae_model": self.project.audio_vae_model,
+                "additional_loras": self.project.additional_loras,
+                "dance_timing": self.project.dance_timing,
+                "random_seed_per_clip": self.project.random_seed_per_clip,
+                "instrumental_dance_action": self.project.instrumental_dance_action,
                 "vram_manager_enabled": self.project.vram_manager_enabled, "vram_auto_bypass": self.project.vram_auto_bypass,
                 "vram_residency_engine": self.project.vram_residency_engine,
                 "vram_runtime_free_gb": self.project.vram_runtime_free_gb,
@@ -5220,11 +6357,14 @@ class MiniMaxMusicClipWidget(QWidget):
                 "extra_lora2_path": self.project.extra_lora2_path, "extra_lora2_strength": self.project.extra_lora2_strength,
                 "use_hybrid_model": self.project.use_hybrid_model, "hybrid_model_path": self.project.hybrid_model_path,
                 "sage_attention": self.project.sage_attention, "sla_attention": self.project.sla_attention, "spectrum": self.project.spectrum,
+                "fixed_cast_prompt_mode": self.project.fixed_cast_prompt_mode,
+                "help_avoid_duplicates": self.project.help_avoid_duplicates,
+                "single_character_reference_per_clip": self.project.single_character_reference_per_clip,
+                "unlimited_random_references": self.project.unlimited_random_references,
                 "randomize_reference_characters": self.project.randomize_reference_characters,
                 "auto_fill_locations": bool(getattr(self.project, "auto_fill_locations", False)),
                 "auto_fill_camera": bool(getattr(self.project, "auto_fill_camera", False)),
                 "use_framevision_queue": bool(getattr(self.project, "use_framevision_queue", False)),
-                "use_hypir_x1_upscale": bool(getattr(self.project, "use_hypir_x1_upscale", False)),
                 "use_lanczos_x2_upsampling": bool(getattr(self.project, "use_lanczos_x2_upsampling", False)),
             }
             SETTINGS_PATH.write_text(json.dumps(data, indent=2), encoding="utf-8")
@@ -5252,6 +6392,30 @@ def install_minimax_music_clip_tool(parent: QWidget, container: QWidget, queue_a
 
 
 def _queue_cli_main(argv: Sequence[str]) -> Optional[int]:
+    if "--queue-tela-shot" in argv:
+        try:
+            pos = list(argv).index("--queue-tela-shot")
+            data = json.loads(_read_text_tolerant(argv[pos + 1]))
+            cmd = data["command"]
+            env = os.environ.copy(); env.update(data["env"])
+            print("Tela command: " + subprocess.list2cmdline(cmd), flush=True)
+            output = Path(data["output"])
+            if output.exists():
+                raise RuntimeError(f"Tela output already exists: {output}")
+            for attempt in (1, 2):
+                cp = subprocess.run(cmd, cwd=str(Path(cmd[0]).parent), env=env)
+                if cp.returncode == 0 and output.is_file() and output.stat().st_size > 0:
+                    break
+                if output.exists():
+                    output.unlink()
+                if attempt == 2:
+                    return cp.returncode or 2
+                print("Tela shot failed; retrying once with the same saved seed.", flush=True)
+            print(f"Saved: {output}", flush=True)
+            return 0
+        except Exception as exc:
+            print(f"Tela music shot failed: {exc}", file=sys.stderr, flush=True)
+            return 2
     if "--queue-assemble" not in argv:
         return None
     try:

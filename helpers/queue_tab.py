@@ -170,33 +170,41 @@ class QueuePane(QWidget):
         except Exception:
             pass
 
-        # Row 1: Refresh · Clear finished/failed (left) · Worker LED (right)
-        self.btn_refresh = QPushButton("Refresh")
+        # Compact two-row toolbar; legacy actions remain callable.
+        self.btn_refresh = QPushButton("Refresh", self)
+        self.btn_reset_running = QPushButton("Move to Pending", self)
+        self.btn_delete_sel = QPushButton("Delete Selected", self)
+        for button in (self.btn_refresh, self.btn_reset_running, self.btn_delete_sel):
+            button.hide()
+        self.btn_pause_queue = QPushButton("Pause queue")
+        self.btn_pause_queue.setToolTip("Finish the current job, then wait. Persists across restarts.")
+        self.btn_mark_running_failed = QPushButton("Cancel running")
+        self.btn_clear_pending = QPushButton("Clear pending")
+        self.btn_retry_failed = QPushButton("Retry failed")
         self.btn_remove_done = QPushButton("Clear Finished")
         self.btn_remove_failed = QPushButton("Clear Failed")
-        self.btn_remove_done.setToolTip("Clear all active finished job records, including records not currently displayed. Media and archives are untouched.")
-        self.btn_remove_failed.setToolTip("Clear all active failed job records, including records not currently displayed. Media and archives are untouched.")
-        clearw = QWidget()
-        cl = QHBoxLayout(clearw)
-        cl.setContentsMargins(0, 0, 0, 0)
-        cl.setSpacing(6)
-        cl.addWidget(self.btn_remove_done)
-        cl.addWidget(self.btn_remove_failed)
-
+        self.btn_clear_pending.setToolTip("Remove all pending job records, including hidden rows. Running jobs and media are untouched.")
+        self.btn_retry_failed.setToolTip("Requeue active failed records using their original settings and output paths.")
         self.worker_status = WorkerStatusWidget()
         self.lbl_worker = self.worker_status.label
-
-        grid.addWidget(self.btn_refresh, 0, 0)
-        grid.addWidget(clearw, 0, 1)
+        for col in range(3):
+            grid.setColumnStretch(col, 1)
+        for row, buttons in enumerate(((self.btn_pause_queue, self.btn_mark_running_failed, self.btn_clear_pending),
+                                       (self.btn_retry_failed, self.btn_remove_done, self.btn_remove_failed))):
+            for col, button in enumerate(buttons):
+                grid.addWidget(button, row, col)
         grid.addWidget(self.worker_status, 0, 3, 1, 1, Qt.AlignRight)
-
-        # Row 2: Repair tools (left) · Delete Selected (right)
-        self.btn_mark_running_failed = QPushButton("Cancel running job(s)")
-        self.btn_reset_running = QPushButton("Move to Pending")
-        self.btn_delete_sel = QPushButton("Delete Selected")
-        grid.addWidget(self.btn_mark_running_failed, 1, 0)
-        grid.addWidget(self.btn_reset_running, 1, 1)
-        grid.addWidget(self.btn_delete_sel, 1, 3, 1, 1, Qt.AlignRight)
+        from PySide6.QtWidgets import QMenu
+        self.btn_queue_more = QPushButton("More…")
+        more = QMenu(self.btn_queue_more)
+        more.addAction("Refresh now", self.refresh)
+        more.addAction("Cancel running and clear pending", self._cancel_everything)
+        self.btn_queue_more.setMenu(more)
+        grid.addWidget(self.btn_queue_more, 1, 3, 1, 1, Qt.AlignRight)
+        self.btn_pause_queue.clicked.connect(self._toggle_queue_pause)
+        self.btn_clear_pending.clicked.connect(self._clear_all_pending)
+        self.btn_retry_failed.clicked.connect(self._retry_all_failed)
+        self._sync_pause_button()
 
         # Legacy re-order buttons (kept for compatibility but hidden)
         self.btn_move_up = QPushButton("Move Upwards")
@@ -242,6 +250,8 @@ class QueuePane(QWidget):
         sc = QScrollArea(); sc.setWidgetResizable(True); sc.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff); sc.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         content = QWidget(); v = QVBoxLayout(content); v.setContentsMargins(0,0,0,0); v.setSpacing(8)
         v.addWidget(history_section)
+
+        self._install_phase3_sections(v)
 
         # Lists (5-row viewport, vertical only)
         self.lst_running = QListWidget(); self._apply_policies(self.lst_running)
@@ -359,6 +369,81 @@ class QueuePane(QWidget):
         self._force_snapshot = True
         self._queue_monitor.set_retention(values['auto_cleanup'], self.MAX_DONE_KEEP, self.MAX_FAILED_KEEP)
         self.refresh()
+
+    def _install_phase3_sections(self, layout):
+        from PySide6.QtWidgets import QCheckBox, QFileDialog
+        from helpers.queue_system import queue_notification_path, play_queue_notification
+        self._notify_path = queue_notification_path(self.BASE)
+        try:
+            self._notify_settings = json.loads(self._notify_path.read_text(encoding='utf-8'))
+            if not isinstance(self._notify_settings, dict): self._notify_settings = {}
+        except (OSError, ValueError): self._notify_settings = {}
+        section = ToolsCollapsibleSection('Notification settings', expanded=False)
+        body = QVBoxLayout()
+        self._notify_complete = QCheckBox('Play sound when queue finishes')
+        self._notify_failure = QCheckBox('Play sound when a job fails')
+        self._notify_complete.setChecked(bool(self._notify_settings.get('complete')))
+        self._notify_failure.setChecked(bool(self._notify_settings.get('failure')))
+        body.addWidget(self._notify_complete); body.addWidget(self._notify_failure)
+        # Migrate the old shared custom sound to completion only.
+        self._notify_settings.setdefault('complete_sound', self._notify_settings.get('sound') or '')
+        self._notify_settings.setdefault('failure_sound', '')
+        labels = {}
+        def update_labels():
+            for kind, label in labels.items():
+                sound = str(self._notify_settings.get(kind + '_sound') or '')
+                label.setText(Path(sound).name if sound else ('Default completion chime' if kind == 'complete' else 'Default error sound'))
+                label.setToolTip(sound)
+        def save(*_):
+            self._notify_settings.update(complete=self._notify_complete.isChecked(), failure=self._notify_failure.isChecked())
+            update_labels()
+            try:
+                self._notify_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = self._notify_path.with_suffix('.tmp')
+                tmp.write_text(json.dumps(self._notify_settings, indent=2), encoding='utf-8'); tmp.replace(self._notify_path)
+            except OSError as exc:
+                QMessageBox.warning(self, 'Queue notifications', str(exc))
+        def pick(kind):
+            name, _ = QFileDialog.getOpenFileName(self, 'Choose notification sound', str(self._notify_settings.get(kind + '_sound') or self.BASE), 'WAV audio (*.wav)')
+            if name:
+                self._notify_settings[kind + '_sound'] = name; save()
+        def reset(kind):
+            self._notify_settings[kind + '_sound'] = ''; save()
+        def preview(kind):
+            try: play_queue_notification(self._notify_settings.get(kind + '_sound',''), kind)
+            except Exception as exc: QMessageBox.warning(self, 'Notification sound', str(exc))
+        for kind, title in (('complete', 'Queue finished sound'), ('failure', 'Job failed sound')):
+            body.addWidget(QLabel(title))
+            row = QHBoxLayout()
+            label = QLabel(); label.setWordWrap(True); labels[kind] = label
+            row.addWidget(label, 1)
+            choose = QPushButton('Choose WAV'); default = QPushButton('Default'); test = QPushButton('Test')
+            row.addWidget(choose); row.addWidget(default); row.addWidget(test); body.addLayout(row)
+            choose.clicked.connect(lambda checked=False, k=kind: pick(k))
+            default.clicked.connect(lambda checked=False, k=kind: reset(k))
+            test.clicked.connect(lambda checked=False, k=kind: preview(k))
+        self._notify_complete.toggled.connect(save); self._notify_failure.toggled.connect(save)
+        update_labels()
+        section.setContentLayout(body); layout.addWidget(section)
+        stats = ToolsCollapsibleSection('Session statistics', expanded=False)
+        box = QVBoxLayout(); self._session_label = QLabel('Waiting for worker statistics…'); self._session_label.setWordWrap(True)
+        box.addWidget(self._session_label)
+        refresh = QPushButton('Refresh statistics'); refresh.clicked.connect(self._refresh_session_stats)
+        box.addWidget(refresh); stats.setContentLayout(box); layout.addWidget(stats)
+        self._refresh_session_stats()
+
+    def _refresh_session_stats(self):
+        if not hasattr(self, '_session_label'): return
+        try:
+            d = json.loads((Path(self.BASE)/'presets'/'setsave'/'queue_worker_session.json').read_text(encoding='utf-8'))
+            sec = int(d.get('render_seconds',0)); h, rem = divmod(sec,3600); m, ss = divmod(rem,60)
+            text = (f"Worker session since {d.get('started_at','?')}\n"
+                    f"Completed: {d.get('completed',0):,}  |  Failed: {d.get('failed',0):,}  |  Cancelled: {d.get('cancelled',0):,}\n"
+                    f"Processing time: {h}h {m:02d}m {ss:02d}s  |  Images reported: {d.get('images',0):,}\n"
+                    f"Video jobs: {d.get('video_jobs',0):,}  |  Requested frames (known): {d.get('video_frames',0):,}\n"
+                    f"Requested clip duration (known): {d.get('video_seconds',0):.1f}s  |  FPS coverage: {d.get('video_duration_known',0)}/{d.get('video_jobs',0)}")
+        except (OSError, ValueError, TypeError): text = 'Waiting for updated worker statistics. Restart the worker after installing.'
+        if self._session_label.text() != text: self._session_label.setText(text)
 
     def _apply_policies(self, w: QListWidget):
         try:
@@ -828,6 +913,11 @@ class QueuePane(QWidget):
         for status in changed:
             self._populate(self.JOBS_DIRS[status], getattr(self, "lst_" + status), status)
         self._update_counts_label()
+        running_count = len(self._queue_monitor.snapshot.get('running', {}))
+        previous_running = getattr(self, '_session_running_count', running_count)
+        self._session_running_count = running_count
+        if any(k in changed for k in ('done', 'failed')) or running_count < previous_running:
+            self._refresh_session_stats()
         self._update_worker_led()
         if hasattr(self, 'last_updated'):
             self.last_updated.setText(datetime.now().strftime("%H:%M:%S"))
@@ -845,6 +935,14 @@ class QueuePane(QWidget):
             done_txt = f"Done {d}" if d <= done_show else f"Done {d} (showing {done_show})"
             failed_txt = f"Failed {f}" if f <= self.MAX_FAILED_SHOW else f"Failed {f} (showing {self.MAX_FAILED_SHOW})"
             self.counts.setText(f"Running {r} | Pending {p} | {done_txt} | {failed_txt}")
+            pending_rows = self._queue_monitor.snapshot.get("pending", {})
+            done_rows = self._queue_monitor.snapshot.get("done", {})
+            if getattr(self, "_workload_buckets", None) is None or any(a is not b for a,b in zip(self._workload_buckets, (pending_rows, done_rows))):
+                self._workload_buckets = (pending_rows, done_rows)
+                from helpers.queue_system import queue_workload_text
+                self._workload_text = queue_workload_text(pending_rows, done_rows)
+            if self._workload_text:
+                self.counts.setText(self.counts.text() + " | " + self._workload_text)
         except Exception:
             self.counts.setText("Running ? | Pending ? | Done ? | Failed ?")
 
@@ -1067,7 +1165,67 @@ class QueuePane(QWidget):
         self.refresh()
 
     @measure("queue_worker_led")
+    def _sync_pause_button(self):
+        paused = self.qs.is_paused()
+        self.btn_pause_queue.setText("Resume queue" if paused else "Pause queue")
+        self.btn_pause_queue.setToolTip("Queue paused: no new jobs will start. Click to resume." if paused else
+                                       "Finish the current job, then wait. Persists across restarts.")
+
+    def _toggle_queue_pause(self):
+        try:
+            self.qs.set_paused(not self.qs.is_paused())
+            self._sync_pause_button()
+        except OSError as exc:
+            QMessageBox.warning(self, "Queue pause", str(exc))
+
+    def _clear_all_pending(self):
+        self._bulk_clear(False)
+
+    def _cancel_everything(self):
+        self._bulk_clear(True)
+
+    def _bulk_clear(self, cancel_running):
+        paths = self.qs.job_paths("pending")
+        running = self.qs.job_paths("running") if cancel_running else []
+        if not paths and not running:
+            return
+        detail = f"Remove {len(paths)} pending job(s)? Generated media will not be deleted."
+        if cancel_running:
+            detail += " All running jobs will also receive a cancellation request. The queue will remain paused."
+        else:
+            detail += " The current running job will not be cancelled."
+        if QMessageBox.question(self, "Clear queue", detail, QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        try:
+            if cancel_running:
+                self.qs.set_paused(True)
+                self._sync_pause_button()
+            count = self.qs.clear_pending_paths(paths)
+            if cancel_running:
+                for path in self.qs.job_paths("running"):
+                    try:
+                        path.with_suffix(path.suffix + ".cancel").write_text("cancel", encoding="utf-8")
+                    except OSError:
+                        pass
+            if count != len(paths):
+                QMessageBox.information(self, "Clear queue", f"Removed {count} of {len(paths)} pending records. Some may already have started or been removed.")
+        except OSError as exc:
+            QMessageBox.warning(self, "Clear queue", str(exc))
+        self.refresh()
+
+    def _retry_all_failed(self):
+        paths = self.qs.job_paths("failed")
+        if not paths:
+            return
+        if QMessageBox.question(self, "Retry failed", f"Retry {len(paths)} failed job(s) with their original settings and output paths? Existing partial outputs may be overwritten. Archived jobs are excluded.", QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        count = self.qs.retry_failed_paths(paths)
+        if count != len(paths):
+            QMessageBox.information(self, "Retry failed", f"Requeued {count} of {len(paths)} jobs. Other records could not be read or had conflicting names.")
+        self.refresh()
+
     def _update_worker_led(self):
+        self._sync_pause_button()
         if not self._row_updates_allowed():
             return
         try:
