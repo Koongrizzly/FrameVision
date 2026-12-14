@@ -4463,7 +4463,14 @@ class MiniMaxMusicClipWidget(QWidget):
         form = QFormLayout(gen)
         self.check_tela = QCheckBox("Use Tela native backend", gen)
         self.check_tela.setToolTip("Use FrameVision's installed Tela runtime with editable music project settings. Comfy model and acceleration controls below apply only when Tela is off.")
-        form.addRow("Generation engine:", self.check_tela)
+        import importlib.util as _tela_update_import
+        _update_spec = _tela_update_import.spec_from_file_location("fv_tela_update", ROOT / "runtime" / "fv_tela" / "update.py")
+        _update_module = _tela_update_import.module_from_spec(_update_spec)
+        _update_spec.loader.exec_module(_update_module)
+        self.tela_update_btn = _update_module.add_button(self, ROOT)
+        self.tela_update_btn.hide()
+        engine_row = QHBoxLayout(); engine_row.addWidget(self.check_tela); engine_row.addWidget(self.tela_update_btn); engine_row.addStretch()
+        form.addRow("Generation engine:", engine_row)
         self.tela_controls = QGroupBox("Tela native settings", gen)
         tf = QFormLayout(self.tela_controls)
         self.combo_tela_scheduler = QComboBox(gen); self.combo_tela_scheduler.addItems(["Native", "Simple", "Beta", "Custom"])
@@ -6126,6 +6133,7 @@ class MiniMaxMusicClipWidget(QWidget):
         for button in getattr(self, "_music_model_buttons", []):
             button.setEnabled(not enabled)
         self.tela_controls.setVisible(enabled)
+        self.tela_update_btn.setVisible(enabled)
         self._sync_hybrid_model_controls(self.check_hybrid_model.isChecked())
 
     def _sync_hybrid_model_controls(self, enabled: bool) -> None:

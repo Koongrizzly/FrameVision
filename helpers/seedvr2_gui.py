@@ -825,6 +825,12 @@ class SeedVR2Window(QMainWindow):
         self.backend = QComboBox(self)
         self.backend.addItems(["Tela — Native CUDA", "Community SeedVR2 — Python"])
         self.backend.setToolTip("Tela runs the existing native executable; Python remains a separate fallback.")
+        import importlib.util as _tela_update_import
+        _update_spec = _tela_update_import.spec_from_file_location("fv_tela_update", self._app_root() / "runtime" / "fv_tela" / "update.py")
+        _update_module = _tela_update_import.module_from_spec(_update_spec)
+        _update_spec.loader.exec_module(_update_module)
+        self.tela_update_btn = _update_module.add_button(self, self._app_root())
+        self.tela_update_btn.setVisible(self._is_tela())
         self.tela_model = QComboBox()
         self.tela_model.addItems(["7B INT8 ConvRot", "7B FP16", "3B BF16"])
         self.tela_quant = QComboBox(); self.tela_quant.addItems(["int8", "bf16"])
@@ -855,7 +861,9 @@ class SeedVR2Window(QMainWindow):
         ]
         for i, (label, widget) in enumerate(basic_items):
             row, col = divmod(i, 3)
-            cell = QVBoxLayout(); cell.addWidget(QLabel(label)); cell.addWidget(widget); bg.addLayout(cell, row, col)
+            cell = QVBoxLayout(); cell.addWidget(QLabel(label)); cell.addWidget(widget)
+            if widget is self.backend: cell.addWidget(self.tela_update_btn)
+            bg.addLayout(cell, row, col)
         preview_cell = QVBoxLayout()
         preview_cell.addWidget(QLabel("Scaled output resolution"))
         preview_cell.addWidget(self.scale_preview)
@@ -1188,6 +1196,7 @@ class SeedVR2Window(QMainWindow):
                       self.python_env_group, self.python_machine_group):
             group.setVisible(not native)
         self.tela_group.setVisible(native)
+        self.tela_update_btn.setVisible(native)
         self.fps.setEnabled(not native)
         if not native:
             self._autofill_ckpts()

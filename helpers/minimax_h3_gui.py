@@ -1424,8 +1424,14 @@ class MainWindow(QMainWindow):
         self.tela_spark.setToolTip("Native sparse attention; uncheck for dense attention. Default: On.")
         self.tela_note = QLabel("Tela: automatic VRAM and native codec/reference sizing. Comfy-only settings do not apply.")
         self.tela_note.setWordWrap(True); self.tela_note.hide()
+        import importlib.util as _tela_update_import
+        _update_spec = _tela_update_import.spec_from_file_location("fv_tela_update", ROOT / "runtime" / "fv_tela" / "update.py")
+        _update_module = _tela_update_import.module_from_spec(_update_spec)
+        _update_spec.loader.exec_module(_update_module)
+        self.tela_update_btn = _update_module.add_button(self, ROOT)
+        self.tela_update_btn.hide()
         self.inference_engine.currentIndexChanged.connect(self._sync_tela_engine)
-        engine_row=QHBoxLayout(); engine_row.addWidget(self.inference_engine,1); engine_row.addWidget(self.tela_spark)
+        engine_row=QHBoxLayout(); engine_row.addWidget(self.inference_engine,1); engine_row.addWidget(self.tela_spark); engine_row.addWidget(self.tela_update_btn)
         form.addRow("Inference engine", engine_row)
         form.addRow(self.tela_note)
         form.addRow("Mode", self.mode)
@@ -5075,7 +5081,7 @@ print("FRAMEVISION_MINIMAX_ALL_DOWNLOADS_COMPLETE", flush=True)
 
     def _sync_tela_engine(self, *_):
         native = self.inference_engine.currentIndex() == 1
-        self.tela_note.setVisible(native); self.tela_spark.setVisible(native)
+        self.tela_note.setVisible(native); self.tela_spark.setVisible(native); self.tela_update_btn.setVisible(native)
         if hasattr(self,"ref_size"):
             self.ref_size.setEnabled(not native)
         if hasattr(self,"scheduler"):
