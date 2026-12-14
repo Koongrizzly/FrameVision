@@ -13,18 +13,19 @@ Create, Edit, Upscale, Play
 ---
 
 <details>
-<summary><b>FrameVision v2.6.2 – more updateq  December 13, 2026 Changelog</b></summary>
+<summary><b>FrameVision v2.6.2 – more updates  December 13, 2026 Changelog</b></summary>
 
 ## New
 
-- **Stable Audio 3 Small-SFX** — Local AI sound effects generation with presets, waveform preview and custom sound creation.
+- **Stable Audio 3 Small-SFX** — small Local AI sound effects generation with presets, waveform preview and custom sound creation.
 - **Sound Design Studio** — Non-destructive audio timeline for layering, mixing and manipulating sounds with a variety of audio effects.
-- **Queue controls** — Pause/resume (after last started job finishes), extended job details, remaining frame count and estimated generation time.
-- **Queue notifications** — Separate configurable sounds for completed and failed jobs.
-- **Queue system** — Extended session statistics, job duplication and improved progress reporting.
+- **Microphone support** — for the LLM chat, Telegram bot now also is able to send (known) voice commands to the chat for image/video/music creation (installs a Parakeet standalone setup at first time use, about 600mb download)
 
 ## Updated
 
+- **Queue controls** — Pause/resume (after last started job finishes), extended job details, remaining frame count and estimated generation time.
+- **Queue notifications** — Separate configurable sounds for completed and failed jobs.
+- **Queue system** — Extended session statistics, job duplication and improved progress reporting.
 - **MiniMax Music Clip Creator** — ported from my Grizzlymax standalone : improved automated direction, camera controls, location selection, reference management and scene generation.
 - **Tela integration** — Improved backend integration and expanded generation controls. use the Tela update check button for newest updates and available model selections.
 - **Optional Downloads** — Redesigned interface with improved organization and easier navigation through available models and tools.
