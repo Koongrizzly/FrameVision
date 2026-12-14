@@ -4,7 +4,7 @@ from contextlib import contextmanager
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 HOME = ROOT/'runtime/fv_tela'; ENGINE = ROOT/'models/tela'; BIN = ENGINE/'bin'; MODELS = ENGINE/'models'; SHARED_MODELS = ROOT/'models/minimax_h3'
 # Pin FrameVision to the documented CLI release; update explicitly via installer.
-INSTALL_VERSION = 'v0.5.19'
+INSTALL_VERSION = 'v0.5.20'
 SETTINGS = ROOT/'presets/setsave/tela_settings.json'; OUTPUT = ROOT/'output/video/minimax'; LOGS = ROOT/'logs'
 FILES = [('sfumato-ai/MiniMax-H3-INT4','dit/minimax-h3-fl2va-int4.safetensors','diffusion_models/minimax-h3-fl2va-int4.safetensors'),('sfumato-ai/MiniMax-H3-INT4','text_encoders/qwen3vl_32b_minimax_h3_int4.safetensors','text_encoders/qwen3vl_32b_minimax_h3_int4.safetensors'),('Comfy-Org/MiniMax-H3','vae/minimax_h3_video_vae_int8_convrot.safetensors','vae/minimax_h3_video_vae_int8_convrot.safetensors'),('Comfy-Org/MiniMax-H3','vae/minimax_h3_audio_vae_fp32.safetensors','vae/minimax_h3_audio_vae_fp32.safetensors')]
 DEFAULT = dict(prompt='', width=832,height=480,frames=124,steps=25,seed=-1,cfg=1.0,shift='12/3',quant='w4a8',spark=True,window=141,overlap=39,budget='auto',audio='generate',checkpoint=str(MODELS/FILES[0][2]),first='',last='',lora='',lora_mode='auto',lora_strength=1.0,output=str(OUTPUT),folders={},ffmpeg_dir='',cache='off',crf=16)
