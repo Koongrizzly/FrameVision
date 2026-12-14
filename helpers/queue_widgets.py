@@ -875,7 +875,7 @@ class JobRowWidget(QWidget):
         # --- Subtitle (smaller/secondary color) ---
         self.subtitle = QLabel(self._subtitle_text())
         self.subtitle.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        self.subtitle.setStyleSheet("color: palette(mid); font-size: 11px;")
+        self.subtitle.setStyleSheet("color: palette(text); font-size: 11px;")
         self.subtitle.setWordWrap(False)
         self.subtitle.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
 
@@ -883,7 +883,7 @@ class JobRowWidget(QWidget):
         # --- Time info (started / done / duration) ---
         self.timeinfo = QLabel(self._time_text())
         self.timeinfo.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        self.timeinfo.setStyleSheet("color: palette(mid); font-size: 11px;")
+        self.timeinfo.setStyleSheet("color: palette(text); font-size: 11px;")
         self.timeinfo.setWordWrap(False)
         self.timeinfo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         try:

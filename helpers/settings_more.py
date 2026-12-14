@@ -919,7 +919,7 @@ def _populate_easter_menu(menu: QtWidgets.QMenu, parent: QtWidgets.QWidget) -> N
 
 
 def install_social_bottom_runtime() -> None:
-    """Injects the Easter Eggs button at the bottom of the Settings content."""
+    """Inject the Easter Eggs menu into the sticky Settings action row."""
     try:
         app = QtWidgets.QApplication.instance()
         if not app:
@@ -927,25 +927,17 @@ def install_social_bottom_runtime() -> None:
         root = None
         for w in app.allWidgets():
             try:
-                if (w.objectName() or "") == "FvSettingsContent":
+                if (w.objectName() or "") == "FvSettingsFooterActions":
                     root = w; break
             except Exception:
                 pass
         if not root or getattr(root, "_fv_social_bottom_installed", False):
             return
         v = root.layout()
-        if not isinstance(v, QtWidgets.QVBoxLayout):
+        if not isinstance(v, QtWidgets.QHBoxLayout):
             return
-        # Add a thin separator
-        sep = QtWidgets.QFrame(root)
-        sep.setFrameShape(QtWidgets.QFrame.HLine)
-        sep.setFrameShadow(QtWidgets.QFrame.Sunken)
-        sep.setObjectName("FvSocialSeparator")
-        v.addWidget(sep)
-        # Row with buttons aligned right
-        row = QtWidgets.QWidget(root)
-        h = QtWidgets.QHBoxLayout(row); h.setContentsMargins(0,6,0,0); h.setSpacing(8)
-        h.addStretch(1)
+        row = root
+        h = v
 
         btn_ee = QtWidgets.QPushButton(" Easter Eggs 🥚️", row)
         btn_ee.setMinimumWidth(120); btn_ee.setMinimumHeight(24)
@@ -962,7 +954,6 @@ def install_social_bottom_runtime() -> None:
         btn_yt.setMinimumWidth(120); btn_yt.setMinimumHeight(24)
         h.addWidget(btn_gh); h.addWidget(btn_yt)
 
-        v.addWidget(row)
         root._fv_social_bottom_installed = True
     except Exception:
         pass

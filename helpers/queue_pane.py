@@ -143,6 +143,7 @@ class QueuePane(QWidget):
         root.addWidget(self.queue_banner)
         root.addSpacing(4)
         topw = QWidget()
+        topw.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
         grid = QGridLayout(topw)
         grid.setContentsMargins(0, 0, 0, 0)
         grid.setHorizontalSpacing(8)
@@ -202,8 +203,16 @@ class QueuePane(QWidget):
 
         # Row 3: Counters (left) · last refresh timestamp (right)
         self.counts = QLabel("Running 0 | Pending 0 | Done 0 | Failed 0")
-        self.last_updated = QLabel("--:--:--")
-        grid.addWidget(self.counts, 2, 0, 1, 3, Qt.AlignLeft)
+        self.counts.setWordWrap(True)
+        self.counts.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        counts_policy = QSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
+        counts_policy.setHeightForWidth(True)
+        self.counts.setSizePolicy(counts_policy)
+        # Reserve two readable lines even when the parent compresses the header.
+        self.counts.setMinimumHeight(2 * self.counts.fontMetrics().lineSpacing() + 8)
+        self.last_updated = QLabel("--:--")
+        self.last_updated.setToolTip("Last queue update (not a live clock)")
+        grid.addWidget(self.counts, 2, 0, 1, 3)
         grid.addWidget(self.last_updated, 2, 3, 1, 1, Qt.AlignRight)
 
         __import__("helpers.queue_widgets", fromlist=["install_queue_toggle_play_last"]).install_queue_toggle_play_last(
@@ -446,8 +455,15 @@ class QueuePane(QWidget):
             text = (f"Worker session since {d.get('started_at','?')}\n"
                     f"Completed: {d.get('completed',0):,}  |  Failed: {d.get('failed',0):,}  |  Cancelled: {d.get('cancelled',0):,}\n"
                     f"Processing time: {h}h {m:02d}m {ss:02d}s  |  Images reported: {d.get('images',0):,}\n"
-                    f"Video jobs: {d.get('video_jobs',0):,}  |  Requested frames (known): {d.get('video_frames',0):,}\n"
-                    f"Requested clip duration (known): {d.get('video_seconds',0):.1f}s  |  FPS coverage: {d.get('video_duration_known',0)}/{d.get('video_jobs',0)}")
+                    f"Completed video jobs: {d.get('video_jobs',0):,}  |  Cumulative requested frames: {d.get('video_frames',0):,}\n"
+                    f"Video duration: {format(d.get('output_seconds',0),'.1f')+'s (actual output)' if d.get('output_duration_known') else (format(d.get('video_seconds',0),'.1f')+'s (requested)' if d.get('video_duration_known') else 'Unknown')}\n"
+                    "Output frames: " + (f"{d.get('output_frames',0):,} confirmed + {d.get('estimated_output_frames',0):,} estimated" if d.get('output_frames_known') or d.get('output_frames_estimated') else 'Unknown'))
+            if d.get('output_duration_known'):
+                text += f"\nDuration coverage: {d.get('output_duration_known',0)}/{d.get('output_videos',0)} detected files"
+            elif d.get('video_duration_known'):
+                text += f"\nDuration coverage: {d.get('video_duration_known',0)}/{d.get('video_jobs',0)} jobs (requested)"
+            if d.get('output_duration_known') and d.get('render_seconds',0):
+                text += f"\nOutput seconds per processing minute: {60*d['output_seconds']/d['render_seconds']:.2f} (all jobs)"
         except (OSError, ValueError, TypeError): text = 'Waiting for updated worker statistics. Restart the worker after installing.'
         if self._session_label.text() != text: self._session_label.setText(text)
 
@@ -509,6 +525,7 @@ class QueuePane(QWidget):
         
         # Build desired file list first (path + sort key)
         files = []
+        workload_rows = {}
         try:
             # IMPORTANT: reading/parsing hundreds of JSONs on every refresh will hitch video playback.
             # For Done/Failed buckets we preselect the newest candidates by mtime and only parse that subset.
@@ -577,10 +594,16 @@ class QueuePane(QWidget):
                 except Exception:
                     pass
                 files.append((sort_ts, p))
+                if status in ("pending", "running", "done"):
+                    workload_rows[p] = (None, d)
         except Exception:
             files = []
 
         
+        if status in ("pending", "running", "done"):
+            if not hasattr(self, "_workload_rows"): self._workload_rows = {}
+            self._workload_rows[status] = workload_rows
+
         # Apply per-status limits (keep vs show) and stable ordering (newest first)
         max_keep = None
         max_show = None
@@ -1111,11 +1134,12 @@ class QueuePane(QWidget):
             self._populate(self.JOBS_DIRS['done'], self.lst_done, 'done')
             self._populate(self.JOBS_DIRS['failed'], self.lst_failed, 'failed')
             self._update_counts_label()
+            self._refresh_session_stats()
             self._update_worker_led()
             try:
                 from datetime import datetime as _dt
                 if hasattr(self, 'last_updated'):
-                    self.last_updated.setText(_dt.now().strftime("%H:%M:%S"))
+                    self.last_updated.setText(_dt.now().strftime("%H:%M"))
             except Exception:
                 pass
         finally:
@@ -1140,6 +1164,10 @@ class QueuePane(QWidget):
             done_show = getattr(self, "MAX_DONE_SHOW", 20)
             done_txt = f"Done {d}" if d <= done_show else f"Done {d} (showing {done_show})"
             self.counts.setText(f"Running {r} | Pending {p} | {done_txt} | Failed {f}")
+            from helpers.queue_system import queue_workload_text
+            rows = getattr(self, "_workload_rows", {})
+            workload = queue_workload_text(rows.get("pending", {}), rows.get("done", {}), rows.get("running", {}))
+            if workload: self.counts.setText(self.counts.text() + " | " + workload)
         except Exception:
             self.counts.setText("Running ? | Pending ? | Done ? | Failed ?")
 

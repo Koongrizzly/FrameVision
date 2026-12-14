@@ -132,6 +132,10 @@ def qss_for_theme(name: str) -> str:
     import re as _re
     s = _re.sub(r"[^a-z0-9]+", " ", s).strip()
 
+    premium = _premium_theme(s)
+    if premium is not None:
+        return _premium_qss(premium)
+
     # canonical keys map
     _MAP = {
         "day": QSS_DAY,
@@ -142,6 +146,7 @@ def qss_for_theme(name: str) -> str:
         "highcontrast": QSS_HIGH_CONTRAST,
         "contrast": QSS_HIGH_CONTRAST,
         "cyberpunk": QSS_CYBERPUNK,
+        "framevision": QSS_FRAMEVISION,
         "neon": QSS_NEON,
         "ocean": QSS_OCEAN,
         "solarized light": QSS_SOLARIZED_LIGHT,
@@ -242,6 +247,13 @@ def _menu_qss(name: str) -> str:
         parts.append(f"QMenuBar::item:pressed {{ background: {pressed_bg}; }}")
         return "\n".join(parts) + "\n"
 
+    premium = _premium_theme(s)
+    if premium is not None:
+        return rule(premium["hover"], premium["selected"], panel_bg=premium["panel"], separator=premium["border"])
+
+    if s == "framevision":
+        return rule(FV_HOVER_BG, FV_SELECTED_BG, panel_bg=FV_PANEL, separator=FV_BORDER)
+
     # "In the Dark" family — user-specified hover accents (same greys, different accent colors)
     if ("blue in the dark" in s) or ("blue in dark" in s) or ("verdant" in s):
         return rule("#033F5C", "#01283B", panel_bg="#636363", separator="#0298E0")
@@ -291,6 +303,9 @@ def _button_hover_qss(name: str) -> str:
     effects keep their original styling (this helper returns an empty string).
     """
     s = (name or "").strip().lower()
+
+    if s == "framevision" or _premium_theme(s) is not None:
+        return ""
 
     # Skip themes that already define flashy hover borders in their own QSS
     if any(key in s for key in ("cyber", "rainbow riot", "candy pop", "candypop", "color mix", "colormix")):
@@ -559,7 +574,7 @@ def apply_theme(app: QApplication, name: str) -> None:
             _pool = [
                 "Day","Pastel Light","Solarized Light","Sunburst","Cloud Grey","Signal Grey",
                 "Blue in the dark","Green in the Dark","Orange in the Dark","Red in the Dark",
-                "Evening","Night","Graphite Dusk","Slate","High Contrast","Cyberpunk","Neon","Ocean","CRT","Aurora",
+                "Evening","Night","Graphite Dusk","Slate","High Contrast","Cyberpunk","FrameVision","Obsidian Gold","Copper & Steel","Neon","Ocean","CRT","Aurora",
                 "Purple Life","Tropical Fiesta","Color Mix","Candy Pop","Rainbow Riot",
             ]
             name = _rand.choice(_pool)
@@ -575,7 +590,24 @@ def apply_theme(app: QApplication, name: str) -> None:
     try:
         app.setStyleSheet(qss)
         pal = app.palette()
-        if name.lower().startswith("night"):
+        premium = _premium_theme(name)
+        if premium is not None:
+            pal = _premium_palette(premium)
+        elif name.strip().lower() == "framevision":
+            pal = QPalette()
+            for role, color in {
+                "Window": FV_BG, "Base": FV_INPUT, "AlternateBase": FV_PANEL,
+                "Button": FV_PANEL, "Text": FV_TEXT, "WindowText": FV_TEXT,
+                "ButtonText": FV_TEXT, "Highlight": FV_TEAL, "HighlightedText": FV_BG,
+                "ToolTipBase": FV_PANEL, "ToolTipText": FV_TEXT, "Link": FV_CYAN,
+                "LinkVisited": FV_GREEN, "PlaceholderText": FV_MUTED,
+                "Light": FV_BORDER, "Midlight": FV_BORDER, "Mid": FV_BORDER,
+                "Dark": FV_BG, "Shadow": FV_BG, "BrightText": FV_CYAN,
+            }.items():
+                pal.setColor(getattr(QPalette.ColorRole, role), QColor(color))
+            for role in (QPalette.Text, QPalette.WindowText, QPalette.ButtonText):
+                pal.setColor(QPalette.Disabled, role, QColor(FV_MUTED))
+        elif name.lower().startswith("night"):
             pal.setColor(QPalette.Window, QColor(NIGHT_BG))
             pal.setColor(QPalette.Base, QColor(NIGHT_GROUP_BG))
             pal.setColor(QPalette.Button, QColor(NIGHT_TAB_BG))
@@ -1974,3 +2006,122 @@ QSlider::handle:horizontal {{ width: 16px; background: #F5BFD4; border: 1px soli
 QScrollBar:vertical {{ width: 12px; background: #FFF6FA; border: 1px solid {DAY_BORDER_SOFTER}; border-radius: 6px; }}
 QScrollBar::handle:vertical {{ background: {DAY_BORDER_SOFT}; border-radius: 6px; }}
 """
+
+
+# --- FrameVision: artwork-inspired near-black, cyan, turquoise and emerald ---
+FV_BG = "#01090F"
+FV_PANEL = "#06151C"
+FV_INPUT = "#031016"
+FV_BORDER = "#12405A"      # ocean blue: calm default outline
+FV_ACTIVE = "#145A8D"      # electric deep blue: hover / selected
+FV_TEXT = "#DDF5F5"
+FV_MUTED = "#71999D"
+FV_CYAN = "#8FE8F8"
+FV_TEAL = "#00C8B8"
+FV_GREEN = "#68F0A0"
+FV_HOVER_BG = "#0A2231"
+FV_SELECTED_BG = "#0D2940"
+QSS_FRAMEVISION = f"""
+QWidget {{ background: {FV_BG}; color: {FV_TEXT}; }}
+QMainWindow, QDialog, QAbstractScrollArea, QScrollArea QWidget#qt_scrollarea_viewport {{ background: {FV_BG}; }}
+QLabel, QCheckBox, QRadioButton {{ background: transparent; }}
+QGroupBox {{ background: {FV_PANEL}; border: 1px solid {FV_BORDER}; border-radius: 10px; margin-top: 14px; }}
+QGroupBox::title {{ subcontrol-origin: margin; left: 10px; padding: 0 6px; color: {FV_CYAN}; }}
+QTabWidget::pane {{ border: 1px solid {FV_BORDER}; top: -1px; background: {FV_BG}; }}
+QTabBar::tab {{ background: {FV_PANEL}; padding: 8px 16px; border: 1px solid {FV_BORDER}; border-bottom: none; border-top-left-radius: 10px; border-top-right-radius: 10px; }}
+QTabBar::tab:hover {{ background: {FV_HOVER_BG}; border-color: {FV_ACTIVE}; color: {FV_CYAN}; }}
+QTabBar::tab:selected {{ background: {FV_SELECTED_BG}; color: {FV_GREEN}; border-color: {FV_ACTIVE}; font-weight: 700; }}
+QPushButton, QToolButton {{ background: {FV_PANEL}; color: {FV_TEXT}; border: 1px solid {FV_BORDER}; border-radius: 10px; }}
+QPushButton {{ padding: 8px 12px; }}
+QPushButton:hover, QToolButton:hover {{ background: {FV_HOVER_BG}; border-color: {FV_ACTIVE}; color: {FV_CYAN}; }}
+QPushButton:pressed, QToolButton:pressed, QPushButton:checked, QToolButton:checked {{ background: {FV_SELECTED_BG}; border-color: {FV_ACTIVE}; color: {FV_GREEN}; }}
+QLineEdit, QPlainTextEdit, QTextEdit, QComboBox, QSpinBox, QDoubleSpinBox, QDateEdit, QTimeEdit {{ background: {FV_INPUT}; border: 1px solid {FV_BORDER}; border-radius: 8px; padding: 5px 8px; selection-background-color: {FV_TEAL}; selection-color: {FV_BG}; }}
+QLineEdit:focus, QPlainTextEdit:focus, QTextEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus {{ border-color: {FV_ACTIVE}; }}
+QComboBox::drop-down {{ width: 24px; }}
+QAbstractItemView {{ background: {FV_INPUT}; alternate-background-color: {FV_PANEL}; color: {FV_TEXT}; selection-background-color: {FV_TEAL}; selection-color: {FV_BG}; border: 1px solid {FV_BORDER}; }}
+QHeaderView::section {{ background: {FV_PANEL}; color: {FV_CYAN}; border: 1px solid {FV_BORDER}; padding: 4px; }}
+QMenu, QMenuBar {{ background: {FV_PANEL}; color: {FV_TEXT}; }}
+QToolTip {{ background: {FV_PANEL}; color: {FV_TEXT}; border: 1px solid {FV_ACTIVE}; }}
+QProgressBar {{ background: {FV_INPUT}; border: 1px solid {FV_BORDER}; border-radius: 8px; text-align: center; color: {FV_TEXT}; }}
+QProgressBar::chunk {{ background: qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 #075B6A, stop:0.5 #007A78, stop:1 #11794D); border-radius: 7px; }}
+QSlider::groove:horizontal {{ height: 6px; background: {FV_PANEL}; border: 1px solid {FV_BORDER}; border-radius: 4px; }}
+QSlider::sub-page:horizontal {{ background: {FV_ACTIVE}; border-radius: 3px; }}
+QSlider::handle:horizontal {{ width: 18px; background: {FV_GREEN}; border: 1px solid {FV_TEAL}; border-radius: 9px; margin: -6px 0; }}
+QScrollBar:vertical {{ width: 12px; background: {FV_INPUT}; border: 1px solid {FV_BORDER}; border-radius: 6px; }}
+QScrollBar:horizontal {{ height: 12px; background: {FV_INPUT}; border: 1px solid {FV_BORDER}; border-radius: 6px; }}
+QScrollBar::handle:vertical, QScrollBar::handle:horizontal {{ background: #008E88; border-radius: 5px; }}
+QScrollBar::handle:vertical:hover, QScrollBar::handle:horizontal:hover {{ background: {FV_TEAL}; }}
+QScrollBar::add-line, QScrollBar::sub-line {{ width: 0px; height: 0px; }}
+QScrollBar::add-page, QScrollBar::sub-page {{ background: transparent; }}
+QSplitter::handle {{ background: {FV_BORDER}; }}
+QWidget:disabled {{ color: {FV_MUTED}; }}
+"""
+
+
+# Shared FrameVision-style geometry, with independent semantic color roles.
+# The In the Dark family shares neutral near-black surfaces, not colored fills.
+def _dark_variant(border, active, accent, bright, hover, selected, progress):
+    return dict(bg="#0B0D10", panel="#15191E", input="#101317",
+                border=border, active=active, text="#E6EBF0", muted="#A0ABB5",
+                cyan=accent, teal=accent, green=bright, hover=hover,
+                selected=selected, progress=progress)
+
+_PREMIUM_THEMES = {
+    "obsidian gold": dict(bg="#0B0B0D", panel="#161518", input="#111013",
+        border="#514333", active="#BF9750", text="#EDE8DF", muted="#B5ADA0",
+        cyan="#E5C17C", teal="#BF9750", green="#FFD68F", hover="#241F19",
+        selected="#30271B", progress=("#82602D", "#B28B49", "#E5C17C")),
+    "copper steel": dict(bg="#101214", panel="#1B2025", input="#14181C",
+        border="#394B59", active="#BC7951", text="#E9E5DF", muted="#B5BEC5",
+        cyan="#DC996B", teal="#BC7951", green="#FFC29A", hover="#282A2D",
+        selected="#392820", progress=("#865439", "#B77850", "#DC996B")),
+    "blue in the dark": _dark_variant("#29465E", "#397CB2", "#77BEF5", "#B1DEFF", "#172635", "#203A50", ("#24547D", "#397CB2", "#77BEF5")),
+    "green in the dark": _dark_variant("#294D3D", "#38885D", "#7BDCA0", "#B0F5CA", "#172A22", "#214032", ("#23593C", "#38885D", "#7BDCA0")),
+    "orange in the dark": _dark_variant("#59402A", "#B97832", "#F2AE62", "#FFD19A", "#2C2118", "#422F1D", ("#805024", "#B97832", "#F2AE62")),
+    "red in the dark": _dark_variant("#59343C", "#B85565", "#F08B99", "#FFC0C8", "#2E1C23", "#43272E", ("#803945", "#B85565", "#F08B99")),
+}
+
+
+def _premium_theme(name):
+    import re
+    key = re.sub(r"[^a-z0-9]+", " ", (name or "").lower()).strip()
+    if key in ("verdant grey", "verdant gray", "verdant", "green grey", "green gray"):
+        key = "blue in the dark"
+    key = key.replace(" in dark", " in the dark")
+    return _PREMIUM_THEMES.get(key)
+
+
+def _premium_qss(p):
+    # One-pass substitution prevents replacement colors from being substituted again.
+    colors = {FV_BG:p["bg"], FV_PANEL:p["panel"], FV_INPUT:p["input"],
+              FV_BORDER:p["border"], FV_ACTIVE:p["active"], FV_TEXT:p["text"],
+              FV_MUTED:p["muted"], FV_CYAN:p["cyan"], FV_TEAL:p["teal"],
+              FV_GREEN:p["green"], FV_HOVER_BG:p["hover"], FV_SELECTED_BG:p["selected"],
+              "#075B6A":p["progress"][0], "#007A78":p["progress"][1],
+              "#11794D":p["progress"][2], "#008E88":p["active"]}
+    import re
+    qss = re.sub("|".join(map(re.escape, colors)), lambda m: colors[m.group()], QSS_FRAMEVISION)
+    # Light selected text on dark menu/list backgrounds; text selections use dark ink on accent.
+    qss += f"""
+QAbstractItemView::item:selected {{ background: {p['selected']}; color: {p['text']}; }}
+QAbstractItemView::item:hover:!selected {{ background: {p['hover']}; color: {p['text']}; }}
+QMenu::item:selected, QMenuBar::item:selected {{ color: {p['green']}; }}
+QProgressBar {{ color: {p['text']}; }}
+QPushButton:disabled, QToolButton:disabled {{ color: {p['muted']}; }}
+"""
+    return qss
+
+
+def _premium_palette(p):
+    pal = QPalette()
+    roles = dict(Window=p["bg"], Base=p["input"], AlternateBase=p["panel"],
+                 Button=p["panel"], Text=p["text"], WindowText=p["text"], ButtonText=p["text"],
+                 Highlight=p["selected"], HighlightedText=p["text"], ToolTipBase=p["panel"],
+                 ToolTipText=p["text"], Link=p["cyan"], LinkVisited=p["green"],
+                 PlaceholderText=p["muted"], Light=p["active"], Midlight=p["border"],
+                 Mid=p["border"], Dark=p["bg"], Shadow=p["bg"], BrightText=p["green"])
+    for role, color in roles.items():
+        pal.setColor(getattr(QPalette.ColorRole, role), QColor(color))
+    for role in (QPalette.Text, QPalette.WindowText, QPalette.ButtonText):
+        pal.setColor(QPalette.Disabled, role, QColor(p["muted"]))
+    return pal

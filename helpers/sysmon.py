@@ -1089,7 +1089,7 @@ def auto_install_sysmon_settings(retries: int = 14, delay_ms: int = 350, *, cont
         inner = QVBoxLayout(); inner.setContentsMargins(8,8,8,8); inner.setSpacing(6)
         inner.addWidget(SysMonPanel(section))
         section.setContentLayout(inner)
-        lay.insertWidget(1, section)
+        lay.insertWidget(0, section)
     except Exception:
         section.setParent(None)
         section.deleteLater()

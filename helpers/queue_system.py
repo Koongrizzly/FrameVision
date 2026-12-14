@@ -806,62 +806,99 @@ def create_queue_monitor(owner, folders, resolver):
     return Monitor()
 
 
-def queue_workload_text(pending_rows, done_rows):
-    """Use cached manifests only. ETA is for pending jobs, not active renders."""
+def queue_video_request(d):
+    """Requested metadata only; no filesystem access or guessed FPS."""
+    d = d or {}
+    a = d.get('args') or {}
+    if not isinstance(a, dict): a = {}
+    flags = {}
+    for cmd in (a.get('cmd'), a.get('ffmpeg_cmd'), a.get('command')):
+        if isinstance(cmd, (list, tuple)):
+            for i, t in enumerate(cmd):
+                if isinstance(t, str) and t.startswith('--'):
+                    k, sep, v = t.lstrip('-').partition('=')
+                    flags[k.replace('-', '_')] = v if sep else (cmd[i+1] if i+1 < len(cmd) else None)
+    def number(*keys):
+        for source in (a, d, flags):
+            for k in keys:
+                try:
+                    v = source.get(k)
+                    if isinstance(v, bool): continue
+                    if isinstance(v, str) and '/' in v:
+                        n, den = v.split('/', 1); v = float(n)/float(den)
+                    n = float(v)
+                    if 0 < n < 1e9: return n
+                except (TypeError, ValueError, OverflowError, ZeroDivisionError): pass
+        return 0
+    return number('frames','num_frames','num_output_frames','frame_count','total_frames','nb_frames'), number('fps','output_fps','sample_fps','frame_rate','framerate','video_fps','target_fps','output_frame_rate','video_frame_rate')
+
+
+def queue_workload_text(pending_rows, done_rows, running_rows=None):
+    """Use cached manifests only. Never infer rendered frames from sampling percent."""
     from statistics import median
+    from datetime import datetime
     def details(row):
         d = row[1] or {}
-        a = d.get("args") or {}
-        if not isinstance(a, dict):
-            return None, 0, 0, 0
-        def number(v):
-            try:
-                x = float(v)
-                return x if 0 < x < 1e9 else 0
-            except (TypeError, ValueError):
-                return 0
-        frames = number(a.get("frames") or a.get("num_frames") or d.get("frames"))
-        fps = number(a.get("fps") or d.get("fps"))
-        res = a.get("resolution") or (a.get("width"), a.get("height"))
-        steps = number(a.get("steps"))
-        model = a.get("model_label") or a.get("model")
-        cmd = a.get("cmd") or []
-        if isinstance(cmd, (list, tuple)):
-            for i, t in enumerate(cmd[:-1]):
-                if t == "--fps" and not fps:
-                    fps = number(cmd[i+1])
-        # Only compare exact MiniMax settings with a known model, size and steps.
+        a = d.get('args') or {}
+        if not isinstance(a, dict): a = {}
+        frames, fps = queue_video_request(d)
+        res = a.get('resolution') or (a.get('width'), a.get('height'))
+        model = a.get('model_label') or a.get('model') or d.get('model')
+        steps = a.get('steps')
         key = None
-        if d.get("type") == "minimax_h3_generate" and frames and steps and model and res and res != (None, None):
-            key = (str(res), frames, steps, str(model), bool(a.get("native_tela")), str(a.get("mode")))
-        return key, frames, fps, number(d.get("duration_sec"))
-    if not pending_rows:
-        return ""
+        if (d.get('type') == 'minimax_h3_generate' or a.get('engine') == 'minimax_h3') and frames and steps and res and res != (None,None):
+            cmd = a.get('cmd') or []
+            # Keep checkpoint and acceleration options separate when present.
+            flags = []
+            if isinstance(cmd, (list, tuple)):
+                for i, t in enumerate(cmd):
+                    if isinstance(t, str) and t.startswith('--') and any(x in t.split('=')[0].lower() for x in ('model','checkpoint','lora','quant','sage','spectrum','shift','sampler','scheduler','spark','sla','sol','cfg')):
+                        flags.append((t, str(cmd[i+1]) if '=' not in t and i+1<len(cmd) and not str(cmd[i+1]).startswith('--') else ''))
+            key = (str(res).lower().replace(' ', '').replace('×','x'), str(steps), str(model or ''), bool(a.get('native_tela')), str(a.get('mode') or a.get('mode_name') or ''), tuple(flags), bool(a.get('lanczos_scale_2x')), bool(a.get('glue_results')))
+        try: sec = float(d.get('duration_sec') or 0)
+        except (ValueError,TypeError): sec = 0
+        return key, frames, fps, sec
+    running_rows = running_rows or {}
+    if not pending_rows and not running_rows: return '0 frames remaining'
     samples = {}
     for row in done_rows.values():
-        key, _, _, sec = details(row)
-        if key and sec:
-            samples.setdefault(key, []).append(sec)
-    frames = duration = eta = known = matched = timed = 0
-    for row in pending_rows.values():
+        key, f, _, sec = details(row)
+        if key and sec > 0 and f: samples.setdefault(key, []).append((f,sec))
+    total = known = matched = 0
+    eta = 0.0
+    preliminary = False
+    # A terminal record can briefly coexist with its running record.
+    done_runs = {(str(r[1].get('id')), r[1].get('started_at')) for r in done_rows.values() if r[1].get('id') and r[1].get('started_at')}
+    active = [(row, False) for row in pending_rows.values()] + [(row, True) for row in running_rows.values() if (str(row[1].get('id')), row[1].get('started_at')) not in done_runs]
+    for row, running in active:
         key, f, fps, _ = details(row)
-        if f:
-            known += 1
-            frames += f
-            if fps:
-                duration += f/fps
-                timed += 1
-        if key and len(samples.get(key, ())) >= 2:
-            eta += median(samples[key])
-            matched += 1
-    parts = []
-    if known:
-        parts.append(f"{int(frames):,} pending frames" + (" (known)" if known < len(pending_rows) else ""))
-    if timed and timed == known == len(pending_rows):
-        parts.append(f"{duration:.1f}s video")
-    if matched == len(pending_rows):
-        parts.append(f"~{max(1, round(eta/60))} min pending")
-    return " | ".join(parts)
+        if f: total += f; known += 1
+        candidates = samples.get(key, []) if key else []
+        exact = [sec for n,sec in candidates if n == f]
+        if exact:
+            estimate = median(exact)
+            preliminary |= len(exact) < 2
+        elif candidates:
+            estimate = median([sec*f/n for n,sec in candidates])
+            preliminary = True
+        else: continue
+        if running:
+            d = row[1]
+            try: elapsed = max(0, datetime.now().timestamp()-datetime.fromisoformat(str(d.get('started_at'))).timestamp())
+            except (ValueError,TypeError,OverflowError): elapsed = float(d.get('elapsed_sec') or 0)
+            if elapsed >= estimate: continue  # Overrun: don't promise zero seconds.
+            estimate -= elapsed
+        eta += estimate; matched += 1
+    count = len(active)
+    if not count: return '0 frames remaining'
+    parts = [f'{int(total):,} frames remaining' + (' (known)' if known < count else '')] if known else ['Frames remaining: unknown']
+    if matched:
+        mins, secs = divmod(max(1, round(eta)),60)
+        label = f'{mins}m {secs:02d}s' if mins else f'{secs}s'
+        suffix = f' ({matched}/{count} jobs)' if matched < count else (' (preliminary)' if preliminary else '')
+        parts.append('ETA ~'+label+suffix)
+    else: parts.append('ETA unknown')
+    return ' | '.join(parts)
 
 
 def can_duplicate_job(d, new_seed=False):

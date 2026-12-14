@@ -155,6 +155,7 @@ class QueuePane(QWidget):
         root.addWidget(self.queue_banner)
         root.addSpacing(4)
         topw = QWidget()
+        topw.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
         grid = QGridLayout(topw)
         grid.setContentsMargins(0, 0, 0, 0)
         grid.setHorizontalSpacing(8)
@@ -214,8 +215,16 @@ class QueuePane(QWidget):
 
         # Row 3: Counters (left) · last refresh timestamp (right)
         self.counts = QLabel("Running 0 | Pending 0 | Done 0 | Failed 0")
-        self.last_updated = QLabel("--:--:--")
-        grid.addWidget(self.counts, 2, 0, 1, 3, Qt.AlignLeft)
+        self.counts.setWordWrap(True)
+        self.counts.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        counts_policy = QSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
+        counts_policy.setHeightForWidth(True)
+        self.counts.setSizePolicy(counts_policy)
+        # Reserve two readable lines even when the parent compresses the header.
+        self.counts.setMinimumHeight(2 * self.counts.fontMetrics().lineSpacing() + 8)
+        self.last_updated = QLabel("--:--")
+        self.last_updated.setToolTip("Last queue update (not a live clock)")
+        grid.addWidget(self.counts, 2, 0, 1, 3)
         grid.addWidget(self.last_updated, 2, 3, 1, 1, Qt.AlignRight)
 
         __import__("helpers.queue_widgets", fromlist=["install_queue_toggle_play_last"]).install_queue_toggle_play_last(
@@ -440,8 +449,15 @@ class QueuePane(QWidget):
             text = (f"Worker session since {d.get('started_at','?')}\n"
                     f"Completed: {d.get('completed',0):,}  |  Failed: {d.get('failed',0):,}  |  Cancelled: {d.get('cancelled',0):,}\n"
                     f"Processing time: {h}h {m:02d}m {ss:02d}s  |  Images reported: {d.get('images',0):,}\n"
-                    f"Video jobs: {d.get('video_jobs',0):,}  |  Requested frames (known): {d.get('video_frames',0):,}\n"
-                    f"Requested clip duration (known): {d.get('video_seconds',0):.1f}s  |  FPS coverage: {d.get('video_duration_known',0)}/{d.get('video_jobs',0)}")
+                    f"Completed video jobs: {d.get('video_jobs',0):,}  |  Cumulative requested frames: {d.get('video_frames',0):,}\n"
+                    f"Video duration: {format(d.get('output_seconds',0),'.1f')+'s (actual output)' if d.get('output_duration_known') else (format(d.get('video_seconds',0),'.1f')+'s (requested)' if d.get('video_duration_known') else 'Unknown')}\n"
+                    "Output frames: " + (f"{d.get('output_frames',0):,} confirmed + {d.get('estimated_output_frames',0):,} estimated" if d.get('output_frames_known') or d.get('output_frames_estimated') else 'Unknown'))
+            if d.get('output_duration_known'):
+                text += f"\nDuration coverage: {d.get('output_duration_known',0)}/{d.get('output_videos',0)} detected files"
+            elif d.get('video_duration_known'):
+                text += f"\nDuration coverage: {d.get('video_duration_known',0)}/{d.get('video_jobs',0)} jobs (requested)"
+            if d.get('output_duration_known') and d.get('render_seconds',0):
+                text += f"\nOutput seconds per processing minute: {60*d['output_seconds']/d['render_seconds']:.2f} (all jobs)"
         except (OSError, ValueError, TypeError): text = 'Waiting for updated worker statistics. Restart the worker after installing.'
         if self._session_label.text() != text: self._session_label.setText(text)
 
@@ -920,7 +936,7 @@ class QueuePane(QWidget):
             self._refresh_session_stats()
         self._update_worker_led()
         if hasattr(self, 'last_updated'):
-            self.last_updated.setText(datetime.now().strftime("%H:%M:%S"))
+            self.last_updated.setText(datetime.now().strftime("%H:%M"))
         if self._row_plans and not self._row_batch_timer.isActive():
             self._row_batch_timer.start()
         return True
@@ -937,10 +953,11 @@ class QueuePane(QWidget):
             self.counts.setText(f"Running {r} | Pending {p} | {done_txt} | {failed_txt}")
             pending_rows = self._queue_monitor.snapshot.get("pending", {})
             done_rows = self._queue_monitor.snapshot.get("done", {})
-            if getattr(self, "_workload_buckets", None) is None or any(a is not b for a,b in zip(self._workload_buckets, (pending_rows, done_rows))):
-                self._workload_buckets = (pending_rows, done_rows)
+            running_rows = self._queue_monitor.snapshot.get("running", {})
+            if getattr(self, "_workload_buckets", None) is None or any(a is not b for a,b in zip(self._workload_buckets, (pending_rows, done_rows, running_rows))):
+                self._workload_buckets = (pending_rows, done_rows, running_rows)
                 from helpers.queue_system import queue_workload_text
-                self._workload_text = queue_workload_text(pending_rows, done_rows)
+                self._workload_text = queue_workload_text(pending_rows, done_rows, running_rows)
             if self._workload_text:
                 self.counts.setText(self.counts.text() + " | " + self._workload_text)
         except Exception:

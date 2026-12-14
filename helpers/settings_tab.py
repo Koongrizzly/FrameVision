@@ -389,7 +389,7 @@ def _theme_row(page: QWidget) -> QWidget:
         "Day", "Pastel Light", "Solarized Light", "Sunburst", "Cloud Grey", "Signal Grey",
         "Blue in the Dark", "Green in the Dark", "Orange in the Dark", "Red in the Dark",
         "Evening", "Night", "Graphite Dusk", "Slate", "High Contrast", "NeonGreen", "Ocean", "CRT", "Aurora",
-        "Purple Life", "Tropical Fiesta", "Cyberpunk", "Color Mix", "Candy Pop", "Rainbow Riot", "Random"
+        "Purple Life", "Tropical Fiesta", "Cyberpunk", "FrameVision", "Obsidian Gold", "Copper & Steel", "Color Mix", "Candy Pop", "Rainbow Riot", "Random"
     ])
 
     # "Just enough" width: size to the longest theme name + padding (avoid huge popup).
@@ -601,52 +601,78 @@ def _theme_row(page: QWidget) -> QWidget:
     h2.addStretch(1)
     v.addWidget(bottom)
 
+    # -- Temperature units row -------------------------------------------------------
+    row = QWidget(container)
+    h2 = QHBoxLayout(row)
+    h2.setContentsMargins(0,4,0,0)
+    h2.setSpacing(8)
+    h2.addWidget(QLabel("Temperature units:"))
+
+    combo = QComboBox(row)
+    combo.addItem("Celsius (°C)", "C")
+    combo.addItem("Fahrenheit (°F)", "F")
+
+    try:
+        from helpers.framevision_app import config as _cfg
+        cur = (_cfg.get("temp_units","C") or "C").upper()
+    except Exception:
+        cur = "C"
+
+    combo.setCurrentIndex(0 if cur == "C" else 1)
+
+    def _apply_units():
+        try:
+            from helpers.framevision_app import config as _cfg, save_config as _save
+            val = combo.currentData() or "C"
+            _cfg["temp_units"] = val
+            _save()
+        except Exception:
+            pass
+
+    combo.currentIndexChanged.connect(lambda _i: _apply_units())
+    h2.addWidget(combo)
+    h2.addStretch(1)
+    v.addWidget(row)
+
+
     return container
 
-def _options_group(page: QWidget) -> QGroupBox:
-    """Options (collapsible, lightweight).
-
-    Why this implementation:
-    - Avoids the random clipping bug seen with *checkable* QGroupBox inside scroll areas.
-    - Avoids stylesheet-heavy custom painting that can cause UI-thread hitches.
-    - Forces a relayout after expand/collapse so the scroll area recalculates height reliably.
-
-    State is stored in QSettings key: settings_options_expanded (bool).
-    """
+def _options_group(page: QWidget) -> QWidget:
+    """Independent GUI and system sections, sharing the existing settings wiring."""
     s = QSettings("FrameVision", "FrameVision")
     expanded_default = s.value("settings_options_expanded", True, type=bool)
-
-    # Outer group purely for visual grouping (NOT checkable).
-    g = QGroupBox("", page)
+    g = QWidget(page)
     outer = QVBoxLayout(g)
     outer.setContentsMargins(0, 0, 0, 0)
     outer.setSpacing(6)
+    label = QLabel("Options", g)
+    font = label.font()
+    font.setBold(True)
+    label.setFont(font)
+    outer.addWidget(label)
 
-    # Header row (toolbutton toggle).
-    header = QWidget(g)
-    h = QHBoxLayout(header)
-    h.setContentsMargins(8, 4, 8, 0)
-    h.setSpacing(6)
+    def _section(title, key):
+        section = QGroupBox("", g)
+        layout = QVBoxLayout(section)
+        layout.setContentsMargins(8, 4, 8, 8)
+        toggle = QToolButton(section)
+        toggle.setText(title)
+        toggle.setCheckable(True)
+        toggle.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        toggle.setAutoRaise(True)
+        layout.addWidget(toggle, 0, Qt.AlignLeft)
+        body = QWidget(section)
+        body_layout = QVBoxLayout(body)
+        body_layout.setContentsMargins(0, 0, 0, 0)
+        body_layout.setSpacing(6)
+        layout.addWidget(body)
+        outer.addWidget(section)
+        toggle.setChecked(s.value(key, expanded_default, type=bool))
+        return toggle, body, body_layout, key
 
-    btn = QToolButton(header)
-    btn.setText("Options")
-    btn.setCheckable(True)
-    btn.setChecked(bool(expanded_default))
-    btn.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
-    btn.setAutoRaise(True)
-    btn.setArrowType(Qt.DownArrow if btn.isChecked() else Qt.RightArrow)
-
-    h.addWidget(btn)
-    h.addStretch(1)
-    outer.addWidget(header)
-
-    # Content container (built lazily).
-    content = QWidget(g)
-    v = QVBoxLayout(content)
-    v.setContentsMargins(8, 0, 8, 8)
-    v.setSpacing(6)
-    outer.addWidget(content)
-
+    gui = _section("GUI settings", "settings_gui_expanded")
+    system = _section("System settings", "settings_system_expanded")
+    content = g
     _built = {"done": False}
 
     def _find_scroll_area(w: QWidget) -> Optional[QScrollArea]:
@@ -720,6 +746,8 @@ def _options_group(page: QWidget) -> QGroupBox:
         if _built["done"]:
             return
         _built["done"] = True
+        v = system[2]
+        content = system[1]
 
         # Force intro_follow_theme OFF since that toggle is hidden now
         try:
@@ -1085,6 +1113,8 @@ def _options_group(page: QWidget) -> QGroupBox:
         v.addWidget(cb_diag)
         v.addWidget(cb_resource_probe)
 
+        v = gui[2]
+        content = gui[1]
         row_banner = QWidget(content)
         h_banner = QHBoxLayout(row_banner)
         h_banner.setContentsMargins(0,0,0,0)
@@ -1523,75 +1553,17 @@ def _options_group(page: QWidget) -> QGroupBox:
         except Exception:
             pass
 
-        # -- Temperature units row -------------------------------------------------------
-        row = QWidget(content)
-        h2 = QHBoxLayout(row)
-        h2.setContentsMargins(0,4,0,0)
-        h2.setSpacing(8)
-        h2.addWidget(QLabel("Temperature units:"))
-
-        combo = QComboBox(row)
-        combo.addItem("Celsius (°C)", "C")
-        combo.addItem("Fahrenheit (°F)", "F")
-
-        try:
-            from helpers.framevision_app import config as _cfg
-            cur = (_cfg.get("temp_units","C") or "C").upper()
-        except Exception:
-            cur = "C"
-
-        combo.setCurrentIndex(0 if cur == "C" else 1)
-
-        def _apply_units():
-            try:
-                from helpers.framevision_app import config as _cfg, save_config as _save
-                val = combo.currentData() or "C"
-                _cfg["temp_units"] = val
-                _save()
-            except Exception:
-                pass
-
-        combo.currentIndexChanged.connect(lambda _i: _apply_units())
-        h2.addWidget(combo)
-        h2.addStretch(1)
-        v.addWidget(row)
-
         v.addStretch(0)
 
-    def _apply_expand_state(is_open: bool):
-        is_open = bool(is_open)
-
-        # build content only when opening for the first time
-        if is_open:
-            _ensure_built()
-
-        try:
-            content.setVisible(is_open)
-        except Exception:
-            pass
-
-        try:
-            btn.setArrowType(Qt.DownArrow if is_open else Qt.RightArrow)
-        except Exception:
-            pass
-
-        try:
-            s.setValue("settings_options_expanded", is_open)
-        except Exception:
-            pass
-
-        _force_relayout()
-
-    def _on_toggled(b: bool):
-        _apply_expand_state(bool(b))
-
-    try:
-        btn.toggled.connect(_on_toggled)
-    except Exception:
-        pass
-
-    # Initial state
-    _apply_expand_state(bool(expanded_default))
+    _ensure_built()
+    for toggle, body, _, key in (gui, system):
+        def _apply_expand_state(is_open, toggle=toggle, body=body, key=key):
+            body.setVisible(bool(is_open))
+            toggle.setArrowType(Qt.DownArrow if is_open else Qt.RightArrow)
+            s.setValue(key, bool(is_open))
+            _force_relayout()
+        toggle.toggled.connect(_apply_expand_state)
+        _apply_expand_state(toggle.isChecked())
 
     return g
 
@@ -2643,6 +2615,8 @@ def install_settings_tab(main_window: QWidget) -> None:
             content = QWidget(scroll)
             scroll.setWidget(content)
             wlay.addWidget(scroll, 1)
+            footer_layout = wlay
+            footer_parent = wrapper
 
             scroll_outer.setWidget(wrapper)
         else:
@@ -2671,6 +2645,8 @@ def install_settings_tab(main_window: QWidget) -> None:
             content = QWidget(scroll)
             scroll.setWidget(content)
             outer_lay.addWidget(scroll, 1)
+            footer_layout = outer_lay
+            footer_parent = page
 
         # Respect the saved banner enabled state immediately (avoid a 1-frame flash).
         try:
@@ -2716,7 +2692,17 @@ def install_settings_tab(main_window: QWidget) -> None:
 
         # (Banner is created above the scroll area so it stays sticky.)
 
-        lay.addWidget(_buttons_row(content))
+        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        footer = QWidget(footer_parent)
+        footer.setObjectName("FvSettingsFooter")
+        footer_box = QVBoxLayout(footer)
+        footer_box.setContentsMargins(12, 6, 12, 8)
+        footer_box.setSpacing(0)
+        actions = _buttons_row(footer)
+        actions.setObjectName("FvSettingsFooterActions")
+        footer_box.addWidget(actions)
+        footer_layout.addWidget(footer, 0)
+
         lay.addWidget(_theme_row(content))
         lay.addWidget(_options_group(content))
         try:
@@ -2785,7 +2771,9 @@ def install_settings_tab(main_window: QWidget) -> None:
                         cur = tabs.currentWidget()
                         if cur is not page and cur is not scroll:
                             return
-                    _sm.install_settings_more(main_window)
+                    _sm.install_social_bottom_runtime()
+                    if hasattr(_sm, "install_settings_more"):
+                        _sm.install_settings_more(main_window)
                     setattr(page, "_fv_settings_more_installed", True)
                 except Exception:
                     pass

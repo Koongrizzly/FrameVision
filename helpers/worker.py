@@ -7801,7 +7801,8 @@ def minimax_h3_generate(job, cfg, mani):
 _QUEUE_SESSION = {"started_at": time.strftime("%Y-%m-%d %H:%M:%S"),
                   "completed": 0, "failed": 0, "cancelled": 0,
                   "render_seconds": 0, "video_frames": 0, "video_seconds": 0.0,
-                  "images": 0, "video_jobs": 0, "video_frames_known": 0, "video_duration_known": 0}
+                  "images": 0, "video_jobs": 0, "video_frames_known": 0, "video_duration_known": 0,
+                  "output_videos": 0, "output_frames": 0, "estimated_output_frames": 0, "output_frames_known": 0, "output_frames_estimated": 0, "output_seconds": 0.0, "output_duration_known": 0}
 
 
 def _queue_session_write():
@@ -7815,6 +7816,69 @@ def _queue_session_write():
         pass
 
 
+def _queue_output_video_metadata(path):
+    """Bounded header-only probe, once per reported successful video output."""
+    try:
+        exe = getattr(_queue_output_video_metadata, 'exe', None)
+        if not exe:
+            name = 'ffprobe.exe' if os.name == 'nt' else 'ffprobe'
+            exe = next((str(x) for x in (_worker_app_root()/'presets'/'bin'/name, _worker_app_root()/'bin'/name) if x.is_file()), None) or shutil.which(name)
+            if not exe: return {}
+            _queue_output_video_metadata.exe = exe
+        raw = subprocess.check_output([exe, '-v','error','-select_streams','v:0','-show_entries','stream=width,height,nb_frames,avg_frame_rate,duration:format=duration','-of','json',str(path)], stderr=subprocess.DEVNULL, timeout=5, creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+        obj = json.loads(raw); streams = obj.get('streams') or []
+        if not streams: return {}
+        v = streams[0]
+        def positive(x):
+            try:
+                n = float(x); return n if 0 < n < 1e9 else 0
+            except (TypeError,ValueError,OverflowError): return 0
+        fps = 0
+        try:
+            n, den = str(v.get('avg_frame_rate')).split('/'); fps = positive(float(n)/float(den))
+        except (ValueError,ZeroDivisionError,TypeError): pass
+        duration = positive(v.get('duration')) or positive((obj.get('format') or {}).get('duration'))
+        frames = int(positive(v.get('nb_frames')))
+        return {'fps':fps,'duration':duration,'frames':frames,'estimated_frames':round(duration*fps) if not frames and duration and fps else 0,'width':int(positive(v.get('width'))),'height':int(positive(v.get('height')))}
+    except (OSError,ValueError,TypeError,subprocess.SubprocessError): return {}
+
+
+def _queue_reported_outputs(job):
+    """Resolve explicit output paths only, never scan output directories."""
+    a = job.get('args') or {}
+    def paths(value):
+        if isinstance(value, (list, tuple)):
+            for v in value: yield from paths(v)
+        elif isinstance(value, dict):
+            for k in ('path','file','filename','output','out_path','output_path'):
+                if k in value: yield from paths(value[k])
+        elif isinstance(value, (str, Path)) and str(value).strip():
+            yield str(value).strip().strip('"')
+    def resolve(values):
+        found = {}
+        for value in values:
+            for raw in paths(value):
+                try:
+                    p = Path(raw)
+                    if p.suffix.lower() not in VIDEO_EXTS | IMAGE_EXTS: continue
+                    candidates = [p] if p.is_absolute() else [Path(a.get('cwd') or job.get('cwd') or BASE)/p, BASE/p]
+                    if not p.is_absolute() and p.name == str(p):
+                        for root in (job.get('out_dir'), a.get('out_dir')):
+                            if root: candidates.append(Path(root)/p)
+                    for candidate in candidates:
+                        if candidate.is_file():
+                            candidate = candidate.resolve()
+                            found[os.path.normcase(str(candidate))] = str(candidate)
+                            break
+                except (OSError, ValueError, TypeError): continue
+        return list(found.values())
+    reported = [job.get(k) for k in ('files','produced','output','output_path','out_path','output_file')]
+    intended = [a.get(k) for k in ('outfile','out_file','output_path','output_file','output','out_path','save_path')]
+    existing = resolve(reported)
+    if existing: return existing
+    return resolve(intended)
+
+
 def _queue_terminal_event(job, code, current_running=None):
     # Called only after terminal JSON is committed; never modify job state.
     try:
@@ -7824,33 +7888,39 @@ def _queue_terminal_event(job, code, current_running=None):
         _QUEUE_SESSION[key] += 1
         _QUEUE_SESSION['render_seconds'] += max(0, int(job.get('duration_sec') or 0))
         if key == 'completed':
-            outputs = job.get('files') or [job.get('produced') or a.get('outfile') or a.get('out_file')]
-            if not isinstance(outputs,(list,tuple)): outputs = [outputs]
+            outputs = _queue_reported_outputs(job)
             extensions = {Path(str(x)).suffix.lower() for x in outputs if x}
             if extensions & IMAGE_EXTS:
                 _QUEUE_SESSION['images'] += len({str(x) for x in outputs if x and Path(str(x)).suffix.lower() in IMAGE_EXTS})
-            if extensions & VIDEO_EXTS:
+            if extensions & VIDEO_EXTS or str(job.get('type')) == 'minimax_h3_generate' or any(Path(str(a.get(k) or '')).suffix.lower() in VIDEO_EXTS for k in ('outfile','out_file','output_path','output_file')):
                 _QUEUE_SESSION['video_jobs'] += 1
-                def positive(*values):
-                    for v in values:
-                        try:
-                            n=float(v)
-                            if not isinstance(v,bool) and 0<n<1e9: return n
-                        except (TypeError,ValueError,OverflowError): pass
-                    return 0
-                frames = positive(a.get('frames'),a.get('num_frames'),a.get('num_output_frames'),job.get('frames'))
-                fps = positive(a.get('fps'),a.get('output_fps'),job.get('fps'))
-                cmd = a.get('cmd') or []
-                if isinstance(cmd,(list,tuple)):
-                    for i,t in enumerate(cmd):
-                        if t == '--fps' and i+1<len(cmd): fps = fps or positive(cmd[i+1])
-                        elif isinstance(t,str) and t.startswith('--fps='): fps = fps or positive(t.split('=',1)[1])
+                try:
+                    from helpers.queue_system import queue_video_request
+                except ImportError:
+                    from queue_system import queue_video_request
+                frames, fps = queue_video_request(job)
                 if frames:
                     _QUEUE_SESSION['video_frames'] += int(frames)
                     _QUEUE_SESSION['video_frames_known'] += 1
                     if fps:
                         _QUEUE_SESSION['video_seconds'] += frames/fps
                         _QUEUE_SESSION['video_duration_known'] += 1
+                if not extensions & VIDEO_EXTS:
+                    print('[worker] queue statistics: no accessible video output for job', job.get('id'), '| declared:', repr(job.get('produced') or a.get('outfile') or a.get('out_file')), flush=True)
+                for output in dict.fromkeys(str(x) for x in outputs if x and Path(str(x)).suffix.lower() in VIDEO_EXTS):
+                    if not Path(output).is_file(): continue
+                    _QUEUE_SESSION['output_videos'] += 1
+                    meta = _queue_output_video_metadata(output)
+                    if not meta: print('[worker] queue statistics: ffprobe metadata unavailable:', output, flush=True)
+                    if meta.get('frames'):
+                        _QUEUE_SESSION['output_frames'] += meta['frames']
+                        _QUEUE_SESSION['output_frames_known'] += 1
+                    elif meta.get('estimated_frames'):
+                        _QUEUE_SESSION['estimated_output_frames'] += meta['estimated_frames']
+                        _QUEUE_SESSION['output_frames_estimated'] += 1
+                    if meta.get('duration'):
+                        _QUEUE_SESSION['output_seconds'] += meta['duration']
+                        _QUEUE_SESSION['output_duration_known'] += 1
         _queue_session_write()
         settings_path = BASE / 'presets' / 'setsave' / 'queue_notifications.json'
         try: settings = json.loads(settings_path.read_text(encoding='utf-8'))
