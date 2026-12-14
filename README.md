@@ -32,6 +32,7 @@ Create, Edit, Upscale, Play
   - Animated Tabs
   - Dynamic banners (shows what checkpoint got loasded etc)
   - Reactive ui accents : for example a failed job in queue will make part of the theme flash red for a couple of seconds, green can be job done
+  - Select your own background(s) for the app (all tabs/1 tab per image,...) with transparency settings .
   - more statistics in system monitor for people who like numbers
 - **Tela integration** — Improved backend integration and expanded generation controls. use the Tela update check button for newest updates and available model selections.
 - **Optional Downloads** — Redesigned interface with improved organization and easier navigation through available models and tools.
