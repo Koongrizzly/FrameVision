@@ -48,10 +48,7 @@ def latest_release():
 
 
 def ensure_idle():
-    # Conservative: restarting FrameVision must not interrupt ANY queued work.
-    for state in ('pending', 'running'):
-        if any((ROOT / 'jobs' / state).glob('*.json')):
-            raise RuntimeError('Finish or cancel all pending and running FrameVision jobs before updating Tela.')
+    # Only an executing Tela engine blocks replacement of its binaries.
     if os.name == 'nt':
         result = subprocess.run(['tasklist', '/FI', 'IMAGENAME eq tela.exe', '/FO', 'CSV', '/NH'], capture_output=True, text=True, errors='replace', timeout=10, creationflags=subprocess.CREATE_NO_WINDOW)
         if result.returncode:
@@ -182,9 +179,8 @@ def check_for_update(owner):
             if yes != QMessageBox.StandardButton.Yes:
                 finish(); return
             try:
-                if local_busy(): raise RuntimeError('A local job is active. Finish it before updating.')
+                ensure_idle()
                 if not (ROOT / 'start.bat').is_file(): raise RuntimeError('FrameVision start.bat was not found; automatic restart is unavailable.')
-                if any(any((ROOT / 'jobs' / s).glob('*.json')) for s in ('pending', 'running')): raise RuntimeError('Finish or cancel all queued jobs first.')
                 # Persist the initiating tool before updating; normal close handlers save the rest.
                 for name in ('save_last', '_save_settings', '_write_autosave'):
                     fn = getattr(owner, name, None)
@@ -200,9 +196,9 @@ def check_for_update(owner):
             progress.setLabelText('Downloading and validating Tela ' + new + '…'); progress.show()
             process.start(python, ['-u', script, '--install', new]); return
         finish()
+        if local_busy() or any(any((ROOT / 'jobs' / state).glob('*.json')) for state in ('pending', 'running')):
+            QMessageBox.information(owner, 'Tela updated', f'Tela {approved} installed successfully. Automatic restart deferred because work may be active. Restart FrameVision manually when idle.\n\nLog: {log}'); return
         QMessageBox.information(owner, 'Tela updated', f'Tela {approved} installed successfully. FrameVision will now restart.\n\nLog: {log}')
-        if local_busy() or any(any((ROOT / 'jobs' / s).glob('*.json')) for s in ('pending', 'running')):
-            QMessageBox.warning(owner, 'Restart deferred', 'A job became active. Restart FrameVision manually after it finishes.'); return
         # Close normally first, allowing application close handlers to veto a restart.
         def restart():
             old_quit = app.quitOnLastWindowClosed(); app.setQuitOnLastWindowClosed(False)
