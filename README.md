@@ -11,6 +11,33 @@ Create, Edit, Upscale, Play
 
 ---
 ---
+
+<details>
+<summary><b>FrameVision v2.6.2 – more updateq  December 13, 2026 Changelog</b></summary>
+
+## New
+
+- **Stable Audio 3 Small-SFX** — Local AI sound effects generation with presets, waveform preview and custom sound creation.
+- **Sound Design Studio** — Non-destructive audio timeline for layering, mixing and manipulating sounds with a variety of audio effects.
+- **Queue controls** — Pause/resume (after last started job finishes), extended job details, remaining frame count and estimated generation time.
+- **Queue notifications** — Separate configurable sounds for completed and failed jobs.
+- **Queue system** — Extended session statistics, job duplication and improved progress reporting.
+
+## Updated
+
+- **MiniMax Music Clip Creator** — ported from my Grizzlymax standalone : improved automated direction, camera controls, location selection, reference management and scene generation.
+- **Tela integration** — Improved backend integration and expanded generation controls. use the Tela update check button for newest updates and available model selections.
+- **Optional Downloads** — Redesigned interface with improved organization and easier navigation through available models and tools.
+- **Sound Mixer** — Redesigned interface with improved audio mixing, independent volume controls, preview functionality and audio-only mixing.
+- **dots.tts** — Updated installer and support for the newer editing checkpoint.
+- **Ideogram 4.6** — Improved integration with the FrameVision queue and a cleaner interface.
+- **Music Player** — Added an Open Source Folder option to the right-click menu.
+
+## Documentation
+
+- **Redesigned & updated HTML Feature Guide** — 51 feature cards covering nine application categories, with live search, animated cards, expandable descriptions and detailed model information.
+
+</details>
 <details>
 <summary><b>FrameVision v2.6.1 – small update  December 12, 2026 Changelog</b></summary>
 
