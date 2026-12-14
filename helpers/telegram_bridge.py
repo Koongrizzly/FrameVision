@@ -16,6 +16,7 @@ import os
 import queue
 import re
 import shutil
+import subprocess
 import time
 import urllib.parse
 import urllib.request
@@ -276,13 +277,14 @@ class TelegramApi:
             shutil.copyfileobj(resp, out)
         return destination
 
-    def send_file(self, chat_id: str, path: Path, caption: str = '') -> None:
+    def send_file(self, chat_id: str, path: Path, caption: str = '', voice: bool = False) -> None:
         path = Path(path)
         if not path.exists():
             return
         ext = path.suffix.lower()
         method = 'sendPhoto' if ext in _IMAGE_EXTS else 'sendVideo' if ext in _VIDEO_EXTS else 'sendAudio' if ext in _AUDIO_EXTS else 'sendDocument'
-        field = {'sendPhoto': 'photo', 'sendVideo': 'video', 'sendAudio': 'audio'}.get(method, 'document')
+        if voice: method = 'sendVoice'
+        field = {'sendPhoto': 'photo', 'sendVideo': 'video', 'sendAudio': 'audio', 'sendVoice': 'voice'}.get(method, 'document')
         boundary = '----FrameVisionTelegram' + uuid.uuid4().hex
         parts: List[bytes] = []
         def add_field(name: str, value: str) -> None:
@@ -326,6 +328,9 @@ if QtCore is not None:
 
         def send_file(self, chat_id: str, path: str, caption: str = '') -> None:
             self._outbox.put(('file', str(chat_id), str(path), str(caption)))
+
+        def send_voice(self, chat_id: str, path: str) -> None:
+            self._outbox.put(('voice', str(chat_id), str(path), ''))
 
         def watch_result(self, chat_id: str, model: str = '', mode: str = '', output_path: str = '', queued_at: float = 0.0) -> None:
             self._outbox.put(('watch', str(chat_id), json.dumps({
@@ -448,6 +453,17 @@ if QtCore is not None:
                 try:
                     if kind == 'file':
                         self._api.send_file(chat_id, Path(payload), caption)
+                    elif kind == 'voice':
+                        wav = Path(payload)
+                        ogg = wav.with_suffix('.ogg')
+                        try:
+                            exe = self.root / 'presets' / 'bin' / ('ffmpeg.exe' if os.name == 'nt' else 'ffmpeg')
+                            subprocess.run([str(exe) if exe.is_file() else 'ffmpeg', '-nostdin', '-y', '-v', 'error', '-i', str(wav), '-c:a', 'libopus', '-b:a', '48k', str(ogg)], check=True, timeout=120, capture_output=True, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+                            self._api.send_file(chat_id, ogg, voice=True)
+                        finally:
+                            for f in (wav, ogg):
+                                try: f.unlink(missing_ok=True)
+                                except OSError: pass
                     elif kind == 'watch':
                         info = json.loads(payload or '{}')
                         dirs = self._watch_dirs(str(info.get('model') or ''), str(info.get('mode') or ''))
@@ -483,7 +499,7 @@ if QtCore is not None:
             elif message.get('audio'):
                 item = dict(message.get('audio') or {}); kind = 'audio'; filename = str(item.get('file_name') or 'audio.mp3')
             elif message.get('voice'):
-                item = dict(message.get('voice') or {}); kind = 'audio'; filename = 'voice.ogg'
+                item = dict(message.get('voice') or {}); kind = 'voice'; filename = 'voice.ogg'
             elif message.get('document'):
                 item = dict(message.get('document') or {}); filename = str(item.get('file_name') or 'document.bin')
                 ext = Path(filename).suffix.lower()
@@ -519,7 +535,7 @@ if QtCore is not None:
                 try:
                     self._flush_outbox()
                     self._poll_result_watches()
-                    updates = self._api.get_updates(self._offset, 5)
+                    updates = self._api.get_updates(self._offset, 1)
                     for upd in updates:
                         self._offset = max(self._offset, int(upd.get('update_id') or 0) + 1)
                         msg = dict(upd.get('message') or {})

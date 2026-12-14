@@ -3353,6 +3353,18 @@ class SettingsDialog(QtWidgets.QDialog):
         voice_layout.addRow("Speaking speed", self.sp_nano_speed)
         voice_layout.addRow(self.btn_nano_test)
         lay.addWidget(voice_box)
+        stt_box = QtWidgets.QGroupBox("Voice input — Parakeet v3 INT8 (CPU)")
+        stt_layout = QtWidgets.QFormLayout(stt_box)
+        self.chk_telegram_stt = QtWidgets.QCheckBox("Accept Telegram voice messages")
+        self.chk_telegram_tts = QtWidgets.QCheckBox("Send spoken replies to voice messages")
+        self.chk_telegram_stt.setChecked(True)
+        self.chk_telegram_tts.setChecked(True)
+        self.chk_stt_auto = QtWidgets.QCheckBox("Automatically send desktop transcription")
+        self.chk_stt_auto.setChecked(False)
+        stt_layout.addRow(QtWidgets.QLabel("Automatic multilingual recognition · 8 CPU threads · installs on first use"))
+        for control in (self.chk_telegram_stt, self.chk_telegram_tts, self.chk_stt_auto):
+            stt_layout.addRow(control)
+        lay.addWidget(stt_box)
         lbl_system = QtWidgets.QLabel("System prompt")
         lbl_system.setToolTip(system_tip)
         lay.addWidget(lbl_system)
@@ -4002,12 +4014,193 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         except Exception:
             pass
 
+    def _voice_pick_file(self):
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Transcribe audio", "", "Audio (*.wav *.ogg *.opus *.mp3 *.m4a *.flac *.aac *.webm);;All files (*)")
+        if path:
+            self._voice_transcribe(path)
+
+    def _voice_record_start(self):
+        if getattr(self, "_stt_thread", None) is not None:
+            return
+        if QtMultimedia is None:
+            self.lbl_stt.setText("Qt Multimedia unavailable")
+            return
+        try:
+            device = QtMultimedia.QMediaDevices.defaultAudioInput()
+            if device.isNull():
+                raise RuntimeError("No microphone detected")
+            fmt = QtMultimedia.QAudioFormat()
+            fmt.setSampleRate(16000); fmt.setChannelCount(1)
+            fmt.setSampleFormat(QtMultimedia.QAudioFormat.SampleFormat.Int16)
+            if not device.isFormatSupported(fmt):
+                fmt = device.preferredFormat()
+            if fmt.sampleFormat() not in (QtMultimedia.QAudioFormat.SampleFormat.Int16, QtMultimedia.QAudioFormat.SampleFormat.Int32, QtMultimedia.QAudioFormat.SampleFormat.UInt8, QtMultimedia.QAudioFormat.SampleFormat.Float):
+                raise RuntimeError("Unsupported microphone format")
+            self._stop_talking()
+            self._voice_capture_format = fmt
+            self._voice_capture_buffer = QtCore.QBuffer(self)
+            self._voice_capture_buffer.open(QtCore.QIODevice.OpenModeFlag.ReadWrite)
+            self._voice_capture = QtMultimedia.QAudioSource(device, fmt, self)
+            self._voice_capture.start(self._voice_capture_buffer)
+            self.lbl_stt.setText("Listening… release Mic to transcribe")
+            self._voice_capture_timer = QtCore.QTimer(self)
+            self._voice_capture_timer.setSingleShot(True)
+            self._voice_capture_timer.timeout.connect(self._voice_record_stop)
+            self._voice_capture_timer.start(55000)
+        except Exception as exc:
+            self.lbl_stt.setText(str(exc))
+
+    def _voice_record_stop(self):
+        source = getattr(self, "_voice_capture", None)
+        if source is None:
+            return
+        self._voice_capture = None
+        try:
+            self._voice_capture_timer.stop(); self._voice_capture_timer.deleteLater()
+            source.stop(); source.deleteLater()
+            buf = self._voice_capture_buffer
+            raw = bytes(buf.data()); buf.close(); buf.deleteLater()
+            fmt = self._voice_capture_format
+            import numpy as np
+            F = QtMultimedia.QAudioFormat.SampleFormat
+            if fmt.sampleFormat() == F.Float:
+                raw = (np.clip(np.frombuffer(raw, dtype='<f4'), -1, 1)*32767).astype('<i2').tobytes()
+            elif fmt.sampleFormat() == F.Int32:
+                raw = (np.frombuffer(raw, dtype='<i4') >> 16).astype('<i2').tobytes()
+            elif fmt.sampleFormat() == F.UInt8:
+                raw = ((np.frombuffer(raw, dtype='u1').astype('int16')-128)*256).astype('<i2').tobytes()
+            folder = Path(self.fv_root) / 'temp' / 'llm_stt'; folder.mkdir(parents=True, exist_ok=True)
+            path = folder / (uuid.uuid4().hex + '.wav')
+            with wave.open(str(path), 'wb') as out:
+                out.setnchannels(fmt.channelCount()); out.setsampwidth(2); out.setframerate(fmt.sampleRate()); out.writeframes(raw)
+            self._voice_transcribe(str(path), cleanup=True)
+        except Exception as exc:
+            self.lbl_stt.setText('Microphone error: ' + str(exc))
+
+    def _on_telegram_message(self, payload):
+        data = dict(payload) if isinstance(payload, dict) else {}
+        chat = str(data.get('chat_id') or '')
+        voices = [a for a in data.get('attachments', []) if a.get('kind') == 'voice']
+        if not voices:
+            if not data.get('_voice_transcribed') and not data.get('_agent_generated'):
+                getattr(self, '_voice_reply_chats', set()).discard(chat)
+            return super()._on_telegram_message(payload)
+        if not self.settings_dialog.chk_telegram_stt.isChecked():
+            self._telegram_send_text(chat, 'Voice recognition is disabled in FrameVision settings.')
+            return
+        self._voice_transcribe(voices[0]['path'], payload=data, cleanup=True)
+
+    def _voice_transcribe(self, path, payload=None, cleanup=False):
+        chat = str((payload or {}).get('chat_id') or '')
+        if getattr(self, '_stt_thread', None) is not None or getattr(self, '_voice_capture', None) is not None:
+            if chat:
+                self._telegram_send_text(chat, 'Voice tools are busy. Please resend your recording shortly.')
+            else: self.lbl_stt.setText('Voice tools are busy')
+            if cleanup:
+                try: Path(path).unlink(missing_ok=True)
+                except OSError: pass
+            return
+        try:
+            try: from helpers.fv_voice_input import RecognitionThread
+            except ImportError: from fv_voice_input import RecognitionThread
+            th = RecognitionThread(self.fv_root, path, self)
+            th.payload = payload; th.cleanup = cleanup
+            self._stt_thread = th
+            self.btn_mic.setEnabled(False); self.btn_stt_file.setEnabled(False)
+            th.status.connect(self._voice_status)
+            th.result.connect(self._voice_result)
+            th.failed.connect(self._voice_failed)
+            th.finished.connect(self._voice_finished)
+            self.lbl_stt.setText('Preparing voice tools…')
+            if chat:
+                getattr(self, '_voice_reply_chats', set()).discard(chat)
+                self._telegram_send_text(chat, 'Preparing voice tools / transcribing…')
+            th.start()
+        except Exception as exc:
+            self.lbl_stt.setText('Voice error: ' + str(exc))
+            if chat: self._telegram_send_text(chat, 'Voice error: ' + str(exc))
+
+    def _voice_status(self, text):
+        self.lbl_stt.setText(text)
+        th = getattr(self, '_stt_thread', None)
+        chat = str((getattr(th, 'payload', None) or {}).get('chat_id') or '')
+        if chat and text == 'Installing voice tools…': self._telegram_send_text(chat, text)
+        if chat and text.startswith('Downloading Parakeet:') and not getattr(th, 'download_notified', False):
+            th.download_notified = True
+            self._telegram_send_text(chat, 'Installing voice tools: downloading Parakeet (~670 MB). Your recording will be transcribed automatically.')
+
+    def _voice_result(self, text, elapsed):
+        th = self.sender()
+        self.lbl_stt.setText(f'Voice ready · CPU · {elapsed:.2f}s transcription')
+        data = getattr(th, 'payload', None)
+        if data:
+            chat = str(data.get('chat_id') or '')
+            bridge = getattr(self, '_telegram_bridge', None)
+            if bridge: bridge.send_text(chat, 'Heard: ' + text)
+            # Keep all existing text routing and agent safeguards intact.
+            if not hasattr(self, '_voice_reply_chats'): self._voice_reply_chats = set()
+            self._voice_reply_chats.add(chat)
+            data = dict(data, text=text, _voice_transcribed=True,
+                        attachments=[a for a in data.get('attachments', []) if a.get('kind') != 'voice'])
+            self._on_telegram_message(data)
+        else:
+            existing = self.ed_prompt.toPlainText().strip()
+            self.ed_prompt.setPlainText((existing + '\n' if existing else '') + text)
+            if self.settings_dialog.chk_stt_auto.isChecked() and self.btn_send.isEnabled(): self._send_message()
+
+    def _voice_failed(self, text):
+        self.lbl_stt.setText('Voice error: ' + text[:220])
+        chat = str((getattr(self.sender(), 'payload', None) or {}).get('chat_id') or '')
+        if chat: self._telegram_send_text(chat, 'Voice recognition failed: ' + text[:500])
+
+    def _voice_finished(self):
+        th = self.sender()
+        if getattr(th, 'cleanup', False):
+            try: th.path.unlink(missing_ok=True)
+            except OSError: pass
+        if getattr(self, '_stt_thread', None) is th: self._stt_thread = None
+        self.btn_mic.setEnabled(True); self.btn_stt_file.setEnabled(True)
+        th.deleteLater()
+
+    def _telegram_voice_reply(self, chat_id, text):
+        if not self.settings_dialog.chk_telegram_tts.isChecked() or not _nano_ready(self.fv_root): return
+        spoken = _strip_text_for_tts(str(text or ''))[:3500]
+        if not spoken: return
+        jobs = getattr(self, '_telegram_voice_jobs', None)
+        if jobs is None: self._telegram_voice_jobs = jobs = []
+        if len(jobs) >= 3: return
+        folder = Path(self.fv_root) / 'temp' / 'telegram_voice'; folder.mkdir(parents=True, exist_ok=True)
+        path = str(folder / (uuid.uuid4().hex + '.wav'))
+        th = NanoTtsThread(_nano_model_dir(self.fv_root), self.settings_dialog.cmb_nano_voice.currentText(), self.settings_dialog.sp_nano_speed.value(), spoken, path, self)
+        th.chat_id = str(chat_id); jobs.append(th)
+        th.succeeded.connect(self._telegram_voice_ready)
+        th.failed.connect(self._telegram_voice_failed)
+        th.finished.connect(self._telegram_voice_finished)
+        th.start()
+
+    def _telegram_voice_ready(self, path):
+        th = self.sender(); bridge = getattr(self, '_telegram_bridge', None)
+        if bridge: bridge.send_voice(th.chat_id, path)
+        else:
+            try: Path(path).unlink(missing_ok=True)
+            except OSError: pass
+
+    def _telegram_voice_failed(self, text):
+        self.lbl_stt.setText('Telegram voice reply failed: ' + str(text)[:180])
+
+    def _telegram_voice_finished(self):
+        th = self.sender()
+        if th in self._telegram_voice_jobs: self._telegram_voice_jobs.remove(th)
+        th.deleteLater()
+
     def _telegram_send_text(self, chat_id: str, text: str) -> None:
         bridge = getattr(self, "_telegram_bridge", None
         )
         if bridge is not None:
             try:
                 bridge.send_text(str(chat_id), str(text or "Done."))
+                if str(chat_id) in getattr(self, '_voice_reply_chats', set()):
+                    self._telegram_voice_reply(chat_id, text)
             except Exception:
                 pass
 
@@ -4416,6 +4609,14 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         self.btn_send = QtWidgets.QPushButton("Send")
         self.btn_send.setDefault(True)
         send_row.addWidget(self.btn_attach, 0)
+        self.btn_mic = QtWidgets.QPushButton("Mic")
+        self.btn_mic.setToolTip("Hold to record; release to transcribe. CPU voice tools install on first use.")
+        self.btn_stt_file = QtWidgets.QPushButton("Voice file")
+        self.btn_stt_file.setToolTip("Transcribe an existing audio recording into the chat prompt.")
+        send_row.addWidget(self.btn_mic)
+        send_row.addWidget(self.btn_stt_file)
+        self.lbl_stt = QtWidgets.QLabel("Voice input · on demand")
+        self.lbl_stt.setWordWrap(True)
         send_row.addSpacing(10)
         send_row.addWidget(self.chk_answer_voice, 0)
         send_row.addWidget(self.btn_stop_talking, 0)
@@ -4425,6 +4626,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         comp_lay.addWidget(self.lst_attachments)
         comp_lay.addWidget(self.ed_prompt)
         comp_lay.addLayout(send_row)
+        comp_lay.addWidget(self.lbl_stt)
         cw_lay.addWidget(composer)
 
         self.files_view = self._build_uploaded_files_view()
@@ -4470,6 +4672,11 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         self.lst_chats.customContextMenuRequested.connect(self._chat_list_context_menu)
         self.ed_search.textChanged.connect(self._apply_chat_filter)
         self.btn_send.clicked.connect(self._send_message)
+        self.btn_mic.pressed.connect(self._voice_record_start)
+        self.btn_mic.released.connect(self._voice_record_stop)
+        self.btn_stt_file.clicked.connect(self._voice_pick_file)
+        for control in (self.settings_dialog.chk_telegram_stt, self.settings_dialog.chk_telegram_tts, self.settings_dialog.chk_stt_auto):
+            control.toggled.connect(lambda *_: self._queue_save())
         self.ed_prompt.sendRequested.connect(self._send_message)
         self.ed_prompt.imagePasted.connect(self._handle_pasted_image)
         self.ed_prompt.fileUrlsPasted.connect(self._handle_pasted_file_urls)
@@ -5574,6 +5781,9 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
             self.settings_dialog.sp_nano_speed.setValue(float(data.get("nano_speed", 1.0)))
         except (ValueError, TypeError):
             pass
+        self.settings_dialog.chk_telegram_stt.setChecked(bool(data.get("telegram_stt", True)))
+        self.settings_dialog.chk_telegram_tts.setChecked(bool(data.get("telegram_tts", True)))
+        self.settings_dialog.chk_stt_auto.setChecked(bool(data.get("stt_auto_send", False)))
         self.voice_answer_enabled = bool(data.get("answer_with_voice", False)) and _nano_ready(self.fv_root)
         self.chk_answer_voice.blockSignals(True)
         self.chk_answer_voice.setChecked(self.voice_answer_enabled)
@@ -5634,6 +5844,9 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
             "assistant_edits_output_dir": _path_for_settings_display(self.fv_root, getattr(self.settings_dialog, "ed_output_edits", None).text().strip() if getattr(self.settings_dialog, "ed_output_edits", None) is not None else os.path.join("output", "edits")),
             "memory_enabled": bool(getattr(self.settings_dialog, "chk_memory_enabled", None).isChecked()) if getattr(self.settings_dialog, "chk_memory_enabled", None) is not None else True,
             "memory_show_sources": bool(getattr(self.settings_dialog, "chk_memory_sources", None).isChecked()) if getattr(self.settings_dialog, "chk_memory_sources", None) is not None else True,
+            "telegram_stt": self.settings_dialog.chk_telegram_stt.isChecked(),
+            "telegram_tts": self.settings_dialog.chk_telegram_tts.isChecked(),
+            "stt_auto_send": self.settings_dialog.chk_stt_auto.isChecked(),
             "nano_voice": self.settings_dialog.cmb_nano_voice.currentText(),
             "nano_speed": self.settings_dialog.sp_nano_speed.value(),
             "answer_with_voice": bool(getattr(self, "chk_answer_voice", None).isChecked()) if getattr(self, "chk_answer_voice", None) is not None else bool(getattr(self, "voice_answer_enabled", False)),
@@ -12291,6 +12504,13 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
 
     # ---------- window ----------
     def closeEvent(self, event: QtGui.QCloseEvent):
+        if getattr(self, '_stt_thread', None) is not None or getattr(self, '_telegram_voice_jobs', []):
+            self.lbl_stt.setText('Voice tools are working; close again when finished.')
+            event.ignore()
+            return
+        if getattr(self, '_voice_capture', None) is not None:
+            self._voice_capture.stop(); self._voice_capture = None
+            self._voice_capture_timer.stop()
         self.pending_generate_session_id = ""
         self._stop_talking()
         for th in list(self._retired_nano_threads):
