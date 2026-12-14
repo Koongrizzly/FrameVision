@@ -26,8 +26,19 @@ except Exception:
 
 # AnimatedButtonsManager import (safe fallback so Settings never crashes)
 try:
-    from helpers.animated_buttons import AnimatedButtonsManager
+    from helpers.animated_buttons import (AnimatedButtonsManager, EFFECTS as ANIM_EFFECTS,
+                                          normalize_mode as _normalize_anim_mode,
+                                          setting_percent as _anim_setting_percent,
+                                          DEFAULT_MODE as ANIM_DEFAULT_MODE,
+                                          DEFAULT_SPEED as ANIM_DEFAULT_SPEED,
+                                          DEFAULT_INTENSITY as ANIM_DEFAULT_INTENSITY)
 except Exception:
+    ANIM_EFFECTS = (("boomerang", "Boomerang", "Animated gradient sweep."),)
+    ANIM_DEFAULT_MODE, ANIM_DEFAULT_SPEED, ANIM_DEFAULT_INTENSITY = "boomerang", 50, 65
+    def _normalize_anim_mode(value):
+        return "boomerang"
+    def _anim_setting_percent(settings, key, default):
+        return default
     class AnimatedButtonsManager:  # fallback no-op if file missing
         @staticmethod
         def install(_app=None): 
@@ -1126,166 +1137,140 @@ def _options_group(page: QWidget) -> QWidget:
         h_banner.addWidget(slider_banner_speed)
         h_banner.addStretch(1)
         v.addWidget(row_banner)
-        # -- Animated buttons ----------------------------------------------------------
+        from helpers.living_interface import add_controls
+        add_controls(v, root_for_banners)
+        # -- Animated buttons: same heading + exactly three mode rows -----------------
         cb_animbtn = QCheckBox("Animated buttons")
-        cb_animbtn.setToolTip("If enabled, some buttons such as 'Generate' and 'View results' will animate on hover.")
+        cb_animbtn.setToolTip("Animate supported buttons on hover. Changes apply immediately.")
         animbtn_default = s.value("animated_buttons_enabled", False, type=bool)
         cb_animbtn.setChecked(animbtn_default)
         _sync_grey_state(cb_animbtn, bool(animbtn_default))
-
-        # Style modes (only one can be enabled at a time)
-        cb_anim_glow = QCheckBox("Glow")
-        cb_anim_shift = QCheckBox("Color shift")
-        cb_anim_boom = QCheckBox("Boomerang")
-        cb_anim_outline = QCheckBox("Neon outline")
-        cb_anim_scanline = QCheckBox("Scanline")
-        cb_anim_shimmer = QCheckBox("Shimmer")
-        cb_anim_pop = QCheckBox("Pop")
-        cb_anim_rand = QCheckBox("Random (each hover)")
-
-        cb_anim_glow.setToolTip("Soft glowing hover effect.")
-        cb_anim_shift.setToolTip("Smooth color cycling on hover.")
-        cb_anim_boom.setToolTip("Animated left-right-left gradient sweep on hover.")
-        cb_anim_outline.setToolTip("Pulsing neon outline while hovered.")
-        cb_anim_scanline.setToolTip("A bright scanline band sweeps top-to-bottom on hover.")
-        cb_anim_shimmer.setToolTip("Diagonal shine that sweeps across the button.")
-        cb_anim_pop.setToolTip("Micro pop feeling via center highlight and lift shadow.")
-        cb_anim_rand.setToolTip("Pick a different effect each time you hover (all effects).")
-
-        mode_default = (s.value("animated_buttons_mode", "glow", type=str) or "glow").strip().lower()
-        if mode_default not in ("glow", "shift", "boomerang", "outline", "scanline", "shimmer", "pop", "random"):
-            mode_default = "glow"
+        mode_default = _normalize_anim_mode(s.value("animated_buttons_mode", ANIM_DEFAULT_MODE))
 
         row_anim = QWidget(content)
         h_anim = QHBoxLayout(row_anim)
         h_anim.setContentsMargins(0, 0, 0, 0)
         h_anim.setSpacing(12)
         h_anim.addWidget(cb_animbtn)
+
+        # Put both sliders and the test button on the existing heading row.
+        anim_controls = QWidget(row_anim)
+        h_anim_controls = QHBoxLayout(anim_controls)
+        h_anim_controls.setContentsMargins(0, 0, 0, 0)
+        h_anim_controls.setSpacing(10)
+        lab_anim_speed = QLabel("Speed", anim_controls)
+        slider_anim_speed = QSlider(Qt.Horizontal, anim_controls)
+        slider_anim_speed.setRange(0, 100)
+        slider_anim_speed.setValue(_anim_setting_percent(s, "animated_buttons_speed", ANIM_DEFAULT_SPEED))
+        slider_anim_speed.setMinimumWidth(75)
+        slider_anim_speed.setMaximumWidth(185)
+        lab_anim_intensity = QLabel("Intensity", anim_controls)
+        slider_anim_intensity = QSlider(Qt.Horizontal, anim_controls)
+        slider_anim_intensity.setRange(0, 100)
+        slider_anim_intensity.setValue(_anim_setting_percent(s, "animated_buttons_intensity", ANIM_DEFAULT_INTENSITY))
+        slider_anim_intensity.setMinimumWidth(75)
+        slider_anim_intensity.setMaximumWidth(185)
+        btn_anim_preview = QPushButton("Preview", anim_controls)
+        btn_anim_preview.setProperty("fv_animbtn_preview", True)
+        btn_anim_preview.setToolTip("Hover to preview the selected animation. Click to replay it or reroll Random.")
+        h_anim_controls.addWidget(lab_anim_speed)
+        h_anim_controls.addWidget(slider_anim_speed, 1)
+        h_anim_controls.addWidget(lab_anim_intensity)
+        h_anim_controls.addWidget(slider_anim_intensity, 1)
+        h_anim_controls.addWidget(btn_anim_preview)
+        h_anim.addWidget(anim_controls, 1)
         h_anim.addStretch(1)
+        anim_controls.setVisible(bool(animbtn_default))
         v.addWidget(row_anim)
 
         row_anim_modes = QWidget(content)
         v_anim2 = QVBoxLayout(row_anim_modes)
         v_anim2.setContentsMargins(18, 0, 0, 0)
         v_anim2.setSpacing(6)
+        anim_boxes = {}
+        for mode, label, tip in ANIM_EFFECTS:
+            cb = QCheckBox(label, row_anim_modes)
+            cb.setToolTip(tip)
+            anim_boxes[mode] = cb
 
-        row_anim_modes_1 = QWidget(row_anim_modes)
-        h_anim2_1 = QHBoxLayout(row_anim_modes_1)
-        h_anim2_1.setContentsMargins(0, 0, 0, 0)
-        h_anim2_1.setSpacing(12)
-        h_anim2_1.addWidget(cb_anim_glow)
-        h_anim2_1.addWidget(cb_anim_shift)
-        h_anim2_1.addWidget(cb_anim_boom)
-        h_anim2_1.addStretch(1)
-        v_anim2.addWidget(row_anim_modes_1)
-
-        row_anim_modes_2 = QWidget(row_anim_modes)
-        h_anim2_2 = QHBoxLayout(row_anim_modes_2)
-        h_anim2_2.setContentsMargins(0, 0, 0, 0)
-        h_anim2_2.setSpacing(12)
-        h_anim2_2.addWidget(cb_anim_outline)
-        h_anim2_2.addWidget(cb_anim_scanline)
-        h_anim2_2.addStretch(1)
-        v_anim2.addWidget(row_anim_modes_2)
-
-        row_anim_modes_3 = QWidget(row_anim_modes)
-        h_anim2_3 = QHBoxLayout(row_anim_modes_3)
-        h_anim2_3.setContentsMargins(0, 0, 0, 0)
-        h_anim2_3.setSpacing(12)
-        h_anim2_3.addWidget(cb_anim_shimmer)
-        h_anim2_3.addWidget(cb_anim_pop)
-        h_anim2_3.addWidget(cb_anim_rand)
-        h_anim2_3.addStretch(1)
-        v_anim2.addWidget(row_anim_modes_3)
+        for modes in (("shift", "boomerang", "scanline", "shimmer", "plasma_flow"),
+                      ("edge_trace", "radar_sweep", "liquid_fill", "shockwave", "crossfire"),
+                      ("energy_pulse", "holographic", "border_runner", "random")):
+            row = QWidget(row_anim_modes)
+            layout = QHBoxLayout(row)
+            layout.setContentsMargins(0, 0, 0, 0)
+            layout.setSpacing(12)
+            for mode in modes:
+                if mode in anim_boxes:
+                    layout.addWidget(anim_boxes[mode])
+            layout.addStretch(1)
+            v_anim2.addWidget(row)
 
         row_anim_modes.setVisible(bool(animbtn_default))
         v.addWidget(row_anim_modes)
 
         def _anim_apply_to_app():
             try:
+                s.sync()
                 app = QtWidgets.QApplication.instance()
                 AnimatedButtonsManager.install(app)
                 AnimatedButtonsManager.apply_from_settings(app)
             except Exception:
                 pass
 
-        def _anim_set_mode(mode: str):
-            mode = (mode or "").strip().lower()
-            if mode not in ("glow", "shift", "boomerang", "outline", "scanline", "shimmer", "pop", "random"):
-                mode = "glow"
-            try:
-                s.setValue("animated_buttons_mode", mode)
-            except Exception:
-                pass
-
-            # Ensure only one is active (checkbox look, radio behavior)
-            items = [
-                (cb_anim_glow, mode == "glow"),
-                (cb_anim_shift, mode == "shift"),
-                (cb_anim_boom, mode == "boomerang"),
-                (cb_anim_outline, mode == "outline"),
-                (cb_anim_scanline, mode == "scanline"),
-                (cb_anim_shimmer, mode == "shimmer"),
-                (cb_anim_pop, mode == "pop"),
-                (cb_anim_rand, mode == "random"),
-            ]
-            for w, on in items:
+        def _anim_set_mode(mode):
+            mode = _normalize_anim_mode(mode)
+            s.setValue("animated_buttons_mode", mode)
+            for key, w in anim_boxes.items():
+                old = w.blockSignals(True)
                 try:
-                    w.blockSignals(True)
-                    w.setChecked(bool(on))
-                except Exception:
-                    pass
-                try:
-                    w.blockSignals(False)
-                except Exception:
-                    pass
-                _sync_grey_state(w, bool(on))
-
+                    w.setChecked(key == mode)
+                finally:
+                    w.blockSignals(old)
             _anim_apply_to_app()
 
-        def _anim_on_main_toggle(b: bool):
-            try:
-                s.setValue("animated_buttons_enabled", bool(b))
-            except Exception:
-                pass
+        def _anim_on_main_toggle(b):
+            s.setValue("animated_buttons_enabled", bool(b))
             _sync_grey_state(cb_animbtn, bool(b))
-            try:
-                row_anim_modes.setVisible(bool(b))
-            except Exception:
-                pass
-
-            # If turning ON, ensure a mode is selected.
+            row_anim_modes.setVisible(bool(b))
+            anim_controls.setVisible(bool(b))
             if b:
-                cur = (s.value("animated_buttons_mode", "glow", type=str) or "glow").strip().lower()
-                if cur not in ("glow", "shift", "boomerang", "outline", "scanline", "shimmer", "pop", "random"):
-                    cur = "glow"
-                _anim_set_mode(cur)
+                _anim_set_mode(s.value("animated_buttons_mode", ANIM_DEFAULT_MODE))
             else:
                 _anim_apply_to_app()
 
-        cb_animbtn.toggled.connect(_anim_on_main_toggle)
-
-        def _anim_on_sub_toggle(mode: str, b: bool):
+        def _anim_on_sub_toggle(mode, checked):
             if not cb_animbtn.isChecked():
                 return
-            if b:
+            if checked:
                 _anim_set_mode(mode)
-            else:
-                # Prevent ending up with zero mode selected while enabled.
-                cur = (s.value("animated_buttons_mode", "glow", type=str) or "glow").strip().lower()
-                if cur == (mode or "").strip().lower():
-                    QTimer.singleShot(0, lambda: _anim_set_mode(cur))
+            elif mode == _normalize_anim_mode(s.value("animated_buttons_mode", ANIM_DEFAULT_MODE)):
+                # Keep a single selection without allowing a zero-selection state.
+                _anim_set_mode(mode)
 
-        cb_anim_glow.toggled.connect(lambda b: _anim_on_sub_toggle("glow", b))
-        cb_anim_shift.toggled.connect(lambda b: _anim_on_sub_toggle("shift", b))
-        cb_anim_boom.toggled.connect(lambda b: _anim_on_sub_toggle("boomerang", b))
-        cb_anim_outline.toggled.connect(lambda b: _anim_on_sub_toggle("outline", b))
-        cb_anim_scanline.toggled.connect(lambda b: _anim_on_sub_toggle("scanline", b))
-        cb_anim_shimmer.toggled.connect(lambda b: _anim_on_sub_toggle("shimmer", b))
-        cb_anim_pop.toggled.connect(lambda b: _anim_on_sub_toggle("pop", b))
-        cb_anim_rand.toggled.connect(lambda b: _anim_on_sub_toggle("random", b))
+        def _anim_slider_changed(key, slider, label, value):
+            s.setValue(key, int(value))
+            slider.setToolTip(f"{label}: {value}%")
+            _anim_apply_to_app()
 
-        # Apply initial mode states
+        def _anim_preview_clicked():
+            try:
+                mgr = AnimatedButtonsManager.install(QtWidgets.QApplication.instance())
+                if mgr is not None:
+                    mgr.preview(btn_anim_preview)
+            except Exception:
+                pass
+
+        cb_animbtn.toggled.connect(_anim_on_main_toggle)
+        for mode, cb in anim_boxes.items():
+            cb.toggled.connect(lambda checked, mode=mode: _anim_on_sub_toggle(mode, checked))
+        slider_anim_speed.valueChanged.connect(lambda value: _anim_slider_changed(
+            "animated_buttons_speed", slider_anim_speed, "Animation speed", value))
+        slider_anim_intensity.valueChanged.connect(lambda value: _anim_slider_changed(
+            "animated_buttons_intensity", slider_anim_intensity, "Animation intensity", value))
+        slider_anim_speed.setToolTip(f"Animation speed: {slider_anim_speed.value()}%")
+        slider_anim_intensity.setToolTip(f"Animation intensity: {slider_anim_intensity.value()}%")
+        btn_anim_preview.clicked.connect(_anim_preview_clicked)
         _anim_set_mode(mode_default)
 
         # -- Font size (global) ----------------------------------------------------------
@@ -2292,6 +2277,9 @@ class _BannerLifecycleSync(QtCore.QObject):
         try:
             self._wire_navigation()
             _banner_apply_from_qsettings(self._root)
+            living = getattr(self._root, "_fv_living_interface", None)
+            if living is not None:
+                living.schedule()
         except RuntimeError:
             pass
         finally:
@@ -2734,6 +2722,8 @@ def install_settings_tab(main_window: QWidget) -> None:
         # Apply now as well: installer may run after module import/startup scan.
         _banner_apply_from_qsettings(main_window)
         _banner_install_lifecycle_sync(main_window)
+        from helpers.living_interface import install as install_living_interface
+        install_living_interface(main_window)
 
         # Auto-apply font size from saved settings
         try:

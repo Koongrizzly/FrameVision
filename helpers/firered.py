@@ -5,6 +5,7 @@ import random
 import os
 import shlex
 import shutil
+from time import perf_counter
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -12,7 +13,7 @@ from typing import List, Optional
 
 from PySide6.QtCore import QProcess, Qt, Signal, QSize
 from PySide6.QtGui import QTextCursor
-from PySide6.QtGui import QAction, QIntValidator, QPixmap, QIcon
+from PySide6.QtGui import QAction, QIntValidator, QPixmap, QIcon, QImageReader
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -70,19 +71,6 @@ def _quote(path: str) -> str:
     if not path:
         return '""'
     return f'"{path}"' if (" " in path or "(" in path or ")" in path) else path
-
-
-
-def _iter_candidates(root: Path, patterns: List[str]) -> List[Path]:
-    found: List[Path] = []
-    seen = set()
-    for pattern in patterns:
-        for p in root.rglob(pattern):
-            rp = p.resolve()
-            if rp not in seen:
-                seen.add(rp)
-                found.append(rp)
-    return found
 
 
 
@@ -185,19 +173,33 @@ class FireRedPane(QWidget):
         self.state_path = self.framevision_root / "presets" / "setsave" / "firered.json"
         self.process: Optional[QProcess] = None
         self._loading_state = True
-        self._build_ui()
-        self._wire_signals()
-        self._apply_defaults()
-        self._load_state()
-        self._auto_detect_paths(log_it=False)
-        self._finalize_startup_state()
+        started = perf_counter()
+        timings = []
+        def stage(name, fn):
+            t = perf_counter()
+            fn()
+            timings.append(f"{name}: {perf_counter() - t:.3f}s")
+        stage("build UI", self._build_ui)
+        stage("defaults", self._apply_defaults)
+        stage("restore saved settings", self._load_state)
+        self._loading_state = True
+        stage("standard paths", self._auto_detect_paths)
+        stage("connect signals", self._wire_signals)
+        stage("finalize", self._finalize_startup_state)
 
         # Fancy banner: shared working QLabel style and per-tab default palette.
         try:
             from helpers.fancy_banner import install_fancy_banner
         except ModuleNotFoundError:
             from fancy_banner import install_fancy_banner
-        install_fancy_banner(self, 'Edit Images with FireRed', 'images')
+        stage("banner", lambda: install_fancy_banner(self, 'Edit Images with FireRed', 'images'))
+        try:
+            log = self.framevision_root / "logs" / "firered_startup.log"
+            log.parent.mkdir(parents=True, exist_ok=True)
+            with log.open("a", encoding="utf-8") as f:
+                f.write(f"{datetime.now().isoformat(timespec='seconds')} | " + " | ".join(timings) + f" | total: {perf_counter()-started:.3f}s\n")
+        except OSError:
+            pass
         
 
     # ------------------------------------------------------------------
@@ -454,7 +456,7 @@ class FireRedPane(QWidget):
 
         # Run buttons
         run_bar = QHBoxLayout()
-        self.btn_autodetect = QPushButton("Auto-detect paths")
+        self.btn_autodetect = QPushButton("Find standard paths")
         self.btn_preview = QPushButton("Preview command")
         self.btn_run = QPushButton("Run FireRed")
         self.btn_stop = QPushButton("Stop")
@@ -473,7 +475,7 @@ class FireRedPane(QWidget):
         main_split.setStretchFactor(0, 5)
         main_split.setStretchFactor(1, 3)
 
-        self.paths_box = CollapsibleBox("Paths, executables and folders", expanded=False)
+        self.paths_box = CollapsibleBox("Model loader, executables and folders", expanded=False)
         self._build_paths_box()
         bottom_layout.addWidget(self.paths_box)
 
@@ -522,8 +524,8 @@ class FireRedPane(QWidget):
         lay.addLayout(actions)
 
         note = QLabel(
-            "FireRed GGUF still needs a compatible VAE and Qwen-image text/vision encoder path. LoRA auto-detection scans your LoRA folder and fills the dropdown, but manual override stays available. "
-            "The panel tries to find these automatically, but manual override stays available here."
+            "Choose your FireRed GGUF, compatible VAE and text/vision encoder using Browse. Saved paths are reused. "
+            "Find standard paths checks only known executable and shared encoder locations. LoRA Refresh lists files in the selected folder only; Browse supports any folder."
         )
         note.setWordWrap(True)
         lay.addWidget(note)
@@ -623,7 +625,6 @@ class FireRedPane(QWidget):
             self.cfg_spin,
             self.strength_spin,
             self.seed_edit,
-            self.chk_random_seed,
             self.sampler_combo,
             self.batch_spin,
             self.output_dir_edit,
@@ -643,39 +644,21 @@ class FireRedPane(QWidget):
             except Exception:
                 pass
             try:
-                w.textChanged.connect(self._save_state)  # type: ignore[attr-defined]
-            except Exception:
-                pass
-            try:
                 w.valueChanged.connect(self._refresh_preview)  # type: ignore[attr-defined]
-            except Exception:
-                pass
-            try:
-                w.valueChanged.connect(self._save_state)  # type: ignore[attr-defined]
             except Exception:
                 pass
             try:
                 w.currentTextChanged.connect(self._refresh_preview)  # type: ignore[attr-defined]
             except Exception:
                 pass
-            try:
-                w.currentTextChanged.connect(self._save_state)  # type: ignore[attr-defined]
-            except Exception:
-                pass
 
         self.chk_offload_cpu.toggled.connect(self._refresh_preview)
-        self.chk_offload_cpu.toggled.connect(self._save_state)
         self.chk_flash_attn.toggled.connect(self._refresh_preview)
-        self.chk_flash_attn.toggled.connect(self._save_state)
         self.chk_vae_tiling.toggled.connect(self._refresh_preview)
-        self.chk_vae_tiling.toggled.connect(self._save_state)
         self.chk_verbose.toggled.connect(self._refresh_preview)
-        self.chk_verbose.toggled.connect(self._save_state)
         self.chk_keep_aspect.toggled.connect(self._maybe_fit_resolution_to_first_input)
         self.chk_keep_aspect.toggled.connect(self._refresh_preview)
-        self.chk_keep_aspect.toggled.connect(self._save_state)
         self.chk_reuse_last.toggled.connect(self._refresh_preview)
-        self.chk_reuse_last.toggled.connect(self._save_state)
 
         for box in [self.paths_box, self.logs_box]:
             try:
@@ -743,63 +726,16 @@ class FireRedPane(QWidget):
         if ffprobe_found and not _norm(self.ffprobe_edit.text()):
             self.ffprobe_edit.setText(str(ffprobe_found))
 
-        # FireRed GGUF
-        firered_dir = models_root / "FireRed-Image-Edit-1.1"
-        model_found = None
-        if firered_dir.exists():
-            ggufs = sorted(firered_dir.rglob("*.gguf"))
-            if ggufs:
-                model_found = ggufs[0]
-        if model_found and not _norm(self.model_edit.text()):
-            self.model_edit.setText(str(model_found))
-
-        # VAE + LLM search
-        vae_candidates = _iter_candidates(models_root, [
-            "*qwen*vae*.safetensors",
-            "*qwen*image*vae*.safetensors",
-            "*vae*.safetensors",
-            "*ae*.safetensors",
-        ])
+        # No model-tree discovery. Keep explicitly selected checkpoints, including
+        # shared/reused ones. Only use the known compatible shared encoder fallback.
         shared_llm = _shared_model_path(root, "Qwen2.5-VL-7B-Instruct-UD-Q4_K_XL.gguf")
-        llm_candidates = ([shared_llm] if shared_llm.exists() else []) + _iter_candidates(models_root, [
-            "*Qwen*VL*.gguf",
-            "*Qwen2.5-VL*.gguf",
-            "*Qwen3*.gguf",
-            "*qwen*text*encoder*.gguf",
-            "*qwen*.gguf",
-        ])
-
-        # try smarter ranking
-        vae_candidates = sorted(
-            vae_candidates,
-            key=lambda p: (
-                0 if "qwen" in p.name.lower() else 1,
-                0 if "vae" in p.name.lower() or "ae" in p.name.lower() else 1,
-                len(str(p)),
-            ),
-        )
-        llm_candidates = sorted(
-            llm_candidates,
-            key=lambda p: (
-                0 if "vl" in p.name.lower() else 1,
-                0 if "qwen" in p.name.lower() else 1,
-                len(str(p)),
-            ),
-        )
-
-        if vae_candidates and not _norm(self.vae_edit.text()):
-            self.vae_edit.setText(str(vae_candidates[0]))
-        if llm_candidates and not _norm(self.llm_edit.text()):
-            self.llm_edit.setText(str(llm_candidates[0]))
-
-        # LoRA folder and list
-        default_lora_dir = models_root / "lora"
-        if default_lora_dir.exists() and not _norm(self.lora_dir_edit.text()):
-            self.lora_dir_edit.setText(str(default_lora_dir))
-        self._refresh_lora_choices()
+        if not _norm(self.llm_edit.text()) and shared_llm.is_file():
+            self.llm_edit.setText(str(shared_llm))
+        if not _norm(self.lora_dir_edit.text()):
+            self.lora_dir_edit.setText(str(models_root / "lora"))
 
         if log_it:
-            self._log("Auto-detect completed.")
+            self._log("Standard path check completed. Choose missing checkpoints using Browse.")
             self._log(f"Root: {root}")
             self._log(f"sd-cli: {self.sdcli_edit.text() or '[not found]'}")
             self._log(f"FireRed GGUF: {self.model_edit.text() or '[not found]'}")
@@ -828,11 +764,15 @@ class FireRedPane(QWidget):
     def _refresh_lora_choices(self) -> None:
         current = _norm(self.lora_combo.currentText())
         lora_dir = Path(_norm(self.lora_dir_edit.text()) or str(self.framevision_root / "models" / "lora"))
+        # Explicit refresh only: one non-recursive listing, no model-tree walk.
         found = []
-        if lora_dir.exists():
-            for pattern in ("*.safetensors", "*.ckpt", "*.bin", "*.pt"):
-                found.extend(lora_dir.rglob(pattern))
-        found = sorted({str(p.resolve()) for p in found}, key=lambda s: (Path(s).name.lower(), len(s)))
+        try:
+            with os.scandir(lora_dir) as entries:
+                found = [e.path for e in entries if Path(e.name).suffix.lower() in
+                         {".safetensors", ".ckpt", ".bin", ".pt"} and e.is_file()]
+        except OSError as exc:
+            self._log(f"Could not list LoRA folder: {exc}")
+        found = sorted(set(found), key=lambda s: (Path(s).name.lower(), len(s)))
 
         self.lora_combo.blockSignals(True)
         self.lora_combo.clear()
@@ -843,8 +783,6 @@ class FireRedPane(QWidget):
             self.lora_combo.addItem(current)
         if current:
             self.lora_combo.setCurrentText(current)
-        elif len(found) == 1:
-            self.lora_combo.setCurrentText(found[0])
         self.lora_combo.blockSignals(False)
         self._update_selected_lora_label()
 
@@ -926,6 +864,7 @@ class FireRedPane(QWidget):
             self._log(f"Could not read FireRed state JSON: {exc}")
             return
 
+        previous_loading = self._loading_state
         self._loading_state = True
         try:
             self.prompt_edit.setPlainText(data.get("prompt", self.prompt_edit.toPlainText()))
@@ -958,8 +897,10 @@ class FireRedPane(QWidget):
             self.vae_edit.setText(str(data.get("vae", self.vae_edit.text())))
             root_for_shared = Path(_norm(self.root_edit.text()) or str(self.framevision_root))
             self.llm_edit.setText(_resolve_shared_model_path(root_for_shared, str(data.get("llm", self.llm_edit.text()))))
-            self._refresh_lora_choices()
-            self.lora_combo.setCurrentText(str(data.get("lora", self.lora_combo.currentText())))
+            saved_lora = str(data.get("lora", "") or "")
+            if saved_lora:
+                self.lora_combo.addItem(saved_lora)
+                self.lora_combo.setCurrentText(saved_lora)
             self._update_selected_lora_label()
             self.lora_strength_spin.setValue(float(data.get("lora_strength", self.lora_strength_spin.value())))
             self.chk_offload_cpu.setChecked(bool(data.get("offload_cpu", self.chk_offload_cpu.isChecked())))
@@ -978,14 +919,15 @@ class FireRedPane(QWidget):
             self.logs_box._toggle.setChecked(bool(data.get("logs_box_open", False)))
             self.logs_box._on_toggled(self.logs_box._toggle.isChecked())
         finally:
-            self._loading_state = False
+            self._loading_state = previous_loading
 
     def _finalize_startup_state(self) -> None:
-        self._loading_state = False
-        self._refresh_lora_choices()
         self._update_selected_lora_label()
-        self._refresh_preview()
-        self._save_state()
+        if any(not _norm(w.text()) for w in (self.model_edit, self.vae_edit, self.llm_edit)):
+            self.paths_box._toggle.setChecked(True)
+            self.paths_box._on_toggled(True)
+        self._loading_state = False
+        self._on_random_seed_toggled(self.chk_random_seed.isChecked())
 
     # ------------------------------------------------------------------
     # Image slot handling
@@ -1061,10 +1003,15 @@ class FireRedPane(QWidget):
         thumb = self._slot_thumb_widget(slot_key)
         if path and os.path.isfile(path):
             label.setText(f"{Path(path).name}\n{path}")
-            pix = QPixmap(path)
-            if not pix.isNull():
-                thumb.setPixmap(pix.scaled(64, 64, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+            reader = QImageReader(path)
+            size = reader.size()
+            if size.isValid():
+                size.scale(64, 64, Qt.KeepAspectRatio)
+                reader.setScaledSize(size)
+            image = reader.read()
+            if not image.isNull():
                 thumb.setText("")
+                thumb.setPixmap(QPixmap.fromImage(image))
             else:
                 thumb.clear()
                 thumb.setText("Image")
@@ -1077,7 +1024,7 @@ class FireRedPane(QWidget):
         norm = _norm(path)
         setattr(self, self._slot_path_attr(slot_key), norm)
         self._update_image_slot_widget(slot_key)
-        if slot_key == "main":
+        if slot_key == "main" and not self._loading_state:
             self._maybe_fit_resolution_to_first_input()
         if refresh:
             self._refresh_preview()
@@ -1165,7 +1112,16 @@ class FireRedPane(QWidget):
     # ------------------------------------------------------------------
 
     def _browse_path(self, line_edit: QLineEdit, *, file_mode: bool, dir_mode: bool, name_filters: str) -> None:
-        start = _norm(line_edit.text()) or str(self.framevision_root)
+        start = _norm(line_edit.text())
+        if not start:
+            models = Path(_norm(self.models_root_edit.text()) or str(self.framevision_root / "models"))
+            if line_edit is self.model_edit:
+                preferred = models / "FireRed-Image-Edit-1.1"
+                start = str(preferred if preferred.is_dir() else models)
+            elif line_edit in (self.vae_edit, self.llm_edit):
+                start = str(models)
+            else:
+                start = str(self.framevision_root)
         path = ""
         if file_mode:
             path, _ = QFileDialog.getOpenFileName(self, "Select file", start, name_filters)
@@ -1231,7 +1187,7 @@ class FireRedPane(QWidget):
 
         return seed
 
-    def _build_command(self, *, seed_override: Optional[int] = None) -> FireRedCommand:
+    def _build_command(self, *, seed_override: Optional[int] = None, preview: bool = False) -> FireRedCommand:
         exe = _norm(self.sdcli_edit.text())
         model = _norm(self.model_edit.text())
         vae = _norm(self.vae_edit.text())
@@ -1252,7 +1208,8 @@ class FireRedPane(QWidget):
         # Never echo the init image back into the reference list.
         ref_images = [p for p in ref_images if p and p != init_image]
 
-        os.makedirs(out_dir, exist_ok=True)
+        if not preview:
+            os.makedirs(out_dir, exist_ok=True)
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         ext = self.format_combo.currentText().strip().lower()
         output_file = os.path.join(out_dir, f"{prefix}_{stamp}.{ext}")
@@ -1335,8 +1292,10 @@ class FireRedPane(QWidget):
         return errors
 
     def _refresh_preview(self) -> None:
+        if self._loading_state:
+            return
         try:
-            cmd = self._build_command()
+            cmd = self._build_command(preview=True)
             self.command_preview.setPlainText(cmd.as_shell())
         except Exception as exc:
             self.command_preview.setPlainText(f"Could not build command: {exc}")

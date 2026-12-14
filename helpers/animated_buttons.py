@@ -1,229 +1,318 @@
 from __future__ import annotations
+
 import math
 import random
+import re
+import logging
+import time
+from pathlib import Path
 from typing import Optional, Dict, Any
 
 from PySide6 import QtCore, QtGui, QtWidgets
 from PySide6.QtCore import Qt, QSettings, QTimer, QEvent
 
 
-def _rgba(c: QtGui.QColor, a: Optional[int] = None) -> str:
+def _log(message, exc=False):
     try:
-        r, g, b, aa = c.getRgb()
-        if a is None:
-            a = aa
-        a = max(0, min(255, int(a)))
-        return f"rgba({int(r)},{int(g)},{int(b)},{a})"
-    except Exception:
-        return "rgba(80,80,80,255)"
-
-
-def _blend(a: QtGui.QColor, b: QtGui.QColor, t: float) -> QtGui.QColor:
-    """Linear blend between colors a->b (t in [0..1])."""
-    try:
-        t = max(0.0, min(1.0, float(t)))
-        ar, ag, ab, aa = a.getRgb()
-        br, bg, bb, ba = b.getRgb()
-        r = int(ar + (br - ar) * t)
-        g = int(ag + (bg - ag) * t)
-        b2 = int(ab + (bb - ab) * t)
-        a2 = int(aa + (ba - aa) * t)
-        return QtGui.QColor(r, g, b2, a2)
-    except Exception:
-        return b
-
-
-
-def _clamp(v: float, lo: float, hi: float) -> float:
-    try:
-        v = float(v)
-    except Exception:
-        v = lo
-    if v < lo:
-        return lo
-    if v > hi:
-        return hi
-    return v
-
-
-def _bright_ui_for_btn(btn: QtWidgets.QPushButton, fallback_base: Optional[QtGui.QColor] = None) -> bool:
-    """Best-effort 'is this a bright/day theme?' detector.
-    We prefer the application's Window color over the button's base color because
-    bright themes may still render dark buttons (e.g. accent buttons).
-    """
-    try:
-        app = QtWidgets.QApplication.instance()
-        if app is not None:
-            pal = app.palette()
-            wl = int(pal.color(QtGui.QPalette.Window).lightness())
-            if wl >= 150:
-                return True
+        logger = logging.getLogger('FrameVision.animated_buttons')
+        if not logger.handlers:
+            folder = Path(__file__).resolve().parent.parent / 'logs'
+            folder.mkdir(parents=True, exist_ok=True)
+            from logging.handlers import RotatingFileHandler
+            handler = RotatingFileHandler(folder / 'animated_buttons.log', maxBytes=512000, backupCount=1, encoding='utf-8')
+            handler.setFormatter(logging.Formatter('%(asctime)s %(levelname)s %(message)s'))
+            logger.addHandler(handler)
+            logger.setLevel(logging.INFO)
+            logger.propagate = False
+        logger.error(message, exc_info=True) if exc else logger.info(message)
     except Exception:
         pass
+
+
+EFFECTS = (
+    ('shift', 'Color shift', 'Full rainbow color cycling, independent of theme accents.'),
+    ('boomerang', 'Boomerang', 'A highlight travels left to right and back.'),
+    ('scanline', 'Scanline', 'A bright horizontal line sweeps down the button.'),
+    ('shimmer', 'Shimmer', 'A diagonal band of light travels across the button.'),
+    ('edge_trace', 'Edge trace', 'A moving accent traces the button perimeter.'),
+    ('radar_sweep', 'Radar sweep', 'A rotating radar fan sweeps across the button.'),
+    ('liquid_fill', 'Liquid fill', 'A smooth accent fill rises from the bottom.'),
+    ('energy_pulse', 'Energy pulse', 'An expanding concentric energy ring.'),
+    ('holographic', 'Holographic', 'Moving iridescent bands derived from the theme accents.'),
+    ('plasma_flow', 'Plasma flow', 'Two flowing ribbons of theme colors rotate across the button.'),
+    ('shockwave', 'Shockwave', 'Two expanding, fading concentric waves.'),
+    ('crossfire', 'Crossfire', 'Two intersecting diagonal light beams.'),
+    ('border_runner', 'Border runner', 'A bright comet travels around the perimeter.'),
+    ('random', 'Random (each hover)', 'Choose one of the thirteen effects on every hover.'),
+)
+MODES = tuple(item[0] for item in EFFECTS)
+DEFAULT_MODE = 'boomerang'
+DEFAULT_SPEED = 50
+DEFAULT_INTENSITY = 65
+
+
+def normalize_mode(value):
+    mode = str(value or '').strip().lower()
+    if mode == 'magnetic_lift':
+        return 'plasma_flow'
+    return mode if mode in MODES else DEFAULT_MODE
+
+
+def setting_percent(settings, key, default):
     try:
-        if fallback_base is not None:
-            return int(fallback_base.lightness()) >= 150
-    except Exception:
-        pass
-    return False
+        return max(0, min(100, int(settings.value(key, default))))
+    except (TypeError, ValueError, OverflowError):
+        return default
 
 
-
-def _rel_lum(c: QtGui.QColor) -> float:
-    # Relative luminance (WCAG-ish), sRGB -> linear
-    try:
-        r, g, b, _a = c.getRgb()
-        def _lin(u: int) -> float:
-            x = u / 255.0
-            return x / 12.92 if x <= 0.04045 else ((x + 0.055) / 1.055) ** 2.4
-        rl, gl, bl = _lin(r), _lin(g), _lin(b)
-        return 0.2126 * rl + 0.7152 * gl + 0.0722 * bl
-    except Exception:
-        return 0.0
+def _clamp(v, lo=0.0, hi=1.0):
+    return max(lo, min(hi, v))
 
 
-def _contrast_ratio(a: QtGui.QColor, b: QtGui.QColor) -> float:
-    try:
-        la = _rel_lum(a)
-        lb = _rel_lum(b)
-        hi = max(la, lb)
-        lo = min(la, lb)
-        return (hi + 0.05) / (lo + 0.05)
-    except Exception:
-        return 1.0
+def _blend(a, b, t):
+    t = _clamp(t)
+    return QtGui.QColor.fromRgbF(
+        a.redF() + (b.redF()-a.redF())*t,
+        a.greenF() + (b.greenF()-a.greenF())*t,
+        a.blueF() + (b.blueF()-a.blueF())*t, 1.0)
 
 
-def _pick_text_color(bg: QtGui.QColor, preferred: QtGui.QColor) -> QtGui.QColor:
-    """Ensure readable text on top of bg.
-    Keep preferred if it has decent contrast; otherwise choose black/white with best contrast.
-    """
-    try:
-        if _contrast_ratio(bg, preferred) >= 3.5:
-            return preferred
-        black = QtGui.QColor(0, 0, 0)
-        white = QtGui.QColor(255, 255, 255)
-        return white if _contrast_ratio(bg, white) >= _contrast_ratio(bg, black) else black
-    except Exception:
-        return preferred
+def _rgba(c, alpha=255):
+    return f'rgba({c.red()},{c.green()},{c.blue()},{int(_clamp(alpha,0,255))})'
 
 
-def _min_lightness(*colors: QtGui.QColor) -> int:
-    vals = []
-    for c in colors:
+def _contrast(a, b):
+    def lum(c):
+        def lin(v):
+            return v / 12.92 if v <= .04045 else ((v+.055)/1.055)**2.4
+        return .2126*lin(c.redF()) + .7152*lin(c.greenF()) + .0722*lin(c.blueF())
+    x, y = sorted((lum(a), lum(b)))
+    return (y+.05)/(x+.05)
+
+
+def _safe_fill(base, target, amount, fg):
+    # Keep one consistent label color across all animation frames and gradient stops.
+    # Restrict tint if the theme is already close to the contrast limit.
+    threshold = min(4.5, _contrast(base, fg))
+    amount = _clamp(amount)
+    for _ in range(12):
+        c = _blend(base, target, amount)
+        if _contrast(c, fg) >= threshold - .001:
+            return c
+        amount *= .65
+    return base
+
+
+_COLOR_RE = re.compile(r'#[0-9a-fA-F]{8}\b|#[0-9a-fA-F]{6}\b|#[0-9a-fA-F]{3}\b|rgba?\([^)]*\)|\b[a-zA-Z]+\b')
+
+
+def _qss_color(value):
+    # Accept plain QSS colors; don't mistake gradient coordinates for colors.
+    value = value.strip()
+    if value.startswith(('rgb(', 'rgba(')):
         try:
-            vals.append(int(c.lightness()))
-        except Exception:
-            pass
-    return min(vals) if vals else 128
+            parts = value[value.index('(')+1:value.rindex(')')].split(',')
+            rgb = [round(float(v.strip().rstrip('%'))*2.55) if '%' in v else round(float(v)) for v in parts[:3]]
+            if len(rgb) == 3 and all(0 <= v <= 255 for v in rgb):
+                return QtGui.QColor(*rgb)
+        except (ValueError, IndexError):
+            return None
+    if value.startswith('#') or value.isalpha():
+        color = QtGui.QColor(value)
+        if color.isValid() and color.alpha() > 0:
+            return color
+    return None
 
 
-def _max_lightness(*colors: QtGui.QColor) -> int:
-    vals = []
-    for c in colors:
+def _theme_accents(app, btn, palette):
+    accent = palette.color(QtGui.QPalette.ColorRole.Highlight)
+    second = palette.color(QtGui.QPalette.ColorRole.Link)
+    # FrameVision themes can be stylesheet-only, so use actual theme QSS accents
+    # rather than trusting the Windows palette's default blue highlight.
+    qss = app.styleSheet() or ''
+    rules = re.findall(r'([^{}]+)\{([^{}]*)\}', qss)
+    def find_color(selectors, properties):
+        result = None
+        for selector, body in rules:
+            if not any(term in selector for term in selectors):
+                continue
+            for prop in properties:
+                m = re.search(r'(?:^|;)\s*' + re.escape(prop) + r'\s*:\s*([^;]+)', body)
+                if m:
+                    color = _qss_color(m.group(1))
+                    if color is not None:
+                        result = color
+                        break
+        return result
+    handle = find_color(('QSlider::handle',), ('background-color', 'background'))
+    selected = find_color(('QTabBar::tab:selected',), ('border-bottom-color', 'color', 'background-color', 'background'))
+    highlight = None
+    for m in re.finditer(r'\bselection-background-color\s*:\s*([^;{}]+)', qss):
+        c = _qss_color(m.group(1))
+        if c is not None:
+            highlight = c
+    accent = handle or selected or highlight or accent
+    second = selected or highlight or second
+    if not second.isValid() or (not qss and second == accent):
+        second = accent.lighter(130)
+    elif handle is not None and selected is None and highlight is None:
+        second = accent.lighter(130)
+    return accent, second
+
+
+def _button_base(btn):
+    """Sample the actual styled button bevel, excluding its text and icon."""
+    palette = btn.palette()
+    base = palette.color(QtGui.QPalette.ColorRole.Button)
+    fg = palette.color(QtGui.QPalette.ColorRole.ButtonText)
+    # Sampling is optional: never let a platform-specific style or enum prevent hover.
+    try:
+        opt = QtWidgets.QStyleOptionButton()
+        opt.initFrom(btn)
+        opt.rect = QtCore.QRect(0, 0, max(1, btn.width()), max(1, btn.height()))
+        opt.state &= ~QtWidgets.QStyle.StateFlag.State_MouseOver
+        opt.state &= ~QtWidgets.QStyle.StateFlag.State_Sunken
+        image = QtGui.QImage(opt.rect.size(), QtGui.QImage.Format.Format_ARGB32_Premultiplied)
+        image.fill(Qt.GlobalColor.transparent)
+        painter = QtGui.QPainter(image)
         try:
-            vals.append(int(c.lightness()))
-        except Exception:
-            pass
-    return max(vals) if vals else 128
-
-
-def _auto_fg_for_gradient(preferred: QtGui.QColor, *bg_colors: QtGui.QColor) -> QtGui.QColor:
-    """Pick black/white in a way that stays readable across a gradient/animated fill.
-
-    This is intentionally *more conservative* than _pick_text_color():
-    if any significant part of the gradient is dark, we prefer white text (even on day themes).
-    """
-    try:
-        min_l = _min_lightness(*bg_colors)
-        max_l = _max_lightness(*bg_colors)
+            btn.style().drawControl(QtWidgets.QStyle.ControlElement.CE_PushButtonBevel, opt, painter, btn)
+        finally:
+            painter.end()
+        sample = image.pixelColor(image.width()//2, image.height()//2)
+        if sample.isValid() and sample.alpha() >= 230:
+            base = sample
+        fg = opt.palette.color(QtGui.QPalette.ColorRole.ButtonText)
     except Exception:
-        return preferred
-
-    try:
-        pref_l = int(preferred.lightness())
-    except Exception:
-        pref_l = 128
-
-    # Day themes typically use dark text as preferred.
-    if pref_l < 128:
-        return QtGui.QColor(255, 255, 255) if min_l < 175 else preferred
-
-    # Dark themes typically use light text as preferred.
-    return QtGui.QColor(0, 0, 0) if max_l > 215 else preferred
+        _log('Button style sampling failed; using palette', True)
+    if _contrast(base, fg) < 4.5:
+        fg = max((QtGui.QColor('black'), QtGui.QColor('white')), key=lambda c: _contrast(base, c))
+    return base, fg, palette
 
 
+class _EdgeOverlay(QtWidgets.QWidget):
+    """Transparent, mouse-pass-through perimeter tracer. No QSS border changes."""
+    def __init__(self, button):
+        super().__init__(button)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.phase = 0.0
+        self.strength = .65
+        self.accent = QtGui.QColor('white')
+        self.runner = False
+        self.setGeometry(button.rect())
+        self.show()
+        self.raise_()
 
-def _boost_for_bright_ui(base: QtGui.QColor, accent: QtGui.QColor, accent2: QtGui.QColor, ui_bright: bool) -> tuple[QtGui.QColor, QtGui.QColor, QtGui.QColor]:
-    """Subtle automatic boost for bright/day themes.
-    Purpose: avoid dark/navy-looking hover fills on light UIs, without needing a slider.
-    """
-    if not ui_bright:
-        return base, accent, accent2
-    try:
-        bl = int(base.lightness())
-    except Exception:
-        bl = 140
+    def paintEvent(self, event):
+        if self.strength <= 0 or self.width() < 8 or self.height() < 8:
+            return
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+        path = QtGui.QPainterPath()
+        r = QtCore.QRectF(self.rect()).adjusted(2, 2, -2, -2)
+        radius = min(8.0, r.height()/3)
+        path.addRoundedRect(r, radius, radius)
+        length = path.length()
+        if length <= 0:
+            p.end()
+            return
+        if self.runner:
+            # Longer comet with a bright head, distinct from the short edge trace.
+            for i in range(40):
+                f = i / 40
+                a = (self.phase - .42 + f*.42) % 1
+                b = (self.phase - .42 + (i+1)/40*.42) % 1
+                if b < a:
+                    continue
+                color = QtGui.QColor(self.accent)
+                color.setAlphaF(_clamp(self.strength * f**2))
+                pen = QtGui.QPen(color, 1.0 + 2.4*self.strength*f)
+                pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+                p.setPen(pen)
+                p.drawLine(path.pointAtPercent(path.percentAtLength(length*a)),
+                           path.pointAtPercent(path.percentAtLength(length*b)))
+            p.end()
+            return
+        # Short tapered tail follows the actual rounded perimeter.
+        for i in range(24):
+            f = i / 24
+            a = (self.phase - .24 + f*.24) % 1
+            b = (self.phase - .24 + (i+1)/24*.24) % 1
+            if b < a:
+                continue
+            color = QtGui.QColor(self.accent)
+            color.setAlphaF(_clamp(self.strength * (.12 + .88*f)))
+            pen = QtGui.QPen(color, 1.4 + 1.5*self.strength)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            p.setPen(pen)
+            p.drawLine(path.pointAtPercent(path.percentAtLength(length*a)),
+                       path.pointAtPercent(path.percentAtLength(length*b)))
+        p.end()
 
-    # Accents: slightly brighter so the effect reads on light UIs.
-    try:
-        accent_b = QtGui.QColor(accent).lighter(150)
-    except Exception:
-        accent_b = accent
-    try:
-        accent2_b = QtGui.QColor(accent2).lighter(160)
-    except Exception:
-        accent2_b = accent2
 
-    # Base: lift only a bit (more lift if the button itself is dark).
-    try:
-        t = 0.26 if bl < 160 else 0.14
-        base_b = _blend(base, QtGui.QColor(255, 255, 255), t)
-    except Exception:
-        base_b = base
+class _CrossfireOverlay(QtWidgets.QWidget):
+    def __init__(self, button):
+        super().__init__(button)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.phase = 0.0
+        self.strength = .65
+        self.accent = QtGui.QColor('white')
+        self.second = QtGui.QColor('white')
+        self.setGeometry(button.rect())
+        self.show()
+        self.raise_()
 
-    return base_b, accent_b, accent2_b
+    def paintEvent(self, event):
+        painter = QtGui.QPainter(self)
+        try:
+            painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+            r = QtCore.QRectF(self.rect()).adjusted(2,2,-2,-2)
+            path = QtGui.QPainterPath()
+            path.addRoundedRect(r, min(8.,r.height()/3), min(8.,r.height()/3))
+            painter.setClipPath(path)
+            for phase, color, direction in ((self.phase,self.accent,1),(1-self.phase,self.second,-1)):
+                x = r.left() + (phase*1.5-.25)*r.width()
+                w = max(4.,r.width()*.13)
+                grad = QtGui.QLinearGradient(x-w,r.center().y(),x+w,r.center().y()+direction*r.height()*.5)
+                clear = QtGui.QColor(color); clear.setAlpha(0)
+                light = QtGui.QColor(color); light.setAlphaF(.22*self.strength)
+                grad.setColorAt(0,clear); grad.setColorAt(.5,light); grad.setColorAt(1,clear)
+                painter.fillPath(path, QtGui.QBrush(grad))
+        finally:
+            painter.end()
 
 
 class AnimatedButtonsManager(QtCore.QObject):
-    """
-    Hover animation manager for important buttons (e.g., "Generate", "View results").
-    - Enabled/disabled + mode are stored in QSettings under:
-        animated_buttons_enabled (bool)
-        animated_buttons_mode (str): glow | shift | boomerang | outline | scanline | shimmer | pop | random
-        animated_buttons_random_pick (legacy): unused (random now chooses per-hover)
-    """
-    _APP_PROP = "_fv_animated_buttons_manager"
-    _HOVER_MARK = "/* fv_animbtn_hover */"
-    _KEYWORDS = ("view results", "queue", "restart app", "restart app", "analyze", "clear program cache", "apply","show qsettings in cmd")
-    _RANDOM_CHOICES = ("glow", "shift", "boomerang", "outline", "scanline", "shimmer", "pop")
+    """Existing app-wide API; one shared timer runs only for visible hovered buttons."""
+    _APP_PROP = '_fv_animated_buttons_manager'
+    _HOVER_MARK = '/* fv_animbtn_hover */'
+    _KEYWORDS = ('view results', 'queue', 'restart app', 'analyze', 'clear program cache', 'apply', 'show qsettings in cmd')
+    _RANDOM_CHOICES = tuple(mode for mode in MODES if mode != 'random')
 
-    def __init__(self, app: QtWidgets.QApplication):
+    def __init__(self, app):
         super().__init__(app)
         self.app = app
-        self.s = QSettings("FrameVision", "FrameVision")
-
-        self.enabled: bool = False
-        self.mode: str = "glow"          # requested mode (can be "random")
-        # Effective mode is resolved per-hover (random chooses a new mode on each hover).
-
+        self.s = QSettings('FrameVision', 'FrameVision')
+        self.enabled = False
+        self.mode = DEFAULT_MODE
+        self.speed = DEFAULT_SPEED
+        self.intensity = DEFAULT_INTENSITY
+        self._starting = set()
+        self._stopping = set()
         self._active: Dict[QtWidgets.QPushButton, Dict[str, Any]] = {}
-
         self._timer = QTimer(self)
         self._timer.setInterval(45)
         self._timer.timeout.connect(self._tick)
-
-        # We can catch Enter/Leave globally via app eventFilter.
-        try:
-            self.app.installEventFilter(self)
-        except Exception:
-            pass
-
-        # Apply current saved settings.
+        self.app.installEventFilter(self)
         self._apply_from_settings_internal()
+        _log(f"Manager installed: enabled={self.enabled}, mode={self.mode}, speed={self.speed}, intensity={self.intensity}")
 
-    # ---- public static API -----------------------------------------------------
     @staticmethod
-    def install(app: Optional[QtWidgets.QApplication] = None) -> Optional["AnimatedButtonsManager"]:
+    def install(app: Optional[QtWidgets.QApplication] = None):
         try:
             app = app or QtWidgets.QApplication.instance()
             if app is None:
@@ -235,439 +324,263 @@ class AnimatedButtonsManager(QtCore.QObject):
             setattr(app, AnimatedButtonsManager._APP_PROP, mgr)
             return mgr
         except Exception:
+            _log("Manager installation failed", True)
             return None
 
     @staticmethod
-    def apply_from_settings(app: Optional[QtWidgets.QApplication] = None) -> None:
+    def apply_from_settings(app=None):
         mgr = AnimatedButtonsManager.install(app)
         if mgr is not None:
-            try:
-                mgr._apply_from_settings_internal()
-            except Exception:
-                pass
+            mgr._apply_from_settings_internal()
 
-    # ---- internal helpers ------------------------------------------------------
-    def _is_target(self, btn: QtWidgets.QPushButton) -> bool:
+    def _is_target(self, btn):
+        return bool(btn.property('fv_animbtn_preview')) or any(k in (btn.text() or '').lower() for k in self._KEYWORDS)
+
+    def _effective_mode_for_hover(self):
+        return random.choice(self._RANDOM_CHOICES) if self.mode == 'random' else self.mode
+
+    def _apply_from_settings_internal(self):
+        self.s.sync()
         try:
-            t = (btn.text() or "").lower()
-            if not t:
-                return False
-            return any(k in t for k in self._KEYWORDS)
-        except Exception:
-            return False
-
-    def _effective_mode_for_hover(self) -> str:
-        """Return effective mode for a hover instance.
-        - If disabled -> glow (unused because we won't start anyway)
-        - If mode is glow/shift/boomerang -> that mode
-        - If mode is random -> choose a mode on EVERY hover
-        """
-        mode = (self.mode or "glow").strip().lower()
-        if mode not in ("glow", "shift", "boomerang", "outline", "scanline", "shimmer", "pop", "random"):
-            mode = "glow"
-        if not self.enabled:
-            return "glow"
-        if mode == "random":
-            return random.choice(self._RANDOM_CHOICES)
-        return mode
-
-    def _apply_from_settings_internal(self) -> None:
-        try:
-            enabled = bool(self.s.value("animated_buttons_enabled", False, type=bool))
+            enabled = self.s.value('animated_buttons_enabled', False, type=bool)
         except Exception:
             enabled = False
-        try:
-            mode = (self.s.value("animated_buttons_mode", "glow", type=str) or "glow").strip().lower()
-        except Exception:
-            mode = "glow"
-
-        prev_enabled = bool(getattr(self, "enabled", False))
-        prev_mode = str(getattr(self, "mode", "glow") or "glow")
-
-        self.enabled = bool(enabled)
-        self.mode = mode
-
-        # If settings changed while a button is hovered, reset active animations so the new mode applies cleanly.
-        if (prev_enabled != self.enabled) or (prev_mode.strip().lower() != str(self.mode).strip().lower()):
-            try:
-                self._stop_all()
-            except Exception:
-                pass
-
-        if not self.enabled:
+        mode = normalize_mode(self.s.value('animated_buttons_mode', DEFAULT_MODE))
+        speed = setting_percent(self.s, 'animated_buttons_speed', DEFAULT_SPEED)
+        intensity = setting_percent(self.s, 'animated_buttons_intensity', DEFAULT_INTENSITY)
+        changed = (enabled, mode, speed, intensity) != (self.enabled, self.mode, self.speed, self.intensity)
+        self.enabled, self.mode, self.speed, self.intensity = enabled, mode, speed, intensity
+        if changed or not enabled:
             self._stop_all()
-        # If enabled, nothing else needed until hover events occur.
+        if changed:
+            _log(f"Settings: enabled={enabled}, mode={mode}, speed={speed}, intensity={intensity}")
+        if mode != self.s.value('animated_buttons_mode', DEFAULT_MODE):
+            self.s.setValue('animated_buttons_mode', mode)
 
-    def _ensure_orig_style(self, btn: QtWidgets.QPushButton) -> str:
-        """Return the button's current *base* stylesheet (without our hover marker).
-        This is refreshed on every hover start so theme/font-size changes are preserved.
-        """
-        try:
-            ss = btn.styleSheet() or ""
-            mark = getattr(self, "_HOVER_MARK", "/* fv_animbtn_hover */")
-            if mark and mark in ss:
-                ss = ss.split(mark, 1)[0].rstrip()
-            btn.setProperty("fv_animbtn_orig_style", ss)
-            return str(ss or "")
-        except Exception:
-            return ""
+    def _ensure_orig_style(self, btn):
+        ss = (btn.styleSheet() or '').split(self._HOVER_MARK, 1)[0].rstrip()
+        if btn.styleSheet() != ss:
+            btn.setStyleSheet(ss)
+        return ss
 
-    def _apply_hover_qss(self, btn: QtWidgets.QPushButton, st: Dict[str, Any], qss: str) -> None:
-        """Apply hover-only visuals without nuking the button's existing stylesheet.
-        We append a marked block so we can strip it back out later.
-        """
-        try:
-            base = str(st.get("orig_style") or "")
-            mark = getattr(self, "_HOVER_MARK", "/* fv_animbtn_hover */")
-            # Defensive: if something already appended our mark, strip it first.
-            if mark and mark in base:
-                base = base.split(mark, 1)[0].rstrip()
-            combined = base
-            if qss:
-                combined = (base + "\n" + mark + "\n" + qss) if base else (mark + "\n" + qss)
-            if btn.styleSheet() != combined:
-                btn.setStyleSheet(combined)
-        except Exception:
-            try:
-                btn.setStyleSheet(qss or "")
-            except Exception:
-                pass
+    def _apply_hover_qss(self, btn, st, qss):
+        # If the application's theme changed the widget's local style, don't
+        # overwrite the replacement with the stylesheet captured at hover start.
+        current = btn.styleSheet() or ''
+        if current != st['last_style']:
+            st['orig_style'] = current.split(self._HOVER_MARK, 1)[0].rstrip()
+        base = st['orig_style']
+        combined = base + '\n' + self._HOVER_MARK + '\n' + qss
+        if current != combined:
+            btn.setStyleSheet(combined)
+        st['last_style'] = combined
 
-    def _start(self, btn: QtWidgets.QPushButton) -> None:
-        if btn in self._active:
+    def _start(self, btn, preview=False):
+        if btn in self._active or btn in self._starting or btn in self._stopping:
             return
-        if not self._is_target(btn):
+        if not self.enabled or not btn.isEnabled() or not btn.isVisible() or not self._is_target(btn) or self.intensity <= 0:
             return
-
-        orig_style = self._ensure_orig_style(btn)
-        st = {
-            "phase": 0.0,
-            "dir": 1.0,
-            "orig_style": orig_style,
-            "added_effect": False,
-            "mode": self._effective_mode_for_hover(),
-        }
-        self._active[btn] = st
-
-        # Some modes use a graphics effect; others are stylesheet-only.
-        if st.get("mode") in ("glow", "pop", "outline"):
+        self._starting.add(btn)
+        try:
+            original = self._ensure_orig_style(btn)
+            base, fg, palette = _button_base(btn)
             try:
-                if btn.graphicsEffect() is None:
-                    eff = QtWidgets.QGraphicsDropShadowEffect(btn)
-                    eff.setOffset(0, 0)
-                    btn.setGraphicsEffect(eff)
-                    st["added_effect"] = True
+                accent, second = _theme_accents(self.app, btn, palette)
             except Exception:
-                pass
-
-        if not self._timer.isActive():
-            self._timer.start()
-
-    def _restore_btn(self, btn: QtWidgets.QPushButton, st: Dict[str, Any]) -> None:
-        try:
-            base = str(st.get("orig_style") or "")
-            mark = getattr(self, "_HOVER_MARK", "/* fv_animbtn_hover */")
-            if mark and mark in base:
-                base = base.split(mark, 1)[0].rstrip()
-            btn.setStyleSheet(base)
-            btn.setProperty("fv_animbtn_orig_style", base)
+                _log('Theme accent extraction failed; using palette', True)
+                accent = palette.color(QtGui.QPalette.ColorRole.Highlight)
+                second = accent.lighter(130)
+            mode = self._effective_mode_for_hover()
+            st = dict(phase=0.0, orig_style=original, last_style=original,
+                      mode=mode, base=base, fg=fg, accent=accent, second=second,
+                      overlay=None, effect=None, theme_style=self.app.styleSheet(),
+                      preview_until=time.monotonic()+2.5 if preview else 0.0)
+            self._active[btn] = st
+            if mode in ('edge_trace', 'border_runner'):
+                st['overlay'] = _EdgeOverlay(btn)
+                st['overlay'].runner = mode == 'border_runner'
+                st['overlay'].accent = accent
+                st['overlay'].strength = self.intensity/100
+            elif mode == 'crossfire':
+                st['overlay'] = _CrossfireOverlay(btn)
+                st['overlay'].accent = accent
+                st['overlay'].second = second
+            self._render(btn, st)
+            if not self._timer.isActive():
+                self._timer.start()
         except Exception:
-            pass
+            _log('Could not start animation: ' + str(self.mode), True)
+            self._stop(btn)
+        finally:
+            self._starting.discard(btn)
+
+    def preview(self, btn):
+        self._apply_from_settings_internal()
+        self._stop(btn)
+        _log(f'Preview clicked: enabled={self.enabled}, mode={self.mode}, intensity={self.intensity}')
+        self._start(btn, preview=True)
+
+    def _restore_btn(self, btn, st):
         try:
-            if bool(st.get("added_effect", False)):
+            overlay = st.get('overlay')
+            if overlay is not None:
+                overlay.hide()
+                overlay.deleteLater()
+            current = btn.styleSheet() or ''
+            if self._HOVER_MARK in current:
+                btn.setStyleSheet(current.split(self._HOVER_MARK, 1)[0].rstrip())
+            if st.get('effect') is not None and btn.graphicsEffect() is st['effect']:
                 btn.setGraphicsEffect(None)
-        except Exception:
+        except RuntimeError:
             pass
 
-    def _stop(self, btn: QtWidgets.QPushButton) -> None:
+    def _stop(self, btn):
         st = self._active.pop(btn, None)
-        if st is None:
-            return
-        self._restore_btn(btn, st)
-        if not self._active and self._timer.isActive():
-            self._timer.stop()
-
-    def _stop_all(self) -> None:
-        for btn, st in list(self._active.items()):
+        if st is not None:
+            self._stopping.add(btn)
             try:
                 self._restore_btn(btn, st)
-            except Exception:
-                pass
-        self._active.clear()
-        try:
-            if self._timer.isActive():
-                self._timer.stop()
-        except Exception:
-            pass
+            finally:
+                self._stopping.discard(btn)
+        if not self._active:
+            self._timer.stop()
 
-    # ---- animation tick --------------------------------------------------------
-    def _tick(self) -> None:
+    def _stop_all(self):
+        for btn in list(self._active):
+            self._stop(btn)
+        self._timer.stop()
+
+    @staticmethod
+    def _gradient(axis, stops):
+        # QSS requires monotonically ordered, non-duplicate stops.
+        merged = {}
+        for pos, color in stops:
+            merged[round(_clamp(pos), 4)] = color
+        return 'qlineargradient(' + axis + ', ' + ', '.join(f'stop:{pos:.4f} {_rgba(color)}' for pos, color in sorted(merged.items())) + ')'
+
+    def _render(self, btn, st):
+        mode, p = st['mode'], st['phase']
+        base, fg, accent, second = (st[k] for k in ('base', 'fg', 'accent', 'second'))
+        strength = self.intensity/100
+        tau = math.tau
+        def tint(color, amount):
+            return _safe_fill(base, color, amount*strength, fg)
+        def band(t, w, axis, low, high):
+            return self._gradient(axis, [(0, low), (t-w, low), (t, high), (t+w, low), (1, low)])
+        xaxis = 'x1:0,y1:0,x2:1,y2:0'
+        yaxis = 'x1:0,y1:0,x2:0,y2:1'
+        diagonal = 'x1:0,y1:0,x2:1,y2:1'
+        if mode in ('edge_trace', 'border_runner', 'crossfire'):
+            overlay = st['overlay']
+            overlay.setGeometry(btn.rect())
+            overlay.phase = p
+            overlay.strength = strength
+            overlay.update()
+            return
+        if mode == 'shift':
+            # Deliberately retain the original full-spectrum rainbow.
+            h1, h2 = p % 1.0, (p+.33) % 1.0
+            raw1 = QtGui.QColor.fromHsvF(h1, .9, .92)
+            raw2 = QtGui.QColor.fromHsvF(h2, .9, .92)
+            grad = self._gradient(xaxis, [(0,tint(raw1,.98)), (1,tint(raw2,.98))])
+        elif mode == 'boomerang':
+            t = 1-abs(2*p-1)
+            grad = band(t, .22, xaxis, tint(accent,.18), tint(accent,.85))
+        elif mode == 'scanline':
+            grad = band(p, .13, yaxis, tint(accent,.12), tint(second,.95))
+        elif mode == 'shimmer':
+            grad = band(p, .14, diagonal, tint(accent,.12), tint(second,.95))
+        elif mode == 'radar_sweep':
+            # Rotating fan, visibly different from the linear scanline.
+            low, high = tint(accent,.08), tint(accent,.92)
+            angle = int(p*360)
+            grad = (f'qconicalgradient(cx:0.5,cy:0.5,angle:{angle}, '
+                    f'stop:0 {_rgba(low)}, stop:0.76 {_rgba(low)}, '
+                    f'stop:0.96 {_rgba(high)}, stop:1 {_rgba(low)})')
+        elif mode == 'liquid_fill':
+            level = .5-.5*math.cos(tau*p)
+            edge = 1-level
+            grad = self._gradient(yaxis, [(0,base),(edge-.035,base),(edge,tint(second,.78)),(edge+.045,tint(accent,.62)),(1,tint(accent,.42))])
+        elif mode == 'energy_pulse':
+            # Expanding ring with a gentle fade as it reaches the edge.
+            radius = .22 + 1.05*p
+            ring = tint(accent,.95*(1-.65*p))
+            low = tint(second,.1)
+            grad = (f'qradialgradient(cx:0.5,cy:0.5,radius:{radius:.3f}, '
+                    f'stop:0 {_rgba(low)}, stop:0.70 {_rgba(low)}, '
+                    f'stop:0.84 {_rgba(ring)}, stop:1 {_rgba(low)})')
+        elif mode == 'holographic':
+            # Traveling multiple theme-related iridescent bands.
+            colors = (accent, _blend(accent,second,.45), second)
+            stops = []
+            for i in range(9):
+                x = i/8
+                wave = .5+.5*math.sin(tau*(x*2.0-p))
+                c = colors[(i//2)%3]
+                stops.append((x,tint(c,.12+.76*wave)))
+            grad = self._gradient(diagonal, stops)
+        elif mode == 'plasma_flow':
+            low = tint(accent,.08)
+            a, b = tint(accent,.95), tint(second,.85)
+            grad = (f'qconicalgradient(cx:0.5,cy:0.5,angle:{int(p*360)}, '
+                    f'stop:0 {_rgba(low)}, stop:0.14 {_rgba(a)}, '
+                    f'stop:0.36 {_rgba(low)}, stop:0.57 {_rgba(low)}, '
+                    f'stop:0.74 {_rgba(b)}, stop:0.96 {_rgba(low)}, stop:1 {_rgba(low)})')
+        elif mode == 'shockwave':
+            low = tint(accent,.04)
+            stops = [(0,low),(1,low)]
+            for q in (p,(p+.5)%1):
+                r = .06+.88*q
+                w = .045
+                stops.extend([(r-w,low),(r,tint(second,.94*(1-q))), (r+w,low)])
+            merged = {round(_clamp(x),4):c for x,c in stops}
+            grad = 'qradialgradient(cx:0.5,cy:0.5,radius:0.8, ' + ', '.join(
+                f'stop:{x:.4f} {_rgba(c)}' for x,c in sorted(merged.items())) + ')'
+        else:
+            return
+        self._apply_hover_qss(btn, st, f'QPushButton {{ background: {grad}; color: {_rgba(fg)}; }}')
+
+    def _tick(self):
         if not self.enabled:
             self._stop_all()
             return
-
-        # Update all hovered buttons.
         for btn, st in list(self._active.items()):
             try:
-                # if button got deleted, remove
-                try:
-                    import shiboken6
-                    if not shiboken6.isValid(btn):
-                        self._active.pop(btn, None)
-                        continue
-                except Exception:
-                    pass
-
-                if not self._is_target(btn):
+                if not btn.isVisible() or not btn.isEnabled() or not self._is_target(btn):
                     self._stop(btn)
                     continue
-
-                phase = float(st.get("phase", 0.0))
-                direction = float(st.get("dir", 1.0))
-
-                if st.get("mode", "glow") == "shift":
-                    phase = (phase + 0.045) % 1.0
-                elif st.get("mode", "glow") == "boomerang":
-                    phase += direction * 0.06
-                    if phase >= 1.0:
-                        phase = 1.0
-                        direction = -1.0
-                    elif phase <= 0.0:
-                        phase = 0.0
-                        direction = 1.0
-                else:
-                    # glow / outline / shimmer / pop
-                    phase = (phase + 0.05) % 1.0
-
-                st["phase"] = phase
-                st["dir"] = direction
-
-                pal = btn.palette()
-                base = pal.color(QtGui.QPalette.Button)
-                accent = pal.color(QtGui.QPalette.Highlight)
-                link = pal.color(QtGui.QPalette.Link)
-                accent2 = link if link.isValid() else accent.lighter(125)
-                ui_bright = _bright_ui_for_btn(btn, base)
-                base_b, accent_b, accent2_b = _boost_for_bright_ui(base, accent, accent2, ui_bright)
-
-                # Preferred text color from theme, but we'll auto-contrast during hover if needed.
-                btn_text = pal.color(QtGui.QPalette.ButtonText)
-
-
-                if st.get("mode", "glow") == "shift":
-                    # Rainbow hue cycling across the button.
-                    # Palette highlight/link are often theme-blue, so we rotate hue ourselves.
-                    try:
-                        bl = int(base.lightness())
-                    except Exception:
-                        bl = 128
-
-                    # Tune saturation/value so it looks good on both dark and light themes.
-                    if bl >= 180:
-                        sat, val, base_keep = 170, 210, 0.25  # lighter UI: keep it softer
-                    elif bl <= 80:
-                        sat, val, base_keep = 230, 235, 0.12  # dark UI: allow stronger colors
-                    else:
-                        sat, val, base_keep = 200, 225, 0.18
-
-                    h1 = int((phase * 360.0) % 360)
-                    h2 = int(((phase + 0.33) * 360.0) % 360)
-                    raw1 = QtGui.QColor.fromHsv(h1, sat, val)
-                    raw2 = QtGui.QColor.fromHsv(h2, sat, val)
-
-                    # Blend a little of the theme base color back in so it still feels "FrameVision".
-                    c1 = _blend(base, raw1, 1.0 - base_keep)
-                    c2 = _blend(base, raw2, 1.0 - base_keep)
-
-                    grad = (
-                        f"qlineargradient(x1:0,y1:0,x2:1,y2:0,"
-                        f" stop:0 {_rgba(c1, 255)},"
-                        f" stop:1 {_rgba(c2, 255)});"
-                    )
-                    fg = _pick_text_color(_blend(c1, c2, 0.5), btn_text)
-                    self._apply_hover_qss(btn, st, f"QPushButton{{ background: {grad} color: {_rgba(fg,255)}; }}")
-
-                elif st.get("mode", "glow") == "boomerang":
-                    # Moving highlight band across the button
-                    t = phase
-                    w = 0.22
-                    a = max(0.0, t - w)
-                    b = t
-                    c = min(1.0, t + w)
-                    bg = _blend(base_b, accent_b, 0.25)
-                    hi = _blend(base_b, accent_b, 0.85)
-                    grad = (
-                        "qlineargradient(x1:0,y1:0,x2:1,y2:0,"
-                        f" stop:0 {_rgba(bg,255)},"
-                        f" stop:{a:.3f} {_rgba(bg,255)},"
-                        f" stop:{b:.3f} {_rgba(hi,255)},"
-                        f" stop:{c:.3f} {_rgba(bg,255)},"
-                        f" stop:1 {_rgba(bg,255)});"
-                    )
-                    fg = _auto_fg_for_gradient(btn_text, bg, hi)
-                    self._apply_hover_qss(btn, st, f"QPushButton{{ background: {grad} color: {_rgba(fg,255)}; }}")
-
-
-                elif st.get("mode", "glow") == "outline":
-                    # Neon outline pulse with color-changing (HSV) outline.
-                    # This stays "border-first" (not a full fill effect) while still feeling alive.
-                    pulse = 0.35 + 0.35 * (0.5 + 0.5 * math.sin(2 * math.pi * phase))
-                    alpha = int(90 + 140 * pulse)
-
-                    # Hue cycle across the outline (good on both light/dark themes).
-                    try:
-                        bl = int(base.lightness())
-                    except Exception:
-                        bl = 128
-                    if bl >= 180:
-                        sat, val = 170, 215
-                    elif bl <= 80:
-                        sat, val = 235, 240
-                    else:
-                        sat, val = 205, 230
-
-                    h = int((phase * 360.0) % 360)
-                    raw = QtGui.QColor.fromHsv(h, sat, val)
-                    # Blend a bit with the theme accent so it still feels consistent.
-                    border_c = _blend(accent_b, raw, 0.75)
-
-                    # Slightly tint the background so the outline doesn't feel detached.
-                    bg = _blend(base, border_c, 0.10 + 0.06 * math.sin(2 * math.pi * phase))
-
-                    fg = _pick_text_color(bg, btn_text)
-                    self._apply_hover_qss(
-                        btn,
-                        st,
-                        "QPushButton{"
-                        f" background: {_rgba(bg,255)};"
-                        f" color: {_rgba(fg,255)};"
-                        "}"
-                    )
-                    # Outline glow via shadow effect (no border => no size hint jump).
-                    try:
-                        eff = btn.graphicsEffect()
-                        if not isinstance(eff, QtWidgets.QGraphicsDropShadowEffect):
-                            eff = QtWidgets.QGraphicsDropShadowEffect(btn)
-                            eff.setOffset(0, 0)
-                            btn.setGraphicsEffect(eff)
-                            st["added_effect"] = True
-                        blur = 10 + int(14 * pulse)
-                        eff.setBlurRadius(float(blur))
-                        eff.setColor(QtGui.QColor(border_c.red(), border_c.green(), border_c.blue(), alpha))
-                        eff.setOffset(0, 0)
-                    except Exception:
-                        pass
-
-                
-
-
-
-                elif st.get("mode", "glow") == "scanline":
-                    # Bright scanline band sweeping top-to-bottom (very readable on both light/dark themes).
-                    t = phase
-                    w = 0.18
-                    a = max(0.0, t - w)
-                    b = t
-                    c = min(1.0, t + w)
-                    bg = _blend(base_b, accent_b, 0.18)
-                    hi = _blend(base_b, accent2_b, 0.92)
-                    grad = (
-                        "qlineargradient(x1:0,y1:0,x2:0,y2:1,"
-                        f" stop:0 {_rgba(bg,255)},"
-                        f" stop:{a:.3f} {_rgba(bg,255)},"
-                        f" stop:{b:.3f} {_rgba(hi,255)},"
-                        f" stop:{c:.3f} {_rgba(bg,255)},"
-                        f" stop:1 {_rgba(bg,255)});"
-                    )
-                    fg = _auto_fg_for_gradient(btn_text, bg, hi)
-                    self._apply_hover_qss(btn, st, f"QPushButton{{ background: {grad} color: {_rgba(fg,255)}; }}")
-
-                elif st.get("mode", "glow") == "shimmer":
-                    # Diagonal shimmer band sliding across the button.
-                    t = phase
-                    w = 0.14
-                    a = max(0.0, t - w)
-                    b = t
-                    c = min(1.0, t + w)
-                    bg = _blend(base_b, accent_b, 0.12)
-                    hi = _blend(base_b, accent2_b, 0.95)
-                    grad = (
-                        "qlineargradient(x1:0,y1:0,x2:1,y2:1,"
-                        f" stop:0 {_rgba(bg,255)},"
-                        f" stop:{a:.3f} {_rgba(bg,255)},"
-                        f" stop:{b:.3f} {_rgba(hi,255)},"
-                        f" stop:{c:.3f} {_rgba(bg,255)},"
-                        f" stop:1 {_rgba(bg,255)});"
-                    )
-                    fg = _auto_fg_for_gradient(btn_text, bg, hi)
-                    self._apply_hover_qss(btn, st, f"QPushButton{{ background: {grad} color: {_rgba(fg,255)}; }}")
-
-                elif st.get("mode", "glow") == "pop":
-                    # Micro "pop" feeling via center highlight + pulsing shadow (no geometry changes).
-                    lift = 0.35 + 0.35 * (0.5 + 0.5 * math.sin(2 * math.pi * phase))
-                    center = _blend(base_b, accent2_b, 0.18 + 0.22 * lift)
-                    edge = _blend(base_b, accent_b, 0.10 + 0.06 * lift)
-                    grad = (
-                        "qradialgradient(cx:0.5, cy:0.5, radius:0.9,"
-                        f" stop:0 {_rgba(center,255)},"
-                        f" stop:1 {_rgba(edge,255)});"
-                    )
-                    fg = _pick_text_color(center, btn_text)
-                    self._apply_hover_qss(btn, st, f"QPushButton{{ background: {grad} color: {_rgba(fg,255)}; }}")
-                    try:
-                        eff = btn.graphicsEffect()
-                        if isinstance(eff, QtWidgets.QGraphicsDropShadowEffect):
-                            blur = 8 + int(14 * lift)
-                            alpha = 70 + int(130 * lift)
-                            eff.setBlurRadius(float(blur))
-                            eff.setColor(QtGui.QColor(accent_b.red(), accent_b.green(), accent_b.blue(), alpha))
-                            eff.setOffset(0, -1)
-                    except Exception:
-                        pass
-
-                else:  # glow
-                    # Subtle tint + pulsing drop shadow
-                    tint = 0.35 + 0.15 * math.sin(2 * math.pi * phase)
-                    c1 = _blend(base_b, accent_b, tint)
-                    grad = (
-                        f"qlineargradient(x1:0,y1:0,x2:1,y2:0,"
-                        f" stop:0 {_rgba(c1,255)}, stop:1 {_rgba(base,255)});"
-                    )
-                    fg = _pick_text_color(_blend(c1, base_b, 0.55), btn_text)
-                    self._apply_hover_qss(btn, st, f"QPushButton{{ background: {grad} color: {_rgba(fg,255)}; }}")
-                    try:
-                        eff = btn.graphicsEffect()
-                        if isinstance(eff, QtWidgets.QGraphicsDropShadowEffect):
-                            blur = 10 + int(10 * (0.5 + 0.5 * math.sin(2 * math.pi * phase)))
-                            alpha = 60 + int(120 * (0.5 + 0.5 * math.sin(2 * math.pi * phase)))
-                            eff.setBlurRadius(float(blur))
-                            eff.setColor(QtGui.QColor(accent_b.red(), accent_b.green(), accent_b.blue(), alpha))
-                            eff.setOffset(0, 0)
-                    except Exception:
-                        pass
-
-            except Exception:
-                # Defensive: if anything goes wrong with a button, restore it and remove.
-                try:
+                if st.get('preview_until', 0) and time.monotonic() >= st['preview_until']:
                     self._stop(btn)
-                except Exception:
-                    pass
-
-        if not self._active and self._timer.isActive():
+                    continue
+                if st['theme_style'] != self.app.styleSheet():
+                    self._stop(btn)
+                    self._start(btn)
+                    continue
+                # 0..100 maps to 0.45x..2.2x; midpoint is approximately original speed.
+                step = .05 * (0.45 + 1.75*(self.speed/100)**1.65)
+                if st['mode'] == 'boomerang':
+                    step *= .65
+                st['phase'] = (st['phase'] + step) % 1.0
+                self._render(btn, st)
+            except Exception:
+                _log("Animation tick failed: " + str(st.get("mode")), True)
+                self._stop(btn)
+        if not self._active:
             self._timer.stop()
 
-    # ---- event filter ----------------------------------------------------------
     def eventFilter(self, obj, ev):
         try:
             et = ev.type()
             if isinstance(obj, QtWidgets.QPushButton):
-                if self.enabled and self._is_target(obj):
-                    if et == QEvent.Enter:
-                        self._start(obj)
-                    elif et == QEvent.Leave:
+                if et == QEvent.Type.Enter and self.enabled and self._is_target(obj):
+                    self._start(obj)
+                elif obj in self._active and et in (QEvent.Type.Hide, QEvent.Type.Destroy, QEvent.Type.EnabledChange, QEvent.Type.Close):
+                    self._stop(obj)
+                elif obj in self._active and et == QEvent.Type.Leave:
+                    if obj not in self._starting and not self._active[obj].get('preview_until', 0):
                         self._stop(obj)
-                    elif et == QEvent.Destroy:
-                        self._active.pop(obj, None)
-            return False
+            elif obj is self.app and et in (QEvent.Type.ApplicationPaletteChange, QEvent.Type.ApplicationDeactivate):
+                self._stop_all()
         except Exception:
-            return False
+            _log("Animation event filter failed", True)
+        return False
