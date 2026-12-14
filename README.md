@@ -96,94 +96,196 @@ Create, Edit, Upscale, Play
 - Windows may show a Defender / SmartScreen warning the first time you run FrameVision .bat or .exe files, because the app is open source freeware and a hobby project so it's not code-signed (which costs money). This is normal for unsigned selfmade apps. -> Only continue if you downloaded this from the official GitHub. Click More info → Run anyway when you trust the source. When unsure, scan the folder first or ask Chat GPT :-) (or run 'python framevision_run.py' directly to skip the windows 'start.bat' file)
 
 ---
- <p align="center">      FrameVision available models & feature list.
-   
----
-- 💬 LLM Chat : your own little (offline) chat gpt at home. Load any (gguf) model and start chatting/coding/creating images, video, even music with the installed models.
-  - It comes with telegram bot support so you can create music/images/video from your phone while using
-  your pc at home.
-  - chat can have voice response.
-- 🧠 The Planner : from a prompt to a finished storyline long form video in a couple of clicks. Also allows using own prompts, own character bible, reference images, TTS narration, own llama (gguf) models etc for more control.
-- 🎵 (music) videoclip creator : 3 modes : use ready made clips and a music track for creating a videoclip fast or use a workflow to create a clip from scratch with only an idea and reference images (ltx 2.3, 2.5 and minimax H3).
-The older LTX 2.3 workflow also includes Licon Studio MSR V2.
-- 🎨 TXT → IMG with SD15/SDXL- Z-Image Turbo - Chroma - Lens - Qwen 2512 - Krea 2 - Ideogram 4/4.6 - Minimax Image,...)
-- 🖌️ Image edit, reference, inpaint, (some also include txt 2 img)... with Qwen2511, Hi-dream studio,  Flux Klein, Boogu image and Fireredit 1.1
-- 🎬 txt/img/video to video with WAN 2.2 5B/ Wan2.2 Turbo 4 step - MiniMax H3 (Tela & int4/int8 support) - Hiar (experimental) - HunyuanVideo 1.5 - LTX 2.3 - LTX 2.5 - Bernini R 1.3B (based on wan 2.1 also does image and video editing) 
-- 🧪 Upscaler with model loader (15+ open source upscale models for photo & video) + seed2VR, Hypir, NvideaVSR & RelayVSR
-- ⏱️ RIFE Interpolation
-- 📝 Describe in detail, offline mini chatbot with framevision knowledge and prompt enhancement with Qwen3 VL instruct.
-- 🎙️ Text to speech with Qwen 3 TTS (full model pack includes voice cloning and creating own style voices from a prompt)
-- 🎙️ speech to text or subtitle creation with Whisper
-- 🎵 Ace Step 1.5 Music creation, probably the best open source a.i. music creation tool of today.
-- 🎶 Music player with playlist & 250+ beat synced visuals
-- 📁 Media Explorer with Json viewer.
-- 🎬 video timeline editor : little python based openshot clone (beta test)
 
+<p align="center"><b>FrameVision — Available Models & Feature List</b></p>
 
 ---
- <p align="center"> 🧰 Multi tools tab :
-   
+
+### 💬 LLM Chat
+
+- Your own local AI assistant at home. Load compatible GGUF models and start chatting, coding, writing prompts or creating images, video and music with your installed models.
+- Chat and Agent modes, multimedia attachments, pinned chats and conversation history.
+- Microphone support with Parakeet speech recognition and optional spoken responses.
+- Telegram bot support, including voice commands — create images, music and videos from your phone while using your PC at home.
+
+### 🎬 Production
+
+- **Timeline Director** — AI movie creation studio built around MiniMax H3. Create long-form cinematic productions with a visual timeline, reference characters, scene continuity, audio memory, individual clip regeneration, soundtrack mixing and transitions.
+- **The Planner** — From an idea to a finished storyline video. Supports your own prompts, character bible, reference images, TTS narration and local GGUF models for more creative control.
+- **Music Videoclip Creator — 3 workflows:**
+  - Normal — Create music videos from existing clips and a music track.
+  - LTX — Generate music videos from scratch with LTX 2.3 / 2.5 and MSR support.
+  - MiniMax H3 — Automated music video production with beat and lyric analysis, reference characters, camera movements, locations and individual scene generation.
+- **BeatSyncFX** — Advanced beat-synchronized video effects, animated lyrics, kinetic text, music-reactive media layers, object tracking and motion effects.
+- **Video Timeline Editor** — Mini OpenShot-style multi-track editor with transitions, keyframes, titles, audio mixing and MP4 export (beta).
+- Beat-synced Visuals, Transition Video and Video Text Overlay tools.
+
+### 🎨 Image AI
+
+Generate new images, edit existing images or create consistent characters and scenes using multiple reference images.
+
+**Image generation models:**
+
+- MiniMax H3 Image
+- Ideogram 4 / 4.6 Dev GGUF
+- Krea 2 GGUF
+- Z-Image Turbo FP16 / GGUF
+- Qwen Image 2.1 / 2512
+- Flux Klein 4B / 9B
+- Chroma
+- HiDream
+- Boogu Image
+- Mage Image
+- Lens Turbo U4
+- SD1.5 / SDXL
+
+**Image editing & reference workflows:**
+
+- Qwen Image 2.1
+- Qwen Edit 2511 (GGUF / INT4)
+- MiniMax H3 Image
+- Ideogram 4.6 Dev
+- Flux Klein
+- HiDream
+- Boogu Image
+- FireRed 1.1
+- Mage Edit
+- Z-Image Turbo GGUF
+
+Also includes Thumbnail / Meme Creator, Background Removal, Animated GIF Creator and Image FX Lab for color adjustments and creative effects.
+
+### 🎥 Video AI
+
+Text-to-video, image-to-video, reference-based generation, video continuation and video editing, depending on the selected model.
+
+- **MiniMax H3 / GrizzlyMax** — Advanced video generation with integrated audio, first/last-frame guidance, Ref2VA, reusable RefMods / RefPacks, voice identity mapping and video continuation with frame and audio memory. Supports Tela and the built-in mini ComfyUI backend with compatible INT4, W4A8 and INT8 checkpoints.
+- **LTX 2.3 / 2.5** — Cinematic video generation with synchronized audio and video.
+- **WAN 2.2 / WAN 2.2 Turbo** — Video generation, including accelerated four-step workflows.
+- **HunyuanVideo 1.5**
+- **HiAR** — Experimental autoregressive video generation.
+- **Bernini-R 1.3B** — Compact model for image and video generation, editing and reference-based workflows.
+
+**Video enhancement:**
+
+- SeedVR2 with Tela engine.
+- NVIDIA VSR and RelayVSR.
+- RIFE frame interpolation for smoother video.
+- Slow motion, speedup, reverse video, boomerang and other video utilities.
+
+### 🎵 Sound & Music AI
+
+**Local music generation:**
+
+- **ACE Music V1 Flash** — Newer-generation AI music creation model for generating complete songs.
+- **ACE-Step 1.5** — Music generation with prompts, lyrics and creative controls.
+- **YuE2** — AI music creation with advanced composition and audio generation.
+
+**Text to Speech:**
+
+- Qwen 3 TTS
+- dots.tts
+- AuK-Flash
+
+Voice cloning, predefined voices and prompt-based voice design, depending on the selected model.
+
+**Additional sound tools:**
+
+- **Stable Audio 3 Small-SFX** — Generate sound effects, ambience, Foley and cinematic sounds using AI.
+- **Sound Design Studio** — Non-destructive audio timeline for layering, mixing and manipulating sounds with creative audio effects.
+- **Sound Mixer** — Mix music, speech and original audio, add soundtracks to videos or create audio-only mixes.
+- **Sound Edit** — Mini Audacity-style audio editor.
+- **Whisper Lab** — Speech recognition, transcription and subtitle creation.
+- **Music Player** — Playlist management with 250+ beat-synchronized visuals, configurable to change by time or counted beats.
+
+### 🧰 Tools & Media Utilities
+
+- Image and video upscaler with 15+ open-source upscale models, including SeedVR2, HYPIR, NVIDIA VSR and RelayVSR.
+- Describe images, screenshots and video frames with Qwen3-VL Instruct.
+- Ask Framie — Offline mini chatbot with FrameVision knowledge.
+- AI prompt enhancement.
+- Advanced Compare — Side-by-side image comparison and synchronized dual-video playback.
+- Media Explorer with JSON viewer, favorites and file management.
+- LoRA Trainer.
+
+**Additional editing utilities:**
+
+- Change video speed with audio synchronization.
+- Reverse video / boomerang.
+- Remove or replace image backgrounds.
+- Thumbnail / Meme Creator with text effects.
+- Image FX Lab for color grading and creative effects.
+- Resize and convert images/videos.
+- Create animated GIF, WebP and APNG files from videos or images.
+- Extract and join video frames.
+- Video Trim Lab with configurable frame previews.
+- Crop images/videos.
+- Split and join video clips.
+- Multi Rename / Replace for filenames.
+- Metadata and date editor/remover.
+- Video text overlays with configurable timing and animations.
+- Video transitions and beat-synchronized visuals.
+
 ---
 
- - Change speed for videos (with audio sync).
- - Reverse video / boomerang
- - Remove Backgrounds and/or add another one
- - Thumbnail/meme creator for easy adding text with effects to an image
- - Image FX Lab for changing colors or adding effects to images
- - Sound edit (mini audacity)
- - sound mixer for adding extra or new sound/music/speech to a video
- - Resize image/video 
- - Create Gif files : 2 modes -> use currently playing video or load images from a folder
- - Extract/join video frames
- - Trim videos with preview
- - Crop videos/images
- - Multi rename/replace for filenames
- - Metadata/date editor/remover
- - Video text overlay : add text to video at chosen moments
- - transition for video clips tool
- - beatsynced visual tool
-   
----
- <p align="center"> In App features
-   
----
-   
-- 📋 Advanced Queue with seperate worker for almost all tools
-- 📋 Extra features for some tools/models such as Batch, Extend, use end frame etc   
-- 📋 file menu with recents/favorites/converter
-- 🧮 Vram and DDR manager (beta) for a couple of the bigger models
-- 🧮 System Monitor with live info, environments check and colored Hud
-- 🕹️ EASTER EGGS : use the app to unlock them
-- 📺 in app resizable Multi media player with zoom/pan and compare side by side tools.
-- 🎨 25 Themes, visual effect overlays at startup, random startup screens, banners, font resize, nimated buttons, icon pack and many more visual on/off settings for the app. 
-   -> copy and use your own startup screens or in app default mediaplayer image.
-- All kinds of extra's i forgot to mention such as 3rd party license viewer, uninstaller/model hider, an (auto) in app updater, a Knowledge base with q&a etc.
+<p align="center"><b>⚙️ In-App Features</b></p>
+
 ---
 
- <p align="center">  ## 🛠 Installation
+- 📋 **Advanced Queue** — Separate background worker, pause/resume, job duplication, progress reporting, remaining frames, estimated generation time, session statistics and configurable completion/failure sounds.
+- 📋 Batch generation, video continuation, reference presets and additional model-specific workflows.
+- 📦 Redesigned Optional Downloads interface — Install, remove or hide models and tools according to your needs.
+- 🧮 VRAM and DDR Manager (beta) for supported larger AI models.
+- 🖥️ System Monitor with live hardware information, environment checks and colored HUD.
+- 📺 Resizable multimedia player with fullscreen, zoom, pan and quick access to the Advanced Compare tool.
+- 📁 File menu with recent files, favorites, batch converters and media export options.
+- 🎨 25 themes, animated startup overlays, random startup screens, banners, adjustable font sizes, animated buttons, icon packs and many other visual settings.
+- 🖼️ Use your own startup screens and default media player images.
+- 🕹️ **EASTER EGGS** — Use the app to discover and unlock them!
+- 📖 Interactive HTML Feature Guide with live search, animated cards and detailed model information.
+- 💡 Built-in Knowledge Base and Q&A Guide.
+- 🔄 Application updater, Tela update checker, third-party license viewer, maintenance tools and more.
 
----   
-Run **`framevision.bat`** — it automatically:
-1. Opens the installer menu if setup is incomplete. (give 1 time approval in windows to use an unknown app)
-2. select 'check requirements' if you never installed something A.i. related before to have environment, git, python, miniconda,... installed before you start the install of the app.
-3. After install it starts the app and background worker. (Always keep the background worker open when using queue)
-4. select an optional install in the app (optional downloads menu) to get the model(s) you need (wan 2.2, hunyuan, z-image,..) Hide/delete models you don't use in the hide/remove menu
+---
+
+<p align="center"><b>🛠️ Installation</b></p>
+
+---
+
+Run **`framevision.bat`** — it automatically opens the installer menu if setup is incomplete.
+
+1. Approve the application in Windows if prompted.
+2. Select **Check Requirements** if you have never installed local AI software before. This helps prepare the required tools and environments before installing FrameVision.
+3. Install FrameVision. After installation, the launcher starts the app and background worker.
+4. Open **Optional Downloads** inside FrameVision and install the AI models or tools you want to use.
+5. Models you don't use can be hidden or removed.
+
+Keep the background worker running when using the Queue.
 
 ### Installer Menu Options
-- 1 **check requirements** + basic 'first time ai' installer.
-- 2 **Core Install:** App only (minimal).use this if app stops working to get a quick reset.
-- 3 **Full CUDA Install:** Torch CUDA setup + small models/binaries/ffmpeg bundle
+
+- **1 — Check Requirements:** Basic first-time AI setup and requirements check.
+- **2 — Core Install:** Minimal application installation. Also useful for repairing the main app if something stops working.
+- **3 — Full CUDA Install:** PyTorch CUDA setup, smaller models, binaries and FFmpeg bundle.
+
 ---
- <p align="center"> User friendly, Portable & offline
-   
+
+<p align="center"><b>💻 User Friendly, Portable & Offline</b></p>
+
 ---
-   
-- install must go to c:\framevision-main, once everything is installed no more internet is needed and you can move the folder to any other location on the drive.
-- One click install tries to make everything work 'out of the box' (git, python, environment..) even for 'new to ai' users (Z-image gguf models may need extra install of visual studio when you get error of missing dll files. This is rare and not included in the installer)
-- Tooltips almost everywhere (can be turned of in settings tab)
-- Draggable middle splitter & swap ui to make the app look the way user wants. (Drag completely to one side to get a full screen for the tabs or the media player)
----
- <p align="center">  Update changelogs 
+
+- Designed for Windows PCs with NVIDIA RTX / CUDA-compatible GPUs. Hardware requirements vary by model.
+- Initial installation must go to `C:\framevision-main`. Once everything is installed, the folder can be moved to another location.
+- Local AI generation does not require an internet connection after downloading the necessary models. Internet access is needed for downloads, updates and optional online features such as Telegram.
+- The installer aims to make everything work out of the box, including for users who are new to local AI.
+- Separate model environments help avoid dependency conflicts.
+- Some GGUF tools may require additional Microsoft Visual C++ runtime components if missing-DLL errors occur.
+- Tooltips throughout the application can be disabled in Settings.
+- Draggable middle splitter and adjustable interface layout. Drag the splitter completely to one side to give the tools or media player the full workspace.
+- Install only the models you need — there is no need to download everything.
+
+**Create · Edit · Upscale · Play — All in one local AI media studio.**
+
+--- <p align="center">  Older changelogs 
    
 ---
 
