@@ -4513,6 +4513,8 @@ def _run_ffmpeg(cmd: List[str]) -> Tuple[int, str]:
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             universal_newlines=True,
+            encoding="utf-8",
+            errors="replace",
         )
         out, _ = proc.communicate()
         return proc.returncode, out or ""
@@ -10130,9 +10132,61 @@ class RenderWorker(QThread):
         try:
             self._run_impl()
         except Exception as e:
-            self.failed.emit(str(e))
+            message = str(e)
+            if getattr(self, "_render_log_path", None) and not getattr(self, "_render_log_error", None):
+                lines = message.splitlines()
+                message = (lines[0] if lines else type(e).__name__)[:700]
+                message += "\n\nFull diagnostic log:\n" + self._render_log_path
+            self.failed.emit(message)
+
+    def _write_render_log(self, text: str) -> None:
+        if getattr(self, "_render_log_path", None):
+            try:
+                with open(self._render_log_path, "a", encoding="utf-8", errors="backslashreplace") as f:
+                    f.write(str(text) + "\n")
+            except OSError as exc:
+                self._render_log_error = str(exc)
+                print(f"[Music Clip Creator] Could not write diagnostic log: {exc}")
+
+    def _logged_ffmpeg(self, cmd: List[str]) -> Tuple[int, str]:
+        import time
+        self._write_render_log("\n[" + datetime.now().isoformat(timespec="seconds") + "] FFmpeg command:\n" + subprocess.list2cmdline(cmd))
+        started = time.monotonic()
+        code, out = _run_ffmpeg(cmd)
+        self._write_render_log(f"Exit code: {code} | Elapsed: {time.monotonic()-started:.2f}s\n{out}")
+        return code, out
 
     def _run_impl(self) -> None:
+        import traceback
+        from uuid import uuid4
+        self._render_log_path = None
+        self._render_log_error = None
+        try:
+            log_dir = os.path.join(_musicclip_project_root(), "logs")
+            os.makedirs(log_dir, exist_ok=True)
+            name = "musicclip_render_" + datetime.now().strftime("%Y%m%d_%H%M%S_%f") + "_" + uuid4().hex[:8] + ".log"
+            self._render_log_path = os.path.join(log_dir, name)
+            with open(self._render_log_path, "x", encoding="utf-8") as f:
+                f.write("FrameVision Music Clip Creator - render diagnostic\n")
+            print(f"[Music Clip Creator] Diagnostic log: {self._render_log_path}")
+        except OSError as exc:
+            self._render_log_path = None
+            self._render_log_error = str(exc)
+            print(f"[Music Clip Creator] Could not create diagnostic log: {exc}")
+        try:
+            self._write_render_log(f"Started: {datetime.now().isoformat()}\nPython: {sys.version}\nPlatform: {sys.platform}\nAudio: {self.audio_path}\nOutput directory: {self.output_dir}\nFFmpeg: {self.ffmpeg}\nFFprobe: {self.ffprobe}\nTarget resolution: {self.target_resolution}\nFit mode: {self.fit_mode}\nTransition mode: {self.transition_mode}\nSource bitrate: {self.keep_source_bitrate}\nAudio duration: {self.analysis.duration}\nSegments: {len(self.segments)}")
+            for i, segment in enumerate(self.segments, 1):
+                self._write_render_log(f"Segment {i}: {segment!r}")
+            self._render_with_diagnostics()
+        except BaseException:
+            self._write_render_log("\nRENDER FAILED\n" + traceback.format_exc())
+            raise
+        else:
+            self._write_render_log("\nRENDER COMPLETED")
+        finally:
+            self._write_render_log("Finished: " + datetime.now().isoformat())
+
+    def _render_with_diagnostics(self) -> None:
         if not self.segments:
             raise RuntimeError("Timeline is empty.")
 
@@ -11357,7 +11411,7 @@ class RenderWorker(QThread):
                         "-preset",
                         "p2",
                         "-rc",
-                        "vbr_hq",
+                        "vbr",
                         "-cq",
                         "19",
                         "-b:v",
@@ -11368,7 +11422,7 @@ class RenderWorker(QThread):
                     "yuv420p",
                     out_part,
                     ]
-                    code, out = _run_ffmpeg(cmd)
+                    code, out = self._logged_ffmpeg(cmd)
                     if code != 0 or not os.path.exists(out_part):
                         raise RuntimeError(f"ffmpeg failed for boomerang segment {i+1}:\n{out}")
                     parts.append(out_part)
@@ -11487,7 +11541,7 @@ class RenderWorker(QThread):
                             "yuv420p",
                             out_part,
                         ]
-                        code, out = _run_ffmpeg(cmd)
+                        code, out = self._logged_ffmpeg(cmd)
                         if code != 0 or not os.path.exists(out_part):
                             raise RuntimeError(f"ffmpeg failed for multiply segment {i+1}:\n{out}")
                         parts.append(out_part)
@@ -11593,7 +11647,7 @@ class RenderWorker(QThread):
                                 "-pix_fmt", "yuv420p",
                                 out_part,
                             ]
-                            code, out = _run_ffmpeg(cmd)
+                            code, out = self._logged_ffmpeg(cmd)
                             if code != 0 or not os.path.exists(out_part):
                                 raise RuntimeError(f"ffmpeg failed for mosaic segment {i+1}:\n{out}")
                             parts.append(out_part)
@@ -11681,7 +11735,7 @@ class RenderWorker(QThread):
                     "-preset",
                     "p2",
                     "-rc",
-                    "vbr_hq",
+                    "vbr",
                     "-cq",
                     "19",
                     "-b:v",
@@ -11715,7 +11769,7 @@ class RenderWorker(QThread):
                     if avf:
                         cmd += ["-vf", avf]
                     cmd += encode_args
-                    code, out = _run_ffmpeg(cmd)
+                    code, out = self._logged_ffmpeg(cmd)
 
                     if code == 0 and os.path.exists(out_part):
                         break
@@ -11760,7 +11814,7 @@ class RenderWorker(QThread):
                         cmd += ["-vf", fallback_vf]
 
                     cmd += encode_args
-                    code, out = _run_ffmpeg(cmd)
+                    code, out = self._logged_ffmpeg(cmd)
 
                 if code != 0 or not os.path.exists(out_part):
                     raise RuntimeError(f"ffmpeg failed for segment {i+1} ({seg.clip_path}):\n{out}")
@@ -11826,7 +11880,7 @@ class RenderWorker(QThread):
                     "yuv420p",
                     out_path,
                 ]
-                code, out = _run_ffmpeg(cmd)
+                code, out = self._logged_ffmpeg(cmd)
                 if code != 0 or not os.path.exists(out_path):
                     raise RuntimeError("Failed to concat segments:\n" + out)
 
@@ -11948,7 +12002,7 @@ class RenderWorker(QThread):
                                     "yuv420p",
                                     out_tmp,
                                 ]
-                                code, out = _run_ffmpeg(cmd)
+                                code, out = self._logged_ffmpeg(cmd)
                                 if code != 0 or not os.path.exists(out_tmp):
                                     cmd = [
                                         self.ffmpeg,
@@ -11970,7 +12024,7 @@ class RenderWorker(QThread):
                                         "yuv420p",
                                         out_tmp,
                                     ]
-                                    code, out = _run_ffmpeg(cmd)
+                                    code, out = self._logged_ffmpeg(cmd)
 
                                 # Last resort: if slide transitions aren't supported in this ffmpeg build,
                                 # try a normal fade dissolve so the run still completes with a *real* overlap.
@@ -12000,7 +12054,7 @@ class RenderWorker(QThread):
                                         "yuv420p",
                                         out_tmp,
                                     ]
-                                    code, out = _run_ffmpeg(cmd)
+                                    code, out = self._logged_ffmpeg(cmd)
 
                                 if code == 0 and os.path.exists(out_tmp):
                                     use_stitch = True
@@ -12083,7 +12137,7 @@ class RenderWorker(QThread):
                                     "yuv420p",
                                     out_tmp,
                                 ]
-                                code, out = _run_ffmpeg(cmd)
+                                code, out = self._logged_ffmpeg(cmd)
 
                                 if code != 0 or not os.path.exists(out_tmp):
                                     cmd = [
@@ -12106,7 +12160,7 @@ class RenderWorker(QThread):
                                         "yuv420p",
                                         out_tmp,
                                     ]
-                                    code, out = _run_ffmpeg(cmd)
+                                    code, out = self._logged_ffmpeg(cmd)
 
                                 # Last resort: if this punch filter chain isn't supported in this ffmpeg build,
                                 # fall back to a normal fade dissolve so the run still completes.
@@ -12136,7 +12190,7 @@ class RenderWorker(QThread):
                                         "yuv420p",
                                         out_tmp,
                                     ]
-                                    code, out = _run_ffmpeg(cmd)
+                                    code, out = self._logged_ffmpeg(cmd)
 
                                 if code == 0 and os.path.exists(out_tmp):
                                     use_stitch = True
@@ -12202,7 +12256,7 @@ class RenderWorker(QThread):
                                     "yuv420p",
                                     out_tmp,
                                 ]
-                                code, out = _run_ffmpeg(cmd)
+                                code, out = self._logged_ffmpeg(cmd)
                                 if code != 0 or not os.path.exists(out_tmp):
                                     cmd = [
                                         self.ffmpeg,
@@ -12224,7 +12278,7 @@ class RenderWorker(QThread):
                                         "yuv420p",
                                         out_tmp,
                                     ]
-                                    code, out = _run_ffmpeg(cmd)
+                                    code, out = self._logged_ffmpeg(cmd)
 
                                 # Fallback 1: plain slide push.
                                 if code != 0 or not os.path.exists(out_tmp):
@@ -12253,7 +12307,7 @@ class RenderWorker(QThread):
                                         "yuv420p",
                                         out_tmp,
                                     ]
-                                    code, out = _run_ffmpeg(cmd)
+                                    code, out = self._logged_ffmpeg(cmd)
 
                                 # Fallback 2: normal fade dissolve.
                                 if code != 0 or not os.path.exists(out_tmp):
@@ -12282,7 +12336,7 @@ class RenderWorker(QThread):
                                         "yuv420p",
                                         out_tmp,
                                     ]
-                                    code, out = _run_ffmpeg(cmd)
+                                    code, out = self._logged_ffmpeg(cmd)
 
                                 if code == 0 and os.path.exists(out_tmp):
                                     use_stitch = True
@@ -12338,7 +12392,7 @@ class RenderWorker(QThread):
                                     "yuv420p",
                                     out_tmp,
                                 ]
-                                code, out = _run_ffmpeg(cmd)
+                                code, out = self._logged_ffmpeg(cmd)
                                 if code != 0 or not os.path.exists(out_tmp):
                                     # Fallback encoder (CPU) if NVENC or filter path fails.
                                     cmd = [
@@ -12361,7 +12415,7 @@ class RenderWorker(QThread):
                                         "yuv420p",
                                         out_tmp,
                                     ]
-                                    code, out = _run_ffmpeg(cmd)
+                                    code, out = self._logged_ffmpeg(cmd)
 
                                 # Last resort: if wipe transitions are not supported in this ffmpeg build,
                                 # try a normal fade dissolve so the run still completes.
@@ -12391,7 +12445,7 @@ class RenderWorker(QThread):
                                         "yuv420p",
                                         out_tmp,
                                     ]
-                                    code, out = _run_ffmpeg(cmd)
+                                    code, out = self._logged_ffmpeg(cmd)
 
                                 if code == 0 and os.path.exists(out_tmp):
                                     use_stitch = True
@@ -12453,7 +12507,7 @@ class RenderWorker(QThread):
                                     "yuv420p",
                                     out_tmp,
                                 ]
-                                code, out = _run_ffmpeg(cmd)
+                                code, out = self._logged_ffmpeg(cmd)
                                 if code != 0:
                                     cmd = [
                                         self.ffmpeg,
@@ -12475,7 +12529,7 @@ class RenderWorker(QThread):
                                         "yuv420p",
                                         out_tmp,
                                     ]
-                                    code, out = _run_ffmpeg(cmd)
+                                    code, out = self._logged_ffmpeg(cmd)
 
                                 if code == 0 and os.path.exists(out_tmp):
                                     use_stitch = True
@@ -12531,7 +12585,7 @@ class RenderWorker(QThread):
                                     "yuv420p",
                                     out_tmp,
                                 ]
-                                code, out = _run_ffmpeg(cmd)
+                                code, out = self._logged_ffmpeg(cmd)
                                 if code != 0 or not os.path.exists(out_tmp):
                                     cmd = [
                                         self.ffmpeg,
@@ -12553,7 +12607,7 @@ class RenderWorker(QThread):
                                         "yuv420p",
                                         out_tmp,
                                     ]
-                                    code, out = _run_ffmpeg(cmd)
+                                    code, out = self._logged_ffmpeg(cmd)
 
                                 if code == 0 and os.path.exists(out_tmp):
                                     use_stitch = True
@@ -12604,7 +12658,7 @@ class RenderWorker(QThread):
                                     "yuv420p",
                                     out_tmp,
                                 ]
-                                code, out = _run_ffmpeg(cmd)
+                                code, out = self._logged_ffmpeg(cmd)
                                 if code != 0 or not os.path.exists(out_tmp):
                                     cmd = [
                                         self.ffmpeg,
@@ -12626,7 +12680,7 @@ class RenderWorker(QThread):
                                         "yuv420p",
                                         out_tmp,
                                     ]
-                                    code, out = _run_ffmpeg(cmd)
+                                    code, out = self._logged_ffmpeg(cmd)
 
                                 if code == 0 and os.path.exists(out_tmp):
                                     use_stitch = True
@@ -12681,7 +12735,7 @@ class RenderWorker(QThread):
                                     "yuv420p",
                                     out_tmp,
                                 ]
-                                code, out = _run_ffmpeg(cmd)
+                                code, out = self._logged_ffmpeg(cmd)
                                 if code != 0 or not os.path.exists(out_tmp):
                                     # Fallback encoder (CPU) if NVENC or filter path fails.
                                     cmd = [
@@ -12704,7 +12758,7 @@ class RenderWorker(QThread):
                                         "yuv420p",
                                         out_tmp,
                                     ]
-                                    code, out = _run_ffmpeg(cmd)
+                                    code, out = self._logged_ffmpeg(cmd)
 
                                 # Last resort: if iris transitions aren't supported in this ffmpeg build,
                                 # fall back to a normal fade dissolve so the run still completes.
@@ -12734,7 +12788,7 @@ class RenderWorker(QThread):
                                         "yuv420p",
                                         out_tmp,
                                     ]
-                                    code, out = _run_ffmpeg(cmd)
+                                    code, out = self._logged_ffmpeg(cmd)
 
                                 if code == 0 and os.path.exists(out_tmp):
                                     use_stitch = True
@@ -12789,7 +12843,7 @@ class RenderWorker(QThread):
                                     "yuv420p",
                                     out_tmp,
                                 ]
-                                code, out = _run_ffmpeg(cmd)
+                                code, out = self._logged_ffmpeg(cmd)
                                 if code != 0 or not os.path.exists(out_tmp):
                                     cmd = [
                                         self.ffmpeg,
@@ -12811,7 +12865,7 @@ class RenderWorker(QThread):
                                         "yuv420p",
                                         out_tmp,
                                     ]
-                                    code, out = _run_ffmpeg(cmd)
+                                    code, out = self._logged_ffmpeg(cmd)
 
                                 # Last resort: if blur filters aren't supported, fall back to a normal fade.
                                 if code != 0 or not os.path.exists(out_tmp):
@@ -12840,7 +12894,7 @@ class RenderWorker(QThread):
                                         "yuv420p",
                                         out_tmp,
                                     ]
-                                    code, out = _run_ffmpeg(cmd)
+                                    code, out = self._logged_ffmpeg(cmd)
 
                                 if code == 0 and os.path.exists(out_tmp):
                                     use_stitch = True
@@ -12931,7 +12985,7 @@ class RenderWorker(QThread):
 
                                 ]
 
-                                code, out = _run_ffmpeg(cmd)
+                                code, out = self._logged_ffmpeg(cmd)
 
                                 if code != 0 or not os.path.exists(out_tmp):
 
@@ -12970,7 +13024,7 @@ class RenderWorker(QThread):
 
                                     ]
 
-                                    code, out = _run_ffmpeg(cmd)
+                                    code, out = self._logged_ffmpeg(cmd)
 
 
                                 if code == 0 and os.path.exists(out_tmp):
@@ -13032,7 +13086,7 @@ class RenderWorker(QThread):
                                     "yuv420p",
                                     out_tmp,
                                 ]
-                                code, out = _run_ffmpeg(cmd)
+                                code, out = self._logged_ffmpeg(cmd)
 
                                 if code != 0 or not os.path.exists(out_tmp):
                                     cmd = [
@@ -13055,7 +13109,7 @@ class RenderWorker(QThread):
                                         "yuv420p",
                                         out_tmp,
                                     ]
-                                    code, out = _run_ffmpeg(cmd)
+                                    code, out = self._logged_ffmpeg(cmd)
 
                                 if code == 0 and os.path.exists(out_tmp):
                                     use_stitch = True
@@ -13115,7 +13169,7 @@ class RenderWorker(QThread):
                                     "yuv420p",
                                     out_tmp,
                                 ]
-                                code, out = _run_ffmpeg(cmd)
+                                code, out = self._logged_ffmpeg(cmd)
                                 if code != 0 or not os.path.exists(out_tmp):
                                     # Fallback encoder
                                     cmd = [
@@ -13138,7 +13192,7 @@ class RenderWorker(QThread):
                                         "yuv420p",
                                         out_tmp,
                                     ]
-                                    code, out = _run_ffmpeg(cmd)
+                                    code, out = self._logged_ffmpeg(cmd)
                                 if code == 0 and os.path.exists(out_tmp):
                                     use_stitch = True
                                     total_overlap += float(d)
@@ -13166,7 +13220,7 @@ class RenderWorker(QThread):
                                     "yuv420p",
                                     out_tmp,
                                 ]
-                                code, out = _run_ffmpeg(cmd)
+                                code, out = self._logged_ffmpeg(cmd)
                                 if code != 0 or not os.path.exists(out_tmp):
                                     cmd = [
                                         self.ffmpeg,
@@ -13188,7 +13242,7 @@ class RenderWorker(QThread):
                                         "yuv420p",
                                         out_tmp,
                                     ]
-                                    code, out = _run_ffmpeg(cmd)
+                                    code, out = self._logged_ffmpeg(cmd)
 
                             if code != 0 or not os.path.exists(out_tmp):
                                 log_path = _save_stitch_log("stitch_fail", cmd, out)
@@ -13269,7 +13323,7 @@ class RenderWorker(QThread):
                             "yuv420p",
                             styled_video,
                         ]
-                        code, out = _run_ffmpeg(cmd)
+                        code, out = self._logged_ffmpeg(cmd)
                         if code == 0 and os.path.exists(styled_video):
                             video_for_mux = styled_video
 
@@ -13293,7 +13347,7 @@ class RenderWorker(QThread):
                     "-c:v", "libx264", "-preset", "veryfast", *self._x264_encode_args(),
                     adjusted_video
                 ]
-                code, out = _run_ffmpeg(cmd)
+                code, out = self._logged_ffmpeg(cmd)
                 if code != 0:
                     raise RuntimeError(f"Duration fix failed: {out}")
                 video_for_mux = adjusted_video
@@ -13347,7 +13401,7 @@ class RenderWorker(QThread):
                         "yuv420p",
                         overlayed_video,
                     ]
-                    code, out = _run_ffmpeg(cmd)
+                    code, out = self._logged_ffmpeg(cmd)
                     if code == 0 and os.path.exists(overlayed_video):
                         video_for_mux = overlayed_video
             except Exception:
@@ -13490,7 +13544,7 @@ class RenderWorker(QThread):
                             "yuv420p",
                             overlayed_video_viz,
                         ]
-                        code, out = _run_ffmpeg(cmd)
+                        code, out = self._logged_ffmpeg(cmd)
                         if code == 0 and os.path.exists(overlayed_video_viz):
                             video_for_mux = overlayed_video_viz
                 except Exception:
@@ -13577,7 +13631,7 @@ class RenderWorker(QThread):
                                     "yuv420p",
                                     strobe_video,
                                 ]
-                                code, out = _run_ffmpeg(cmd)
+                                code, out = self._logged_ffmpeg(cmd)
                                 if code == 0 and os.path.exists(strobe_video):
                                     video_for_mux = strobe_video
                 except Exception:
@@ -13607,7 +13661,7 @@ class RenderWorker(QThread):
                 "aac",
                 out_final,
             ]
-            code, out = _run_ffmpeg(cmd)
+            code, out = self._logged_ffmpeg(cmd)
             if code != 0 or not os.path.exists(out_final):
                 raise RuntimeError("Failed to mux video and audio:\n" + out)
 
