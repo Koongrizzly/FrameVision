@@ -9,6 +9,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PATH = ROOT / 'presets' / 'setsave' / 'personalization.json'
 CACHE = PATH.parent / 'wallpaper_cache'
 MARK = '\n/* fv_workspace_wallpaper */\n'
+STRUCT_MARK = '\n/* fv_wallpaper_structure */\n'
 DEFAULT = dict(enabled=False, path='', opacity=30, panels=85, mode='Fill', blur=0)
 
 
@@ -160,66 +161,215 @@ class WallpaperManager(QtCore.QObject):
     def __init__(self, root):
         super().__init__(root)
         self.root = root
-        self.tabs = getattr(root,'tabs',None)
+        self.tabs = getattr(root, 'tabs', None)
         self.page = None
         self.data = load()
-        self.signature = None
         self.busy = False
+        # Each instantiated workspace owns its own persistent style cache.
+        self.pages = {}
+        self.theme_signature = None
         self.timer = QtCore.QTimer(self)
         self.timer.setSingleShot(True)
         self.timer.timeout.connect(self.apply)
-        root.installEventFilter(self)
+        # Application filter catches late-created pages and nested tab switches.
+        W.QApplication.instance().installEventFilter(self)
         if self.tabs:
             self.tabs.currentChanged.connect(self.schedule)
         self.schedule()
 
     def scope(self, i):
-        # Qt object names are preferred, index is a fallback for older tabs.
         page = self.tabs.widget(i)
-        return 'tab:'+ (page.objectName() or str(i))
+        return 'tab:' + (page.objectName() or str(i))
 
     def schedule(self, *_):
         if not self.busy:
             self.timer.start(180)
 
+    def _state(self, page):
+        state = self.pages.get(page)
+        if state is None:
+            state = dict(signature=None, structures={}, active=False, dirty=True,
+                         panel=None, qss='')
+            self.pages[page] = state
+            page.destroyed.connect(lambda *_: self.pages.pop(page, None))
+        return state
+
+    def _workspace(self, widget):
+        # Stop at the first cached workspace; no findChildren on navigation.
+        try:
+            while widget is not None:
+                if widget in self.pages:
+                    return widget
+                widget = widget.parentWidget()
+        except RuntimeError:
+            pass
+        return None
+
     def eventFilter(self, obj, event):
-        if obj is self.root or obj is self.page:
-            if event.type() in (QtCore.QEvent.Type.Resize,QtCore.QEvent.Type.Show,QtCore.QEvent.Type.PaletteChange,QtCore.QEvent.Type.ApplicationPaletteChange):
-                self.schedule()
+        if self.busy:
+            return False
+        et = event.type()
+        E = QtCore.QEvent.Type
+        if obj is self.root and et in (E.PaletteChange, E.ApplicationPaletteChange):
+            self.schedule()
+        elif obj is self.page and et == E.Resize:
+            self.schedule()
+        elif et in (E.ChildAdded, E.ParentChange) and isinstance(obj, W.QWidget):
+            if et == E.ChildAdded and not event.child().isWidgetType():
+                return False
+            # Ignore transient editor internals and popup widgets.
+            if isinstance(obj, (W.QAbstractItemView, W.QTextEdit, W.QPlainTextEdit,
+                                W.QComboBox, W.QAbstractSpinBox, W.QLineEdit,
+                                W.QAbstractButton, W.QGraphicsView)):
+                return False
+            page = self._workspace(obj)
+            if page is not None:
+                state = self.pages[page]
+                if state['active']:
+                    state['dirty'] = True
+                    if page is self.page:
+                        self.schedule()
         return False
 
+    def _restore_structure(self, widget, state):
+        try:
+            old = widget.styleSheet()
+            if STRUCT_MARK in old:
+                widget.setStyleSheet(old.split(STRUCT_MARK, 1)[0])
+            widget.setProperty('fvWallpaperStructure', None)
+            widget.setAutoFillBackground(state[0])
+            widget.setAttribute(QtCore.Qt.WidgetAttribute.WA_StyledBackground, state[1])
+            widget.setAttribute(QtCore.Qt.WidgetAttribute.WA_OpaquePaintEvent, state[2])
+        except RuntimeError:
+            pass
+
+    def _clear_structures(self, cache):
+        for widget, state in list(cache.items()):
+            self._restore_structure(widget, state)
+        cache.clear()
+
+    def _structural_widgets(self, page):
+        # Do not recurse into editors, item views, media canvases or custom
+        # painted widgets. Ordinary containers and scroll areas are safe targets.
+        protected = (W.QAbstractItemView, W.QTextEdit, W.QPlainTextEdit,
+                     W.QGraphicsView, W.QAbstractButton, W.QComboBox,
+                     W.QAbstractSpinBox, W.QLineEdit, W.QLabel,
+                     W.QAbstractSlider, W.QProgressBar)
+        def walk(parent):
+            for widget in parent.findChildren(W.QWidget, options=QtCore.Qt.FindChildOption.FindDirectChildrenOnly):
+                if isinstance(widget, protected) or widget.isWindow():
+                    continue
+                name = (widget.objectName() + ' ' + type(widget).__name__).lower()
+                if any(x in name for x in ('webengine', 'videowidget', 'opengl', 'timelinecanvas', 'waveform', 'previewcanvas')):
+                    continue
+                if isinstance(widget, W.QAbstractScrollArea) and not isinstance(widget, W.QScrollArea):
+                    continue
+                if isinstance(widget, (W.QScrollArea, W.QTabWidget, W.QStackedWidget,
+                                       W.QSplitter, W.QMainWindow, W.QGroupBox)) or (
+                        type(widget) is W.QWidget or widget.layout() is not None):
+                    yield widget
+                yield from walk(widget)
+        yield from walk(page)
+
+    def _sync_structures(self, page, opts, palette, state):
+        cache = state['structures']
+        panel = rgba(palette.color(QtGui.QPalette.ColorRole.Base), int(opts['panels']))
+        current = set(self._structural_widgets(page))
+        for widget in list(cache):
+            if widget not in current:
+                self._restore_structure(widget, cache.pop(widget))
+        for widget in current:
+            try:
+                if widget not in cache:
+                    cache[widget] = (
+                        widget.autoFillBackground(),
+                        widget.testAttribute(QtCore.Qt.WidgetAttribute.WA_StyledBackground),
+                        widget.testAttribute(QtCore.Qt.WidgetAttribute.WA_OpaquePaintEvent))
+                if not widget.property('fvWallpaperStructure'):
+                    widget.setProperty('fvWallpaperStructure', True)
+                selector = 'QWidget[fvWallpaperStructure="true"]'
+                # Match only marked structural surfaces, not control backgrounds.
+                color = panel if isinstance(widget, W.QGroupBox) else 'transparent'
+                rules = selector + ' { background-color: ' + color + '; background-image: none; }'
+                if isinstance(widget, W.QTabWidget):
+                    rules += '\nQTabWidget[fvWallpaperStructure="true"]::pane { background: transparent; }'
+                old = widget.styleSheet()
+                base = old.split(STRUCT_MARK, 1)[0]
+                updated = base + STRUCT_MARK + rules
+                if old == updated and not widget.autoFillBackground() and not widget.testAttribute(QtCore.Qt.WidgetAttribute.WA_OpaquePaintEvent) and widget.testAttribute(QtCore.Qt.WidgetAttribute.WA_StyledBackground):
+                    continue
+                if old != updated:
+                    widget.setStyleSheet(updated)
+                widget.setAutoFillBackground(False)
+                widget.setAttribute(QtCore.Qt.WidgetAttribute.WA_OpaquePaintEvent, False)
+                widget.setAttribute(QtCore.Qt.WidgetAttribute.WA_StyledBackground, True)
+            except RuntimeError:
+                cache.pop(widget, None)
+
+    def _apply_page(self, page, index, theme, palette):
+        state = self._state(page)
+        opts = options(self.data, theme, self.scope(index))
+        # LLM Chat keeps its independent visual styling.
+        label = self.tabs.tabText(index).lower()
+        if 'llm' in label or 'chat' in label:
+            opts = dict(opts, enabled=False)
+        enabled = bool(opts.get('enabled') and opts.get('path'))
+        if not enabled:
+            if state['active']:
+                self._clear_structures(state['structures'])
+                set_wallpaper(page, '')
+            state.update(signature=None, active=False, dirty=False, panel=None, qss='')
+            return
+        panel = rgba(palette.color(QtGui.QPalette.ColorRole.Base), int(opts['panels']))
+        sig = (repr(opts), page.width(), page.height(), self.theme_signature)
+        if sig != state['signature']:
+            try:
+                qss = wallpaper_qss(opts, page.size(), palette)
+            except (OSError, ValueError, TypeError):
+                qss = ''
+            if qss != state['qss'] or (qss and MARK not in page.styleSheet()):
+                set_wallpaper(page, qss)
+            state.update(signature=sig, active=bool(qss), qss=qss)
+            if not qss:
+                self._clear_structures(state['structures'])
+                state.update(panel=None, dirty=False)
+                return
+        if state['active'] and (state['dirty'] or state['panel'] != panel):
+            self._sync_structures(page, opts, palette, state)
+            state.update(dirty=False, panel=panel)
+
     def apply(self):
-        if self.busy or not self.tabs: return
+        if self.busy or not self.tabs:
+            return
         self.busy = True
         try:
             index = self.tabs.currentIndex()
-            page = self.tabs.currentWidget()
-            if page is not self.page:
-                if self.page is not None:
-                    try:
-                        self.page.removeEventFilter(self)
-                        set_wallpaper(self.page,'')
-                    except RuntimeError: pass
-                self.page = page
-                self.signature = None
-                if page: page.installEventFilter(self)
-            if page is None: return
-            opts = options(self.data,active_theme(),self.scope(index))
+            self.page = self.tabs.currentWidget()
+            if self.page is None:
+                return
+            theme = active_theme()
             palette = W.QApplication.instance().palette()
-            sig = (repr(opts),page.width(),page.height(),palette.cacheKey())
-            if sig == self.signature: return
-            self.signature = sig
-            try:
-                qss = wallpaper_qss(opts,page.size(),palette)
-            except (OSError,ValueError,TypeError):
-                qss = ''
-            set_wallpaper(page,qss)
+            # Color values, not palette cacheKey, which can change on repolish.
+            theme_sig = (theme, palette.color(QtGui.QPalette.ColorRole.Window).name(),
+                         palette.color(QtGui.QPalette.ColorRole.Base).name())
+            changed = theme_sig != self.theme_signature
+            self.theme_signature = theme_sig
+            if changed:
+                for page, state in list(self.pages.items()):
+                    state['signature'] = None
+                    state['dirty'] = True
+                    state['panel'] = None
+                    i = self.tabs.indexOf(page)
+                    if i >= 0 and page is not self.page:
+                        self._apply_page(page, i, theme, palette)
+            self._apply_page(self.page, index, theme, palette)
         finally:
             self.busy = False
 
     def reload(self):
         self.data = load()
-        self.signature = None
+        # Explicit settings/theme application is the only full invalidation.
+        self.theme_signature = None
         self.schedule()
 
 

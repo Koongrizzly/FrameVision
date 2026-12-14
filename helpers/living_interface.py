@@ -143,7 +143,15 @@ def metadata(scope):
         add(label.text(), widget)
     if 'Width' in values and 'Height' in values:
         values.setdefault('Resolution', values['Width']+'×'+values['Height'])
-    return '  ·  '.join(values[k] if k in ('Model','Engine','Resolution') else values[k]+' '+k.lower() for k in ('Model','Engine','Resolution','Frames','Steps','FPS') if k in values)
+    def format_field(k, v):
+        if k in ('Model','Engine','Resolution'): return v
+        if k == 'Frames':
+            m = re.match(r'^\s*(\d+)\s*frames?\s*[—–-]\s*([\d.,]+)\s*s\s*$', v, re.I)
+            if m: return f'{m.group(1)} frames · {m.group(2)}s'
+        unit = k.lower()
+        if re.search(r'\b'+re.escape(unit)+r'\b', v, re.I): return v
+        return v+' '+unit
+    return '  ·  '.join(format_field(k, values[k]) for k in ('Model','Engine','Resolution','Frames','Steps','FPS') if k in values)
 
 class ToolInfo(QtWidgets.QLabel):
     """Inline, single-line information; never forces the selector row wider."""
@@ -265,6 +273,8 @@ class LivingInterface(QtCore.QObject):
         self.watcher.directoryChanged.connect(self._queue_disk_changed)
         self.disk_pending=QtCore.QTimer(self); self.disk_pending.setSingleShot(True); self.disk_pending.setInterval(350); self.disk_pending.timeout.connect(self._queue_disk)
         self.running_names=None
+        self.live_tick=QtCore.QTimer(self); self.live_tick.setInterval(1500); self.live_tick.timeout.connect(self._queue_disk)
+        self.job_progress=''
         self.apply(self.opts)
 
     def schedule(self,*_):
@@ -277,7 +287,8 @@ class LivingInterface(QtCore.QObject):
         # hidden-tab scan interest. Only running manifests are enumerated.
         paths=self.watcher.directories()
         if paths: self.watcher.removePaths(paths)
-        self.disk_pending.stop()
+        self.disk_pending.stop(); self.live_tick.stop()
+        self.job_progress=''
         self.running_names=None; self.state=''; self.job_label=''; self.expire.stop()
         queue=getattr(self.root,'queue',None)
         self.folders=getattr(queue,'JOBS_DIRS',{}) or getattr(self.root,'JOBS_DIRS',{}) or {}
@@ -306,18 +317,31 @@ class LivingInterface(QtCore.QObject):
             done=any((Path(self.folders['done'])/n).is_file() for n in departed) if self.folders.get('done') else False
             if names:
                 new='Running'; self.expire.stop()
+                if not self.live_tick.isActive(): self.live_tick.start()
+            elif self.live_tick.isActive():
+                self.live_tick.stop()
+                new='Failed' if failed else 'Completed' if done else 'Idle'
+                if failed or done: self.expire.start(4500)
             elif failed or done:
                 new='Failed' if failed else 'Completed'; self.expire.start(4500)
             elif self.expire.isActive(): new=self.state
             else: new='Running' if names else 'Idle'
-            job_label=''
+            job_label=''; progress=''
             if new=='Running' and names:
                 try:
                     job=json.loads((Path(self.folders['running'])/sorted(names)[0]).read_text(encoding='utf-8'))
-                    job_label=str(job.get('title') or job.get('tool') or job.get('name') or '')[:70].replace('\n',' ')
+                    job_label=str(job.get('title') or job.get('tool') or job.get('name') or job.get('type') or '')[:70].replace('\n',' ')
+                    parts=[]
+                    pct=job.get('pct')
+                    if isinstance(pct,(int,float)) and 0 <= pct <= 100: parts.append(f'{pct:.0f}%')
+                    eta=job.get('eta_sec')
+                    if isinstance(eta,(int,float)) and 0 < eta < 8640000:
+                        seconds=int(eta); hours,rest=divmod(seconds,3600); minutes,seconds=divmod(rest,60)
+                        parts.append('ETA '+(f'{hours}h {minutes}m' if hours else f'{minutes}m {seconds:02d}s'))
+                    progress=' · '.join(parts)
                 except (OSError,ValueError,TypeError,AttributeError): pass
-            if new!=self.state or job_label!=self.job_label:
-                self.state=new; self.job_label=job_label; self.schedule()
+            if new!=self.state or job_label!=self.job_label or progress!=self.job_progress:
+                self.state=new; self.job_label=job_label; self.job_progress=progress; self.schedule()
         except OSError:
             return
 
@@ -374,7 +398,9 @@ class LivingInterface(QtCore.QObject):
         state = ''
         if self.opts['reactive'] and self.state not in ('','Idle'):
             state = self.state
-            if state == 'Running' and self.job_label: state += ' · '+self.job_label
+            if state == 'Running':
+                if self.job_progress: state += ' · '+self.job_progress
+                if self.job_label: state += ' · '+self.job_label
         self.infos[combo].configure(detail, state)
 
 

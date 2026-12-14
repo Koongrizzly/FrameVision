@@ -7860,7 +7860,7 @@ def _queue_reported_outputs(job):
             for raw in paths(value):
                 try:
                     p = Path(raw)
-                    if p.suffix.lower() not in VIDEO_EXTS | IMAGE_EXTS: continue
+                    if p.suffix.lower() not in VIDEO_EXTS | IMAGE_EXTS | {'.wav','.mp3','.flac','.ogg','.m4a','.opus'}: continue
                     candidates = [p] if p.is_absolute() else [Path(a.get('cwd') or job.get('cwd') or BASE)/p, BASE/p]
                     if not p.is_absolute() and p.name == str(p):
                         for root in (job.get('out_dir'), a.get('out_dir')):
@@ -7879,6 +7879,28 @@ def _queue_reported_outputs(job):
     return resolve(intended)
 
 
+def _queue_audio_duration(path):
+    try:
+        if Path(path).suffix.lower() == '.wav':
+            import wave
+            try:
+                with wave.open(str(path), 'rb') as f: return f.getnframes()/f.getframerate()
+            except (wave.Error, EOFError): pass
+        name = 'ffprobe.exe' if os.name == 'nt' else 'ffprobe'
+        exe = next((str(x) for x in (_worker_app_root()/'presets'/'bin'/name, _worker_app_root()/'bin'/name) if x.is_file()), None) or shutil.which(name)
+        if not exe: return 0
+        raw = subprocess.check_output([exe,'-v','error','-select_streams','a:0','-show_entries','stream=duration:format=duration','-of','json',str(path)], stderr=subprocess.DEVNULL, timeout=5, creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+        obj = json.loads(raw); streams = obj.get('streams') or []
+        if not streams: return 0
+        for value in (streams[0].get('duration'), (obj.get('format') or {}).get('duration')):
+            try:
+                n = float(value)
+                if 0 < n < 1e9: return n
+            except (ValueError,TypeError): pass
+    except Exception: pass
+    return 0
+
+
 def _queue_terminal_event(job, code, current_running=None):
     # Called only after terminal JSON is committed; never modify job state.
     try:
@@ -7890,6 +7912,33 @@ def _queue_terminal_event(job, code, current_running=None):
         if key == 'completed':
             outputs = _queue_reported_outputs(job)
             extensions = {Path(str(x)).suffix.lower() for x in outputs if x}
+            if str(job.get('type')) in ('ace_music_flash_generate','yue2_generate','yue2'):
+                family = 'ACE Music Flash' if job.get('type') == 'ace_music_flash_generate' else 'YuE2'
+                stats = _QUEUE_SESSION.setdefault('music', {}).setdefault(family, {'jobs':0,'tracks':0,'seconds':0.0,'known':0,'processing_seconds':0,'covered_jobs':0})
+                stats['jobs'] += 1
+                stats['processing_seconds'] += max(0,int(job.get('duration_sec') or 0))
+                audio = [x for x in outputs if Path(x).suffix.lower() in {'.wav','.mp3','.flac','.ogg','.m4a','.opus'}]
+                stats['tracks'] += len(audio)
+                durations = [_queue_audio_duration(x) for x in audio]
+                stats['seconds'] += sum(durations)
+                stats['known'] += sum(x > 0 for x in durations)
+                if durations and all(x > 0 for x in durations): stats['covered_jobs'] += 1
+
+            try:
+                try:
+                    from helpers.queue_system import queue_image_request
+                except ImportError:
+                    from queue_system import queue_image_request
+                image_family, _, _ = queue_image_request(job)
+                if image_family:
+                    stats = _QUEUE_SESSION.setdefault('image_models', {}).setdefault(image_family, {'jobs':0,'images':0,'processing_seconds':0,'covered_jobs':0})
+                    stats['jobs'] += 1
+                    stats['processing_seconds'] += max(0,int(job.get('duration_sec') or 0))
+                    count = len({x for x in outputs if Path(x).suffix.lower() in IMAGE_EXTS})
+                    stats['images'] += count
+                    if count: stats['covered_jobs'] += 1
+            except Exception as exc:
+                print('[worker] image statistics skipped:', exc)
             if extensions & IMAGE_EXTS:
                 _QUEUE_SESSION['images'] += len({str(x) for x in outputs if x and Path(str(x)).suffix.lower() in IMAGE_EXTS})
             if extensions & VIDEO_EXTS or str(job.get('type')) == 'minimax_h3_generate' or any(Path(str(a.get(k) or '')).suffix.lower() in VIDEO_EXTS for k in ('outfile','out_file','output_path','output_file')):

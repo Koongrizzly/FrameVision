@@ -444,26 +444,25 @@ class QueuePane(QWidget):
         box = QVBoxLayout(); self._session_label = QLabel('Waiting for worker statistics…'); self._session_label.setWordWrap(True)
         box.addWidget(self._session_label)
         refresh = QPushButton('Refresh statistics'); refresh.clicked.connect(self._refresh_session_stats)
-        box.addWidget(refresh); stats.setContentLayout(box); layout.addWidget(stats)
+        stats_actions = QHBoxLayout()
+        stats_actions.addWidget(refresh, 1)
+        try:
+            from helpers.production_stats import create_button
+            stats_actions.addWidget(create_button(self.main, self), 1)
+        except Exception:
+            # The optional dashboard must not prevent the queue from loading.
+            import logging
+            logging.getLogger(__name__).exception('Could not install production statistics button')
+        box.addLayout(stats_actions)
+        stats.setContentLayout(box); layout.addWidget(stats)
         self._refresh_session_stats()
 
     def _refresh_session_stats(self):
         if not hasattr(self, '_session_label'): return
         try:
             d = json.loads((Path(self.BASE)/'presets'/'setsave'/'queue_worker_session.json').read_text(encoding='utf-8'))
-            sec = int(d.get('render_seconds',0)); h, rem = divmod(sec,3600); m, ss = divmod(rem,60)
-            text = (f"Worker session since {d.get('started_at','?')}\n"
-                    f"Completed: {d.get('completed',0):,}  |  Failed: {d.get('failed',0):,}  |  Cancelled: {d.get('cancelled',0):,}\n"
-                    f"Processing time: {h}h {m:02d}m {ss:02d}s  |  Images reported: {d.get('images',0):,}\n"
-                    f"Completed video jobs: {d.get('video_jobs',0):,}  |  Cumulative requested frames: {d.get('video_frames',0):,}\n"
-                    f"Video duration: {format(d.get('output_seconds',0),'.1f')+'s (actual output)' if d.get('output_duration_known') else (format(d.get('video_seconds',0),'.1f')+'s (requested)' if d.get('video_duration_known') else 'Unknown')}\n"
-                    "Output frames: " + (f"{d.get('output_frames',0):,} confirmed + {d.get('estimated_output_frames',0):,} estimated" if d.get('output_frames_known') or d.get('output_frames_estimated') else 'Unknown'))
-            if d.get('output_duration_known'):
-                text += f"\nDuration coverage: {d.get('output_duration_known',0)}/{d.get('output_videos',0)} detected files"
-            elif d.get('video_duration_known'):
-                text += f"\nDuration coverage: {d.get('video_duration_known',0)}/{d.get('video_jobs',0)} jobs (requested)"
-            if d.get('output_duration_known') and d.get('render_seconds',0):
-                text += f"\nOutput seconds per processing minute: {60*d['output_seconds']/d['render_seconds']:.2f} (all jobs)"
+            from helpers.queue_system import queue_session_text
+            text = queue_session_text(d)
         except (OSError, ValueError, TypeError): text = 'Waiting for updated worker statistics. Restart the worker after installing.'
         if self._session_label.text() != text: self._session_label.setText(text)
 

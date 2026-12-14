@@ -833,6 +833,128 @@ def queue_video_request(d):
     return number('frames','num_frames','num_output_frames','frame_count','total_frames','nb_frames'), number('fps','output_fps','sample_fps','frame_rate','framerate','video_fps','target_fps','output_frame_rate','video_frame_rate')
 
 
+def queue_music_request(d):
+    a = d.get('args') or {}
+    if not isinstance(a, dict): return None, 0, None
+    t = str(d.get('type') or '').lower()
+    if t not in ('ace_music_flash_generate', 'yue2_generate', 'yue2'): return None, 0, None
+    family = 'ACE Music Flash' if t == 'ace_music_flash_generate' else 'YuE2'
+    try: seconds = float(a.get('duration_seconds') if family == 'YuE2' else a.get('duration'))
+    except (ValueError, TypeError): seconds = 0
+    if not 0 < seconds <= 600: seconds = 0
+    cli = a.get('cli_args') or []
+    flags = []
+    if family == 'YuE2' and isinstance(cli, (list, tuple)):
+        for i, token in enumerate(cli[:-1]):
+            value = str(cli[i+1])
+            if token in ('--model','--backend','--threads') or (token == '--session-option' and value.startswith('yue2.')) or (token == '--request-option' and value.startswith(('num_inference_steps=','cfg_scale='))):
+                flags.append((token,value))
+    signature = (family, tuple(flags), str(a.get('audio_format') or a.get('output_format') or ''), bool(a.get('score')), bool(a.get('keep_warm', True)))
+    return family, seconds, signature
+
+
+# Explicit generation dispatch aliases; media processing is never inferred from an image suffix alone.
+_IMAGE_FAMILIES = {
+    'Ideogram 4.6': ('ideogram46_generate','ideogram46','ideogram46_gguf'),
+    'Ideogram 4': ('ideogram4_generate','ideogram4','ideogram4_gguf'),
+    'Krea 2': ('krea2_generate','krea2','krea2_gguf'),
+    'Qwen 2511 INT4': ('qwen2511_int4_image_edit','qwen2511_int4_edit','qwen2511_nunchaku_int4'),
+    'Qwen 2511': ('qwen2511_image_edit','qwen2511_edit','qwen2511'),
+    'Flux Klein': ('flux_klein_image_edit','flux_klein_edit','flux_klein','klein_image_edit'),
+    'FireRed': ('firered_image_edit','firered_edit','firered'),
+    'Lens Turbo': ('lens_turbo_u4','lens_turbo','lens'),
+    'Chroma': ('chroma_generate','chroma','spark_chroma'),
+    'Boogu': ('boogu_generate','boogu','boogu_image'),
+    'Mage': ('mage_generate','mage','mage_image'),
+    'Mage Edit': ('mage_edit_generate','mage_edit','mage_flow_edit'),
+    'HiDream': ('hidream_generate','hidream','hidream_bf16'),
+    'MiniMax Image': ('minimax_h3_image','minimax_h3_image_generate','h3_image','minimax_image_generate','minimax_image'),
+}
+_IMAGE_TYPES = {alias: family for family, aliases in _IMAGE_FAMILIES.items() for alias in aliases}
+
+
+def queue_image_request(d):
+    """Return family, requested count (0 if unknown), conservative timing key."""
+    a = d.get('args') or {}
+    if not isinstance(a, dict): return None, 0, None
+    t = str(d.get('type') or '').lower()
+    engine = str(a.get('engine') or d.get('engine') or '').lower()
+    family = _IMAGE_TYPES.get(t)
+    if t in ('txt2img','txt2img_qwen'):
+        family = {'zimage':'Z-Image','z-image':'Z-Image','zimage_gguf':'Z-Image GGUF','sdxl':'SDXL','sd15':'SD 1.5','qwen2512':'Qwen 2512','qwen_2512':'Qwen 2512','qwenimage2512':'Qwen 2512','qwen-image-2512':'Qwen 2512'}.get(engine, engine or ('Qwen Image' if t == 'txt2img_qwen' else 'Text to image'))
+    if t == 'tools_ffmpeg':
+        family = _IMAGE_TYPES.get(engine)
+    if not family: return None, 0, None
+    settings = a.get('settings') if isinstance(a.get('settings'),dict) else {}
+    request = a.get('request') if isinstance(a.get('request'),dict) else {}
+    request_settings = request.get('settings') if isinstance(request.get('settings'),dict) else {}
+    def get(*keys):
+        for source in (a, settings, request, request_settings):
+            for k in keys:
+                if source.get(k) not in (None,''): return source[k]
+    def positive(v):
+        try:
+            n = int(v)
+            return n if 0 < n <= 100000 else 0
+        except (ValueError,TypeError,OverflowError): return 0
+    cmd = a.get('cmd') or a.get('ffmpeg_cmd') or a.get('command') or d.get('cmd') or []
+    flags = []
+    flag_names = {'-W','-H','-b','--width','--height','--steps','--sampling-steps','--batch-count','--batch-size','--model','-m','--diffusion-model','--llm','--vae','--clip-l','--clip-g','--t5xxl','--cfg-scale','--sampling-method','--scheduler','--shift','--lora','--lora-dir','--backend','--offload','--clip-on-cpu','--vae-on-cpu','--diffusion-fa','--flash-attn','--type','--quant','--mode','--strength'}
+    if isinstance(cmd,(list,tuple)):
+        for i, token in enumerate(cmd):
+            if not isinstance(token,str): continue
+            k, sep, v = token.partition('=')
+            if k in flag_names:
+                flags.append((k,v if sep else (str(cmd[i+1]) if i+1<len(cmd) and not str(cmd[i+1]).startswith('-') else '')))
+    f = dict(flags)
+    count_value = get('batch','num_images','image_count','batch_size','num_images_per_prompt','batch_count')
+    count = positive(count_value if count_value is not None else f.get('--batch-count',f.get('-b',f.get('--batch-size',1))))
+    # Known dispatchers default to one image; do not pretend malformed counts are known.
+    if positive(get('batch_size')) and positive(get('batch_count')): count = positive(get('batch_size')) * positive(get('batch_count'))
+    w = positive(get('width','w') or f.get('-W') or f.get('--width'))
+    h = positive(get('height','h') or f.get('-H') or f.get('--height'))
+    res = get('resolution')
+    if not (w and h) and res:
+        import re
+        m = re.fullmatch(r'\s*(\d+)\s*[x×]\s*(\d+)\s*',str(res))
+        if m: w,h = map(int,m.groups())
+    steps = positive(get('steps','num_inference_steps','sampling_steps') or f.get('--steps') or f.get('--sampling-steps'))
+    refs = get('reference_images','refs','ref_images','references')
+    ref_count = len(refs) if isinstance(refs,(list,tuple)) else int(bool(refs or d.get('input') or get('input_image','init_image','init_img')))
+    if isinstance(cmd,(list,tuple)): ref_count = max(ref_count, sum(x in ('-r','--ref-image','--reference-image') for x in cmd if isinstance(x,str)))
+    mode = str(get('mode','task') or ('edit' if ref_count or 'edit' in t else 'generate')).lower()
+    keys = ('engine','backend','inference_engine','model','ai_model','model_key','model_path','model_gguf','checkpoint','checkpoint_path','diffusion_model','gguf_diffusion_file','gguf_llm_file','gguf_vae_file','quant','quantization','repo_id','sd_cli_path','sdcli_path','env_python','helper_script','llm_model','vae_file','lora_file','native_tela','sampler','scheduler','cfg','cfg_scale','shift','offload','lora','loras','lora_path','lora_scale','strength','denoise','precision','dtype','use_sage','sage_attention','flash_attention','keep_original_aspect')
+    import json
+    config = tuple((k,json.dumps(get(k),sort_keys=True,default=str)) for k in keys if get(k) is not None)
+    # Only use comparable settings; never scale image ETA by resolution or batch size.
+    identity = any(get(k) for k in ('model','ai_model','model_key','model_path','model_gguf','checkpoint','checkpoint_path','gguf_diffusion_file','diffusion_model','quant','quantization','repo_id')) or any(k in f for k in ('--model','-m','--diffusion-model'))
+    if family == 'Ideogram 4.6' and not identity: identity = True  # fixed Q4 default in dispatcher
+    key = ('image',family,t,w,h,steps,mode,ref_count,config,tuple(flags),str(cmd[0]) if isinstance(cmd,(list,tuple)) and cmd else '') if w and h and steps and count and identity else None
+    return family,count,key
+
+
+def queue_session_text(d):
+    sec = int(d.get('render_seconds',0)); h, rem = divmod(sec,3600); m, ss = divmod(rem,60)
+    lines = [f"Worker session since {d.get('started_at','?')}", f"Completed: {d.get('completed',0):,}  |  Failed: {d.get('failed',0):,}  |  Cancelled: {d.get('cancelled',0):,}", f"Processing time: {h}h {m:02d}m {ss:02d}s  |  Images reported: {d.get('images',0):,}"]
+    if d.get('video_jobs'):
+        lines.append(f"Completed video jobs: {d.get('video_jobs',0):,}  |  Cumulative requested frames: {d.get('video_frames',0):,}")
+        lines.append('Video duration: ' + (f"{d.get('output_seconds',0):.1f}s (actual output)" if d.get('output_duration_known') else (f"{d.get('video_seconds',0):.1f}s (requested)" if d.get('video_duration_known') else 'Unknown')))
+        lines.append('Output frames: ' + (f"{d.get('output_frames',0):,} confirmed + {d.get('estimated_output_frames',0):,} estimated" if d.get('output_frames_known') or d.get('output_frames_estimated') else 'Unknown'))
+        if d.get('output_duration_known'): lines.append(f"Duration coverage: {d['output_duration_known']}/{d.get('output_videos',0)} detected files")
+        if d.get('output_duration_known') and d.get('render_seconds'): lines.append(f"Output seconds per processing minute: {60*d['output_seconds']/d['render_seconds']:.2f} (all jobs)")
+    for name, stats in sorted((d.get('image_models') or {}).items()):
+        elapsed = stats.get('processing_seconds',0); images = stats.get('images',0)
+        lines.append(f"{name}: {stats.get('jobs',0)} image jobs | {images} detected images | {elapsed/60:.2f} min processing")
+        if images and elapsed and stats.get('covered_jobs') == stats.get('jobs'):
+            lines.append(f"Image generation: {elapsed/images:.1f}s/image | {3600*images/elapsed:.1f} images/hour")
+    for name, stats in (d.get('music') or {}).items():
+        actual = stats.get('seconds',0); elapsed = stats.get('processing_seconds',0)
+        lines.append(f"{name}: {stats.get('jobs',0)} completed jobs | {stats.get('tracks',0)} tracks detected | {elapsed/60:.2f} min processing")
+        lines.append(f"Music duration: {actual/60:.2f} min (actual; {stats.get('known',0)}/{stats.get('tracks',0)} files)" if stats.get('known') else 'Music duration: Unknown')
+        if actual and elapsed and stats.get('known') == stats.get('tracks') and stats.get('covered_jobs') == stats.get('jobs'): lines.append(f"Music generation speed: {actual/elapsed:.2f}x real time")
+    return '\n'.join(lines)
+
+
 def queue_workload_text(pending_rows, done_rows, running_rows=None):
     """Use cached manifests only. Never infer rendered frames from sampling percent."""
     from statistics import median
@@ -842,6 +964,10 @@ def queue_workload_text(pending_rows, done_rows, running_rows=None):
         a = d.get('args') or {}
         if not isinstance(a, dict): a = {}
         frames, fps = queue_video_request(d)
+        family, music_seconds, music_key = queue_music_request(d)
+        if family: return music_key, music_seconds, 0, float(d.get('duration_sec') or 0)
+        image_family, image_count, image_key = queue_image_request(d)
+        if image_family: return image_key, image_count, 0, float(d.get('duration_sec') or 0)
         res = a.get('resolution') or (a.get('width'), a.get('height'))
         model = a.get('model_label') or a.get('model') or d.get('model')
         steps = a.get('steps')
@@ -863,8 +989,11 @@ def queue_workload_text(pending_rows, done_rows, running_rows=None):
     samples = {}
     for row in done_rows.values():
         key, f, _, sec = details(row)
-        if key and sec > 0 and f: samples.setdefault(key, []).append((f,sec))
+        if key and sec > 0 and f and not row[1].get('cancelled') and not row[1].get('cancel_requested'): samples.setdefault(key, []).append((f,sec))
     total = known = matched = 0
+    music_count = music_known = other_count = 0
+    image_jobs = image_total = image_unknown = 0
+    music_total = 0.0
     eta = 0.0
     preliminary = False
     # A terminal record can briefly coexist with its running record.
@@ -872,13 +1001,22 @@ def queue_workload_text(pending_rows, done_rows, running_rows=None):
     active = [(row, False) for row in pending_rows.values()] + [(row, True) for row in running_rows.values() if (str(row[1].get('id')), row[1].get('started_at')) not in done_runs]
     for row, running in active:
         key, f, fps, _ = details(row)
-        if f: total += f; known += 1
-        candidates = samples.get(key, []) if key else []
+        family, _, _ = queue_music_request(row[1])
+        if family:
+            music_count += 1
+            if f: music_total += f; music_known += 1
+        elif queue_image_request(row[1])[0]:
+            image_jobs += 1
+            if f: image_total += int(f)
+            else: image_unknown += 1
+        elif f: total += f; known += 1
+        else: other_count += 1
+        candidates = samples.get(key, []) if key and f else []
         exact = [sec for n,sec in candidates if n == f]
         if exact:
             estimate = median(exact)
             preliminary |= len(exact) < 2
-        elif candidates:
+        elif candidates and not (key and key[0] == 'image'):
             estimate = median([sec*f/n for n,sec in candidates])
             preliminary = True
         else: continue
@@ -891,7 +1029,13 @@ def queue_workload_text(pending_rows, done_rows, running_rows=None):
         eta += estimate; matched += 1
     count = len(active)
     if not count: return '0 frames remaining'
-    parts = [f'{int(total):,} frames remaining' + (' (known)' if known < count else '')] if known else ['Frames remaining: unknown']
+    parts = []
+    if known: parts.append(f'{int(total):,} frames remaining' + (' (known)' if other_count else ''))
+    if music_count:
+        parts.append(f'{music_count} music jobs' + (f' ({int(music_total)//60}m {int(music_total)%60:02d}s requested' + (', partial)' if music_known < music_count else ')') if music_known else ''))
+    if image_jobs:
+        parts.append(f'{image_total:,} image' + ('s' if image_total != 1 else '') + ' remaining' + (f' (+ {image_unknown} jobs unknown)' if image_unknown else '') if image_total else f'{image_jobs} image jobs (count unknown)')
+    if other_count: parts.append(f'{other_count} other jobs (workload unknown)')
     if matched:
         mins, secs = divmod(max(1, round(eta)),60)
         label = f'{mins}m {secs:02d}s' if mins else f'{secs}s'

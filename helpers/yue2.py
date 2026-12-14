@@ -9,7 +9,6 @@ import sys
 import tempfile
 import threading
 import queue
-import wave
 import time
 import urllib.error
 import urllib.parse
@@ -84,7 +83,6 @@ DEFAULTS = {
     "threads": 8,
     "steps": 32,
     "seed": -1,
-    "duration_seconds": 180,
     "instrumental_generate": False,
     "instrumental_cover": False,
     "instrumental_score": False,
@@ -128,55 +126,6 @@ DEFAULTS = {
 # Small helpers
 # -----------------------------------------------------------------------------
 
-# YuE2 semantic audio runs at roughly 50 semantic tokens per second.  The
-# duration-enabled Gradio implementations use the semantic token budget as the
-# duration controller, then trim the decoded audio to the requested sample
-# count.  Keep a small overshoot margin so EOS / boundary effects do not leave
-# the rendered WAV short of the requested duration.
-YUE2_SEMANTIC_TOKENS_PER_SECOND = 50.0
-YUE2_DURATION_OVERSHOOT = 1.08
-YUE2_MAX_DURATION_SECONDS = 360
-
-
-def _duration_token_budget(seconds: int) -> int:
-    seconds = max(1, min(YUE2_MAX_DURATION_SECONDS, int(seconds)))
-    tokens = int(round(seconds * YUE2_SEMANTIC_TOKENS_PER_SECOND * YUE2_DURATION_OVERSHOOT))
-    return max(1, min(24576, tokens))
-
-
-def _trim_wav_with_wave(path: Path, seconds: int) -> tuple[bool, str]:
-    """Trim a PCM WAV to an exact frame count using only the stdlib."""
-    temp = path.with_suffix(path.suffix + ".duration_tmp.wav")
-    try:
-        with wave.open(str(path), "rb") as src:
-            channels = src.getnchannels()
-            sampwidth = src.getsampwidth()
-            framerate = src.getframerate()
-            comptype = src.getcomptype()
-            compname = src.getcompname()
-            available = src.getnframes()
-            wanted = int(round(float(seconds) * framerate))
-            if wanted <= 0:
-                return False, "invalid target duration"
-            if available < wanted:
-                return False, f"render is short ({available / framerate:.3f}s < {seconds}s)"
-            frames = src.readframes(wanted)
-        with wave.open(str(temp), "wb") as dst:
-            dst.setnchannels(channels)
-            dst.setsampwidth(sampwidth)
-            dst.setframerate(framerate)
-            dst.setcomptype(comptype, compname)
-            dst.writeframes(frames)
-        os.replace(temp, path)
-        return True, f"{seconds}.000s at {framerate} Hz"
-    except Exception as exc:
-        try:
-            temp.unlink(missing_ok=True)
-        except Exception:
-            pass
-        return False, str(exc)
-
-
 def _find_ffmpeg() -> Optional[Path]:
     found = shutil.which("ffmpeg")
     if found:
@@ -190,43 +139,6 @@ def _find_ffmpeg() -> Optional[Path]:
         if candidate.is_file():
             return candidate
     return None
-
-
-def _trim_wav_exact(path: Path, seconds: int) -> tuple[bool, str]:
-    """Trim the generated WAV to exactly the requested duration."""
-    ok, detail = _trim_wav_with_wave(path, seconds)
-    if ok:
-        return True, detail
-
-    ffmpeg = _find_ffmpeg()
-    if ffmpeg is None:
-        return False, f"stdlib WAV trim failed ({detail}); ffmpeg was not found"
-
-    temp = path.with_suffix(path.suffix + ".duration_tmp.wav")
-    try:
-        result = subprocess.run(
-            [
-                str(ffmpeg), "-y", "-hide_banner", "-loglevel", "error",
-                "-i", str(path),
-                "-t", f"{float(seconds):.6f}",
-                "-c:a", "pcm_s16le",
-                str(temp),
-            ],
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-        if result.returncode != 0 or not temp.is_file():
-            temp.unlink(missing_ok=True)
-            return False, (result.stderr or "ffmpeg trim failed").strip()
-        os.replace(temp, path)
-        return True, f"{seconds}.000s (ffmpeg)"
-    except Exception as exc:
-        try:
-            temp.unlink(missing_ok=True)
-        except Exception:
-            pass
-        return False, str(exc)
 
 
 def _convert_wav_to_mp3_320(path: Path) -> tuple[bool, str, Optional[Path]]:
@@ -965,14 +877,13 @@ class Yue2PresetManager(QDialog):
         self.content.setPlaceholderText("Paste or edit lyrics here..." if kind == "lyrics" else "Enter the YuE2 style / genre description...")
         right.addWidget(QLabel("Lyrics" if kind == "lyrics" else "Style description"))
         right.addWidget(self.content, 1)
-        self.steps = self.seed = self.duration = self.instrumental = None
+        self.steps = self.seed = self.instrumental = None
         if kind == "genres":
             options = QHBoxLayout()
             right.addLayout(options)
             self.steps = SafeSpinBox(); self.steps.setRange(1, 100)
             self.seed = SafeSpinBox(); self.seed.setRange(-1, 2147483647); self.seed.setSpecialValueText("Random (-1)")
-            self.duration = SafeSpinBox(); self.duration.setRange(1, YUE2_MAX_DURATION_SECONDS); self.duration.setSuffix(" s")
-            for label, widget in (("Steps", self.steps), ("Seed", self.seed), ("Duration", self.duration)):
+            for label, widget in (("Steps", self.steps), ("Seed", self.seed)):
                 options.addWidget(QLabel(label)); options.addWidget(widget)
             self.instrumental = QCheckBox("Instrumental")
             right.addWidget(self.instrumental)
@@ -1006,7 +917,7 @@ class Yue2PresetManager(QDialog):
             return {"title": self.title.text().strip(), "lyrics": self.content.toPlainText()}
         return {"genre": self.title.text().strip(), "subgenre": self.subgenre.text().strip(),
                 "style": self.content.toPlainText(), "steps": self.steps.value(),
-                "seed": self.seed.value(), "duration_seconds": self.duration.value(),
+                "seed": self.seed.value(),
                 "instrumental": self.instrumental.isChecked()}
 
     def _edited(self):
@@ -1051,7 +962,6 @@ class Yue2PresetManager(QDialog):
             self.subgenre.setText(entry.get("subgenre", ""))
             self.steps.setValue(int(entry.get("steps", 32)))
             self.seed.setValue(int(entry.get("seed", -1)))
-            self.duration.setValue(int(entry.get("duration_seconds", 180)))
             self.instrumental.setChecked(bool(entry.get("instrumental", False)))
 
     def new_entry(self):
@@ -1075,7 +985,6 @@ class Yue2PresetManager(QDialog):
         if self.kind == "genres":
             self.steps.setValue(source["steps"].value())
             self.seed.setValue(source["seed"].value())
-            self.duration.setValue(source["duration"].value())
             self.instrumental.setChecked(source["instrumental"].isChecked())
 
     def _persist(self):
@@ -1127,7 +1036,6 @@ class Yue2PresetManager(QDialog):
             target["style"].setPlainText(entry["style"])
             target["steps"].setValue(entry["steps"])
             target["seed"].setValue(entry["seed"])
-            target["duration"].setValue(entry["duration_seconds"])
             target["instrumental"].setChecked(entry["instrumental"])
         self.accept()
 
@@ -1146,6 +1054,7 @@ class YuE2Window(QMainWindow):
         self._embedded_in_framevision = bool(embedded)
         _ensure_dirs()
         self.settings = _read_json(SETTINGS_PATH, DEFAULTS)
+        self.settings.pop("duration_seconds", None)
         auto_model, auto_vae = _auto_model_defaults() if not (self.settings.get("model_gguf") and self.settings.get("vae_gguf")) else ("", "")
         if not self.settings.get("model_gguf") and auto_model:
             self.settings["model_gguf"] = auto_model
@@ -1159,7 +1068,7 @@ class YuE2Window(QMainWindow):
         self._sheetsage_installer: Optional[SheetSageInstallThread] = None
         self._sheetsage_transcriber: Optional[SheetSageTranscribeThread] = None
         self._pending_cover_after_transcribe = False
-        self._pending_duration_target: Optional[tuple[str, int]] = None
+        self._pending_output_format: Optional[tuple[str, str]] = None
         self._process = GenerationProcess(self)
         self._process.line.connect(self.log)
         self._process.completed.connect(self._generation_done)
@@ -1248,11 +1157,11 @@ class YuE2Window(QMainWindow):
         # Non-song tabs use the direct generation editor as a sensible default.
         prefix = {1: "cover", 2: "score"}.get(self.tabs.currentIndex(), "gen")
         return {key: getattr(self, prefix + "_" + key) for key in
-                ("lyrics", "style", "steps", "seed", "duration", "instrumental")}
+                ("lyrics", "style", "steps", "seed", "instrumental")}
 
     def _load_presets(self):
         data = _read_json(PRESETS_PATH, {"lyrics": [], "genres": []})
-        return {kind: [item for item in data.get(kind, []) if isinstance(item, dict)]
+        return {kind: [{k: v for k, v in item.items() if k != "duration_seconds"} for item in data.get(kind, []) if isinstance(item, dict)]
                 if isinstance(data.get(kind), list) else [] for kind in ("lyrics", "genres")}
 
     def _save_presets(self, kind, entries):
@@ -1275,7 +1184,7 @@ class YuE2Window(QMainWindow):
         scroll.setWidget(content)
         return scroll
 
-    def _common_song_widgets(self, prefix: str) -> tuple[QPlainTextEdit, QPlainTextEdit, SafeSpinBox, SafeSpinBox, SafeSpinBox, QLineEdit]:
+    def _common_song_widgets(self, prefix: str) -> tuple[QPlainTextEdit, QPlainTextEdit, SafeSpinBox, SafeSpinBox, QLineEdit]:
         lyrics = QPlainTextEdit()
         lyrics.setPlaceholderText("Use section tags such as [Verse] [Chorus] [Bridge]...")
         lyrics.setMinimumHeight(260)
@@ -1301,19 +1210,9 @@ class YuE2Window(QMainWindow):
         seed.setSpecialValueText("Random (-1)")
         seed.setValue(int(self.settings.get("seed", -1)))
 
-        duration = SafeSpinBox()
-        duration.setRange(1, YUE2_MAX_DURATION_SECONDS)
-        duration.setSuffix(" s")
-        duration.setSingleStep(5)
-        duration.setValue(int(self.settings.get("duration_seconds", 180)))
-        duration.setToolTip(
-            "Target output duration. The helper converts seconds to a forced YuE2 semantic-token "
-            "budget with overshoot and trims the rendered WAV to the exact requested sample length."
-        )
-
         name = QLineEdit()
         name.setPlaceholderText(f"{prefix}_YYYYMMDD_HHMMSS.wav")
-        return lyrics, style, steps, seed, duration, name
+        return lyrics, style, steps, seed, name
 
     def _make_instrumental_checkbox(self, lyrics_widget: QPlainTextEdit, settings_key: str) -> QCheckBox:
         check = QCheckBox("Instrumental — no vocals / no singing")
@@ -1346,7 +1245,7 @@ class YuE2Window(QMainWindow):
 
         box = QGroupBox("Direct song generation / full planning")
         form = QFormLayout(box)
-        self.gen_lyrics, self.gen_style, self.gen_steps, self.gen_seed, self.gen_duration, self.gen_name = self._common_song_widgets("yue2")
+        self.gen_lyrics, self.gen_style, self.gen_steps, self.gen_seed, self.gen_name = self._common_song_widgets("yue2")
         self.gen_instrumental = self._make_instrumental_checkbox(self.gen_lyrics, "instrumental_generate")
         self.gen_mode = SafeComboBox()
         self.gen_mode.addItem("Direct generation — fastest / no planner", "off")
@@ -1357,7 +1256,6 @@ class YuE2Window(QMainWindow):
         form.addRow("Style", self.gen_style)
         form.addRow("NAR ODE steps", self.gen_steps)
         form.addRow("Seed", self.gen_seed)
-        form.addRow("Duration", self.gen_duration)
         form.addRow("Output name", self.gen_name)
         layout.addWidget(box)
 
@@ -1419,14 +1317,13 @@ class YuE2Window(QMainWindow):
 
         box = QGroupBox("3. Generate cover from the melody score")
         form = QFormLayout(box)
-        self.cover_lyrics, self.cover_style, self.cover_steps, self.cover_seed, self.cover_duration, self.cover_name = self._common_song_widgets("yue2_cover")
+        self.cover_lyrics, self.cover_style, self.cover_steps, self.cover_seed, self.cover_name = self._common_song_widgets("yue2_cover")
         self.cover_instrumental = self._make_instrumental_checkbox(self.cover_lyrics, "instrumental_cover")
         form.addRow("Instrumental", self.cover_instrumental)
         form.addRow("Lyrics", self.cover_lyrics)
         form.addRow("Target style", self.cover_style)
         form.addRow("NAR ODE steps", self.cover_steps)
         form.addRow("Seed", self.cover_seed)
-        form.addRow("Duration", self.cover_duration)
         form.addRow("Output name", self.cover_name)
         layout.addWidget(box)
 
@@ -1463,14 +1360,13 @@ class YuE2Window(QMainWindow):
 
         box = QGroupBox("Full score-conditioned generation")
         form = QFormLayout(box)
-        self.score_lyrics, self.score_style, self.score_steps, self.score_seed, self.score_duration, self.score_name = self._common_song_widgets("yue2_score")
+        self.score_lyrics, self.score_style, self.score_steps, self.score_seed, self.score_name = self._common_song_widgets("yue2_score")
         self.score_instrumental = self._make_instrumental_checkbox(self.score_lyrics, "instrumental_score")
         form.addRow("Instrumental", self.score_instrumental)
         form.addRow("Lyrics", self.score_lyrics)
         form.addRow("Style", self.score_style)
         form.addRow("NAR ODE steps", self.score_steps)
         form.addRow("Seed", self.score_seed)
-        form.addRow("Duration", self.score_duration)
         form.addRow("Output name", self.score_name)
         layout.addWidget(box)
 
@@ -1557,8 +1453,8 @@ class YuE2Window(QMainWindow):
             "semantic_top_k_spin": ("semantic_top_k", "Limits the number of candidate music tokens."),
             "semantic_rep_spin": ("semantic_repetition_penalty", "Discourages repeating previously generated music tokens."),
             "semantic_window_spin": ("semantic_penalty_window", "Number of recent tokens considered for repetition penalties."),
-            "semantic_min_tokens_spin": ("semantic_min_tokens", "Minimum tokens for advanced/manual use; duration may override this."),
-            "semantic_max_tokens_spin": ("semantic_max_tokens", "Maximum tokens for advanced/manual use; duration may override this."),
+            "semantic_min_tokens_spin": ("semantic_min_tokens", "Minimum semantic tokens before the model may stop."),
+            "semantic_max_tokens_spin": ("semantic_max_tokens", "Maximum semantic tokens; a safety limit, not a target duration."),
             "abc_temperature_spin": ("abc_temperature", "Randomness in symbolic ABC planning."),
             "abc_top_p_spin": ("abc_top_p", "Nucleus sampling threshold for ABC planning."),
             "abc_top_k_spin": ("abc_top_k", "Maximum number of candidate tokens for ABC planning."),
@@ -1588,7 +1484,7 @@ class YuE2Window(QMainWindow):
         semantic_form.addRow("Penalty window", self.semantic_window_spin)
         semantic_form.addRow("Minimum tokens", self.semantic_min_tokens_spin)
         semantic_form.addRow("Maximum tokens", self.semantic_max_tokens_spin)
-        semantic_hint = QLabel("When a song is generated, the Duration control overrides semantic min/max tokens for that run. The helper forces enough semantic tokens (with overshoot) and trims the decoded WAV to the exact requested duration. Manual token values remain saved here for advanced/reference use.")
+        semantic_hint = QLabel("Natural song length: YuE2 can stop on its own after the minimum token count. Maximum tokens are a safety limit, not a target. Output is not trimmed.")
         semantic_hint.setWordWrap(True)
         semantic_form.addRow("", semantic_hint)
         layout.addWidget(semantic_box)
@@ -1787,7 +1683,7 @@ class YuE2Window(QMainWindow):
             "threads": self.threads_spin.value(),
             "steps": self.gen_steps.value(),
             "seed": self.gen_seed.value(),
-            "duration_seconds": self.gen_duration.value(),
+
             "instrumental_generate": self.gen_instrumental.isChecked(),
             "instrumental_cover": self.cover_instrumental.isChecked(),
             "instrumental_score": self.score_instrumental.isChecked(),
@@ -2110,7 +2006,6 @@ class YuE2Window(QMainWindow):
             style = self.gen_style.toPlainText().strip()
             steps = self.gen_steps.value()
             seed = self.gen_seed.value()
-            duration_seconds = self.gen_duration.value()
             cot = str(self.gen_mode.currentData())
             abc_file = ""
             requested_name = self.gen_name.text().strip()
@@ -2121,7 +2016,6 @@ class YuE2Window(QMainWindow):
             style = self.cover_style.toPlainText().strip()
             steps = self.cover_steps.value()
             seed = self.cover_seed.value()
-            duration_seconds = self.cover_duration.value()
             cot = "melody"
             # Intended YuE2 cover workflow: source recording -> SheetSage2 melody-only ABC -> cot=melody.
             # If the user loaded source audio but has not transcribed it yet, Create Cover performs that stage first.
@@ -2137,7 +2031,6 @@ class YuE2Window(QMainWindow):
             style = self.score_style.toPlainText().strip()
             steps = self.score_steps.value()
             seed = self.score_seed.value()
-            duration_seconds = self.score_duration.value()
             cot = "full"
             abc_file = self._materialize_editor_abc("score")
             requested_name = self.score_name.text().strip()
@@ -2185,7 +2078,7 @@ class YuE2Window(QMainWindow):
             stem_name = requested_path.stem if requested_path.suffix.lower() in {".wav", ".mp3"} else requested_name
             output_name = stem_name + ".wav"
         else:
-            output_name = f"{label}_{_timestamp()}.wav"
+            output_name = f"{label}_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}.wav"
         output_path = output_dir / output_name
 
         if self.semantic_max_tokens_spin.value() < self.semantic_min_tokens_spin.value():
@@ -2232,15 +2125,6 @@ class YuE2Window(QMainWindow):
         # explicit request options so the GUI exactly reflects the runtime API.
         if not self.cfg_auto_check.isChecked():
             args.extend(["--request-option", f"cfg_scale={self.cfg_scale_spin.value():.6g}"])
-        # Duration controller: YuE2 is ~50 semantic tokens/second.  Force the
-        # semantic stage to run slightly beyond the requested duration, then
-        # sample-trim the final WAV in _generation_done().
-        duration_tokens = _duration_token_budget(duration_seconds)
-        self.log(
-            f"[RUN] target duration={duration_seconds}s -> forced semantic token budget={duration_tokens} "
-            f"(50 tok/s + {int((YUE2_DURATION_OVERSHOOT - 1.0) * 100)}% overshoot)"
-        )
-
         advanced = {
             "abc_temperature": self.abc_temperature_spin.value(),
             "abc_top_p": self.abc_top_p_spin.value(),
@@ -2254,8 +2138,8 @@ class YuE2Window(QMainWindow):
             "semantic_top_k": self.semantic_top_k_spin.value(),
             "semantic_repetition_penalty": self.semantic_rep_spin.value(),
             "semantic_penalty_window": self.semantic_window_spin.value(),
-            "semantic_min_tokens": duration_tokens,
-            "semantic_max_tokens": duration_tokens,
+            "semantic_min_tokens": self.semantic_min_tokens_spin.value(),
+            "semantic_max_tokens": self.semantic_max_tokens_spin.value(),
         }
         for key, value in advanced.items():
             if isinstance(value, float):
@@ -2272,7 +2156,7 @@ class YuE2Window(QMainWindow):
             "threads": self.threads_spin.value(),
             "steps": steps,
             "seed": seed,
-            "duration_seconds": duration_seconds,
+
             "backend": self.backend_combo.currentText(),
             "output_dir": str(output_dir),
             "output_format": output_format,
@@ -2323,7 +2207,7 @@ class YuE2Window(QMainWindow):
         self.log(
             f"[RUN] semantic temp={self.semantic_temperature_spin.value()} top_p={self.semantic_top_p_spin.value()} "
             f"top_k={self.semantic_top_k_spin.value()} rep={self.semantic_rep_spin.value()} "
-            f"tokens={duration_tokens}..{duration_tokens} (duration managed)"
+            f"tokens={self.semantic_min_tokens_spin.value()}..{self.semantic_max_tokens_spin.value()} (natural length)"
         )
         if cot != "off":
             self.log(
@@ -2368,8 +2252,8 @@ class YuE2Window(QMainWindow):
                         "engine": "yue2", "queue_family": "yue2",
                         "executable": str(AUDIOCPP_EXE), "cli_args": args,
                         "cwd": str(PROJECT_ROOT), "outfile": str(output_path),
-                        "duration_seconds": int(duration_seconds), "output_format": output_format,
-                        "log_file": str(LOG_DIR / f"yue2_queue_{_timestamp()}.log"),
+                        "output_format": output_format,
+                        "log_file": str(LOG_DIR / f"yue2_queue_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}.log"),
                     }, priority=620,
                 )
                 self.log(f"[QUEUE] Added YuE2 {mode} to FrameVision queue: {output_path}")
@@ -2377,7 +2261,7 @@ class YuE2Window(QMainWindow):
                 self.log(f"[QUEUE] Failed: {exc!r}")
                 QMessageBox.warning(self, "FrameVision Queue", f"Could not add YuE2 job to the FrameVision queue.\n\n{exc}")
             return
-        self._pending_duration_target = (str(output_path), int(duration_seconds), output_format)
+        self._pending_output_format = (str(output_path), output_format)
         self._set_generation_enabled(False)
         self._process.start_command(str(AUDIOCPP_EXE), args, str(output_path))
 
@@ -2389,26 +2273,22 @@ class YuE2Window(QMainWindow):
     def _generation_done(self, ok: bool, target: str) -> None:
         self._set_generation_enabled(True)
         if ok and Path(target).is_file():
-            requested_duration = None
             output_format = "wav"
-            if self._pending_duration_target and self._pending_duration_target[0] == target:
-                requested_duration = self._pending_duration_target[1]
-                if len(self._pending_duration_target) >= 3:
-                    output_format = self._pending_duration_target[2]
-            self._pending_duration_target = None
+            if self._pending_output_format and self._pending_output_format[0] == target:
+                output_format = self._pending_output_format[1]
+            self._pending_output_format = None
 
             self._set_generation_enabled(False)
             self.install_button.setEnabled(False)
             def postprocess():
-                trim = _trim_wav_exact(Path(target), requested_duration) if requested_duration is not None else None
                 mp3 = _convert_wav_to_mp3_320(Path(target)) if output_format == "mp3_320" else None
-                return trim, mp3
+                return mp3
             self._background(postprocess, lambda success, value: self._postprocess_done(success, value, target))
         elif ok:
             self.log(f"[DONE] Process returned success but output was not found: {target}")
             QMessageBox.warning(self, "YuE2", "audio.cpp returned success but the expected WAV file was not found. Check the Logs tab.")
         else:
-            self._pending_duration_target = None
+            self._pending_output_format = None
             self.log("[ERROR] YuE2 generation failed. See log output above.")
             QMessageBox.critical(self, "YuE2", "Generation failed. Check the Logs tab and the saved log file.")
 
@@ -2418,10 +2298,7 @@ class YuE2Window(QMainWindow):
         final_target = Path(target)
         warnings = []
         if success:
-            trim, mp3 = value
-            if trim:
-                self.log(f"[DURATION] {trim[1]}")
-                if not trim[0]: warnings.append("Duration trimming failed: " + trim[1])
+            mp3 = value
             if mp3:
                 self.log(f"[OUTPUT] {mp3[1]}")
                 if mp3[0] and mp3[2]: final_target = mp3[2]
