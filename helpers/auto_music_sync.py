@@ -13989,9 +13989,9 @@ class AutoMusicSyncWidget(QWidget):
 
         # video (file or folder)
         self.edit_video = QLineEdit(self)
-        btn_vf = QPushButton("Video file...", self)
-        btn_vd = QPushButton("Clip folder...", self)
-        btn_vmf = QPushButton("Clip files...", self)
+        btn_vf = QPushButton("Add video...", self)
+        btn_vd = QPushButton("Add folder...", self)
+        btn_vmf = QPushButton("Add clips...", self)
 
         # Put the pickers on the first row, and the resulting path(s) on the next row
         # so the selected input can use the full width.
@@ -14003,7 +14003,7 @@ class AutoMusicSyncWidget(QWidget):
         row_v_btns.addWidget(btn_vmf)
         row_v_btns.addStretch(1)
         form.addRow("", row_v_btns)
-        form.addRow("", self.edit_video)
+        self.edit_video.hide()  # Legacy serialized input for settings and render payloads.
 
         # Optional loader for image sources (hidden by default)
         self.image_sources_row = QWidget(self)
@@ -14044,7 +14044,22 @@ class AutoMusicSyncWidget(QWidget):
         form.addRow("", self.image_interval_row)
 
         self.list_sources = QListWidget(self)
+        self.list_sources.setMinimumHeight(300)
+        self.list_sources.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.list_sources.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.list_sources.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.label_clip_count = QLabel("0 clips selected", self)
+        form.addRow("", self.label_clip_count)
         form.addRow("", self.list_sources)
+        clip_actions = QHBoxLayout()
+        for caption, handler in (("Remove selected", self._remove_selected_clips),
+                                 ("Clear clips", self._clear_selected_clips)):
+            button = QPushButton(caption, self)
+            button.clicked.connect(handler)
+            clip_actions.addWidget(button)
+        clip_actions.addStretch(1)
+        form.addRow("", clip_actions)
+        self.edit_video.textChanged.connect(self._update_sources_list)
 
         # output
         self.edit_output = QLineEdit(self)
@@ -27661,34 +27676,86 @@ class AutoMusicSyncWidget(QWidget):
                 pass
             self._save_settings()
 
+    def _selected_clip_paths(self, value=None, keep_missing=True):
+        """Expand legacy folder selections and preserve explicit file order."""
+        raw = self.edit_video.text() if value is None else value
+        exts = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".mpg", ".mpeg"}
+        paths, seen = [], set()
+        for part in str(raw or "").split("|"):
+            if not part.strip():
+                continue
+            path = os.path.abspath(part.strip())
+            if os.path.isdir(path):
+                try:
+                    candidates = [os.path.join(path, n) for n in sorted(os.listdir(path))]
+                except OSError:
+                    candidates = []
+            else:
+                candidates = [path]
+            for candidate in candidates:
+                if os.path.splitext(candidate)[1].lower() not in exts:
+                    continue
+                if not os.path.isfile(candidate) and not (keep_missing and candidate == path):
+                    continue
+                key = os.path.normcase(os.path.realpath(candidate))
+                if key not in seen:
+                    seen.add(key)
+                    paths.append(candidate)
+        return paths
+
+    def _clip_browse_dir(self):
+        last = self._settings.get("normal/last_clip_folder", "", str)
+        if os.path.isdir(last):
+            return last
+        paths = self._selected_clip_paths()
+        return os.path.dirname(paths[-1]) if paths else ""
+
+    def _append_clip_paths(self, paths):
+        if not paths:
+            return
+        added = self._selected_clip_paths("|".join(paths), keep_missing=False)
+        if not added:
+            self._info("No clips", "No supported video clips found in this selection.")
+            return
+        combined = self._selected_clip_paths("|".join(self._selected_clip_paths() + added))
+        self._settings.set("normal/last_clip_folder", os.path.dirname(added[-1]))
+        self.clip_sources = []
+        self.edit_video.setText("|".join(combined))
+        self._update_sources_list()
+        self._save_settings()
+
+    def _remove_selected_clips(self):
+        selected = {item.data(Qt.UserRole) for item in self.list_sources.selectedItems()}
+        paths = [p for p in self._selected_clip_paths() if p not in selected]
+        self.clip_sources = []
+        self.edit_video.setText("|".join(paths))
+        self._update_sources_list()
+        self._save_settings()
+
+    def _clear_selected_clips(self):
+        self.clip_sources = []
+        self.edit_video.clear()
+        self._update_sources_list()
+        self._save_settings()
+
     def _browse_video_file(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
-            self,
-            "Select video file",
-            "",
-            "Video files (*.mp4 *.mov *.mkv *.avi *.webm *.mpg *.mpeg);;All files (*.*)",
-        )
+            self, "Add video file", self._clip_browse_dir(),
+            "Video files (*.mp4 *.mov *.mkv *.avi *.webm *.mpg *.mpeg);;All files (*.*)")
         if path:
-            self.edit_video.setText(path)
-            self._save_settings()
+            self._append_clip_paths([path])
 
     def _browse_video_dir(self) -> None:
-        path = QFileDialog.getExistingDirectory(self, "Select folder with clips", "")
+        path = QFileDialog.getExistingDirectory(self, "Add folder with clips", self._clip_browse_dir())
         if path:
-            self.edit_video.setText(path)
-            self._save_settings()
+            self._append_clip_paths([path])
 
     def _browse_video_files(self) -> None:
         paths, _ = QFileDialog.getOpenFileNames(
-            self,
-            "Select one or more video clips",
-            "",
-            "Video files (*.mp4 *.mov *.mkv *.avi *.webm *.mpg *.mpeg);;All files (*.*)",
-        )
+            self, "Add video clips", self._clip_browse_dir(),
+            "Video files (*.mp4 *.mov *.mkv *.avi *.webm *.mpg *.mpeg);;All files (*.*)")
         if paths:
-            # Join multiple paths with '|' so discovery can treat them as a list
-            self.edit_video.setText("|".join(paths))
-            self._save_settings()
+            self._append_clip_paths(paths)
 
     def _browse_output(self) -> None:
         path = QFileDialog.getExistingDirectory(self, "Select output folder", "")
@@ -27758,39 +27825,7 @@ class AutoMusicSyncWidget(QWidget):
             pass
 
     def _on_load_clips(self) -> None:
-        """Load one or more video clips (or a folder) into the sources list."""
-        options = QFileDialog.Options()
-        files, _ = QFileDialog.getOpenFileNames(
-            self,
-            "Select Video Clips",
-            "",
-            "Video files (*.mp4 *.mov *.mkv *.avi *.webm *.mpg *.mpeg);;All Files (*)",
-            options=options,
-        )
-        video_input = ""
-        if files:
-            video_input = "|".join(files)
-            # Update text field for consistency with the existing video input logic
-            self.edit_video.setText(video_input)
-        else:
-            folder = QFileDialog.getExistingDirectory(self, "Select Clips Folder")
-            if not folder:
-                return
-            video_input = folder
-            self.edit_video.setText(video_input)
-
-        # Discover clip sources using the same helper as the background scanner.
-        try:
-            sources = discover_video_sources(video_input, self._ffprobe)
-        except Exception:
-            sources = []
-
-        if not sources:
-            self._error("No clips", "Could not find any usable video clips in the selection.")
-            return
-
-        self.clip_sources = sources
-        self._update_sources_list()
+        self._browse_video_files()
 
     def _add_images_to_sources(self, files) -> None:
         """Add image files as still-image sources."""
@@ -27843,7 +27878,7 @@ class AutoMusicSyncWidget(QWidget):
 
     def _resolve_paths(self) -> Optional[Tuple[str, str, str]]:
         audio = self.edit_audio.text().strip()
-        video = self.edit_video.text().strip()
+        video = "|".join(self._selected_clip_paths(keep_missing=False))
         out_dir = self.edit_output.text().strip()
 
         if not audio or not os.path.isfile(audio):
@@ -30211,23 +30246,32 @@ class AutoMusicSyncWidget(QWidget):
         except Exception:
             pass
 
-    def _update_sources_list(self) -> None:
+    def _update_sources_list(self, *_args) -> None:
         if not hasattr(self, "list_sources"):
             return
+        paths = self._selected_clip_paths()
+        selected = {item.data(Qt.UserRole) for item in self.list_sources.selectedItems()}
+        durations = {os.path.normcase(os.path.abspath(src.path)): src.duration
+                     for src in getattr(self, "clip_sources", [])}
         self.list_sources.clear()
-        for s in getattr(self, "clip_sources", []):
-            item = QListWidgetItem(s.path)
-            try:
-                item.setToolTip(f"Duration: {s.duration:.1f} s (Video)")
-            except Exception:
-                item.setToolTip("Video clip")
+        missing = 0
+        for index, path in enumerate(paths, 1):
+            exists = os.path.isfile(path)
+            missing += int(not exists)
+            folder = os.path.basename(os.path.dirname(path))
+            duration = durations.get(os.path.normcase(path))
+            suffix = " [missing]" if not exists else (f"  |  {duration:.1f} s" if duration else "")
+            item = QListWidgetItem(f"{index:03d}  |  {os.path.basename(path)}  —  {folder}{suffix}")
+            item.setData(Qt.UserRole, path)
+            item.setToolTip(path + (f"\nDuration: {duration:.1f} s" if duration else ""))
             self.list_sources.addItem(item)
-        for s in getattr(self, "image_sources", []):
-            item = QListWidgetItem(s.path)
-            try:
-                item.setToolTip(f"Duration: {s.duration:.1f} s (Image)")
-            except Exception:
-                item.setToolTip("Image")
+            item.setSelected(path in selected)
+        folders = {os.path.normcase(os.path.dirname(path)) for path in paths}
+        self.label_clip_count.setText(f"{len(paths)} clips selected  |  {len(folders)} folders" +
+                                      (f"  |  {missing} missing" if missing else ""))
+        for src in getattr(self, "image_sources", []):
+            item = QListWidgetItem(src.path)
+            item.setToolTip(f"Duration: {src.duration:.1f} s (Image)")
             self.list_sources.addItem(item)
 
     def _on_scan_finished(self, sources: list) -> None:
