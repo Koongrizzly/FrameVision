@@ -4014,6 +4014,114 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         except Exception:
             pass
 
+    def _conversation_toggle(self, enabled):
+        if not enabled:
+            timer = getattr(self, '_conversation_timer', None)
+            if timer: timer.stop()
+            self._conversation_discard()
+            self.btn_mic.setEnabled(getattr(self, '_stt_thread', None) is None)
+            self.btn_stt_file.setEnabled(getattr(self, '_stt_thread', None) is None)
+            self.lbl_stt.setText('Conversation stopped')
+            return
+        if getattr(self, '_voice_capture', None) is not None or getattr(self, '_stt_thread', None) is not None or not _nano_ready(self.fv_root) or QtMultimedia is None:
+            self.btn_conversation.setChecked(False)
+            self.lbl_stt.setText('Finish voice activity and install Nano Edge before starting conversation.')
+            return
+        self._set_voice_enabled(True)
+        self._conversation_session = self.current_session_id
+        self._conversation_epoch = getattr(self, '_conversation_epoch', 0) + 1
+        self._conversation_cooldown = 0
+        self.btn_mic.setEnabled(False); self.btn_stt_file.setEnabled(False)
+        if not getattr(self, '_conversation_timer', None):
+            self._conversation_timer = QtCore.QTimer(self)
+            self._conversation_timer.setInterval(50)
+            self._conversation_timer.timeout.connect(self._conversation_tick)
+        self._conversation_timer.start()
+        self._conversation_tick()
+
+    def _conversation_discard(self):
+        source = getattr(self, '_conversation_source', None)
+        self._conversation_source = None
+        if source is not None:
+            source.stop(); source.deleteLater()
+        self._conversation_pcm = bytearray()
+        self._conversation_speech = False
+        self._conversation_hits = 0
+
+    def _conversation_tick(self):
+        import time
+        import numpy as np
+        if not self.btn_conversation.isChecked(): return
+        if self.current_session_id != self._conversation_session or not self.chk_answer_voice.isChecked():
+            self.btn_conversation.setChecked(False); return
+        player = getattr(self, '_nano_player', None)
+        playing = player is not None and player.playbackState() != QtMultimedia.QMediaPlayer.PlaybackState.StoppedState
+        busy = (getattr(self, '_stt_thread', None) is not None or not self.btn_send.isEnabled()
+                or getattr(self, '_nano_tts_thread', None) is not None or playing
+                or getattr(self, '_retired_nano_threads', []) or getattr(self, 'pending_generate_session_id', '')
+                or self.ed_prompt.toPlainText().strip() or self.pending_attachments)
+        now = time.monotonic()
+        if busy:
+            self._conversation_discard()
+            self._conversation_cooldown = now + .65
+            if getattr(self, '_stt_thread', None) is None:
+                self.lbl_stt.setText('Conversation · waiting for reply / empty composer')
+            return
+        if now < self._conversation_cooldown: return
+        try:
+            if getattr(self, '_conversation_source', None) is None:
+                device = QtMultimedia.QMediaDevices.defaultAudioInput()
+                if device.isNull(): raise RuntimeError('No microphone detected')
+                fmt = QtMultimedia.QAudioFormat()
+                fmt.setSampleRate(16000); fmt.setChannelCount(1)
+                fmt.setSampleFormat(QtMultimedia.QAudioFormat.SampleFormat.Int16)
+                if not device.isFormatSupported(fmt): fmt = device.preferredFormat()
+                self._conversation_fmt = fmt
+                self._conversation_source = QtMultimedia.QAudioSource(device, fmt, self)
+                self._conversation_io = self._conversation_source.start()
+                if self._conversation_io is None: raise RuntimeError('Cannot open microphone')
+                self._conversation_pcm = bytearray(); self._conversation_tail = b''
+                self._conversation_speech = False; self._conversation_hits = 0
+                self.lbl_stt.setText('Conversation · listening…')
+                return
+            fmt = self._conversation_fmt
+            F = QtMultimedia.QAudioFormat.SampleFormat
+            types = {F.Int16:'<i2', F.Int32:'<i4', F.UInt8:'u1', F.Float:'<f4'}
+            dtype = np.dtype(types[fmt.sampleFormat()])
+            raw = self._conversation_tail + bytes(self._conversation_io.readAll())
+            frame = dtype.itemsize * fmt.channelCount()
+            end = len(raw) // frame * frame
+            self._conversation_tail = raw[end:]
+            if not end: return
+            a = np.frombuffer(raw[:end], dtype=dtype).astype(np.float32)
+            if fmt.sampleFormat() == F.Int16: a /= 32768
+            elif fmt.sampleFormat() == F.Int32: a /= 2147483648
+            elif fmt.sampleFormat() == F.UInt8: a = (a-128)/128
+            a = a.reshape(-1, fmt.channelCount()).mean(axis=1)
+            a = np.nan_to_num(a, nan=0., posinf=0., neginf=0.)
+            loud = float(np.sqrt(np.mean(a*a))) >= 10 ** (self.sp_conversation_level.value()/20)
+            pcm = (np.clip(a,-1,1)*32767).astype('<i2').tobytes()
+            self._conversation_pcm.extend(pcm)
+            if not self._conversation_speech:
+                self._conversation_hits = self._conversation_hits + 1 if loud else 0
+                keep = int(fmt.sampleRate() * .45)*2
+                if len(self._conversation_pcm)>keep: del self._conversation_pcm[:-keep]
+                if self._conversation_hits >= 3:
+                    self._conversation_speech = True; self._conversation_last = now
+                    self.lbl_stt.setText('Conversation · hearing you…')
+                return
+            if loud: self._conversation_last = now
+            if now-self._conversation_last < self.sp_conversation_pause.value() and len(self._conversation_pcm)<fmt.sampleRate()*2*55: return
+            folder = Path(self.fv_root)/'temp'/'llm_stt'; folder.mkdir(parents=True, exist_ok=True)
+            path = folder/(uuid.uuid4().hex+'.wav')
+            with wave.open(str(path),'wb') as out:
+                out.setnchannels(1); out.setsampwidth(2); out.setframerate(fmt.sampleRate()); out.writeframes(self._conversation_pcm)
+            self._conversation_discard()
+            self._voice_transcribe(str(path), cleanup=True, conversation=True)
+        except Exception as exc:
+            self.btn_conversation.setChecked(False)
+            self.lbl_stt.setText('Conversation error: '+str(exc))
+
     def _voice_pick_file(self):
         path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Transcribe audio", "", "Audio (*.wav *.ogg *.opus *.mp3 *.m4a *.flac *.aac *.webm);;All files (*)")
         if path:
@@ -4090,7 +4198,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
             return
         self._voice_transcribe(voices[0]['path'], payload=data, cleanup=True)
 
-    def _voice_transcribe(self, path, payload=None, cleanup=False):
+    def _voice_transcribe(self, path, payload=None, cleanup=False, conversation=False):
         chat = str((payload or {}).get('chat_id') or '')
         if getattr(self, '_stt_thread', None) is not None or getattr(self, '_voice_capture', None) is not None:
             if chat:
@@ -4105,6 +4213,8 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
             except ImportError: from fv_voice_input import RecognitionThread
             th = RecognitionThread(self.fv_root, path, self)
             th.payload = payload; th.cleanup = cleanup
+            th.conversation = conversation
+            th.conversation_epoch = getattr(self, "_conversation_epoch", 0)
             self._stt_thread = th
             self.btn_mic.setEnabled(False); self.btn_stt_file.setEnabled(False)
             th.status.connect(self._voice_status)
@@ -4143,6 +4253,17 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
             data = dict(data, text=text, _voice_transcribed=True,
                         attachments=[a for a in data.get('attachments', []) if a.get('kind') != 'voice'])
             self._on_telegram_message(data)
+        elif getattr(th, 'conversation', False):
+            if not self.btn_conversation.isChecked() or th.conversation_epoch != self._conversation_epoch: return
+            if text.lower().strip(' .!?') in ('stop listening', 'end conversation', 'stop conversation'):
+                self.btn_conversation.setChecked(False); return
+            if self.current_session_id != self._conversation_session or self.ed_prompt.toPlainText().strip() or self.pending_attachments or not self.btn_send.isEnabled():
+                self.btn_conversation.setChecked(False)
+                self.lbl_stt.setText('Conversation stopped: chat changed or busy'); return
+            self.ed_prompt.setPlainText(text)
+            self._conversation_cooldown = __import__('time').monotonic() + 1.0
+            self._send_message()
+            self._conversation_session = self.current_session_id
         else:
             existing = self.ed_prompt.toPlainText().strip()
             self.ed_prompt.setPlainText((existing + '\n' if existing else '') + text)
@@ -4159,7 +4280,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
             try: th.path.unlink(missing_ok=True)
             except OSError: pass
         if getattr(self, '_stt_thread', None) is th: self._stt_thread = None
-        self.btn_mic.setEnabled(True); self.btn_stt_file.setEnabled(True)
+        self.btn_mic.setEnabled(not self.btn_conversation.isChecked()); self.btn_stt_file.setEnabled(not self.btn_conversation.isChecked())
         th.deleteLater()
 
     def _telegram_voice_reply(self, chat_id, text):
@@ -4615,6 +4736,18 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         self.btn_stt_file.setToolTip("Transcribe an existing audio recording into the chat prompt.")
         send_row.addWidget(self.btn_mic)
         send_row.addWidget(self.btn_stt_file)
+        self.btn_conversation = QtWidgets.QPushButton("Conversation")
+        self.btn_conversation.setCheckable(True)
+        self.btn_conversation.setToolTip("Hands-free conversation. Click again or say Stop listening to end.")
+        send_row.addWidget(self.btn_conversation)
+        self.sp_conversation_pause = QtWidgets.QDoubleSpinBox()
+        self.sp_conversation_pause.setRange(1,4); self.sp_conversation_pause.setSingleStep(.25); self.sp_conversation_pause.setValue(1.5)
+        self.sp_conversation_pause.setSuffix(" s pause")
+        self.sp_conversation_pause.setToolTip("Silence before automatic submission")
+        self.sp_conversation_level = QtWidgets.QSpinBox()
+        self.sp_conversation_level.setRange(-60,-15); self.sp_conversation_level.setValue(-38); self.sp_conversation_level.setSuffix(" dB")
+        self.sp_conversation_level.setToolTip("Speech threshold: lower (more negative) is more sensitive")
+        send_row.addWidget(self.sp_conversation_pause); send_row.addWidget(self.sp_conversation_level)
         self.lbl_stt = QtWidgets.QLabel("Voice input · on demand")
         self.lbl_stt.setWordWrap(True)
         send_row.addSpacing(10)
@@ -4672,6 +4805,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         self.lst_chats.customContextMenuRequested.connect(self._chat_list_context_menu)
         self.ed_search.textChanged.connect(self._apply_chat_filter)
         self.btn_send.clicked.connect(self._send_message)
+        self.btn_conversation.toggled.connect(self._conversation_toggle)
         self.btn_mic.pressed.connect(self._voice_record_start)
         self.btn_mic.released.connect(self._voice_record_stop)
         self.btn_stt_file.clicked.connect(self._voice_pick_file)
@@ -12504,6 +12638,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
 
     # ---------- window ----------
     def closeEvent(self, event: QtGui.QCloseEvent):
+        self.btn_conversation.setChecked(False)
         if getattr(self, '_stt_thread', None) is not None or getattr(self, '_telegram_voice_jobs', []):
             self.lbl_stt.setText('Voice tools are working; close again when finished.')
             event.ignore()
