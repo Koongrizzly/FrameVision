@@ -7901,6 +7901,31 @@ def _queue_audio_duration(path):
     return 0
 
 
+def _queue_image_pixel_metadata(job):
+    """Read image headers once, before committing the terminal manifest."""
+    try:
+        try:
+            from helpers.queue_system import queue_image_request
+        except ImportError:
+            from queue_system import queue_image_request
+        family, requested, _ = queue_image_request(job)
+        if not family: return
+        paths = [x for x in _queue_reported_outputs(job) if Path(x).suffix.lower() in IMAGE_EXTS]
+        pixels = known = 0
+        for path in paths:
+            try:
+                if Image is None: continue
+                with Image.open(path) as im:
+                    w,h = im.size
+                if w>0 and h>0:
+                    pixels += w*h
+                    known += 1
+            except Exception: continue
+        job['image_pixel_stats'] = {'pixels':pixels,'count':len(paths),'known':known,'complete':bool(paths and known == len(paths) and (not requested or requested == len(paths)))}
+    except Exception as exc:
+        print('[worker] image pixel metadata skipped:', exc)
+
+
 def _queue_terminal_event(job, code, current_running=None):
     # Called only after terminal JSON is committed; never modify job state.
     try:
@@ -7937,6 +7962,12 @@ def _queue_terminal_event(job, code, current_running=None):
                     count = len({x for x in outputs if Path(x).suffix.lower() in IMAGE_EXTS})
                     stats['images'] += count
                     if count: stats['covered_jobs'] += 1
+                    meta = job.get('image_pixel_stats') or {}
+                    if meta.get('complete'):
+                        stats['pixels'] = stats.get('pixels',0) + meta['pixels']
+                        stats['pixel_images'] = stats.get('pixel_images',0) + meta['known']
+                        stats['pixel_jobs'] = stats.get('pixel_jobs',0) + 1
+                        stats['pixel_processing_seconds'] = stats.get('pixel_processing_seconds',0) + max(0,int(job.get('duration_sec') or 0))
             except Exception as exc:
                 print('[worker] image statistics skipped:', exc)
             if extensions & IMAGE_EXTS:
@@ -8190,6 +8221,8 @@ def handle_job(jpath: Path):
             _progress_set(100)
         except Exception:
             pass
+        if code == 0:
+            _queue_image_pixel_metadata(job)
         (dest / running.name).write_text(json.dumps(job, indent=2), encoding="utf-8")
         _queue_terminal_event(job, code, running)
         try:

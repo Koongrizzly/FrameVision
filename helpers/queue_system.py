@@ -919,18 +919,30 @@ def queue_image_request(d):
         m = re.fullmatch(r'\s*(\d+)\s*[x×]\s*(\d+)\s*',str(res))
         if m: w,h = map(int,m.groups())
     steps = positive(get('steps','num_inference_steps','sampling_steps') or f.get('--steps') or f.get('--sampling-steps'))
-    refs = get('reference_images','refs','ref_images','references')
-    ref_count = len(refs) if isinstance(refs,(list,tuple)) else int(bool(refs or d.get('input') or get('input_image','init_image','init_img')))
-    if isinstance(cmd,(list,tuple)): ref_count = max(ref_count, sum(x in ('-r','--ref-image','--reference-image') for x in cmd if isinstance(x,str)))
+    refs = get('reference_images','refs','ref_images','references','reference_paths')
+    ref_count = len(refs) if isinstance(refs,(list,tuple)) else int(bool(refs or d.get('input') or get('input_image','init_image','init_img','input_path','source')))
+    if isinstance(cmd,(list,tuple)): ref_count = max(ref_count, sum(x.split('=',1)[0] in ('-r','--ref-image','--reference-image') for x in cmd if isinstance(x,str)))
     mode = str(get('mode','task') or ('edit' if ref_count or 'edit' in t else 'generate')).lower()
     keys = ('engine','backend','inference_engine','model','ai_model','model_key','model_path','model_gguf','checkpoint','checkpoint_path','diffusion_model','gguf_diffusion_file','gguf_llm_file','gguf_vae_file','quant','quantization','repo_id','sd_cli_path','sdcli_path','env_python','helper_script','llm_model','vae_file','lora_file','native_tela','sampler','scheduler','cfg','cfg_scale','shift','offload','lora','loras','lora_path','lora_scale','strength','denoise','precision','dtype','use_sage','sage_attention','flash_attention','keep_original_aspect')
     import json
     config = tuple((k,json.dumps(get(k),sort_keys=True,default=str)) for k in keys if get(k) is not None)
-    # Only use comparable settings; never scale image ETA by resolution or batch size.
+    # Keep configuration identity independent of resolution for pixel-based fallback.
     identity = any(get(k) for k in ('model','ai_model','model_key','model_path','model_gguf','checkpoint','checkpoint_path','gguf_diffusion_file','diffusion_model','quant','quantization','repo_id')) or any(k in f for k in ('--model','-m','--diffusion-model'))
     if family == 'Ideogram 4.6' and not identity: identity = True  # fixed Q4 default in dispatcher
     key = ('image',family,t,w,h,steps,mode,ref_count,config,tuple(flags),str(cmd[0]) if isinstance(cmd,(list,tuple)) and cmd else '') if w and h and steps and count and identity else None
     return family,count,key
+
+
+def _image_pixel_key(key):
+    # Strip dimensions only; retain steps, mode, refs, checkpoint and runtime flags.
+    return key[:3] + key[5:9] + (tuple((k,v) for k,v in key[9] if k not in ('-W','-H','--width','--height')), key[10])
+
+
+def _image_resolution_equivalent(mp):
+    sizes = ((0.40992,'480p'),(0.9216,'720p'),(2.0736,'1080p'),(3.6864,'1440p'),(8.2944,'4K UHD'),(16.777216,'4096 × 4096'),(33.1776,'8K UHD'))
+    if mp < sizes[0][0]/2: return 'below 480p'
+    if mp > sizes[-1][0]*1.4: return 'above 8K UHD'
+    return 'roughly ' + min(sizes,key=lambda x: abs(__import__('math').log(mp/x[0])))[1] + ' pixel count'
 
 
 def queue_session_text(d):
@@ -947,6 +959,20 @@ def queue_session_text(d):
         lines.append(f"{name}: {stats.get('jobs',0)} image jobs | {images} detected images | {elapsed/60:.2f} min processing")
         if images and elapsed and stats.get('covered_jobs') == stats.get('jobs'):
             lines.append(f"Image generation: {elapsed/images:.1f}s/image | {3600*images/elapsed:.1f} images/hour")
+        pixels = stats.get('pixels',0)
+        pixel_images = stats.get('pixel_images',0)
+        pixel_sec = stats.get('pixel_processing_seconds',0)
+        if pixels and pixel_images:
+            mp = pixels/1e6
+            avg = mp/pixel_images
+            lines.append(f"Output: {mp:.2f} MP (million pixels) | Average: {avg:.2f} MP ({_image_resolution_equivalent(avg)})")
+            lines.append(f"Pixel coverage: {pixel_images}/{images} images | {stats.get('pixel_jobs',0)}/{stats.get('jobs',0)} complete jobs")
+            if pixel_sec:
+                rate = mp/pixel_sec
+                lines.append(f"Pixel speed: {rate*60:.2f} MP/min | {1/rate:.1f}s/MP")
+                lines.append(f"Equivalent speed (approx.): 720p {0.9216/rate:.1f}s | 1080p {2.0736/rate:.1f}s | 4K UHD {8.2944/rate:.1f}s per image")
+        elif images:
+            lines.append('Pixel dimensions unavailable')
     for name, stats in (d.get('music') or {}).items():
         actual = stats.get('seconds',0); elapsed = stats.get('processing_seconds',0)
         lines.append(f"{name}: {stats.get('jobs',0)} completed jobs | {stats.get('tracks',0)} tracks detected | {elapsed/60:.2f} min processing")
@@ -987,13 +1013,25 @@ def queue_workload_text(pending_rows, done_rows, running_rows=None):
     running_rows = running_rows or {}
     if not pending_rows and not running_rows: return '0 frames remaining'
     samples = {}
+    pixel_samples = {}
     for row in done_rows.values():
         key, f, _, sec = details(row)
-        if key and sec > 0 and f and not row[1].get('cancelled') and not row[1].get('cancel_requested'): samples.setdefault(key, []).append((f,sec))
+        if key and sec > 0 and f and not row[1].get('cancelled') and not row[1].get('cancel_requested'):
+            if key[0] == 'image':
+                meta = row[1].get('image_pixel_stats') or {}
+                # Old manifests may support exact estimates, but never invent measured pixels.
+                if meta and (not meta.get('complete') or meta.get('count') != f): continue
+                if not meta or abs(meta.get('pixels',0)/(key[3]*key[4]*f)-1) <= 0.1:
+                    samples.setdefault(key, []).append((f,sec))
+                if meta.get('complete') and meta.get('pixels',0)>0 and abs(meta['pixels']/(key[3]*key[4]*f)-1)<=0.1:
+                    pixel_samples.setdefault((_image_pixel_key(key),f), []).append((meta['pixels'],sec))
+            else: samples.setdefault(key, []).append((f,sec))
     total = known = matched = 0
     music_count = music_known = other_count = 0
     image_jobs = image_total = image_unknown = 0
     music_total = 0.0
+    image_pixels = 0
+    image_pixel_unknown = 0
     eta = 0.0
     preliminary = False
     # A terminal record can briefly coexist with its running record.
@@ -1009,6 +1047,8 @@ def queue_workload_text(pending_rows, done_rows, running_rows=None):
             image_jobs += 1
             if f: image_total += int(f)
             else: image_unknown += 1
+            if key and f: image_pixels += key[3]*key[4]*f
+            else: image_pixel_unknown += 1
         elif f: total += f; known += 1
         else: other_count += 1
         candidates = samples.get(key, []) if key and f else []
@@ -1018,6 +1058,14 @@ def queue_workload_text(pending_rows, done_rows, running_rows=None):
             preliminary |= len(exact) < 2
         elif candidates and not (key and key[0] == 'image'):
             estimate = median([sec*f/n for n,sec in candidates])
+            preliminary = True
+        elif key and key[0] == 'image' and f:
+            target = key[3]*key[4]*f
+            # Avoid extreme extrapolation and batch-size changes; nearest pixel sizes first.
+            nearby = [(p,sec) for p,sec in pixel_samples.get((_image_pixel_key(key),f),[]) if 0.25 <= target/p <= 4]
+            if not nearby: continue
+            nearby.sort(key=lambda x: abs(__import__('math').log(target/x[0])))
+            estimate = median([sec*target/p for p,sec in nearby[:8]])
             preliminary = True
         else: continue
         if running:
@@ -1035,11 +1083,12 @@ def queue_workload_text(pending_rows, done_rows, running_rows=None):
         parts.append(f'{music_count} music jobs' + (f' ({int(music_total)//60}m {int(music_total)%60:02d}s requested' + (', partial)' if music_known < music_count else ')') if music_known else ''))
     if image_jobs:
         parts.append(f'{image_total:,} image' + ('s' if image_total != 1 else '') + ' remaining' + (f' (+ {image_unknown} jobs unknown)' if image_unknown else '') if image_total else f'{image_jobs} image jobs (count unknown)')
+        if image_pixels: parts.append(f'{image_pixels/2073600:.1f} Full HD image equivalents' + (' (known)' if image_pixel_unknown else ''))
     if other_count: parts.append(f'{other_count} other jobs (workload unknown)')
     if matched:
         mins, secs = divmod(max(1, round(eta)),60)
         label = f'{mins}m {secs:02d}s' if mins else f'{secs}s'
-        suffix = f' ({matched}/{count} jobs)' if matched < count else (' (preliminary)' if preliminary else '')
+        suffix = f' ({matched}/{count} jobs' + (', preliminary)' if preliminary else ')') if matched < count else (' (preliminary)' if preliminary else '')
         parts.append('ETA ~'+label+suffix)
     else: parts.append('ETA unknown')
     return ' | '.join(parts)
