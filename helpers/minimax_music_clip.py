@@ -83,6 +83,31 @@ except Exception as exc:  # pragma: no cover - useful error when launched from w
     raise RuntimeError("MiniMax Music Clip Creator requires PySide6.") from exc
 
 
+def _safe_table_header_call(table, orientation, method, *args):
+    """Keep optional header formatting from preventing GUI startup."""
+    header = table.horizontalHeader() if orientation == "horizontal" else table.verticalHeader()
+    call = getattr(header, method, None)
+    if callable(call):
+        call(*args)
+        return
+    # Public table APIs remain available even if Qt returns a generic wrapper.
+    if method == "resizeSection" and orientation == "horizontal":
+        table.setColumnWidth(*args)
+    elif method == "setSectionResizeMode" and orientation == "horizontal":
+        if args[1] == QHeaderView.ResizeToContents:
+            table.resizeColumnToContents(args[0])
+    elif method == "setDefaultSectionSize" and orientation == "vertical":
+        for row in range(table.rowCount()):
+            table.setRowHeight(row, args[0])
+    try:
+        log = ROOT / "logs" / "minimax_music_clip_qt_headers.log"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        with log.open("a", encoding="utf-8") as f:
+            f.write(f"{datetime.now().isoformat()} {orientation} {method}: returned {type(header)!r}\n")
+    except OSError:
+        pass
+
+
 def _detect_project_root() -> Path:
     here = Path(__file__).resolve().parent
     candidates = [here, here.parent, here.parent.parent]
@@ -4202,18 +4227,17 @@ class MiniMaxMusicClipWidget(QWidget):
         # metadata and must never consume the reference tab at the expense of role
         # and identity/purpose descriptions.
         self.refs_table.setHorizontalHeaderLabels(["Use", "Preview", "Reference role", "Character / image description", "Name", "Path", "Save"])
-        header = self.refs_table.horizontalHeader()
-        header.setSectionResizeMode(0, QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(1, QHeaderView.Fixed)
-        header.resizeSection(1, 122)
-        header.setSectionResizeMode(2, QHeaderView.Fixed)
-        header.resizeSection(2, 190)
-        header.setSectionResizeMode(3, QHeaderView.Stretch)
-        header.setSectionResizeMode(4, QHeaderView.Fixed)
-        header.resizeSection(4, 180)
-        header.setSectionResizeMode(5, QHeaderView.Fixed)
-        header.resizeSection(5, 150)
-        header.setSectionResizeMode(6, QHeaderView.ResizeToContents)
+        _safe_table_header_call(self.refs_table, "horizontal", "setSectionResizeMode", 0, QHeaderView.ResizeToContents)
+        _safe_table_header_call(self.refs_table, "horizontal", "setSectionResizeMode", 1, QHeaderView.Fixed)
+        _safe_table_header_call(self.refs_table, "horizontal", "resizeSection", 1, 122)
+        _safe_table_header_call(self.refs_table, "horizontal", "setSectionResizeMode", 2, QHeaderView.Fixed)
+        _safe_table_header_call(self.refs_table, "horizontal", "resizeSection", 2, 190)
+        _safe_table_header_call(self.refs_table, "horizontal", "setSectionResizeMode", 3, QHeaderView.Stretch)
+        _safe_table_header_call(self.refs_table, "horizontal", "setSectionResizeMode", 4, QHeaderView.Fixed)
+        _safe_table_header_call(self.refs_table, "horizontal", "resizeSection", 4, 180)
+        _safe_table_header_call(self.refs_table, "horizontal", "setSectionResizeMode", 5, QHeaderView.Fixed)
+        _safe_table_header_call(self.refs_table, "horizontal", "resizeSection", 5, 150)
+        _safe_table_header_call(self.refs_table, "horizontal", "setSectionResizeMode", 6, QHeaderView.ResizeToContents)
         self.refs_table.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.refs_table.setWordWrap(True)
         self.refs_table.setSelectionBehavior(QAbstractItemView.SelectRows)
@@ -4362,9 +4386,9 @@ class MiniMaxMusicClipWidget(QWidget):
         self.analysis_summary = QLabel("No analysis yet.", body); self.analysis_summary.setWordWrap(True); lay.addWidget(self.analysis_summary)
         self.lyrics_table = QTableWidget(0, 3, body)
         self.lyrics_table.setHorizontalHeaderLabels(["Start", "End", "Whisper phrase"])
-        self.lyrics_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
-        self.lyrics_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
-        self.lyrics_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
+        _safe_table_header_call(self.lyrics_table, "horizontal", "setSectionResizeMode", 0, QHeaderView.ResizeToContents)
+        _safe_table_header_call(self.lyrics_table, "horizontal", "setSectionResizeMode", 1, QHeaderView.ResizeToContents)
+        _safe_table_header_call(self.lyrics_table, "horizontal", "setSectionResizeMode", 2, QHeaderView.Stretch)
         self.lyrics_table.setMinimumHeight(360)
         lay.addWidget(self.lyrics_table, 1)
         outer.addLayout(row)
@@ -4389,12 +4413,12 @@ class MiniMaxMusicClipWidget(QWidget):
         self.shot_table.setHorizontalHeaderLabels([
             "#", "Song range", "Edit", "MiniMax frames", "Gen", "Section", "Lyrics", "Internal cuts", "References", "Prompt"
         ])
-        for col in (0, 2, 3, 4): self.shot_table.horizontalHeader().setSectionResizeMode(col, QHeaderView.ResizeToContents)
-        for col in (1, 5, 6, 7, 8, 9): self.shot_table.horizontalHeader().setSectionResizeMode(col, QHeaderView.Stretch)
+        for col in (0, 2, 3, 4): _safe_table_header_call(self.shot_table, "horizontal", "setSectionResizeMode", col, QHeaderView.ResizeToContents)
+        for col in (1, 5, 6, 7, 8, 9): _safe_table_header_call(self.shot_table, "horizontal", "setSectionResizeMode", col, QHeaderView.Stretch)
         self.shot_table.setWordWrap(True)
         self.shot_table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.shot_table.verticalHeader().setDefaultSectionSize(72)
-        self.shot_table.verticalHeader().setMinimumSectionSize(56)
+        _safe_table_header_call(self.shot_table, "vertical", "setDefaultSectionSize", 72)
+        _safe_table_header_call(self.shot_table, "vertical", "setMinimumSectionSize", 56)
         self.shot_table.setMinimumHeight(420)
         lay.addWidget(self.shot_table, 1)
 
@@ -4425,12 +4449,12 @@ class MiniMaxMusicClipWidget(QWidget):
         self.check_random_seed_per_clip.toggled.connect(self._random_seed_mode_changed)
         self.review_table = QTableWidget(0, 6, body)
         self.review_table.setHorizontalHeaderLabels(["#", "Status", "Frames", "Edit range", "Output", "Seed"])
-        self.review_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
-        self.review_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
-        self.review_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
-        self.review_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeToContents)
-        self.review_table.horizontalHeader().setSectionResizeMode(4, QHeaderView.Stretch)
-        self.review_table.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeToContents)
+        _safe_table_header_call(self.review_table, "horizontal", "setSectionResizeMode", 0, QHeaderView.ResizeToContents)
+        _safe_table_header_call(self.review_table, "horizontal", "setSectionResizeMode", 1, QHeaderView.ResizeToContents)
+        _safe_table_header_call(self.review_table, "horizontal", "setSectionResizeMode", 2, QHeaderView.ResizeToContents)
+        _safe_table_header_call(self.review_table, "horizontal", "setSectionResizeMode", 3, QHeaderView.ResizeToContents)
+        _safe_table_header_call(self.review_table, "horizontal", "setSectionResizeMode", 4, QHeaderView.Stretch)
+        _safe_table_header_call(self.review_table, "horizontal", "setSectionResizeMode", 5, QHeaderView.ResizeToContents)
         self.review_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.review_table.setMinimumHeight(320)
         lay.addWidget(self.review_table, 1)
