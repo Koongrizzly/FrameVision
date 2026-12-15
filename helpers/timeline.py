@@ -496,11 +496,18 @@ class TimelinePanel(QWidget):
         self._table.setHorizontalHeaderLabels(["Section", "Start (s)", "End (s)", "Duration (s)", "Media"])
         self._table.verticalHeader().setVisible(False)
         header = self._table.horizontalHeader()
-        header.setSectionResizeMode(0, QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(1, QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(2, QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(3, QHeaderView.Stretch)
-        header.setSectionResizeMode(4, QHeaderView.Stretch)
+        # Some Qt bindings return a generic QWidget wrapper for the header.
+        # Fall back to the table's default sizing rather than failing startup.
+        resize = getattr(header, "setSectionResizeMode", None)
+        if callable(resize):
+            for column in range(5):
+                resize(column, QHeaderView.ResizeToContents if column < 3 else QHeaderView.Stretch)
+        else:
+            self._table.setColumnWidth(0, 150)
+            self._table.setColumnWidth(1, 100)
+            self._table.setColumnWidth(2, 100)
+            self._table.setColumnWidth(3, 120)
+            self._table.setColumnWidth(4, 240)
         self._table.setSelectionBehavior(QTableWidget.SelectRows)
         self._table.setEditTriggers(QTableWidget.NoEditTriggers)
         layout.addWidget(self._table, 1)

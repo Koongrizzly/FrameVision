@@ -402,36 +402,48 @@ def _is_hf_offline() -> bool:
 
 
 def _find_local_lens_kernel(root: Path) -> Path | None:
-    cache_root = root / "models" / "lens" / "kernels_cache"
-    repo_cache = cache_root / "models--kernels-community--gpt-oss-triton-kernels"
-
+    base = root / "models" / "lens"
     candidates: list[Path] = []
-    snapshots = repo_cache / "snapshots"
-    if snapshots.exists():
-        candidates.extend(sorted(snapshots.glob("*"), key=lambda p: p.stat().st_mtime if p.exists() else 0, reverse=True))
-
-    if cache_root.exists():
-        candidates.extend(
-            sorted(
-                {p.parent for p in cache_root.rglob("metadata.json") if "gpt-oss-triton-kernels" in str(p)},
-                key=lambda p: p.stat().st_mtime if p.exists() else 0,
-                reverse=True,
-            )
-        )
-
+    for cache_root in (base / "kernels_cache", base / "hf_cache", base / "hf_home" / "hub"):
+        snapshots = cache_root / "models--kernels-community--gpt-oss-triton-kernels" / "snapshots"
+        if snapshots.is_dir():
+            candidates.extend(sorted(snapshots.glob("*"), key=lambda p: p.stat().st_mtime, reverse=True))
+        if cache_root.is_dir():
+            candidates.extend(p.parent for p in cache_root.rglob("metadata.json")
+                              if "gpt-oss-triton-kernels" in str(p))
     for candidate in candidates:
-        try:
-            if (candidate / "build").exists() or (candidate / "metadata.json").exists():
-                return candidate
-        except OSError:
-            continue
+        if (candidate / "build").is_dir() or (candidate / "metadata.json").is_file():
+            return candidate
     return None
+
+
+def _patch_lens_hf_http_header() -> None:
+    """Repair the final HF User-Agent, not just the resolver's input argument."""
+    import httpx
+    original = httpx.Client.send
+    if getattr(original, "_lens_hf_header_patch", False):
+        return
+
+    def send(client, request, *args, **kwargs):
+        host = (request.url.host or "").lower()
+        if host == "huggingface.co" or host.endswith(".huggingface.co"):
+            ua = request.headers.get("user-agent", "")
+            if ua.startswith("kernels/") and ua.endswith((" ", "\t", ";")):
+                cleaned = ua.rstrip(" \t;")
+                if cleaned and cleaned != ua:
+                    request.headers["user-agent"] = cleaned
+                    print("Lens HF kernel User-Agent repaired.")
+        return original(client, request, *args, **kwargs)
+
+    send._lens_hf_header_patch = True
+    httpx.Client.send = send
 
 
 def patch_transformers_kernel_trust(root: Path | None = None) -> None:
     try:
         import importlib
 
+        _patch_lens_hf_http_header()
         hub_kernels = importlib.import_module("transformers.integrations.hub_kernels")
         original = getattr(hub_kernels, "get_kernel_hub", None)
         if original is None or getattr(original, "_lens_offline_kernel_patch", False):
@@ -451,6 +463,7 @@ def patch_transformers_kernel_trust(root: Path | None = None) -> None:
                         from kernels import get_local_kernel
                         print(f"Lens kernel local load: {local_kernel}")
                         return get_local_kernel(local_kernel)
+                    print("Lens portable kernel cache not found; checking online resolver." if not _is_hf_offline() else "Lens portable kernel cache not found (offline mode).")
                     if _is_hf_offline():
                         raise FileNotFoundError(
                             "Lens offline kernel cache is missing for "
@@ -569,6 +582,7 @@ class LensResidentEngine:
             pass
 
     def ensure_loaded(self, root: Path, params: dict, log=print):
+        configure_runtime_env(root, offline=bool(params.get("offline", False)))
         import torch
 
         key = self.make_key(root, params)
@@ -776,6 +790,7 @@ class LensGenerationWorker(QThread):
         if bool(self.params.get("keep_model_loaded", False)):
             return RESIDENT_LENS_ENGINE.generate(self.root, self.params, used_seed_emit=self.used_seed.emit, log=print)
 
+        configure_runtime_env(self.root, offline=bool(self.params.get("offline", False)))
         import torch
 
         prompt = self.params["prompt"]

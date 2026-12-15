@@ -17264,30 +17264,8 @@ class AutoMusicSyncWidget(QWidget):
         # Music timeline tab lives in a separate helper module so it can grow
         # without bloating this file too much. Do not wrap this tab in a
         # QScrollArea: the timeline/table must stretch to the full tab height.
-        if TimelinePanel is not None:
-            self.timeline_panel = TimelinePanel(self)
-        else:
-            self.timeline_panel = QWidget(self)
-            tl = QVBoxLayout(self.timeline_panel)
-            lbl = QLabel(
-                "Timeline view will show the analyzed music structure here once available.",
-                self.timeline_panel,
-            )
-            lbl.setWordWrap(True)
-            tl.addWidget(lbl)
-            tl.addStretch(1)
-        try:
-            self.timeline_panel.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        except Exception:
-            pass
-        # The Timeline page is not inserted at startup. Keep the widget explicitly
-        # hidden too: after removeTab(), Qt can leave custom child widgets (notably
-        # video/preview surfaces inside the timeline panel) painted above the next
-        # tab if the page itself is still visible/parented to the tab stack.
-        try:
-            self.timeline_panel.setVisible(False)
-        except Exception:
-            pass
+        # Defer optional timeline construction until a successful analysis.
+        self.timeline_panel = None
         # Keep the normal-workflow Timeline tab hidden until the user analyzes
         # a music track in this session. This avoids showing an empty/stale
         # normal-workflow timeline to users who only use the LTX workflow.
@@ -17315,16 +17293,6 @@ class AutoMusicSyncWidget(QWidget):
         ]
         if getattr(self, "box_planner_bridge", None) is not None:
             self._preset_capture_roots.append(self.box_planner_bridge)
-
-        # Connect mini-timeline actions to this widget (if available)
-        if TimelinePanel is not None and isinstance(self.timeline_panel, TimelinePanel):
-            try:
-                self.timeline_panel.segmentAddRequested.connect(self._on_timeline_add)  # type: ignore[attr-defined]
-                self.timeline_panel.segmentRemoveRequested.connect(self._on_timeline_remove)  # type: ignore[attr-defined]
-                self.timeline_panel.segmentSelected.connect(self._on_timeline_select)  # type: ignore[attr-defined]
-            except Exception:
-                # Never let optional timeline wiring break the main tool.
-                pass
 
         # connections
         btn_a.clicked.connect(self._browse_audio)
@@ -28971,6 +28939,36 @@ class AutoMusicSyncWidget(QWidget):
             finally:
                 self.check_nofx.blockSignals(False)
 
+    def _ensure_music_timeline_panel(self):
+        """Construct the optional timeline only when requested."""
+        if self.timeline_panel is not None:
+            return self.timeline_panel
+        if TimelinePanel is None:
+            return None
+        panel = None
+        try:
+            panel = TimelinePanel(self)
+            panel.hide()
+            panel.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+            panel.segmentAddRequested.connect(self._on_timeline_add)
+            panel.segmentRemoveRequested.connect(self._on_timeline_remove)
+            panel.segmentSelected.connect(self._on_timeline_select)
+            self.timeline_panel = panel
+            return panel
+        except Exception:
+            if panel is not None:
+                panel.hide()
+                panel.deleteLater()
+            try:
+                import traceback
+                log_dir = Path(_musicclip_project_root()) / "logs"
+                log_dir.mkdir(parents=True, exist_ok=True)
+                log_path = log_dir / ("musicclip_timeline_init_" + datetime.now().strftime("%Y%m%d_%H%M%S_%f") + ".log")
+                log_path.write_text(traceback.format_exc(), encoding="utf-8")
+            except Exception:
+                pass
+            return None
+
     def _set_timeline_tab_visible(self, visible: bool, clear_panel: bool = False) -> None:
         """Show/hide the normal-workflow Timeline tab.
 
@@ -28985,7 +28983,13 @@ class AutoMusicSyncWidget(QWidget):
         try:
             panel = getattr(self, "timeline_panel", None)
             tabs = getattr(self, "tabs", None)
-            if panel is None or tabs is None:
+            if tabs is None:
+                return
+            if visible and panel is None:
+                panel = self._ensure_music_timeline_panel()
+            if panel is None:
+                self._timeline_tab_visible = False
+                self.btn_check_timeline.hide()
                 return
 
             index = tabs.indexOf(panel)
