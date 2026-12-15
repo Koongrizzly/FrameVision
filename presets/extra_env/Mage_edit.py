@@ -110,7 +110,7 @@ EXPECTED_TORCH_PREFIX = "2.10.0+cu130"
 EXPECTED_TORCHVISION_PREFIX = "0.25.0+cu130"
 EXPECTED_CUDA_RUNTIME = "13.0"
 EXPECTED_FLASH_ATTN_PREFIX = "2.8.3"
-INSTALLER_REVISION = "4.0-three-model-selection"
+INSTALLER_REVISION = "4.1-mirror-fast-reuse"
 
 MIN_MODEL_WEIGHT_BYTES = 1_000_000_000
 MIN_FREE_BYTES = 25 * 1024**3
@@ -234,6 +234,8 @@ def find_conda(root: Path) -> Optional[Path]:
     if os.name == "nt":
         candidates.extend(
             [
+                root / "environments" / "miniconda3" / "Scripts" / "conda.exe",
+                root / "environments" / "miniconda3" / "condabin" / "conda.bat",
                 root / "_miniconda" / "Scripts" / "conda.exe",
                 root / "_miniconda" / "condabin" / "conda.bat",
                 root / "_miniconda3" / "Scripts" / "conda.exe",
@@ -247,6 +249,7 @@ def find_conda(root: Path) -> Optional[Path]:
     else:
         candidates.extend(
             [
+                root / "environments" / "miniconda3" / "bin" / "conda",
                 root / "_miniconda" / "bin" / "conda",
                 root / "_miniconda3" / "bin" / "conda",
                 root / "miniconda3" / "bin" / "conda",
@@ -354,13 +357,6 @@ def create_or_repair_env(
     *,
     recreate: bool = False,
 ) -> Path:
-    conda = find_conda(root)
-    if not conda:
-        raise RuntimeError(
-            "Conda was not found. Expected FrameVision's root-local Miniconda, "
-            "CONDA_EXE, or conda on PATH."
-        )
-
     existing = find_existing_env_python(env_path)
     if existing and not recreate:
         version = environment_python_version(existing, root)
@@ -386,6 +382,13 @@ def create_or_repair_env(
             "It will be recreated; models and repository are untouched.",
         )
         recreate = True
+
+    conda = find_conda(root)
+    if not conda:
+        raise RuntimeError(
+            "Conda was not found. Expected FrameVision's root-local Miniconda, "
+            "CONDA_EXE, or conda on PATH."
+        )
 
     if env_path.exists() and recreate:
         shutil.rmtree(env_path)
@@ -1013,22 +1016,36 @@ def ensure_model(
 
     check_free_space(root / MODEL_ROOT_RELATIVE)
     model_path.mkdir(parents=True, exist_ok=True)
+    mirror = "SceneWorks/" + str(spec["folder"])
     code = f"""
-from huggingface_hub import snapshot_download
+from huggingface_hub import HfApi, snapshot_download
+from huggingface_hub.errors import HfHubHTTPError
+from pathlib import Path
+import json
+api = HfApi()
+source = {repo_id!r}
+try:
+    info = api.model_info(source)
+except HfHubHTTPError as exc:
+    if getattr(exc.response, "status_code", None) not in (401, 403, 404):
+        raise
+    print("[WARN] Official checkpoint unavailable; trying public mirror: " + {mirror!r}, flush=True)
+    source = {mirror!r}
+    info = api.model_info(source, token=False)
+patterns = ["model_index.json", "scheduler/*", "text_encoder/*", "transformer/*",
+            "vae/*", "tokenizer/*", "tokenizer_2/*", "processor/*", "LICENSE", "README.md"]
+print("[DOWNLOADING] " + source + " revision " + str(info.sha), flush=True)
 path = snapshot_download(
-    repo_id={repo_id!r},
-    local_dir={str(model_path)!r},
-    max_workers=4,
+    repo_id=source, revision=info.sha,
+    local_dir={str(model_path)!r}, max_workers=4,
+    allow_patterns=patterns,
+    token=False if source == {mirror!r} else None,
 )
+Path(path, "framevision_download_source.json").write_text(json.dumps({{"repo_id": source, "revision": info.sha}}, indent=2), encoding="utf-8")
 print(path)
 """
-    status("DOWNLOADING", f"Complete {repo_id} repository into {model_path}")
-    run(
-        [python, "-c", code],
-        cwd=root,
-        env=portable_env(root),
-        check=True,
-    )
+    status("DOWNLOADING", f"Checking official checkpoint and public mirror for {label}")
+    run([python, "-c", code], cwd=root, env=portable_env(root), check=True)
     if not model_is_complete(model_path):
         raise RuntimeError(
             "Hugging Face download finished, but required Mage model files are "
@@ -1423,6 +1440,7 @@ def main() -> int:
     parser.add_argument("--skip-model-downloads", action="store_true")
     parser.add_argument("--skip-repo-download", action="store_true")
     parser.add_argument("--skip-deps", action="store_true")
+    parser.add_argument("--force-deps", action="store_true", help="Force full dependency repair even if existing environment passes checks")
     parser.add_argument("--update-repo", action="store_true")
     parser.add_argument("--danger-recreate-env", action="store_true")
     parser.add_argument(
@@ -1494,7 +1512,16 @@ def main() -> int:
 
         python = create_or_repair_env(root, env_path, recreate=args.danger_recreate_env)
 
-        if args.skip_deps:
+        healthy = False
+        if not (args.skip_deps or args.danger_recreate_env or args.update_repo or args.force_deps):
+            status("OK", "Checking existing shared environment before installing dependencies")
+            try:
+                healthy = verify_runtime(python, root, repo, [], "flash2") == 0
+            except Exception as exc:
+                status("WARN", f"Existing environment check failed: {exc}")
+        if healthy:
+            status("SKIPPED", "Existing environment is healthy; no dependency reinstall needed")
+        elif args.skip_deps:
             status("SKIPPED", "Dependency installation skipped")
         else:
             install_dependencies(python, root, repo)
