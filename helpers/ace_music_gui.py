@@ -1,7 +1,3 @@
-"""FrameVision ACE Music V1 Flash GUI (first standalone integration).
-Uses upstream CLI and its local service; does not embed a web browser or custom queue.
-FrameVision may later replace launch_generation() with its existing queue adapter.
-"""
 from __future__ import annotations
 
 import json
@@ -17,9 +13,22 @@ from pathlib import Path
 from PySide6.QtCore import QProcess, Qt, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QFormLayout,
-    QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox,
-    QPushButton, QScrollArea, QSpinBox, QTextEdit, QVBoxLayout, QWidget,
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QFormLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QPushButton,
+    QScrollArea,
+    QSpinBox,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
 )
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -36,27 +45,17 @@ INSTALLER = ROOT / "presets" / "extra_env" / "install_ace_music.bat"
 
 def environment():
     env = dict(os.environ)
-    env.update({
-        "ACEMUSIC_RUNTIME_DIR": str(ROOT / "environments" / "fv_ace_music"),
-        "XDG_CONFIG_HOME": str(SAVE_DIR / "ace_music_config"),
-        "HF_HOME": str(ROOT / "models" / ".hf_cache"),
-        "HF_HUB_CACHE": str(ROOT / "models" / ".hf_cache" / "hub"),
-        "UV_CACHE_DIR": str(ROOT / "environments" / ".uv_cache"),
-        "PIP_CACHE_DIR": str(ROOT / "environments" / ".pip_cache"),
-    })
+    env.update(
+        {
+            "ACEMUSIC_RUNTIME_DIR": str(ROOT / "environments" / "fv_ace_music"),
+            "XDG_CONFIG_HOME": str(SAVE_DIR / "ace_music_config"),
+            "HF_HOME": str(ROOT / "models" / ".hf_cache"),
+            "HF_HUB_CACHE": str(ROOT / "models" / ".hf_cache" / "hub"),
+            "UV_CACHE_DIR": str(ROOT / "environments" / ".uv_cache"),
+            "PIP_CACHE_DIR": str(ROOT / "environments" / ".pip_cache"),
+        }
+    )
     return env
-
-
-def generation_command(prompt, lyrics, duration, seed, file_path, score=False):
-    """Return upstream-supported CLI arguments; usable by FrameVision's queue worker."""
-    args = ["run", prompt, "--duration", str(duration), "--seed", str(seed),
-            "-o", str(file_path), "--json"]
-    if lyrics:
-        args.extend(["--lyrics-file", str(lyrics)])
-    if score:
-        args.append("--abc")
-    return args
-
 
 
 FLASH_PRESETS = SAVE_DIR / "aceflashpresets"
@@ -68,9 +67,20 @@ LEGACY_PRESETS = SAVE_DIR / "ace15presets"
 def flash_payload(data):
     prompt = str(data.get("prompt", data.get("caption", "")) or "").strip()
     extras = []
-    for key, label in (("bpm", "BPM"), ("timesignature", "Time signature"), ("keyscale", "Key"), ("vocal_language", "Vocal language")):
+    for key, label in (
+        ("bpm", "BPM"),
+        ("timesignature", "Time signature"),
+        ("keyscale", "Key"),
+        ("vocal_language", "Vocal language"),
+    ):
         val = data.get(key)
-        if val is not None and str(val).strip().lower() not in ("", "0", "auto", "none", "-1"):
+        if val is not None and str(val).strip().lower() not in (
+            "",
+            "0",
+            "auto",
+            "none",
+            "-1",
+        ):
             if key == "bpm":
                 if not re.search(r"\b\d+(?:\.\d+)?\s*bpm\b", prompt, re.I):
                     extras.append(f"{val} BPM")
@@ -78,14 +88,21 @@ def flash_payload(data):
                 extras.append(f"{label}: {val}")
     if extras:
         prompt = ". ".join(filter(None, (prompt.rstrip(". "), ", ".join(extras)))) + "."
-    result = {"prompt": prompt}
+    result = {
+        "prompt": prompt,
+        **(
+            {"musical": data["musical"]}
+            if isinstance(data.get("musical"), dict)
+            else {}
+        ),
+    }
     if "instrumental" in data:
         result["instrumental"] = bool(data["instrumental"])
     if "duration" in data:
         try:
             duration = int(float(data["duration"]))
             if duration > 0:
-                result["duration"] = max(15, min(600, duration))
+                result["duration"] = max(1, min(600, duration))
         except (ValueError, TypeError, OverflowError):
             pass
     return result
@@ -94,14 +111,22 @@ def flash_payload(data):
 def flash_genres(data):
     if not isinstance(data, dict) or not isinstance(data.get("genres"), dict):
         raise ValueError("Invalid genre library")
-    return {"version": 1, "genres": {g: {"subgenres": {n: flash_payload(v) for n,v in gd["subgenres"].items()}} for g,gd in data["genres"].items()}}
+    return {
+        "version": 1,
+        "genres": {
+            g: {"subgenres": {n: flash_payload(v) for n, v in gd["subgenres"].items()}}
+            for g, gd in data["genres"].items()
+        },
+    }
 
 
 def flash_lyrics(data):
     if not isinstance(data, dict):
         raise ValueError("Invalid lyrics library")
     entries = data.get("lyrics", data)
-    if not isinstance(entries, dict) or not all(isinstance(v, str) for v in entries.values()):
+    if not isinstance(entries, dict) or not all(
+        isinstance(v, str) for v in entries.values()
+    ):
         raise ValueError("Invalid lyrics entries")
     return {"version": 1, "lyrics": entries}
 
@@ -117,14 +142,94 @@ def read_library(path, legacy, convert, default):
     if path.exists():
         original = json.loads(path.read_text(encoding="utf-8-sig"))
         clean = convert(original)
-        if clean != original:
-            write_library(path, clean)
         return clean
-    data = convert(json.loads(legacy.read_text(encoding="utf-8-sig"))) if legacy.exists() else default
+    data = (
+        convert(json.loads(legacy.read_text(encoding="utf-8-sig")))
+        if legacy.exists()
+        else default
+    )
     write_library(path, data)
     return data
 
-DEFAULT_GENRES = {'version': 1, 'genres': {'EDM': {'subgenres': {'Progressive House': {'backend': 'vllm', 'device': 'auto', 'caption': 'Uplifting progressive house anthem at 128 BPM with bright plucks, driving four-on-the-floor kick, rolling bass, and airy female vocal chops. Big build with risers into a euphoric drop. Clean club mix, wide stereo pads, punchy drums.', 'timesignature': '4', 'thinking': False, 'use_cot_caption': False, 'use_cot_language': False, 'use_cot_metas': False, 'main_model_path': 'acestep-v15-base', 'lm_model_path': 'acestep-5Hz-lm-4B', 'instrumental': False, 'use_cot_lyrics': False, 'lm_negative_prompt': 'lofi, jazz, acoustic, orchestral, ambient drone'}, 'Deep House': {'backend': 'vllm', 'device': 'auto', 'caption': 'Warm deep house groove at 122 BPM with round sub-bass, shuffled hats, silky Rhodes chords, subtle vinyl texture, and a late-night underground vibe. Minimal vocals, tasteful reverb, tight mix.', 'timesignature': '4', 'thinking': False, 'use_cot_caption': False, 'use_cot_language': False, 'use_cot_metas': False, 'main_model_path': 'acestep-v15-base', 'lm_model_path': 'acestep-5Hz-lm-4B', 'instrumental': False, 'use_cot_lyrics': False, 'lm_negative_prompt': 'trap, dubstep, heavy distortion, screech leads'}}}, 'Rock': {'subgenres': {'Alt Rock': {'backend': 'vllm', 'device': 'auto', 'caption': 'Energetic alternative rock track with crunchy guitars, steady live drums, and a catchy hook. Modern mix, tight low end, wide choruses, slightly gritty male vocal.', 'timesignature': '4', 'thinking': True, 'use_cot_caption': True, 'use_cot_language': True, 'use_cot_metas': True, 'main_model_path': 'acestep-v15-base', 'lm_model_path': 'acestep-5Hz-lm-4B', 'instrumental': False, 'use_cot_lyrics': False, 'lm_negative_prompt': 'EDM, four-on-the-floor club kick, synthwave'}}}, 'Reggae': {'subgenres': {'Roots Reggae': {'backend': 'vllm', 'device': 'auto', 'caption': 'Classic roots reggae groove with offbeat guitar skank, warm organ bubble, steady one-drop drum feel, and deep melodic bass. Positive conscious vibe, sunny mix, relaxed tempo.', 'timesignature': '4', 'thinking': False, 'use_cot_caption': False, 'use_cot_language': False, 'use_cot_metas': False, 'main_model_path': 'acestep-v15-base', 'lm_model_path': 'acestep-5Hz-lm-4B', 'instrumental': False, 'use_cot_lyrics': False, 'lm_negative_prompt': 'metal, harsh screaming, aggressive distortion'}}}}}
+
+DEFAULT_GENRES = {
+    "version": 1,
+    "genres": {
+        "EDM": {
+            "subgenres": {
+                "Progressive House": {
+                    "backend": "vllm",
+                    "device": "auto",
+                    "caption": "Uplifting progressive house anthem at 128 BPM with bright plucks, driving four-on-the-floor kick, rolling bass, and airy female vocal chops. Big build with risers into a euphoric drop. Clean club mix, wide stereo pads, punchy drums.",
+                    "timesignature": "4",
+                    "thinking": False,
+                    "use_cot_caption": False,
+                    "use_cot_language": False,
+                    "use_cot_metas": False,
+                    "main_model_path": "acestep-v15-base",
+                    "lm_model_path": "acestep-5Hz-lm-4B",
+                    "instrumental": False,
+                    "use_cot_lyrics": False,
+                    "lm_negative_prompt": "lofi, jazz, acoustic, orchestral, ambient drone",
+                },
+                "Deep House": {
+                    "backend": "vllm",
+                    "device": "auto",
+                    "caption": "Warm deep house groove at 122 BPM with round sub-bass, shuffled hats, silky Rhodes chords, subtle vinyl texture, and a late-night underground vibe. Minimal vocals, tasteful reverb, tight mix.",
+                    "timesignature": "4",
+                    "thinking": False,
+                    "use_cot_caption": False,
+                    "use_cot_language": False,
+                    "use_cot_metas": False,
+                    "main_model_path": "acestep-v15-base",
+                    "lm_model_path": "acestep-5Hz-lm-4B",
+                    "instrumental": False,
+                    "use_cot_lyrics": False,
+                    "lm_negative_prompt": "trap, dubstep, heavy distortion, screech leads",
+                },
+            }
+        },
+        "Rock": {
+            "subgenres": {
+                "Alt Rock": {
+                    "backend": "vllm",
+                    "device": "auto",
+                    "caption": "Energetic alternative rock track with crunchy guitars, steady live drums, and a catchy hook. Modern mix, tight low end, wide choruses, slightly gritty male vocal.",
+                    "timesignature": "4",
+                    "thinking": True,
+                    "use_cot_caption": True,
+                    "use_cot_language": True,
+                    "use_cot_metas": True,
+                    "main_model_path": "acestep-v15-base",
+                    "lm_model_path": "acestep-5Hz-lm-4B",
+                    "instrumental": False,
+                    "use_cot_lyrics": False,
+                    "lm_negative_prompt": "EDM, four-on-the-floor club kick, synthwave",
+                }
+            }
+        },
+        "Reggae": {
+            "subgenres": {
+                "Roots Reggae": {
+                    "backend": "vllm",
+                    "device": "auto",
+                    "caption": "Classic roots reggae groove with offbeat guitar skank, warm organ bubble, steady one-drop drum feel, and deep melodic bass. Positive conscious vibe, sunny mix, relaxed tempo.",
+                    "timesignature": "4",
+                    "thinking": False,
+                    "use_cot_caption": False,
+                    "use_cot_language": False,
+                    "use_cot_metas": False,
+                    "main_model_path": "acestep-v15-base",
+                    "lm_model_path": "acestep-5Hz-lm-4B",
+                    "instrumental": False,
+                    "use_cot_lyrics": False,
+                    "lm_negative_prompt": "metal, harsh screaming, aggressive distortion",
+                }
+            }
+        },
+    },
+}
+
 
 class PresetManagerDialog(QtWidgets.QDialog):
     """ACE Music Flash Preset Manager popup."""
@@ -182,6 +287,39 @@ class PresetManagerDialog(QtWidgets.QDialog):
         self.btn_edit.clicked.connect(self._edit_preset)
         self.btn_close.clicked.connect(self.accept)
         btn_apply = QtWidgets.QPushButton("Apply preset")
+        self.lst_genres.setToolTip(
+            _help_text(
+                "Choose a genre to narrow the preset list. All shows every saved style."
+            )
+        )
+        self.lst_presets.setToolTip(
+            _help_text(
+                "Select a style to edit it or double-click to apply it to Create."
+            )
+        )
+        self.btn_add.setToolTip(
+            _help_text(
+                "Save the current description and musical settings as a named genre preset. Save lyrics separately."
+            )
+        )
+        self.btn_remove.setToolTip(
+            _help_text(
+                "Remove the selected preset from your collection after confirmation. Saved songs are unaffected."
+            )
+        )
+        self.btn_edit.setToolTip(
+            _help_text(
+                "Rename or move the selected preset, edit its JSON, or replace its settings from Create."
+            )
+        )
+        self.btn_close.setToolTip(
+            _help_text("Return to Create. Changes already saved to presets are kept.")
+        )
+        btn_apply.setToolTip(
+            _help_text(
+                "Copy the selected description and musical settings into Create. Your lyrics stay in place."
+            )
+        )
         btn_apply.clicked.connect(self._apply_selected_preset)
         row.addWidget(btn_apply)
         row.addWidget(self.btn_add)
@@ -242,7 +380,7 @@ class PresetManagerDialog(QtWidgets.QDialog):
             return
 
         self.lbl_right.setText(f"Subgenres / Presets ({gk})")
-        subs = ((genres.get(gk) or {}).get("subgenres") or {})
+        subs = (genres.get(gk) or {}).get("subgenres") or {}
         for sname in sorted(subs.keys(), key=lambda s: s.lower()):
             it = QtWidgets.QListWidgetItem(sname)
             it.setData(QtCore.Qt.UserRole, {"genre": gk, "subgenre": sname})
@@ -261,7 +399,9 @@ class PresetManagerDialog(QtWidgets.QDialog):
 
     def _add_preset(self):
         # Ask for genre
-        genre, ok = QtWidgets.QInputDialog.getText(self, "Add to presets", "What genre?")
+        genre, ok = QtWidgets.QInputDialog.getText(
+            self, "Add to presets", "What genre?"
+        )
         if not ok:
             return
         genre = (genre or "").strip()
@@ -269,7 +409,9 @@ class PresetManagerDialog(QtWidgets.QDialog):
             return
 
         # Ask for subgenre
-        sub, ok = QtWidgets.QInputDialog.getText(self, "Add to presets", "What subgenre?")
+        sub, ok = QtWidgets.QInputDialog.getText(
+            self, "Add to presets", "What subgenre?"
+        )
         if not ok:
             return
         sub = (sub or "").strip()
@@ -281,7 +423,13 @@ class PresetManagerDialog(QtWidgets.QDialog):
         subs = gd.setdefault("subgenres", {})
 
         payload = self._mw._flash_current_preset_payload()
-        if sub in subs and QtWidgets.QMessageBox.question(self, "Overwrite preset?", f"Replace '{genre} / {sub}'?") != QtWidgets.QMessageBox.Yes:
+        if (
+            sub in subs
+            and QtWidgets.QMessageBox.question(
+                self, "Overwrite preset?", f"Replace '{genre} / {sub}'?"
+            )
+            != QtWidgets.QMessageBox.Yes
+        ):
             return
         subs[sub] = payload
         self._mw._flash_preset_mgr_save(self._path, self._data)
@@ -305,17 +453,22 @@ class PresetManagerDialog(QtWidgets.QDialog):
     def _remove_preset(self):
         pair = self._get_selected_pair()
         if not pair:
-            QtWidgets.QMessageBox.information(self, "Remove", "Select a preset (subgenre) on the right to remove.")
+            QtWidgets.QMessageBox.information(
+                self, "Remove", "Select a preset (subgenre) on the right to remove."
+            )
             return
         g, s = pair
 
-        if QtWidgets.QMessageBox.question(
-            self,
-            "Confirm removal",
-            f"Remove preset '{g} / {s}'?",
-            QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
-            QtWidgets.QMessageBox.No,
-        ) != QtWidgets.QMessageBox.Yes:
+        if (
+            QtWidgets.QMessageBox.question(
+                self,
+                "Confirm removal",
+                f"Remove preset '{g} / {s}'?",
+                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
+                QtWidgets.QMessageBox.No,
+            )
+            != QtWidgets.QMessageBox.Yes
+        ):
             return
 
         genres = self._data.setdefault("genres", {})
@@ -327,13 +480,16 @@ class PresetManagerDialog(QtWidgets.QDialog):
 
         # If genre has 0 subgenres, ask whether to remove it too.
         if not subs:
-            if QtWidgets.QMessageBox.question(
-                self,
-                "Remove genre?",
-                f"'{g}' now has 0 presets. Remove this genre too?",
-                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
-                QtWidgets.QMessageBox.No,
-            ) == QtWidgets.QMessageBox.Yes:
+            if (
+                QtWidgets.QMessageBox.question(
+                    self,
+                    "Remove genre?",
+                    f"'{g}' now has 0 presets. Remove this genre too?",
+                    QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
+                    QtWidgets.QMessageBox.No,
+                )
+                == QtWidgets.QMessageBox.Yes
+            ):
                 genres.pop(g, None)
             else:
                 genres[g] = gd
@@ -349,11 +505,13 @@ class PresetManagerDialog(QtWidgets.QDialog):
     def _edit_preset(self):
         pair = self._get_selected_pair()
         if not pair:
-            QtWidgets.QMessageBox.information(self, "Edit", "Select a preset (subgenre) on the right to edit.")
+            QtWidgets.QMessageBox.information(
+                self, "Edit", "Select a preset (subgenre) on the right to edit."
+            )
             return
         g, s = pair
         genres = self._data.setdefault("genres", {})
-        pd = (((genres.get(g) or {}).get("subgenres") or {}).get(s) or {})
+        pd = ((genres.get(g) or {}).get("subgenres") or {}).get(s) or {}
 
         dlg = QtWidgets.QDialog(self)
         dlg.setWindowTitle(f"Edit preset — {g} / {s}")
@@ -372,12 +530,37 @@ class PresetManagerDialog(QtWidgets.QDialog):
         txt.setToolTip("Edit this preset JSON. It must remain a JSON object.")
         ly.addWidget(txt, 1)
 
-        chk_overwrite = QtWidgets.QCheckBox("Overwrite settings with current UI state (instead of the JSON above)")
+        chk_overwrite = QtWidgets.QCheckBox(
+            "Overwrite settings with current UI state (instead of the JSON above)"
+        )
         ly.addWidget(chk_overwrite)
 
         row = QtWidgets.QHBoxLayout()
         btn_ok = QtWidgets.QPushButton("Save")
         btn_cancel = QtWidgets.QPushButton("Cancel")
+        ed_genre.setToolTip(
+            _help_text(
+                "Choose the group where the preset will appear. Changing the name moves this preset."
+            )
+        )
+        ed_sub.setToolTip(
+            _help_text(
+                "Name this style within its genre. Change the name to rename the preset."
+            )
+        )
+        chk_overwrite.setToolTip(
+            _help_text(
+                "Use the current Create settings instead of the JSON shown here when saving. Default: Off."
+            )
+        )
+        btn_ok.setToolTip(
+            _help_text("Save changes to this named preset in your genre library.")
+        )
+        btn_cancel.setToolTip(
+            _help_text(
+                "Discard edits made in this window and return to the preset list."
+            )
+        )
         row.addStretch(1)
         row.addWidget(btn_ok)
         row.addWidget(btn_cancel)
@@ -387,7 +570,9 @@ class PresetManagerDialog(QtWidgets.QDialog):
             new_g = ed_genre.text().strip()
             new_s = ed_sub.text().strip()
             if not new_g or not new_s:
-                QtWidgets.QMessageBox.warning(dlg, "Invalid", "Genre and Subgenre cannot be empty.")
+                QtWidgets.QMessageBox.warning(
+                    dlg, "Invalid", "Genre and Subgenre cannot be empty."
+                )
                 return
 
             if chk_overwrite.isChecked():
@@ -398,11 +583,21 @@ class PresetManagerDialog(QtWidgets.QDialog):
                     if not isinstance(new_pd, dict):
                         raise ValueError("Preset JSON must be an object")
                 except Exception as e:
-                    QtWidgets.QMessageBox.warning(dlg, "Invalid JSON", f"Cannot parse preset JSON: {e}")
+                    QtWidgets.QMessageBox.warning(
+                        dlg, "Invalid JSON", f"Cannot parse preset JSON: {e}"
+                    )
                     return
 
-            if (new_g, new_s) != (g, s) and new_s in ((genres.get(new_g) or {}).get("subgenres") or {}):
-                if QtWidgets.QMessageBox.question(dlg, "Overwrite preset?", f"Replace '{new_g} / {new_s}'?") != QtWidgets.QMessageBox.Yes:
+            genres = self._data.setdefault("genres", {})
+            if (new_g, new_s) != (g, s) and new_s in (
+                (genres.get(new_g) or {}).get("subgenres") or {}
+            ):
+                if (
+                    QtWidgets.QMessageBox.question(
+                        dlg, "Overwrite preset?", f"Replace '{new_g} / {new_s}'?"
+                    )
+                    != QtWidgets.QMessageBox.Yes
+                ):
                     return
             new_pd = flash_payload(new_pd)
             # Remove old
@@ -448,16 +643,19 @@ class PresetManagerDialog(QtWidgets.QDialog):
             return
         g, s = pair
         genres = self._genres_dict()
-        pd = (((genres.get(g) or {}).get("subgenres") or {}).get(s) or {})
+        pd = ((genres.get(g) or {}).get("subgenres") or {}).get(s) or {}
         if not pd:
             return
-        if QtWidgets.QMessageBox.question(
-            self,
-            "Apply preset",
-            f"Apply preset '{g} / {s}' to the current UI?",
-            QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
-            QtWidgets.QMessageBox.Yes,
-        ) != QtWidgets.QMessageBox.Yes:
+        if (
+            QtWidgets.QMessageBox.question(
+                self,
+                "Apply preset",
+                f"Apply preset '{g} / {s}' to the current UI?",
+                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
+                QtWidgets.QMessageBox.Yes,
+            )
+            != QtWidgets.QMessageBox.Yes
+        ):
             return
         # Remember which preset the user applied, so we can name outputs nicely.
         try:
@@ -466,6 +664,7 @@ class PresetManagerDialog(QtWidgets.QDialog):
         except Exception:
             pass
         self._mw._flash_apply_preset_payload(pd)
+
 
 class LyricsManagerDialog(QtWidgets.QDialog):
     """Saved Lyrics manager for ACE Music Flash.
@@ -497,7 +696,9 @@ class LyricsManagerDialog(QtWidgets.QDialog):
         left_l.setContentsMargins(0, 0, 0, 0)
         left_l.setSpacing(8)
         self.lst = QtWidgets.QListWidget()
-        self.lst.setToolTip("Saved lyric names")
+        self.lst.setToolTip(
+            "Select lyrics to edit them. Double-click to use them on Create."
+        )
         left_l.addWidget(QtWidgets.QLabel("Saved"))
         left_l.addWidget(self.lst, 1)
 
@@ -529,10 +730,43 @@ class LyricsManagerDialog(QtWidgets.QDialog):
         btn_row = QtWidgets.QHBoxLayout()
         self.btn_save = QtWidgets.QPushButton("Save")
         self.btn_use = QtWidgets.QPushButton("Use in main UI")
+        self.ed_name.setToolTip(
+            _help_text(
+                "Name this entry. Changing a selected entry’s name and saving renames it."
+            )
+        )
+        self.ed_text.setToolTip(
+            _help_text(
+                "Edit the words here. Save updates the collection. Use in main UI copies the text to Create."
+            )
+        )
+        self.btn_save.setToolTip(
+            _help_text(
+                "Store these words under the name above. Editing a selected entry updates that entry."
+            )
+        )
+        self.btn_new.setToolTip(
+            _help_text(
+                "Clear the editor to start a separate entry. Save any edits first."
+            )
+        )
+        self.btn_delete.setToolTip(
+            _help_text(
+                "Delete the selected lyrics from your saved collection after confirmation."
+            )
+        )
+        self.btn_use.setToolTip(
+            _help_text(
+                "Copy the edited words into Create without saving changes to the collection."
+            )
+        )
         self.btn_close = QtWidgets.QPushButton("Close")
         btn_row.addWidget(self.btn_save)
         btn_row.addWidget(self.btn_use)
         btn_row.addStretch(1)
+        self.btn_close.setToolTip(
+            "Return to Create without copying the editor text. Unsaved edits are discarded."
+        )
         btn_row.addWidget(self.btn_close)
         right_l.addLayout(btn_row)
 
@@ -560,7 +794,9 @@ class LyricsManagerDialog(QtWidgets.QDialog):
         self._data["version"] = int(self._data.get("version", 1) or 1)
         self._data["lyrics"] = dict(m)
 
-    def _refresh_list(self, select_first: bool = False, select_name: str | None = None) -> None:
+    def _refresh_list(
+        self, select_first: bool = False, select_name: str | None = None
+    ) -> None:
         self.lst.blockSignals(True)
         try:
             self.lst.clear()
@@ -581,11 +817,13 @@ class LyricsManagerDialog(QtWidgets.QDialog):
             self.ed_name.setText("")
             self.ed_text.setPlainText("")
 
-    def _on_select(self, cur: QtWidgets.QListWidgetItem, prev: QtWidgets.QListWidgetItem):
+    def _on_select(
+        self, cur: QtWidgets.QListWidgetItem, prev: QtWidgets.QListWidgetItem
+    ):
         if not cur:
             return
         name = cur.text().strip()
-        text = (self._lyrics_map().get(name) or "")
+        text = self._lyrics_map().get(name) or ""
         self.ed_name.setText(name)
         self.ed_text.setPlainText(text)
 
@@ -621,7 +859,11 @@ class LyricsManagerDialog(QtWidgets.QDialog):
 
     def _save(self):
         name = self.ed_name.text().strip()
-        text = self.ed_text.toPlainText().rstrip() + "\n" if self.ed_text.toPlainText().rstrip() else ""
+        text = (
+            self.ed_text.toPlainText().rstrip() + "\n"
+            if self.ed_text.toPlainText().rstrip()
+            else ""
+        )
         if not name:
             QtWidgets.QMessageBox.warning(self, "Name required", "Please enter a name.")
             return
@@ -629,9 +871,16 @@ class LyricsManagerDialog(QtWidgets.QDialog):
         m = self._lyrics_map()
 
         # Handle rename: if a different item is selected, and the new name differs.
-        selected = self.lst.currentItem().text().strip() if self.lst.currentItem() else ""
+        selected = (
+            self.lst.currentItem().text().strip() if self.lst.currentItem() else ""
+        )
         if name in m and name != selected:
-            if QtWidgets.QMessageBox.question(self, "Overwrite lyrics?", f"Replace '{name}'?") != QtWidgets.QMessageBox.Yes:
+            if (
+                QtWidgets.QMessageBox.question(
+                    self, "Overwrite lyrics?", f"Replace '{name}'?"
+                )
+                != QtWidgets.QMessageBox.Yes
+            ):
                 return
         if selected and selected != name and selected in m:
             del m[selected]
@@ -648,162 +897,1248 @@ class LyricsManagerDialog(QtWidgets.QDialog):
         self.accept()
 
 
+from PySide6 import QtGui
+from PySide6.QtWidgets import (
+    QDoubleSpinBox,
+    QFileDialog,
+    QTabWidget,
+    QPlainTextEdit,
+    QSlider,
+)
+from concurrent.futures import ThreadPoolExecutor
+import uuid, time, subprocess, array, shutil
+
+MARKER = BIN.parent / "queue_resident.json"
+
+
+def read_json(p):
+    try:
+        data = json.loads(p.read_text(encoding="utf-8-sig"))
+        return data if isinstance(data, dict) else {}
+    except (ValueError, OSError):
+        return {}
+
+
+def project_path(value):
+    return ROOT / Path(value)
+
+
+def service_url():
+    address = read_json(MARKER).get("preview", {}).get("base", "")
+    if not re.fullmatch(r"http://127[.]0[.]0[.]1:[0-9]{1,5}", address):
+        raise RuntimeError("No active Flash service in the queue.")
+    return address
+
+
+def preview_get(base, route):
+    from urllib.request import build_opener, ProxyHandler
+
+    if not re.fullmatch(r"http://127[.]0[.]0[.]1:[0-9]{1,5}", base):
+        raise ValueError("Invalid local service address")
+    with build_opener(ProxyHandler({})).open(
+        base + "/api/" + route, timeout=10
+    ) as response:
+        payload = response.read()
+    return payload if "/pcm?" in route else json.loads(payload)
+
+
+try:
+    from PySide6 import QtMultimedia as M
+except ImportError:
+    M = None
+
+
+class Wave(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.setFixedHeight(31)
+        self.peaks = []
+        self.pos = 0
+        self.total = 1
+
+    def paintEvent(self, event):
+        p = QtGui.QPainter(self)
+        p.setPen(self.palette().mid().color())
+        p.drawLine(0, 15, self.width(), 15)
+        dx = self.width() / max(1, self.total * 10, len(self.peaks))
+        for x in range(0, self.width(), 3):
+            part = self.peaks[int(x / dx) : max(int(x / dx) + 1, int((x + 3) / dx))]
+            if not part:
+                break
+            h = min(15, int(max(part) * 19) + 1)
+            p.setPen(
+                QtGui.QPen(
+                    (
+                        self.palette().highlight().color()
+                        if x < self.pos * 10 * dx
+                        else self.palette().text().color()
+                    ),
+                    2,
+                )
+            )
+            p.drawLine(x, 15 - h, x, 15 + h)
+
+
+def row(*items):
+    w = QWidget()
+    l = QHBoxLayout(w)
+    l.setContentsMargins(0, 0, 0, 0)
+    for i in items:
+        if i is None:
+            l.addStretch()
+        else:
+            l.addWidget(QLabel(i) if isinstance(i, str) else i)
+    return w
+
+
+# Keep help local. Opening or hovering a control never starts a service.
+_ACTION_HELP = {
+    "Queue model load": "Queue a warm-up without making a song. Use it while writing lyrics so the first take can start sooner. Normally you can skip this: Flash loads automatically when a song runs. It uses VRAM until unloaded or another engine needs it.",
+    "Queue unload": "Ask FrameVision to free Flash’s GPU memory when this job reaches the front of the queue. It won’t interrupt a running song. The next Flash job will load the models again.",
+    "Benchmark": "Queue ACE’s speed test. It uses the GPU to render test tracks and saves a Markdown report in your output folder. Your current song is not used.",
+    "ACE library ↗": "Open the running ACE service in your browser to browse saved songs and scores. If Flash is idle and unloaded, queue a model load first.",
+    "Service details": "View the running service’s backend, precision, model loading times and sampling defaults. Useful for investigating slow starts. Requires loaded models.",
+    "Open logs": "Open the ACE diagnostic folder in Explorer. Check the newest queue log if loading or generation fails.",
+    "Refresh": "Check the version of the installed ACE executable again. This does not download an update.",
+    "Install / update": "After confirmation, open the existing external ACE installer. It can replace the ACE executable and environment. Finish active jobs first.",
+    "Install SheetSage2": "Download the optional tools that turn recordings into scores for covers. Skip this for normal songs or references with an existing score. Requires extra disk space.",
+    "Reset checkpoints": "Clear custom model paths and the LoRA selection, and restore strength to 1.0. Keeps the models folder and all files on disk.",
+    "Reset performance": "Restore automatic precision, memory options and loop depth. Turn off forced staged loading. These settings apply to future jobs.",
+    "Reset advanced": "Restore one parallel take, streaming and ACE’s rendering and sampling defaults for all three stages. Keeps your lyrics and musical settings.",
+    "Genres": "Browse your own saved styles. Apply one to reuse its description and musical settings, or save your current style as a preset.",
+    "Examples": "Search the built-in examples by genre name. Preview the description and lyrics before replacing your current text.",
+    "Use example": "Replace the description and lyrics on Create. An example without lyrics switches on Instrumental. Nothing is queued.",
+    "Cancel": "Close the example browser without changing the song.",
+    "Save lyrics": "Save the current lyrics under a name for reuse with another song. You’ll be asked before replacing an existing entry.",
+    "Saved lyrics": "Browse, edit, rename or delete lyrics in your collection. Double-click an entry to load it into Create.",
+    "Add to Queue": "Submit the current Create settings to FrameVision. The job waits its turn and loads Flash automatically if needed. Later edits won’t change queued jobs.",
+    "Output folder": "Open the current export folder in Explorer. To change where new songs go, use Settings → General → Output.",
+    "Preview plan": "Queue a musical outline using your description and lyrics. No audio is rendered. When it finishes, click Load last plan to review it.",
+    "Load last plan": "Copy the last previewed plan into the form, including its tempo, key and length when available. This locks the plan’s seed and turns Random off.",
+    "Import inputs": "Restore a song’s description, lyrics, seed and generation settings from JSON. Checkpoints and LoRA stay as selected. Nothing is queued.",
+    "Export inputs": "Save this setup as JSON for reuse. If Random is on, a seed is chosen and Random is switched off. No audio is saved.",
+    "Clear overrides": "Let Flash choose the tempo, key, meter, language and plan description again. Clears the maximum length but keeps the target length on Create.",
+    "Latest song": "Select the most recent Flash song remembered by this panel as the reference. Its score opens below if one was saved.",
+    "Play file": "Listen to the selected reference in the player below. With a song JSON, the player opens its linked audio.",
+    "Retake from": "Queue a new version that keeps the opening up to the selected second and rewrites the rest. The original stays intact. Requires the original ACE library session.",
+    "Use playhead": "Copy the player’s current position into the retake cut point. Play your reference first. This does not start a retake.",
+    "Make cover": "Queue a new arrangement using the reference melody and chords with your Create description. Recordings without a score require SheetSage2.",
+    "Open": "Load an ABC notation file into the score editor, replacing the current text. Save any edits first.",
+    "Save": "Save the score editor’s contents as an .abc file. This saves notation only.",
+    "Render score": "Queue audio using the notes and chords in the editor and the description and lyrics on Create.",
+    "Export MIDI": "Convert the edited ABC score into a MIDI file for a sequencer. Requires abc2midi in Settings → Extras or on PATH.",
+    "Export MusicXML": "Convert the edited ABC score into sheet music data for a notation editor. Requires abc2xml in Settings → Extras or on PATH.",
+    "Piano roll & library ↗": "Open ACE’s local editor in your browser to inspect and edit saved scores visually. Requires a running Flash service. Unsaved text here is not transferred.",
+    "−10 s": "Move playback back ten seconds, or to the beginning if less is available. Generation continues.",
+    "Play": "Listen to the available audio, or pause listening while Flash keeps generating. Press Play again to continue.",
+    "Pause job": "Ask the worker to pause generation at the next safe point. The queue waits until you resume or stop this take. To silence playback only, use the player on the left.",
+    "Resume job": "Continue generating the paused take so the queue can move on when it finishes.",
+    "Stop & keep": "End this take early and export the audio already generated. Use Cancel in the Queue tab to cancel the whole job instead.",
+}
+
+_FIELD_HELP = {
+    "prompt": "Describe what you want to hear, including style, instruments, mood and voice. Use BPM for a specific tempo.",
+    "instrumental": "Ignore the lyrics for this take while keeping them in the editor. Turn off to use the words again.",
+    "lyrics": "Enter the words to sing. Put section names such as [Verse] and [Chorus] on separate lines. Leave empty for instrumental music.",
+    "mode": "Audio makes a song directly. Score + audio writes melody and chords first, then follows them. Score only creates editable notation without sound.",
+    "duration": "Target length in seconds. A song can finish earlier. Set to Auto to let Flash decide, or set a limit under Song plan.",
+    "bpm": "Set the tempo in beats per minute. For example, try 124 for deep house. Auto lets Flash choose from your description.",
+    "takes": "How many versions to make with these inputs. Each additional take uses the next seed. Parallel takes controls how many run together.",
+    "seed": "Starting number for a repeatable variation. Turn Random off to use it. Matching results also depend on the models and render settings.",
+    "random_seed": "Choose a fresh starting seed when you queue a song. Turn off to reuse the number on the left.",
+    "format": "FLAC is lossless and compressed. WAV is convenient for editing. MP3 uses less space but discards some audio detail.",
+    "keyscale": "Set the musical key, for example F# minor. Leave blank for Flash to choose.",
+    "timesignature": "Set how many beats are in each bar. Use 4 for a typical four-beat dance rhythm. Auto lets Flash choose.",
+    "language": "Enter a vocal language code, such as en for English or nl for Dutch. This guides the voice and does not translate lyrics.",
+    "max_duration": "Limit the song length in seconds even when the target is longer. Auto leaves the engine limit in place.",
+    "plan_caption": "Replace the description Flash would write in its song plan. Leave blank to use the generated description.",
+    "plan_caption_prompt": "Also use the edited plan description instead of the original prompt when writing the score and music. Requires text in the plan editor.",
+    "reference": "Choose a recording or score for a cover. For a retake, use a Flash export with a session ID or its matching JSON.",
+    "cut": "Keep the first part of the reference up to this time in seconds. The retake generates a new ending. Choose a point before the song ends.",
+    "score_octaves": "Move the vocal melody up or down by whole octaves to fit a different vocal range. Zero keeps its register.",
+    "score_semitones": "Transpose the whole score, including chords, by this many semitones. Positive moves up, negative moves down.",
+    "abc_text": "Edit melody and chord notation here. Render score uses these edits. Save first if you want to keep a separate copy.",
+    "parallel": "How many takes may render at once inside one queue job. Higher values need more VRAM. Leave at 1 for staged loading or when memory is tight.",
+    "streaming": "Streaming renders audio in sections so you can listen early. Whole song waits for all music tokens first. Staged loading can delay playback.",
+    "sampler": "The solver turns the music into audio. Midpoint runs the model twice per step. Euler runs it once. AB3 makes one extra call on the first step.",
+    "steps": "More steps take longer and can change the sound. Auto follows the solver. Midpoint, Euler and Euler16 use 16 steps, AB3 uses 15 and Euler50 uses 50. A number you enter stays fixed when you switch solvers.",
+    "cfg_scale": "At 1.0, extra guidance is off. Raise it to push the render closer to the musical instructions. Too much can exaggerate details. Range 1.0 to 20.",
+    "redo": "Flash reworks the end of the previous audio section to blend it into the next. A longer overlap can smooth the join and takes more time.",
+    "score_batch": "Flash writes the score in groups of 4 or 8 bars. Choose 4 for more frequent score updates. This does not set the song length.",
+    "output": "Where FrameVision saves new audio, scores and reports. Changing this does not move earlier exports.",
+    "models": "Main folder holding the Flash language model, DiT and decoder. Use Checkpoints to override individual components.",
+    "keep_warm": "After a successful song, keep Flash in GPU memory so the next Flash job starts faster. The worker releases it when another engine needs the GPU. Turn off to free memory after each job.",
+    "save_metadata": "Write an extra JSON file beside each song with inputs, seed, plan and session ID. Useful for recreating a take or making a retake after renaming the audio.",
+    "autoplay": "Start listening as soon as preview audio arrives. Leave off to start playback yourself. This does not change rendering speed.",
+    "target": "Override the language model that writes the plan and music tokens. A selected checkpoint takes precedence over LM precision.",
+    "dit": "Override the audio rendering model. Select a compatible Flash DiT directory or leave blank for automatic selection.",
+    "decoder": "Override the model that converts the rendered audio representation into sound. Select a compatible Flash decoder folder.",
+    "drafter": "Select an optional draft model that proposes tokens to speed up generation. Leave blank for automatic selection.",
+    "lora": "Select a compatible Flash language-model adapter to influence the style. Clear the path to remove the override.",
+    "scale": "How strongly to apply the selected LoRA. Try a lower value if the style dominates. Has no effect without an adapter.",
+    "precision": "Choose the language model’s weight precision. Lower-bit weights can save VRAM. The selected weights must be installed and supported by your GPU.",
+    "depth": "How many passes the language model makes through its repeated layers. One favors speed. Three spends more time refining each token.",
+    "decoder_half": "Use lower precision in the audio decoder to save GPU memory. Try Off if decoding causes audio problems.",
+    "low_vram": "Ask Flash to use memory-saving settings. Try On if the model runs out of GPU memory. Generation may take longer.",
+    "split_vocab": "Process the language model’s vocabulary in smaller portions to reduce peak GPU memory use. May slow generation.",
+    "staged": "Finish writing the music tokens before loading the audio models. This reduces peak VRAM use but delays playback. Set Parallel takes to 1.",
+    "abc2midi": "Choose the abc2midi executable used to convert notation to MIDI. Only needed for MIDI export.",
+    "abc2xml": "Choose the abc2xml executable used to convert notation to MusicXML. Only needed for MusicXML export.",
+}
+
+# Reference values from ACE's API example. The installed backend owns these choices.
+_SAMPLE_HELP = {
+    "temperature": (
+        "Higher values make choices more varied. Lower values favor predictable results.",
+        (1.0, 0.7, 1.0),
+    ),
+    "top_k": (
+        "Limit each choice to the K most likely candidates. A smaller pool narrows the variation.",
+        (30, 30, 100),
+    ),
+    "top_p": (
+        "Keep likely choices until their combined probability reaches this fraction. Lower values narrow the pool.",
+        (0.9, 0.9, 0.95),
+    ),
+    "penalty": (
+        "Values above 1 discourage recently repeated patterns. A value of 1 leaves repetition unpenalized.",
+        (1.0, 1.005, 1.2),
+    ),
+    "window": (
+        "How many recent tokens the repetition penalty checks. Zero switches the penalty off. A larger window looks farther back.",
+        (0, 100, 50),
+    ),
+}
+
+
+def _help_text(message, default=None):
+    from textwrap import fill
+
+    body = fill(message, width=58)
+    if default is not None:
+        body += "\n\n" + fill("Default: " + str(default), width=58)
+    return body
+
+
+def _field_tip(k, d, w):
+    for i, stage in enumerate(("plan", "abc", "music")):
+        name = k[len(stage) + 1 :]
+        if k.startswith(stage + "_") and name in _SAMPLE_HELP:
+            desc, values = _SAMPLE_HELP[name]
+            return _help_text(
+                ("Song plan", "Score", "Music")[i] + " — " + desc,
+                str(values[i]) + (" tokens" if name == "window" else ""),
+            )
+    display = {
+        "duration": f"{d} seconds (3 minutes)",
+        "cut": f"{d:g} seconds" if k == "cut" else "",
+        "seed": f"{d} when Random is off",
+        "format": str(d).upper(),
+        "max_duration": "Auto (no custom limit)",
+        "steps": "16 steps with Midpoint",
+        "sampler": "Midpoint",
+        "depth": "2 passes",
+        "bpm": "Flash chooses the tempo for each song.",
+        "timesignature": "Flash chooses the meter for each song.",
+        "language": "No language forced. Flash follows the song and lyrics.",
+        "keyscale": "Flash chooses the key for each song.",
+        "target": "Use the configured Flash language model.",
+        "dit": "Use the audio model from the Flash installation.",
+        "decoder": "Use the decoder from the Flash installation.",
+        "drafter": "No draft checkpoint override.",
+        "precision": "Use the Flash launch configuration for the selected weights.",
+        "decoder_half": "Inherit decoder precision from the Flash service.",
+        "low_vram": "Inherit memory handling from the Flash service.",
+        "split_vocab": "Inherit vocabulary handling from the Flash service.",
+        "lora": "None",
+        "abc2midi": "Look on PATH",
+        "abc2xml": "Look on PATH",
+        "cfg_scale": "1.0 (extra guidance off)",
+        "redo": "16 frames",
+        "score_batch": "4 bars",
+    }
+    if isinstance(w, QComboBox):
+        fallback = w.itemText(w.findData(d))
+    elif isinstance(d, bool):
+        fallback = "On" if d else "Off"
+    else:
+        fallback = str(d) if d != "" else "Empty"
+    return _help_text(_FIELD_HELP[k], display.get(k, fallback))
+
+
+def button(text, slot, tip=""):
+    w = QPushButton(text)
+    w.setToolTip(_help_text(_ACTION_HELP.get(text, tip)))
+    w.clicked.connect(lambda _: slot())
+    return w
+
+
+def stamp(t):
+    return f"{int(t)//60}:{int(t)%60:02}"
+
+
+class FlashExamples(QtWidgets.QDialog):
+    def __init__(self, parent, data):
+        super().__init__(parent)
+        import unicodedata
+
+        def normalized(value):
+            return "".join(
+                ch
+                for ch in unicodedata.normalize("NFKD", str(value).casefold())
+                if not unicodedata.combining(ch)
+            )
+
+        self.setWindowTitle("ACE Flash — Examples")
+        self.resize(880, 570)
+        layout = QVBoxLayout(self)
+        self.search = QLineEdit()
+        self.search.setClearButtonEnabled(True)
+        self.search.setPlaceholderText("Search genre names…")
+        self.search.setToolTip(
+            "Search genre names only, e.g. rock or deep house. Press ↓ to browse or Enter to apply."
+        )
+        count = QLabel()
+        layout.addWidget(row(self.search, count))
+        self.results = QtWidgets.QListWidget()
+        self.results.setToolTip(
+            "Select an example to preview it. Double-click to use its description and lyrics."
+        )
+        self.results.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.results.setTextElideMode(Qt.ElideRight)
+        self.results.setUniformItemSizes(True)
+        layout.addWidget(self.results, 3)
+        self.preview = QPlainTextEdit()
+        self.preview.setToolTip(
+            "Read the selected example here before replacing your own description and lyrics."
+        )
+        self.preview.setReadOnly(True)
+        layout.addWidget(self.preview, 1)
+        self.apply_btn = button(
+            "Use example",
+            self.accept,
+            "Replace the description and lyrics with this example.",
+        )
+        self.apply_btn.setDefault(True)
+        cancel = button("Cancel", self.reject)
+        cancel.setAutoDefault(False)
+        layout.addWidget(row(None, cancel, self.apply_btn))
+        index = []
+        self.selected = None
+        for n, x in enumerate(data):
+            if not isinstance(x, dict):
+                continue
+            caption = str(x.get("caption") or x.get("description") or "")
+            style = str(x.get("style") or x.get("family") or "")
+            language = str(x.get("language") or "")
+            code = str(x.get("id", n))
+            title = "   ·   ".join(
+                filter(None, [code, style, language, " ".join(caption.split())])
+            )
+            index.append((normalized(style), title, n, caption))
+
+        def select(item, *_):
+            self.apply_btn.setEnabled(item is not None)
+            self.selected = None if item is None else data[item.data(Qt.UserRole)]
+            if self.selected is None:
+                self.preview.setPlainText("No matches. Try a shorter search.")
+                return
+            x = self.selected
+            self.preview.setPlainText(
+                str(x.get("caption") or x.get("description") or "")
+                + "\n\n"
+                + str(x.get("lyrics") or "Instrumental")
+            )
+
+        def filter_items(query):
+            terms = normalized(query).split()
+            self.results.blockSignals(True)
+            self.results.clear()
+            for key, title, n, caption in index:
+                if all(t in key for t in terms):
+                    item = QtWidgets.QListWidgetItem(title)
+                    item.setData(Qt.UserRole, n)
+                    item.setToolTip(caption)
+                    self.results.addItem(item)
+            count.setText(f"{self.results.count()} / {len(index)}")
+            self.results.setCurrentRow(0)
+            self.results.blockSignals(False)
+            select(self.results.currentItem())
+
+        self.results.currentItemChanged.connect(select)
+        self.results.itemDoubleClicked.connect(lambda *_: self.accept())
+        self.search.textChanged.connect(filter_items)
+        self.search.installEventFilter(self)
+        filter_items("")
+        self.search.setFocus()
+
+    def eventFilter(self, obj, event):
+        if event.type() == QtCore.QEvent.KeyPress and obj is getattr(
+            self, "search", None
+        ):
+            if event.key() in (Qt.Key_Down, Qt.Key_Up):
+                step = 1 if event.key() == Qt.Key_Down else -1
+                self.results.setCurrentRow(
+                    max(
+                        0,
+                        min(self.results.count() - 1, self.results.currentRow() + step),
+                    )
+                )
+                return True
+        return super().eventFilter(obj, event)
+
+    def accept(self):
+        if self.selected is not None:
+            super().accept()
+
+
+# ACE Music Flash v0.2.1, acemusic/options.py and acemusic/solver.py.
+# Keep the omitted-option state distinct from an explicit numeric override.
+class _FlashStep:
+    def stepEnabled(self):
+        flags = super().stepEnabled()
+        if self.value() == self.minimum() and self.flash_value > self.minimum() + self.singleStep() and not self.isReadOnly():
+            flags |= QtWidgets.QAbstractSpinBox.StepEnabledFlag.StepDownEnabled
+        return flags
+
+    def stepBy(self, count):
+        if self.value() == self.minimum() and count:
+            self.setValue(self.flash_value + self.singleStep() * count)
+        else:
+            super().stepBy(count)
+
+
+class _FlashFloat(_FlashStep, QDoubleSpinBox):
+    pass
+
+
+class _FlashInt(_FlashStep, QSpinBox):
+    pass
+
+
 class AceMusicWindow(QMainWindow):
     def __init__(self, parent=None, embedded=False):
         super().__init__(parent)
-        self.embedded = bool(embedded)
-        if self.embedded:
+        self.embedded = embedded
+        if embedded:
             self.setWindowFlags(Qt.WindowType.Widget)
-        for path in (OUTPUT_DIR, SAVE_DIR, LOG_DIR):
-            path.mkdir(parents=True, exist_ok=True)
-        self.setWindowTitle("FrameVision — ACE Music V1 Flash")
-        self.resize(1100, 850)
-        if not self.embedded:
+        self.setWindowTitle("FrameVision • ACE Music V1 Flash")
+        self.fields = {}
+        self.defaults = {}
+        self.pool = ThreadPoolExecutor(4)
+        self.tasks = []
+        self.live = {}
+        self.token = ""
+        self.fetch = False
+        self.pcm = bytearray()
+        self.sent = 0
+        self.sink = None
+        self.playing = False
+        self.local = False
+        self.next_check = 0
+        self.marker_stamp = None
+        self.marker_data = {}
+        self.notice = 0
+        self.data = read_json(SETTINGS)
+        self.recent = self.data.get("recent", {})
+        self.last = self.data.get("last", str(OUTPUT_DIR))
+        self.timer = QtCore.QTimer(self)
+        self.timer.setSingleShot(True)
+        self.timer.timeout.connect(self.save_settings)
+        self.base = QWidget()
+        self.setCentralWidget(self.base)
+        layout = QVBoxLayout(self.base)
+        layout.setContentsMargins(5, 5, 5, 5)
+        self.tabs = QTabWidget()
+        layout.addWidget(self.tabs, 1)
+        self.create_page()
+        self.plan_ui()
+        self.remix()
+        self.advanced()
+        self.settings_ui()
+        self.player(layout)
+        for label in self.findChildren(QLabel):
+            parent = label.parentWidget()
+            layout = parent.layout() if parent else None
+            if layout is None:
+                continue
+            field = None
+            if isinstance(layout, QFormLayout):
+                r, role = layout.getWidgetPosition(label)
+                if r >= 0 and role == QFormLayout.LabelRole:
+                    item = layout.itemAt(r, QFormLayout.FieldRole)
+                    if item:
+                        field = item.widget()
+            elif isinstance(layout, QtWidgets.QGridLayout):
+                idx = layout.indexOf(label)
+                if idx >= 0:
+                    r, c, _, _ = layout.getItemPosition(idx)
+                    item = layout.itemAtPosition(r, c + 1)
+                    if item:
+                        field = item.widget()
+            elif isinstance(layout, QHBoxLayout):
+                idx = layout.indexOf(label)
+                if 0 <= idx < layout.count() - 1:
+                    field = layout.itemAt(idx + 1).widget()
+            if field and field.toolTip():
+                label.setToolTip(field.toolTip())
+        self.resident = QLabel()
+        self.resident.setToolTip(
+            "Idle means Flash is unloaded. Busy means a job is underway. Ready means the models are still in memory for the next job."
+        )
+        self.status = QLabel()
+        self.status.setMinimumWidth(1)
+        self.status.setSizePolicy(
+            QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred
+        )
+        self.go = button(
+            "Add to Queue",
+            lambda: self.submit(self.mode.currentData()),
+            "Use the selected Create mode and the current musical settings.",
+        )
+        self.go.setMinimumHeight(36)
+        self.status.setTextFormat(Qt.PlainText)
+        layout.addWidget(
+            row(
+                self.resident,
+                self.status,
+                button("Output folder", self.open_output),
+                self.go,
+            )
+        )
+        self.status.setSizePolicy(
+            QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Preferred
+        )
+        self.tick = QtCore.QTimer(self)
+        self.tick.timeout.connect(self.poll)
+        self.tick.start(120)
+        snapshot = read_json(MARKER).get("preview", {})
+        if snapshot.get("finished"):
+            self.token = snapshot.get("token", "")
+            self.remember(snapshot)
+        self.version_check()
+        if not embedded:
             self.showMaximized()
-        self.proc = None
-        self.task = None
-        self.pending_run = None
-        self.last_output = None
-        self.cleanup_reason = None
-        self.closing_after_stop = False
-        self._ui()
-        self.load_settings()
-        self.state("Ready" if BIN.is_file() else "Not installed — use Install / Repair")
+        self.state("Ready")
 
-    def _ui(self):
-        base = QWidget()
-        self.setCentralWidget(base)
-        layout = QVBoxLayout(base)
-        header = QLabel("ACE MUSIC V1 FLASH     •     Local NVIDIA / CUDA     •     48 kHz stereo")
-        header.setStyleSheet("font-size: 19px; font-weight: bold; padding: 8px;")
-        layout.addWidget(header)
+    def remember(self, s):
+        if s.get("error"):
+            return
+        if s.get("action") == "plan" and s.get("plan"):
+            self.recent["plan"] = {"plan": s["plan"], "seed": s.get("seed", 42)}
+        if s.get("file") and s.get("frames"):
+            self.recent["song"] = {
+                "file": s["file"],
+                "abc_file": s.get("abc_file"),
+                "session": s.get("session"),
+            }
+        self.timer.start(500)
+
+    def eventFilter(self, obj, event):
+        if event.type() == QtCore.QEvent.Wheel and isinstance(
+            obj, (QtWidgets.QAbstractSpinBox, QComboBox)
+        ):
+            event.ignore()
+            return True
+        return super().eventFilter(obj, event)
+
+    def state(self, s, seconds=4):
+        self.status.setText(s)
+        self.status.setToolTip(
+            _help_text(
+                "Current activity or last message. Open Queue for full job progress."
+            )
+            + "\n"
+            + s
+        )
+        self.notice = time.monotonic() + seconds
+
+    append = state
+
+    def async_call(self, func, callback=None, fail=None):
+        self.tasks.append((self.pool.submit(func), callback, fail))
+
+    def page(self, name, tabs=None):
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
-        layout.addWidget(scroll, 1)
-        content = QWidget()
-        scroll.setWidget(content)
-        form = QVBoxLayout(content)
+        scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
+        (tabs or self.tabs).addTab(scroll, name)
+        w = QWidget()
+        scroll.setWidget(w)
+        v = QVBoxLayout(w)
+        v.setContentsMargins(8, 6, 8, 6)
+        return v
 
-        box = QGroupBox("Song description")
-        v = QVBoxLayout(box)
-        self.prompt = QTextEdit()
-        self.prompt.setPlaceholderText("E.g. 160 BPM energetic Slopcore, punchy kick and bass, fast female talk-singing, no belting...")
-        self.prompt.setMinimumHeight(115)
-        genre_btn = QPushButton("Genre / Preset Manager")
-        genre_btn.setToolTip("Browse, apply, edit and save Flash genre presets. Imports ACE 1.5 presets once if available.")
-        genre_btn.clicked.connect(self.open_genres)
-        v.addWidget(genre_btn)
-        v.addWidget(self.prompt)
-        form.addWidget(box)
+    def field(self, k, d, tip, choices=None, limits=None, multi=False, flash=None):
+        self.defaults[k] = d
+        if choices is not None:
+            w = QComboBox()
+            for item in choices:
+                name, val = item if isinstance(item, tuple) else (str(item), item)
+                w.addItem(name, val)
+            sig = w.currentIndexChanged
+        elif limits:
+            if flash is None:
+                w = QDoubleSpinBox() if isinstance(d, float) else QSpinBox()
+            else:
+                w = _FlashFloat() if isinstance(d, float) else _FlashInt()
+                if isinstance(w, QDoubleSpinBox):
+                    w.setDecimals(3)
+                w.flash_value = flash
+                w.setSpecialValueText(f"{flash} (ACE)")
 
-        box = QGroupBox("Custom lyrics — leave empty for instrumental")
-        v = QVBoxLayout(box)
-        self.lyrics = QTextEdit()
-        self.lyrics.setPlaceholderText("[Verse]\nLyrics here...\n\n[Chorus]\nChorus lyrics...")
-        self.lyrics.setMinimumHeight(170)
-        lyric_buttons = QHBoxLayout()
-        save_lyrics = QPushButton("Save lyrics")
-        save_lyrics.clicked.connect(self.save_current_lyrics)
-        load_lyrics = QPushButton("Load / manage lyrics")
-        load_lyrics.clicked.connect(self.open_lyrics)
-        lyric_buttons.addWidget(save_lyrics)
-        lyric_buttons.addWidget(load_lyrics)
-        lyric_buttons.addStretch(1)
-        v.addLayout(lyric_buttons)
-        v.addWidget(self.lyrics)
-        form.addWidget(box)
+            w.setRange(*limits[:2])
+            if len(limits) > 2:
+                w.setSingleStep(limits[2])
+            sig = w.valueChanged
+        elif isinstance(d, bool):
+            w = QCheckBox()
+            sig = w.toggled
+        elif multi:
+            w = QPlainTextEdit()
+            w.setMinimumHeight(76)
+            sig = w.textChanged
+        else:
+            w = QLineEdit()
+            sig = w.textChanged
+        self.fields[k] = w
+        setattr(self, k, w)
+        self.put(k, self.data.get(k, d))
+        w.setToolTip(_field_tip(k, d, w))
+        w.installEventFilter(self)
+        sig.connect(lambda *_: self.timer.start(500))
+        return w
 
-        box = QGroupBox("Generation options")
-        opt = QFormLayout(box)
-        self.duration = QSpinBox()
-        self.duration.setRange(15, 600)
-        self.duration.setValue(180)
-        self.duration.setSuffix(" seconds")
-        self.duration.setToolTip("Target duration, not a guarantee. Maximum 600 seconds.")
-        opt.addRow("Target duration", self.duration)
-        self.seed = QSpinBox()
-        self.seed.setRange(0, 2147483647)
-        self.seed.setValue(42)
-        self.random_seed = QCheckBox("Random seed each generation")
-        self.random_seed.setChecked(True)
-        seedrow = QHBoxLayout()
-        seedrow.addWidget(self.seed)
-        seedrow.addWidget(self.random_seed)
-        opt.addRow("Seed", seedrow)
-        self.format = QComboBox()
-        self.format.addItems(["flac", "wav", "mp3"])
-        opt.addRow("Output format", self.format)
-        self.score = QCheckBox("Generate ABC score alongside song")
-        self.score.setToolTip("Official --abc option. Adds a score file when score generation succeeds.")
-        opt.addRow("Score", self.score)
-        self.instrumental = QCheckBox("Instrumental (ignore lyrics)")
-        opt.addRow("Mode", self.instrumental)
-        self.keep_warm = QCheckBox("Keep models warm until another queue engine needs them")
-        self.keep_warm.setChecked(True)
-        self.keep_warm.setToolTip("Queue only. Retain Flash after successful songs; unload before any different job or when requested. Uses GPU memory while idle.")
-        opt.addRow(self.keep_warm)
-        self.keep_warm.setVisible(self.embedded)
-        self.keep_warm.toggled.connect(lambda _: self.save_settings())
-        form.addWidget(box)
+    def put(self, k, v):
+        w = self.fields[k]
+        if isinstance(w, QComboBox):
+            w.setCurrentIndex(max(0, w.findData(v)))
+        elif isinstance(w, QCheckBox):
+            w.setChecked(bool(v))
+        elif isinstance(w, QPlainTextEdit):
+            w.setPlainText(str(v))
+        elif isinstance(w, QLineEdit):
+            w.setText(str(v))
+        else:
+            if hasattr(w, "flash_value") and float(v) == self.defaults[k]:
+                v = w.minimum()
+            w.setValue(float(v) if isinstance(w, QDoubleSpinBox) else int(v))
 
-        self.status = QLabel()
-        layout.addWidget(self.status)
-        self.log = QTextEdit()
-        self.log.setReadOnly(True)
-        self.log.setMaximumHeight(135)
-        layout.addWidget(self.log)
-        self.log.setVisible(not self.embedded)
-        buttons = QHBoxLayout()
-        layout.addLayout(buttons)
-        self.install_btn = QPushButton("Install / Repair")
-        self.install_btn.setToolTip("Runs the portable installer; downloads the upstream CLI and model into FrameVision folders.")
-        self.install_btn.clicked.connect(self.install)
-        buttons.addWidget(self.install_btn)
-        self.start_btn = QPushButton("Generate Music")
-        self.start_btn.clicked.connect(self.launch_generation)
-        buttons.addWidget(self.start_btn)
-        self.stop_btn = QPushButton("Stop Song")
-        self.stop_btn.clicked.connect(self.stop_song)
-        buttons.addWidget(self.stop_btn)
-        self.shutdown_btn = QPushButton("Unload Models")
-        self.shutdown_btn.setToolTip("Stops the local ACE Music service to free GPU VRAM.")
-        self.shutdown_btn.clicked.connect(self.request_unload)
-        buttons.addWidget(self.shutdown_btn)
-        self.queue_btn = QPushButton("Add to Queue")
-        self.queue_btn.setToolTip("Queue a Flash job in FrameVision. The worker manages model residency and unloads before other engines.")
-        self.queue_btn.clicked.connect(self.enqueue_generation)
-        buttons.addWidget(self.queue_btn)
-        self.queue_btn.setVisible(self.embedded)
-        for button in (self.start_btn, self.stop_btn):
-            button.setVisible(not self.embedded)
-        self.folder_btn = QPushButton("Output Folder")
-        self.folder_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(OUTPUT_DIR))))
-        buttons.addWidget(self.folder_btn)
+    def val(self, k):
+        w = self.fields[k]
+        if isinstance(w, QComboBox):
+            return w.currentData()
+        if isinstance(w, QCheckBox):
+            return w.isChecked()
+        if isinstance(w, QPlainTextEdit):
+            return w.toPlainText()
+        if isinstance(w, QLineEdit):
+            return w.text().strip()
+        if hasattr(w, "flash_value") and w.value() == w.minimum():
+            return self.defaults[k]
+        return w.value()
+
+    def values(self):
+        return {k: self.val(k) for k in self.fields}
+
+    def save_settings(self):
+        try:
+            write_library(
+                SETTINGS,
+                dict(
+                    self.values(),
+                    last=self.last,
+                    volume=self.vol.value(),
+                    recent=self.recent,
+                ),
+            )
+        except OSError as e:
+            self.state(str(e))
+
+    def check(self, k, d, title, tip):
+        w = self.field(k, d, tip)
+        w.setText(title)
+        return w
+
+    def auto(self, k, label, high, default=0):
+        w = self.field(
+            k, default, label + " • Auto lets Flash choose.", limits=(0, high)
+        )
+        w.setSpecialValueText("Auto")
+        return w
+
+    def create_page(self):
+        v = self.page("Create")
+        v.addWidget(
+            row(
+                "Description",
+                None,
+                button("Genres", self.open_genres),
+                button("Examples", self.examples),
+            )
+        )
+        v.addWidget(
+            self.field(
+                "prompt",
+                "",
+                "Describe style, instruments, mood and vocals.",
+                multi=True,
+            ),
+            2,
+        )
+        self.prompt.setPlaceholderText(
+            "Deep house, rolling bass, warm Rhodes, understated female vocal…"
+        )
+        v.addWidget(
+            row(
+                "Lyrics",
+                self.check(
+                    "instrumental",
+                    False,
+                    "Instrumental",
+                    "Ignore lyrics without clearing them.",
+                ),
+                None,
+                button("Save lyrics", self.save_current_lyrics),
+                button("Saved lyrics", self.open_lyrics),
+            )
+        )
+        v.addWidget(
+            self.field("lyrics", "", "Leave empty for instrumental music.", multi=True),
+            3,
+        )
+        self.lyrics.setPlaceholderText("[Verse]\n…\n\n[Chorus]")
+        self.instrumental.toggled.connect(self.lyrics.setDisabled)
+        self.lyrics.setDisabled(self.instrumental.isChecked())
+        mode = self.field(
+            "mode",
+            "song",
+            "Score + audio writes melody and chords before rendering.",
+            [("Audio", "song"), ("Score + audio", "both"), ("Score only", "score")],
+        )
+        if "mode" not in self.data and self.data.get("score"):
+            self.put("mode", "both")
+        duration = self.auto("duration", "Target seconds", 600, 180)
+        duration.setSuffix(" s")
+        v.addWidget(
+            row(
+                mode,
+                "Length",
+                duration,
+                "BPM",
+                self.auto("bpm", "Beats per minute", 400),
+                "Takes",
+                self.field(
+                    "takes",
+                    1,
+                    "Queue separate variations with different seeds.",
+                    limits=(1, 50),
+                ),
+            )
+        )
+        v.addWidget(
+            row(
+                "Seed",
+                self.field(
+                    "seed",
+                    42,
+                    "Use the same settings to reproduce a take.",
+                    limits=(0, 2147483647),
+                ),
+                self.check("random_seed", True, "Random", "Draw a new seed per take."),
+                None,
+                self.field("format", "flac", "Export format", ["flac", "wav", "mp3"]),
+            )
+        )
+        self.seed.setDisabled(self.random_seed.isChecked())
+        self.random_seed.toggled.connect(self.seed.setDisabled)
+
+    def plan_ui(self):
+        v = self.page("Song plan")
+        f = QFormLayout()
+        v.addLayout(f)
+        f.addRow(
+            "Key",
+            self.field("keyscale", "", "Example: F# minor. Empty uses the model plan."),
+        )
+        self.keyscale.setPlaceholderText("Auto")
+        f.addRow(
+            "Beats per bar",
+            self.auto("timesignature", "Beats per bar, e.g. 4 for 4/4", 16),
+        )
+        f.addRow(
+            "Vocal language",
+            self.field("language", "", "One language code such as en, nl or fr."),
+        )
+        self.language.setPlaceholderText("Auto")
+        f.addRow(
+            "Maximum seconds",
+            self.auto(
+                "max_duration", "Hard upper limit, including automatic songs", 600
+            ),
+        )
+        v.addWidget(
+            row(
+                button(
+                    "Preview plan",
+                    lambda: self.submit("plan"),
+                    "Create a plan without rendering audio. Load the result when ready.",
+                ),
+                button("Load last plan", self.load_plan),
+                None,
+            )
+        )
+        v.addWidget(
+            self.field(
+                "plan_caption",
+                "",
+                "Replace the generated description. Clear to let Flash write it.",
+                multi=True,
+            ),
+            1,
+        )
+        self.plan_caption.setPlaceholderText("Optional plan description")
+        v.addWidget(
+            self.check(
+                "plan_caption_prompt",
+                False,
+                "Use edited description for all later stages",
+                "Use this description for the score and music stages too.",
+            )
+        )
+        v.addWidget(
+            row(
+                button("Import inputs", self.import_input),
+                button("Export inputs", self.export_input),
+                button(
+                    "Clear overrides",
+                    lambda: self.reset(
+                        "bpm keyscale timesignature language max_duration plan_caption plan_caption_prompt".split()
+                    ),
+                ),
+            )
+        )
+
+    def picker(self, k, d, tip, kind="folder"):
+        field = self.field(k, d, tip)
+        browse = button("…", lambda: self.pick(k, kind), tip)
+        browse.setToolTip(
+            ("Choose a folder." if kind == "folder" else "Choose a file.")
+            + "\n"
+            + field.toolTip()
+        )
+        picker = row(field, browse)
+        picker.setToolTip(field.toolTip())
+        return picker
+
+    def pick(self, k, kind):
+        q = QFileDialog
+        p = (
+            q.getExistingDirectory(self, "Select directory", self.last)
+            if kind == "folder"
+            else q.getOpenFileName(self, "Select file", self.last, kind)[0]
+        )
+        if p:
+            self.last = str(Path(p).parent)
+            try:
+                p = str(Path(p).relative_to(ROOT))
+            except ValueError:
+                pass
+            self.put(k, p)
+
+    def remix(self):
+        v = self.page("Remix & score")
+        v.addWidget(
+            row(
+                "Reference",
+                self.picker(
+                    "reference",
+                    "",
+                    "Choose audio, an ABC score or a FrameVision song JSON.",
+                    "Songs (*.json *.abc *.wav *.mp3 *.flac *.ogg *.m4a)",
+                ),
+            )
+        )
+        v.addWidget(
+            row(
+                button("Latest song", self.latest),
+                button("Play file", self.play_reference),
+                button(
+                    "Retake from",
+                    lambda: self.submit("retake"),
+                    "Requires a Flash session saved in the ACE library. Keeps the original.",
+                ),
+                self.field(
+                    "cut",
+                    30.0,
+                    "Keep this many seconds. Set to a position before the end.",
+                    limits=(0, 600, 0.5),
+                ),
+                button("Use playhead", lambda: self.put("cut", self.position())),
+            )
+        )
+        v.addWidget(
+            row(
+                "Octaves",
+                self.field(
+                    "score_octaves", 0, "Move the vocal register.", limits=(-2, 2)
+                ),
+                "Semitones",
+                self.field(
+                    "score_semitones",
+                    0,
+                    "Transpose the entire score.",
+                    limits=(-12, 12),
+                ),
+                button(
+                    "Make cover",
+                    lambda: self.submit("cover"),
+                    "Use Create description and lyrics. Unscored recordings require SheetSage2.",
+                ),
+            )
+        )
+        v.addWidget(
+            row(
+                "ABC score",
+                None,
+                button("Open", self.open_abc),
+                button("Save", self.save_abc),
+                button("Render score", lambda: self.submit("abc")),
+            )
+        )
+        v.addWidget(
+            self.field(
+                "abc_text", "", "Edit notes and chords in ABC notation.", multi=True
+            ),
+            1,
+        )
+        v.addWidget(
+            row(
+                button("Export MIDI", lambda: self.convert("mid")),
+                button("Export MusicXML", lambda: self.convert("xml")),
+                button(
+                    "Piano roll & library ↗",
+                    self.web,
+                    "Open the official local ACE editor. Load models first.",
+                ),
+            )
+        )
+
+    def advanced(self):
+        v = self.page("Advanced")
+        f = QFormLayout()
+        v.addLayout(f)
+        f.addRow(
+            "Parallel takes",
+            self.field(
+                "parallel",
+                1,
+                "Group up to four takes in one queue job. Requires streamed loading and sufficient GPU memory. Preview follows one session at a time.",
+                limits=(1, 4),
+            ),
+        )
+        f.addRow(
+            "Audio rendering",
+            self.field(
+                "streaming",
+                True,
+                "Whole song delays audio until all tokens are ready.",
+                [("Streaming", True), ("Whole song", False)],
+            ),
+        )
+        f.addRow(
+            "Solver",
+            self.field(
+                "sampler",
+                "",
+                "Use the engine default unless experimenting.",
+                [("Midpoint (ACE)", ""), ("Midpoint", "midpoint"), ("AB3", "ab3"),
+                 ("Euler", "euler"), ("Euler16", "euler16"), ("Euler50", "euler50")],
+            ),
+        )
+        f.addRow("Steps", self.field("steps", 0, "", limits=(0, 100), flash=16))
+        steps_label = f.labelForField(self.steps)
+
+        def update_steps():
+            solver = self.val("sampler") or "midpoint"
+            n = {"ab3": 15, "euler50": 50}.get(solver, 16)
+            self.steps.flash_value = n
+            self.steps.setSpecialValueText(f"{n} (Auto)")
+            tip = _help_text(_FIELD_HELP["steps"], f"{n} steps with {self.sampler.currentText()}")
+            self.steps.setToolTip(tip)
+            steps_label.setToolTip(tip)
+
+        self.sampler.currentIndexChanged.connect(update_steps)
+        update_steps()
+        f.addRow("Guidance", self.field("cfg_scale", -1.0, "", limits=(0.999, 20, 0.1), flash=1.0))
+        f.addRow("Recompute tail", self.field("redo", -1, "", [
+            ("16 frames (ACE)", -1), ("12 frames", 12), ("16 frames", 16), ("32 frames", 32)]))
+        f.addRow("Bars per update", self.field("score_batch", -1, "", [
+            ("4 bars (ACE)", -1), ("4 bars", 4), ("8 bars", 8)]))
+        v.addWidget(
+            row(
+                "Sampling",
+                None,
+                button("Reset advanced", lambda: self.reset(self.advkeys)),
+            )
+        )
+        self.advkeys = [
+            "parallel",
+            "streaming",
+            "sampler",
+            "steps",
+            "cfg_scale",
+            "redo",
+            "score_batch",
+        ]
+        t = QTabWidget()
+        v.addWidget(t)
+        for stage, label in [("plan", "Plan"), ("abc", "Score"), ("music", "Music")]:
+            page = QWidget()
+            t.addTab(page, label)
+            grid = QtWidgets.QGridLayout(page)
+            # Reserve one representable value below each legal range for inheritance.
+            for i, (k, title, low, high, step) in enumerate([
+                ("temperature", "Temperature", 0.05, 2, 0.05),
+                ("top_k", "Top K", 1, 1000, 1),
+                ("top_p", "Top P", 0.01, 1, 0.01),
+                ("penalty", "Repeat penalty", 1.0, 2, 0.005),
+                ("window", "Window", 0, 100, 1),
+            ]):
+                key = stage + "_" + k
+                self.advkeys.append(key)
+                value = _SAMPLE_HELP[k][1][("plan", "abc", "music").index(stage)]
+                fl = isinstance(value, float)
+                minimum = low - (0.001 if fl else 1)
+                w = self.field(key, -1.0 if fl else -1, "",
+                               limits=(minimum, high, step), flash=value)
+                grid.addWidget(QLabel(title), i // 2, 2 * (i % 2))
+                grid.addWidget(w, i // 2, 2 * (i % 2) + 1)
+        v.addStretch()
+
+    def settings_ui(self):
+        t = QTabWidget()
+        self.tabs.addTab(t, "Settings")
+        v = self.page("General", t)
+        self.version = QLabel("Checking ACE…")
+        self.version.setToolTip(
+            "Installed ACE command-line version. Click Refresh after updating."
+        )
+        v.addWidget(row(self.version, None, button("Refresh", self.version_check)))
+        v.addWidget(
+            row(
+                button(
+                    "Install / update",
+                    self.install,
+                    "Open the existing external ACE installer after confirmation.",
+                ),
+            )
+        )
+        f = QFormLayout()
+        v.addLayout(f)
+        f.addRow(
+            "Output",
+            self.picker(
+                "output",
+                "output/audio/ace_music",
+                "Folder for exported songs and settings",
+            ),
+        )
+        f.addRow(
+            "Models",
+            self.picker(
+                "models",
+                "models/ace_music_v1_flash",
+                "Root containing the Flash checkpoints",
+            ),
+        )
+        v.addWidget(
+            self.check(
+                "keep_warm",
+                True,
+                "Keep models warm",
+                "Release when the next engine needs VRAM.",
+            )
+        )
+        v.addWidget(
+            self.check(
+                "save_metadata",
+                False,
+                "Save JSON beside each song",
+                "Optional copy of the generation settings, plan, seed and ACE session.",
+            )
+        )
+        v.addWidget(
+            self.check(
+                "autoplay",
+                False,
+                "Play previews automatically",
+                "Starts playback when the first samples arrive.",
+            )
+        )
+        v.addWidget(
+            row(
+                button("Queue model load", lambda: self.submit("load")),
+                button("Queue unload", self.unload),
+                button(
+                    "Benchmark",
+                    lambda: self.submit("benchmark"),
+                    "Run the official profile and save a Markdown report.",
+                ),
+            )
+        )
+        v.addWidget(
+            row(
+                button("ACE library ↗", self.web),
+                button("Service details", self.details),
+                button("Open logs", lambda: self.open_dir(LOG_DIR / "ace_music")),
+            )
+        )
+        v.addStretch()
+        v = self.page("Checkpoints", t)
+        f = QFormLayout()
+        v.addLayout(f)
+        self.enginekeys = [
+            "models",
+            "target",
+            "dit",
+            "decoder",
+            "drafter",
+            "lora",
+            "scale",
+            "precision",
+            "depth",
+            "staged",
+            "low_vram",
+            "decoder_half",
+            "split_vocab",
+        ]
+        for k, n in [
+            ("target", "Language model"),
+            ("dit", "DiT"),
+            ("decoder", "Decoder"),
+            ("drafter", "Drafter"),
+        ]:
+            f.addRow(
+                n,
+                self.picker(
+                    k,
+                    "",
+                    "Optional checkpoint directory. Clear to use automatic selection.",
+                ),
+            )
+            self.fields[k].setPlaceholderText("Auto")
+        f.addRow(
+            "Flash LM LoRA",
+            self.picker(
+                "lora",
+                "",
+                "Select a compatible Flash LM adapter.",
+                "LoRA (*.safetensors)",
+            ),
+        )
+        f.addRow(
+            "LoRA strength",
+            self.field("scale", 1.0, "Adapter weight", limits=(0, 3, 0.05)),
+        )
+        v.addWidget(
+            button("Reset checkpoints", lambda: self.reset(self.enginekeys[1:7]))
+        )
+        v.addStretch()
+        v = self.page("Performance", t)
+        f = QFormLayout()
+        v.addLayout(f)
+        f.addRow(
+            "LM precision",
+            self.field(
+                "precision",
+                "",
+                "Requires installed weights. A custom LM path takes precedence.",
+                [("Auto", ""), "int4", "int8", "bf16", "fp8", "mxfp8"],
+            ),
+        )
+        f.addRow(
+            "Loop depth",
+            self.field(
+                "depth",
+                0,
+                "Extra recurrent passes increase computation.",
+                [("2 passes (ACE)", 0), ("1 pass", 1), ("2 passes", 2), ("3 passes", 3)],
+            ),
+        )
+        for k, n in [
+            ("decoder_half", "Half precision decoder"),
+            ("low_vram", "Low VRAM"),
+            ("split_vocab", "Split vocabulary"),
+        ]:
+            f.addRow(
+                n,
+                self.field(
+                    k,
+                    "",
+                    n + " • Applied at service startup.",
+                    [("Auto", ""), ("On", "1"), ("Off", "0")],
+                ),
+            )
+        v.addWidget(
+            self.check(
+                "staged",
+                False,
+                "Force staged loading",
+                "Saves VRAM by delaying audio until music tokens are complete.",
+            )
+        )
+        v.addWidget(
+            button("Reset performance", lambda: self.reset(self.enginekeys[7:]))
+        )
+        v.addStretch()
+        v = self.page("Extras", t)
+        v.addWidget(
+            button(
+                "Install SheetSage2",
+                self.sheets,
+                "Optional transcription models and separate ACE-managed environment. Stop the worker first.",
+            )
+        )
+        for k, n in [("abc2midi", "abc2midi"), ("abc2xml", "abc2xml")]:
+            v.addWidget(
+                row(
+                    n,
+                    self.picker(
+                        k,
+                        "",
+                        "Optional converter executable. Empty uses PATH.",
+                        "Programs (*.exe)",
+                    ),
+                )
+            )
+        v.addStretch()
+
+    def reset(self, keys):
+        for k in keys:
+            self.put(k, self.defaults[k])
 
     def _flash_preset_mgr_load(self, path):
-        return read_library(path, LEGACY_PRESETS / "presetmanager.json", flash_genres, flash_genres(DEFAULT_GENRES))
+        return read_library(
+            path,
+            LEGACY_PRESETS / "presetmanager.json",
+            flash_genres,
+            flash_genres(DEFAULT_GENRES),
+        )
 
     def _flash_preset_mgr_save(self, path, data):
         write_library(path, flash_genres(data))
 
     def _flash_lyrics_load(self, path):
-        return read_library(path, LEGACY_PRESETS / "lyrics.json", flash_lyrics, {"version": 1, "lyrics": {}})
+        return read_library(
+            path,
+            LEGACY_PRESETS / "lyrics.json",
+            flash_lyrics,
+            {"version": 1, "lyrics": {}},
+        )
 
     def _flash_lyrics_save(self, path, data):
         write_library(path, flash_lyrics(data))
-
-    def _flash_current_preset_payload(self):
-        return {"prompt": self.prompt.toPlainText().strip(), "instrumental": self.instrumental.isChecked(), "duration": self.duration.value()}
-
-    def _flash_apply_preset_payload(self, data):
-        # Only musical fields may affect Flash; no legacy engine parameters.
-        data = flash_payload(data)
-        self.prompt.setPlainText(data["prompt"])
-        if "duration" in data:
-            self.duration.setValue(data["duration"])
-        if "instrumental" in data:
-            self.instrumental.setChecked(data["instrumental"])
-        self.save_settings()
 
     def open_genres(self):
         try:
@@ -824,7 +2159,13 @@ class AceMusicWindow(QMainWindow):
             if not ok or not name:
                 return
             data = self._flash_lyrics_load(FLASH_LYRICS)
-            if name in data["lyrics"] and QMessageBox.question(self, "Overwrite lyrics?", f"Replace '{name}'?") != QMessageBox.Yes:
+            if (
+                name in data["lyrics"]
+                and QMessageBox.question(
+                    self, "Overwrite lyrics?", f"Replace '{name}'?"
+                )
+                != QMessageBox.Yes
+            ):
                 return
             data["lyrics"][name] = self.lyrics.toPlainText()
             self._flash_lyrics_save(FLASH_LYRICS, data)
@@ -832,217 +2173,817 @@ class AceMusicWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.warning(self, "Lyrics library", str(exc))
 
-    def state(self, msg):
-        self.status.setText("Status: " + msg)
+    def _flash_current_preset_payload(self):
+        return dict(
+            prompt=self.val("prompt"),
+            instrumental=self.val("instrumental"),
+            duration=self.val("duration"),
+            musical={
+                k: self.val(k)
+                for k in ("bpm", "keyscale", "language", "timesignature", "duration")
+            },
+        )
 
-    def append(self, text):
-        if text:
-            self.log.append(text.strip())
+    def _flash_apply_preset_payload(self, p):
+        for k in ("prompt", "instrumental", "duration"):
+            if k in p:
+                self.put(k, p[k])
+        for k in ("bpm", "keyscale", "language", "timesignature", "duration"):
+            if k in p.get("musical", {}):
+                self.put(k, p["musical"][k])
+        self.save_settings()
 
-    def load_settings(self):
-        try:
-            data = json.loads(SETTINGS.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            data = {}
-        self.prompt.setPlainText(data.get("prompt", ""))
-        self.lyrics.setPlainText(data.get("lyrics", ""))
-        self.duration.setValue(int(data.get("duration", 180)))
-        self.seed.setValue(int(data.get("seed", 42)))
-        self.random_seed.setChecked(bool(data.get("random_seed", True)))
-        self.format.setCurrentText(data.get("format", "flac"))
-        self.score.setChecked(bool(data.get("score", False)))
-        self.instrumental.setChecked(bool(data.get("instrumental", False)))
-        self.keep_warm.blockSignals(True)
-        self.keep_warm.setChecked(bool(data.get("keep_warm", True)))
-        self.keep_warm.blockSignals(False)
+    def version_check(self):
+        if not BIN.exists():
+            self.version.setText("ACE not installed")
+            return
+        self.async_call(
+            lambda: self.command(["--version"]),
+            lambda s: self.version.setText(s.strip()),
+        )
 
-    def save_settings(self):
-        data = dict(prompt=self.prompt.toPlainText(), lyrics=self.lyrics.toPlainText(),
-                    duration=self.duration.value(), seed=self.seed.value(),
-                    random_seed=self.random_seed.isChecked(), format=self.format.currentText(),
-                    score=self.score.isChecked(), instrumental=self.instrumental.isChecked(), keep_warm=self.keep_warm.isChecked())
-        tmp = SETTINGS.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(SETTINGS)
+    def command(self, args, limit=30):
+        r = subprocess.run(
+            [str(BIN), *args],
+            cwd=ROOT,
+            env=environment(),
+            capture_output=True,
+            encoding="utf8",
+            errors="replace",
+            timeout=limit,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if r.returncode:
+            raise ValueError((r.stderr or r.stdout)[-800:])
+        return r.stdout
 
     def install(self):
-        if self.proc is not None:
-            self.append("A task is already running.")
-            return
-        self.save_settings()
-        if not INSTALLER.exists():
-            QMessageBox.warning(self, "Missing installer", str(INSTALLER))
-            return
-        # Open installer separately: it performs long downloads, shows a console and logs.
-        os.startfile(str(INSTALLER)) if sys.platform == "win32" else self.append("Installer requires Windows.")
+        if sys.platform == "win32" and INSTALLER.exists():
+            if (
+                QMessageBox.question(
+                    self,
+                    "ACE installer",
+                    "Open the existing external ACE installer? It can change the ACE program and Python environment. Continue only when the queue is idle.",
+                    QMessageBox.Yes | QMessageBox.No,
+                    QMessageBox.No,
+                )
+                == QMessageBox.Yes
+            ):
+                os.startfile(str(INSTALLER))
+        else:
+            self.state("Windows installer unavailable")
 
-    def execute(self, task, args):
-        if self.proc is not None:
-            self.append("A task is already running.")
+    def sheets(self):
+        if (
+            QMessageBox.question(
+                self,
+                "SheetSage2",
+                "Stop the worker first. Download transcription models and install their environment?",
+            )
+            != QMessageBox.Yes
+        ):
             return
-        if not BIN.is_file():
-            QMessageBox.warning(self, "Not installed", "Run Install / Repair first.")
-            return
-        self.task = task
-        self.proc = QProcess(self)
-        from PySide6.QtCore import QProcessEnvironment
-        penv = QProcessEnvironment.systemEnvironment()
-        for k, v in environment().items():
-            if k.startswith(("ACEMUSIC_", "XDG_", "HF_", "UV_", "PIP_")):
-                penv.insert(k, v)
-        self.proc.setProcessEnvironment(penv)
-        self.proc.setWorkingDirectory(str(ROOT))
-        self.proc.setProgram(str(BIN))
-        self.proc.setArguments(args)
-        self.proc.readyReadStandardOutput.connect(lambda: self.append(bytes(self.proc.readAllStandardOutput()).decode("utf-8", "replace")))
-        self.proc.readyReadStandardError.connect(lambda: self.append(bytes(self.proc.readAllStandardError()).decode("utf-8", "replace")))
-        self.proc.finished.connect(self.finished)
-        self.proc.errorOccurred.connect(lambda e: self.append("Process error: " + str(e)))
-        self.state(task + "...")
-        self.proc.start()
-        self.start_btn.setEnabled(False)
+        models = str(project_path(self.val("models")))
 
-    def request_unload(self):
-        if not self.embedded:
-            self.execute("shutdown", ["service", "stop"])
+        def setup():
+            self.command(["download", "--models", models, "--sheetsage2"], 7200)
+            self.command(["setup", "--sheetsage2"], 7200)
+
+        self.state("Installing SheetSage2…", 7200)
+        self.async_call(setup, lambda _: self.state("SheetSage2 installed"))
+
+    def web(self):
+        self.async_call(
+            lambda: service_url(),
+            lambda b: QDesktopServices.openUrl(QUrl(b)),
+        )
+
+    def details(self):
+        def info():
+            b = service_url()
+            return {k: preview_get(b, k) for k in ("info", "startup", "launch")}
+
+        self.async_call(
+            info,
+            lambda d: self.show_text(
+                "Service details", json.dumps(d, indent=2, ensure_ascii=False)
+            ),
+        )
+
+    def show_text(self, title, s):
+        d = QtWidgets.QDialog(self)
+        d.setWindowTitle(title)
+        d.resize(650, 470)
+        v = QVBoxLayout(d)
+        w = QPlainTextEdit(s)
+        w.setReadOnly(True)
+        v.addWidget(w)
+        d.exec()
+
+    def examples(self):
+        def show(s):
+            data = json.loads(s)
+            if isinstance(data, dict):
+                data = data.get("examples") or data.get("prompts") or data.get("items")
+            if not data:
+                raise ValueError("No examples returned")
+            dialog = FlashExamples(self, data)
+            if dialog.exec() == QtWidgets.QDialog.Accepted:
+                x = dialog.selected
+                self.put("prompt", x.get("caption") or x.get("description", ""))
+                self.put("lyrics", x.get("lyrics") or "")
+                self.put("instrumental", not x.get("lyrics"))
+
+        self.async_call(lambda: self.command(["examples", "--json"]), show)
+
+    def open_dir(self, p):
+        p.mkdir(parents=True, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(p)))
+
+    def open_output(self):
+        self.open_dir(project_path(self.val("output")))
+
+    def options(self):
+        v = self.values()
+        o = dict(
+            caption=v["prompt"].strip(),
+            lyrics="" if v["instrumental"] else v["lyrics"].strip(),
+            seed=secrets.randbelow(2147483647) if v["random_seed"] else v["seed"],
+            abc=v["mode"] != "song",
+            streaming=v["streaming"],
+        )
+        for k in (
+            "bpm",
+            "keyscale",
+            "timesignature",
+            "language",
+            "duration",
+            "max_duration",
+            "plan_caption",
+            "plan_caption_prompt",
+            "sampler",
+            "steps",
+        ):
+            if v[k]:
+                o[k] = v[k]
+        for k in ("cfg_scale", "redo", "score_batch"):
+            if v[k] >= 0:
+                o[k] = v[k]
+        for s in ("plan", "music", "abc"):
+            p = {
+                k: v[s + "_" + k]
+                for k in ("temperature", "top_p", "top_k", "penalty", "window")
+                if v[s + "_" + k] >= 0
+            }
+            if p:
+                o.setdefault("sampling", {})[s] = p
+        return o
+
+    def export_input(self):
+        p, _ = QFileDialog.getSaveFileName(
+            self, "Export generation inputs", self.last, "JSON (*.json)"
+        )
+        if p and Path(p).suffix.lower() == ".json":
+            opts = self.options()
+            self.put("seed", opts["seed"])
+            self.put("random_seed", False)
+            opts["music"] = self.val("mode") != "score"
+            write_library(
+                Path(p),
+                dict(
+                    format="acemusic-generation-inputs",
+                    version=1,
+                    options=opts,
+                    runtime={"model": "flash"},
+                    framevision={"format": self.val("format")},
+                ),
+            )
+            self.state("Inputs saved • seed " + str(opts["seed"]))
+
+    def import_input(self):
+        p, _ = QFileDialog.getOpenFileName(
+            self, "Open inputs or sidecar", self.last, "JSON (*.json)"
+        )
+        if not p:
             return
+        d = read_json(Path(p))
+        o = d.get("options")
+        if not isinstance(o, dict) or not isinstance(o.get("caption"), str):
+            self.state("Invalid Flash inputs")
+            return
+        before = self.values()
+        try:
+            for k in self.advkeys + [
+                "duration",
+                "bpm",
+                "keyscale",
+                "timesignature",
+                "language",
+                "max_duration",
+                "plan_caption",
+                "plan_caption_prompt",
+            ]:
+                self.put(k, o.get(k, 0 if k == "duration" else self.defaults[k]))
+            for stage, x in o.get("sampling", {}).items():
+                for k, v in x.items():
+                    if stage + "_" + k in self.advkeys:
+                        self.put(stage + "_" + k, v)
+            self.put("prompt", o["caption"])
+            self.put("lyrics", o.get("lyrics") or "")
+            self.put("instrumental", not o.get("lyrics"))
+            self.put(
+                "mode",
+                (
+                    "score"
+                    if o.get("music") is False
+                    else "both" if o.get("abc") else "song"
+                ),
+            )
+            self.put("random_seed", o.get("seed", -1) < 0)
+            self.put("seed", max(0, o.get("seed", 0)))
+            if o.get("score"):
+                self.put("abc_text", o["score"])
+            if d.get("framevision", {}).get("format"):
+                self.put("format", d["framevision"]["format"])
+            self.state("Imported • runtime and LoRA unchanged")
+        except Exception as e:
+            for k, v in before.items():
+                self.put(k, v)
+            self.state(str(e))
+
+    def load_plan(self):
+        d = self.recent.get("plan", {})
+        if not d.get("plan"):
+            self.state("No plan yet • run Preview plan first")
+            return
+        for k, v in d["plan"].items():
+            if (
+                k
+                in (
+                    "bpm",
+                    "duration",
+                    "keyscale",
+                    "timesignature",
+                    "language",
+                    "caption",
+                )
+                and v is not None
+            ):
+                self.put("plan_caption" if k == "caption" else k, v)
+        self.put("seed", d["seed"])
+        self.put("random_seed", False)
+        self.state("Plan loaded • seed locked")
+
+    def ref(self):
+        p = project_path(self.val("reference"))
+        j = read_json(p.with_suffix(".json")) if p.is_file() else {}
+        if not j.get("session"):
+            match = re.search(r"_sid-([A-Za-z0-9_-]+)$", p.stem)
+            if match:
+                j["session"] = match.group(1)
+        return p, j
+
+    def latest(self):
+        d = self.recent.get("song", {})
+        if not d:
+            self.state("Select a saved audio file under Reference.")
+        if d.get("file"):
+            self.put("reference", d["file"])
+        if d.get("abc_file"):
+            (
+                self.put("abc_text", Path(d["abc_file"]).read_text(encoding="utf8"))
+                if Path(d["abc_file"]).exists()
+                else self.state("Score moved")
+            )
+
+    def play_reference(self):
+        p, d = self.ref()
+        if p.suffix.lower() == ".json" and d.get("files"):
+            p = Path(d["files"][0])
+        if p.is_file():
+            self.final_audio(str(p), 0, True)
+
+    def open_abc(self):
+        p, _ = QFileDialog.getOpenFileName(
+            self, "Open score", self.last, "Scores (*.abc)"
+        )
+        if p:
+            self.put("abc_text", Path(p).read_text(encoding="utf-8-sig"))
+
+    def save_abc(self):
+        p, _ = QFileDialog.getSaveFileName(
+            self, "Save score", self.last, "Scores (*.abc)"
+        )
+        if p and Path(p).suffix.lower() == ".abc":
+            Path(p).write_text(self.val("abc_text"), encoding="utf8")
+
+    def convert(self, ext):
+        key = "abc2midi" if ext == "mid" else "abc2xml"
+        exe = str(project_path(self.val(key))) if self.val(key) else shutil.which(key)
+        if not exe:
+            self.state("Select " + key + " in Settings → Extras")
+            return
+        p, _ = QFileDialog.getSaveFileName(
+            self, "Export", self.last, "Score (*." + ext + ")"
+        )
+        if not p or Path(p).suffix.lower() != "." + ext:
+            return
+        txt = self.val("abc_text")
+
+        def work():
+            import tempfile
+
+            with tempfile.TemporaryDirectory() as tmp:
+                src = Path(tmp) / "song.abc"
+                src.write_text(txt, encoding="utf8")
+                cmd = [exe, str(src)] + (
+                    ["-o", str(Path(tmp) / "song.mid")] if ext == "mid" else []
+                )
+                r = subprocess.run(
+                    cmd,
+                    cwd=tmp,
+                    capture_output=True,
+                    check=True,
+                    timeout=60,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                buf = (
+                    (Path(tmp) / "song.mid").read_bytes() if ext == "mid" else r.stdout
+                )
+                if not buf:
+                    raise ValueError("Empty converter output")
+                Path(p).write_bytes(buf)
+
+        self.async_call(work, lambda _: self.state("Score exported"))
+
+    def submit(self, mode):
+        try:
+            if not BIN.exists():
+                raise ValueError("Install ACE from Settings first.")
+            self.save_settings()
+            v = self.values()
+            o = self.options()
+            if mode not in ("load", "benchmark", "retake") and not o["caption"]:
+                raise ValueError("Enter a song description.")
+            if o.get("plan_caption_prompt") and not o.get("plan_caption"):
+                raise ValueError("Enter a plan description or disable its override.")
+            if not v["output"] or not v["models"]:
+                raise ValueError("Select models and output folders.")
+            if mode == "abc":
+                if not v["abc_text"].strip():
+                    raise ValueError("Load a score first.")
+                o.update(score=v["abc_text"], abc=True)
+            a = dict(
+                config={k: v[k] for k in self.enginekeys},
+                output=v["output"],
+                action=mode,
+                keep_warm=True if mode == "load" else v["keep_warm"],
+                audio_format=v["format"],
+                save_metadata=v["save_metadata"],
+                queue_family="ace_music_flash",
+                engine_name="ace_music_flash",
+            )
+            if mode in ("retake", "cover"):
+                p, d = self.ref()
+                if not p.is_file():
+                    raise ValueError("Select a reference song.")
+                a.update(source=d.get("session"), reference=str(p), cut=v["cut"])
+                if mode == "retake" and not a["source"]:
+                    raise ValueError(
+                        "Select a Flash export with its session ID or matching song JSON."
+                    )
+                if mode == "cover" and not o.get("lyrics") and not v["instrumental"]:
+                    o["lyrics"] = d.get("options", {}).get("lyrics", "")
+            if mode in ("abc", "cover"):
+                o.update(
+                    score_octaves=v["score_octaves"],
+                    score_semitones=v["score_semitones"],
+                )
+            a["engine"] = "ace_music_flash"
+            count = v["takes"] if mode in ("song", "both", "score") else 1
+            jobs = []
+            group = v["parallel"] if mode in ("song", "both") else 1
+            if group > 1 and v["staged"]:
+                raise ValueError("Staged mode requires Parallel takes = 1.")
+            for i in range(0, count, group):
+                seed = (o["seed"] + i) % 2147483648
+                args = dict(
+                    a,
+                    options=dict(o, seed=seed),
+                    prompt=o["caption"],
+                    lyrics=o["lyrics"],
+                    duration=o.get("duration", 0),
+                    seed=seed,
+                    score=o.get("abc"),
+                    request_id=uuid.uuid4().hex,
+                    label="Flash • "
+                    + mode
+                    + " • "
+                    + o["caption"][:64].replace("\n", " "),
+                )
+                if group > 1:
+                    args["options"].update(
+                        batch=min(group, count - i), concurrency=min(group, count - i)
+                    )
+                jobs.append(args)
+            from helpers.queue_adapter import enqueue_tool_job
+
+            for args in jobs:
+                enqueue_tool_job(
+                    "ace_music_flash_generate",
+                    "",
+                    str(project_path(v["output"])),
+                    args,
+                    priority=620,
+                )
+            self.state(f"Queued {count} • " + mode)
+        except Exception as e:
+            QMessageBox.warning(self, "ACE Flash", str(e))
+
+    def unload(self):
         try:
             from helpers.queue_adapter import enqueue_ace_music_flash_unload
-            enqueue_ace_music_flash_unload()
-            self.state("Unload added to FrameVision Queue")
-        except Exception as exc:
-            QMessageBox.warning(self, "Queue error", str(exc))
 
-    def enqueue_generation(self):
-        if not self.embedded:
-            return
-        prompt = self.prompt.toPlainText().strip()
-        if not prompt:
-            QMessageBox.warning(self, "Description required", "Enter a song description first.")
-            return
-        if not BIN.is_file() or not MODEL_DIR.is_dir():
-            QMessageBox.warning(self, "Not installed", "Run Install / Repair first.")
+            enqueue_ace_music_flash_unload()
+            self.state("Unload queued")
+        except Exception as e:
+            QMessageBox.warning(self, "Queue", str(e))
+
+    def player(self, layout):
+        self.wave = Wave()
+        self.wave.setToolTip(
+            "Shows the audio generated so far. Use the slider below to seek."
+        )
+        layout.addWidget(self.wave)
+        self.back = button(
+            "−10 s", self.back_ten, "Go back ten seconds in the current take."
+        )
+        self.play = button(
+            "Play", self.toggle, "Play or pause audio. Generation continues."
+        )
+        self.seek = QSlider(Qt.Horizontal)
+        self.seek.sliderReleased.connect(self.jump)
+        self.seek.actionTriggered.connect(
+            lambda action: (
+                QtCore.QTimer.singleShot(0, self.jump)
+                if not self.seek.isSliderDown()
+                else None
+            )
+        )
+        self.vol = QSlider(Qt.Horizontal)
+        self.vol.setRange(0, 100)
+        self.vol.setMaximumWidth(86)
+        self.vol.setValue(self.data.get("volume", 70))
+        self.vol.setToolTip(
+            _help_text(
+                "Adjust listening volume without changing the saved audio.", "70%"
+            )
+        )
+        self.seek.setToolTip(
+            "Drag to listen to a different part of the available audio. Generation continues."
+        )
+        self.vol.valueChanged.connect(self.volume_changed)
+        self.clock = QLabel("0:00 / 0:00")
+        self.clock.setToolTip("Playback position / audio currently available to hear.")
+        self.pause = button(
+            "Pause job",
+            lambda: self.control(
+                "resume" if self.live.get("phase") == "paused" else "pause"
+            ),
+            "Pause the generator at its next safe point. The worker waits until you resume or stop.",
+        )
+        self.keep = button(
+            "Stop & keep",
+            lambda: self.control("stop"),
+            "Export the audio generated so far.",
+        )
+        self.pause.setEnabled(False)
+        self.keep.setEnabled(False)
+        layout.addWidget(
+            row(
+                self.play,
+                self.back,
+                self.seek,
+                self.clock,
+                self.vol,
+                self.pause,
+                self.keep,
+            )
+        )
+        if M:
+            self.media = M.QMediaPlayer(self)
+            self.audio = M.QAudioOutput(self)
+            self.media.setAudioOutput(self.audio)
+            self.volume_changed()
+            self.media.mediaStatusChanged.connect(self.loaded)
+            self.media.errorOccurred.connect(
+                lambda *_: self.state(self.media.errorString())
+            )
+        else:
+            self.play.setDisabled(True)
+            self.play.setToolTip(
+                "PySide6 QtMultimedia unavailable. Use ACE library for playback."
+            )
+
+    def loaded(self, status):
+        if status == M.QMediaPlayer.MediaStatus.LoadedMedia and getattr(
+            self, "pending_seek", 0
+        ):
+            self.media.setPosition(self.pending_seek)
+            self.pending_seek = 0
+
+    def volume_changed(self, *_):
+        if M:
+            self.audio.setVolume(self.vol.value() / 100)
+            if self.sink:
+                self.sink.setVolume(self.vol.value() / 100)
+        self.timer.start(500)
+
+    def control(self, cmd):
+        # The worker owns this take. Only send a user request; never run service commands.
+        import mmap
+
+        current = read_json(MARKER).get("preview", {})
+        name = current.get("control", "")
+        if (
+            os.name != "nt"
+            or current.get("finished")
+            or current.get("token") != self.token
+            or not re.fullmatch("FVFlash_[0-9a-f]{32}", name)
+        ):
+            self.state("This take is no longer active.")
             return
         try:
-            from helpers.queue_adapter import enqueue_ace_music_flash
-            self.save_settings()
-            seed = secrets.randbelow(2147483647) if self.random_seed.isChecked() else self.seed.value()
-            lyrics = "" if self.instrumental.isChecked() else self.lyrics.toPlainText().strip()
-            enqueue_ace_music_flash(prompt=prompt, lyrics=lyrics, duration=self.duration.value(),
-                                    seed=seed, audio_format=self.format.currentText(), score=self.score.isChecked(), keep_warm=self.keep_warm.isChecked())
-            self.state("Added to FrameVision Queue")
-            self.append("Queued ACE Music V1 Flash. Track progress and cancel in the Queue tab.")
-        except Exception as exc:
-            self.state("Queue submission failed")
-            QMessageBox.warning(self, "Queue error", str(exc))
+            with mmap.mmap(-1, 1, tagname=name) as channel:
+                if channel[0]:
+                    self.state("Waiting for the previous request")
+                    return
+                channel[0] = {"pause": 1, "resume": 2, "stop": 3}[cmd]
+            self.state(cmd.title() + " requested", 1)
+        except OSError as exc:
+            self.state(str(exc))
 
-    def launch_generation(self):
-        if self.embedded:
-            return
-        if self.proc is not None:
-            return
-        prompt = self.prompt.toPlainText().strip()
-        if not prompt:
-            QMessageBox.warning(self, "Description required", "Enter a song description first.")
-            return
-        self.save_settings()
-        seed = secrets.randbelow(2147483647) if self.random_seed.isChecked() else self.seed.value()
-        stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-        destination = OUTPUT_DIR / (f"ace_{stamp}_{seed}.{self.format.currentText()}")
-        lyric_file = None
-        lyrics = "" if self.instrumental.isChecked() else self.lyrics.toPlainText().strip()
-        if lyrics:
-            lyric_dir = REQUEST_DIR
-            lyric_dir.mkdir(parents=True, exist_ok=True)
-            lyric_file = lyric_dir / ("lyrics_" + stamp + ".txt")
-            lyric_file.write_text(lyrics, encoding="utf-8")
-        self.last_output = destination
-        self.pending_run = generation_command(prompt, lyric_file, self.duration.value(), seed,
-                                              destination, self.score.isChecked())
-        # Explicit paths at service start prevent escaping FrameVision folder structure.
-        self.execute("start", ["service", "start", "--models", str(MODEL_DIR),
-                               "--out", str(LIBRARY_DIR)])
+    def reset_audio(self):
+        if self.sink:
+            self.sink.reset()
+            self.sink.deleteLater()
+            self.sink = None
+        if M:
+            self.media.stop()
+            self.media.setSource(QUrl())
+        self.clock.setText("0:00 / 0:00")
+        self.seek.setRange(0, 0)
+        self.play.setText("Play")
+        if self.play.isEnabled():
+            self.play.setToolTip(_help_text(_ACTION_HELP["Play"]))
+        self.playing = self.local = False
+        self.sent = 0
+        self.pcm.clear()
+        self.wave.peaks.clear()
+        self.wave.update()
 
-    def finished(self, exit_code, exit_status):
-        task = self.task
-        if self.proc is None:
+    def position(self):
+        if self.local:
+            return self.media.position() / 1000
+        return (
+            (self.origin + self.sink.processedUSecs() / 1e6)
+            if self.sink
+            else self.sent / 384000
+        )
+
+    def final_audio(self, p, pos, play):
+        if not M:
             return
-        self.proc.deleteLater()
-        self.proc = None
-        self.task = None
-        self.start_btn.setEnabled(True)
-        if task == "shutdown":
-            reason = self.cleanup_reason
-            self.cleanup_reason = None
-            self.state((reason + "; " if reason else "") + ("service stopped" if exit_code == 0 else "service stop failed; check log"))
-            if self.closing_after_stop:
-                self.closing_after_stop = False
-                if exit_code == 0:
-                    self.close_after_cleanup = True
-                    self.close()
-            return
-        if exit_code != 0:
-            self.state(f"{task} failed (exit {exit_code}); see log")
-            self.pending_run = None
-            if task in ("start", "generate"):
-                self.cleanup_reason = f"{task} failed (exit {exit_code})"
-                self.execute("shutdown", ["service", "stop"])
-            return
-        if task == "start" and self.pending_run:
-            args = self.pending_run
-            self.pending_run = None
-            self.execute("generate", args)
-            return
-        if task == "generate" and self.last_output and self.last_output.is_file():
-            self.state("Complete: " + self.last_output.name)
-        elif task == "generate":
-            self.state("Command succeeded but no output file found; see log")
+        if self.sink:
+            self.sink.reset()
+            self.sink.deleteLater()
+            self.sink = None
+        self.local = True
+        self.playing = False
+        self.pcm.clear()
+        self.pending_seek = int(pos * 1000)
+        self.media.setSource(QUrl.fromLocalFile(p))
+        self.media.setPosition(int(pos * 1000))
+        if play:
+            self.media.play()
+
+    def toggle(self):
+        if self.local:
+            if self.media.isPlaying():
+                self.media.pause()
+            else:
+                self.media.play()
         else:
-            self.state(task + " completed")
+            self.playing = not self.playing
+            if self.sink:
+                if self.playing:
+                    self.sink.resume()
+                else:
+                    self.sink.suspend()
 
-    def stop_song(self):
-        if not BIN.is_file():
+    def back_ten(self):
+        self.seek.setValue(max(0, self.seek.value() - 10000))
+        self.jump()
+
+    def jump(self):
+        if self.local:
+            self.media.setPosition(self.seek.value())
+        else:
+            if self.sink:
+                self.sink.reset()
+                self.sink.deleteLater()
+                self.sink = None
+            self.sent = min(len(self.pcm), self.seek.value() * 384)
+
+    def pump(self):
+        if not M:
             return
-        # Stop the ACE song without killing a shared service. Uses a separate process.
-        from subprocess import Popen, DEVNULL
-        if sys.platform == "win32":
-            from subprocess import CREATE_NO_WINDOW
-            Popen([str(BIN), "stop"], cwd=str(ROOT), env=environment(),
-                  stdout=DEVNULL, stderr=DEVNULL, creationflags=CREATE_NO_WINDOW)
-            self.append("Stop requested (song only).")
+        if self.playing and self.sent < len(self.pcm):
+            if not self.sink:
+                fmt = M.QAudioFormat()
+                fmt.setSampleRate(48000)
+                fmt.setChannelCount(2)
+                fmt.setSampleFormat(M.QAudioFormat.SampleFormat.Float)
+                self.sink = M.QAudioSink(fmt, self)
+                self.sink.setBufferSize(192000)
+                self.sink.setVolume(self.vol.value() / 100)
+                self.origin = self.sent / 384000
+                self.device = self.sink.start()
+                if not self.device:
+                    self.playing = False
+                    self.state("48 kHz stereo device unavailable")
+                    return
+            n = self.sink.bytesFree()
+            if n > 0:
+                self.sent += max(
+                    0, self.device.write(bytes(self.pcm[self.sent : self.sent + n]))
+                )
+        t = self.position()
+        length = self.media.duration() / 1000 if self.local else len(self.pcm) / 384000
+        if not self.seek.isSliderDown():
+            self.seek.setRange(0, int(length * 1000))
+            self.seek.setValue(int(t * 1000))
+        self.clock.setText(stamp(t) + " / " + stamp(length))
+        self.play.setText(
+            "Pause"
+            if (self.media.isPlaying() if self.local else self.playing)
+            else "Play"
+        )
+        if self.play.isEnabled():
+            self.play.setToolTip(
+                "Pause listening. Generation keeps running."
+                if self.play.text() == "Pause"
+                else _help_text(_ACTION_HELP["Play"])
+            )
+        self.wave.pos = t
+        self.wave.total = max(length, self.live.get("target") or 0)
+        self.wave.update()
+
+    def fetch_audio(self, s):
+        start = len(self.pcm) // 8
+        end = min(start + 480000, s["frames"])
+        if end <= start or self.fetch:
+            return
+        self.fetch = True
+
+        def get():
+            b = preview_get(
+                s["base"], f"sessions/{s['id']}/pcm?start={start}&end={end}&mix=preview"
+            )
+            if len(b) != (end - start) * 8:
+                raise ValueError("Unexpected PCM length")
+            x = array.array("f", b)
+            return b, [
+                max(map(abs, x[i : i + 9600 : 12]), default=0)
+                for i in range(0, len(x), 9600)
+            ]
+
+        def received(result):
+            self.fetch = False
+            if self.token == s["token"] and not self.local:
+                self.pcm.extend(result[0])
+                self.wave.peaks.extend(result[1])
+
+        def fail(e):
+            self.fetch = False
+            if self.token == s["token"] and not self.live.get("finished"):
+                self.state("Preview • " + str(e), 2)
+
+        self.async_call(get, received, fail)
+
+    def poll(self):
+        for task in self.tasks[:]:
+            future, callback, fail = task
+            if future.done():
+                self.tasks.remove(task)
+                try:
+                    r = future.result()
+                    if callback:
+                        callback(r)
+                except Exception as e:
+                    if fail:
+                        fail(e)
+                    else:
+                        self.state(str(e), 10)
+        if time.monotonic() < self.next_check:
+            if self.local or self.sink or self.playing or self.pcm:
+                self.pump()
+            return
+        self.next_check = time.monotonic() + (
+            0.32 if self.live and not self.live.get("finished") else 1.0
+        )
+        try:
+            stamp = MARKER.stat().st_mtime_ns
+        except OSError:
+            stamp = None
+        if stamp != self.marker_stamp:
+            mark = read_json(MARKER) if stamp is not None else {}
+            if stamp is not None and not mark:
+                return
+            self.marker_stamp, self.marker_data = stamp, mark
+        mark = self.marker_data
+        s = mark.get("preview", {})
+        if (
+            self.live
+            and not self.live.get("finished")
+            and (not s or s.get("job_name") != self.live.get("job_name"))
+        ):
+            name = Path(self.live.get("job_name") or "").name
+            if name and name.endswith(".json"):
+                for folder in ("done", "running", "failed"):
+                    record = read_json(ROOT / "jobs" / folder / name)
+                    s = record.get("flash_preview", {})
+                    if s.get("finished"):
+                        break
+            if not s:
+                s = dict(self.live, finished=True, error=True, status="Session ended")
+        self.resident.setText(
+            "● Ready" if mark.get("ready") else "● Busy" if mark else "○ Idle"
+        )
+        if s and s != self.live and (self.live or self.token != s.get("token")):
+            if self.token != s["token"]:
+                self.token = s["token"]
+                self.reset_audio()
+                self.playing = self.val("autoplay") and bool(M)
+            self.live = s
+            self.wave.setToolTip(
+                "Available audio and playback position.\nSeed "
+                + str(s.get("seed", "—"))
+                + "  •  "
+                + str(s.get("precision") or "Auto")
+                + "  •  "
+                + str(s.get("timings", {}))
+            )
+            active = bool(s.get("control") and not s.get("finished"))
+            self.pause.setEnabled(active)
+            self.keep.setEnabled(active and bool(s.get("frames")))
+            self.pause.setToolTip(
+                _help_text(
+                    _ACTION_HELP[
+                        "Resume job" if s.get("phase") == "paused" else "Pause job"
+                    ]
+                )
+            )
+            self.pause.setText(
+                "Resume job" if s.get("phase") == "paused" else "Pause job"
+            )
+            if s.get("finished"):
+                self.remember(s)
+                if s.get("file") and s.get("frames") and not self.local:
+                    self.final_audio(s["file"], self.position(), self.playing)
+                if s.get("abc_file") and s.get("action") == "score":
+                    self.state("Score saved • open it on Remix & score")
+                self.state(
+                    s["status"]
+                    + (
+                        " • Load last plan"
+                        if s.get("action") == "plan" and not s.get("error")
+                        else ""
+                    ),
+                    6,
+                )
+        if self.live and not self.live.get("finished"):
+            if time.monotonic() > self.notice:
+                self.state(self.live["status"], 0.35)
+            if M and not self.local and self.live.get("frames"):
+                self.fetch_audio(self.live)
+        if self.local or self.sink or self.playing or self.pcm:
+            self.pump()
 
     def closeEvent(self, event):
         self.save_settings()
-        if self.embedded:
-            event.accept()
-            return
-        # Do not destroy QProcess while running; user can Stop Song then close once done.
-        if self.proc is not None:
-            QMessageBox.information(self, "ACE Music busy",
-                "A command is running. Stop the song if necessary and close when it finishes.")
-            event.ignore()
-            return
-        if BIN.is_file() and not getattr(self, "close_after_cleanup", False):
-            self.closing_after_stop = True
-            event.ignore()
-            self.execute("shutdown", ["service", "stop"])
-            return
+        self.reset_audio()
         event.accept()
 
 
 class AceMusicFlashContentPane(AceMusicWindow):
-    """Embedded Sound tab: the central queue owns all inference processes."""
     def __init__(self, parent=None):
-        super().__init__(parent=parent, embedded=True)
-
-
-def main():
-    app = QApplication.instance() or QApplication(sys.argv)
-    app.setStyleSheet("QWidget { font-size: 14px; } QPushButton { min-height: 34px; padding: 4px 10px; }")
-    window = AceMusicWindow()
-    window.show()
-    return app.exec()
+        super().__init__(parent, embedded=True)
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    sys.path.insert(0, str(ROOT))
+    app = QApplication.instance() or QApplication(sys.argv)
+    win = AceMusicWindow()
+    win.show()
+    app.exec()

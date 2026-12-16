@@ -4263,8 +4263,350 @@ def _flash_unload_job(job, cfg, mani):
         return 2
 
 
+def _flash_http(base, route, data=None, timeout=10, filename=None):
+    from urllib.request import Request, build_opener, ProxyHandler
+    from urllib.error import HTTPError
+    from urllib.parse import quote
+
+    if not re.fullmatch(r"http://127\.0\.0\.1:[0-9]{1,5}", base):
+        raise ValueError("Invalid local service")
+    raw = isinstance(data, bytes)
+    req = Request(
+        base + "/api/" + route,
+        (None if data is None else data if raw else json.dumps(data, ensure_ascii=False).encode()),
+        {"Content-Type": "application/octet-stream" if raw else "application/json"},
+    )
+    if filename:
+        req.add_header("X-Filename", quote(filename, safe=""))
+    try:
+        with build_opener(ProxyHandler({})).open(req, timeout=timeout) as f:
+            b = f.read()
+    except HTTPError as e:
+        raise RuntimeError(str(e) + " " + e.read(1024).decode(errors="replace")) from e
+    if route.split("?")[0].split("/")[-1] in ("pcm", "flac", "wav", "mp3"):
+        return b
+    return json.loads(b or b"{}")
+
+
+def _flash_address(env):
+    ROOT = _flash_root()
+    BIN = ROOT / "runtime/fv_ace_music/acemusic.exe"
+    r = subprocess.run(
+        [str(BIN), "ps"],
+        env=env,
+        cwd=ROOT,
+        capture_output=True,
+        timeout=12,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    ports = re.findall(r"(?:127\.0\.0\.1|localhost):(\d+)", r.stdout.decode(errors="replace"))
+    for port in dict.fromkeys(ports + ["23765"]):
+        b = "http://127.0.0.1:" + port
+        try:
+            if _flash_http(b, "identity", timeout=1).get("service") == "acemusic":
+                return b
+        except Exception:
+            pass
+    raise RuntimeError("ACE service unavailable. Load models in Settings first.")
+
+
+def _flash_launch(c, env):
+    ROOT = _flash_root()
+    RT = ROOT / "runtime/fv_ace_music"
+
+    def path(v):
+        return ROOT / v
+
+    flags = ["--models", str(path(c["models"])), "--out", str(RT / "library")]
+    for key in ("target", "dit", "decoder", "drafter", "lora"):
+        if c.get(key):
+            p = path(c[key])
+            if not p.exists():
+                raise ValueError("Missing " + str(p))
+            flags.extend(["--" + key, str(p)])
+    if c.get("lora"):
+        flags.extend(["--lora-scale", str(c["scale"])])
+    if not c.get("target") and c.get("precision"):
+        flags.extend(["--precision", c["precision"]])
+    if c.get("depth"):
+        flags.extend(["--loop-depth", str(c["depth"])])
+    if c.get("staged"):
+        flags.append("--staged")
+    for key in ("decoder_half", "low_vram", "split_vocab"):
+        if c.get(key):
+            env["ACEMUSIC_" + key.upper()] = c[key]
+    return flags
+
+
+class _FlashCancelled(Exception):
+    pass
+
+
+def _flash_session(a, env, out, token, update, cli):
+    """Run a single queue item inside the existing Flash service lifetime."""
+    from urllib.parse import quote
+    import mmap
+
+    opts = dict(a["options"])
+    c = a["config"]
+    mode = a["action"]
+    state = {}
+    batch = []
+    call = _flash_http
+
+    def path(value):
+        return _flash_root() / value
+
+    def check():
+        if _cancel_requested():
+            raise _FlashCancelled("Cancelled by user")
+
+    def report(msg, n=1, **fields):
+        state.update(fields)
+        update(msg, n, **state)
+
+    base = _flash_address(env)
+    controls = None
+    try:
+        info = call(base, "info")
+        state.update(
+            base=base,
+            precision=info.get("flash_precision"),
+            backend=info.get("lm_backend"),
+        )
+        if info.get("busy") or info.get("queued"):
+            raise RuntimeError("ACE is busy")
+        check()
+        if mode == "load":
+            report("Models ready", 100, finished=True)
+            return []
+        if mode == "benchmark":
+            update("Running ACE benchmark", 8)
+            cli(
+                ["profile", "--yes", "-o", str(out / ("profile_" + token + ".md"))],
+                7200,
+            )
+            p = out / ("profile_" + token + ".md")
+            if not p.is_file():
+                raise RuntimeError("ACE returned no profile report")
+            report("Benchmark saved", 100, file=str(p), finished=True)
+            return [str(p)]
+        if mode == "cover":
+            src = path(a["reference"])
+            if src.suffix.lower() == ".abc":
+                opts.update(score=src.read_text(encoding="utf-8-sig"), abc=True)
+            else:
+                report("Reading reference score", 7)
+                sid = a.get("source")
+                if not sid:
+                    if src.suffix.lower() == ".json":
+                        raise ValueError("This JSON has no saved ACE session.")
+                    if src.stat().st_size > 300 * 1024**2:
+                        raise ValueError("Reference exceeds 300 MB")
+                    upload = call(base, "library/upload", src.read_bytes(), 180, src.name)
+                    sid = upload.get("id") or upload.get("session", {}).get("id") or upload["song"]["id"]
+                score = call(base, "sessions/" + quote(sid, safe="") + "/score", {}, 1200)
+                opts.update(score=score["abc"], abc=True, duration=score["seconds"])
+                opts.pop("max_duration", None)
+        check()
+        if mode == "retake":
+            song = call(
+                base,
+                "sessions/" + quote(a["source"], safe="") + "/retake",
+                {"seconds": a["cut"], "seed": opts["seed"]},
+                60,
+            )
+        elif mode == "resume":
+            song = call(base, "sessions/" + quote(a["source"], safe="") + "/resume", {}, 60)
+        else:
+            if mode == "plan":
+                opts.update(abc=False, music=False)
+                opts.pop("score", None)
+            if mode == "score":
+                opts.update(abc=True, music=False)
+            if len(json.dumps(opts, ensure_ascii=False).encode()) > 65536:
+                raise ValueError("Flash input exceeds 64 KiB")
+            song = call(base, "sessions", opts, 60)
+        batch = song.get("batch") or [song["id"]]
+        results = []
+        takes = []
+        for current in batch:
+            if current != song["id"]:
+                song = call(base, "sessions/" + quote(current, safe=""))
+            sid = current
+            route = "sessions/" + quote(sid, safe="")
+            resolved = song.get("options") or opts
+            state.update(
+                token=token + sid,
+                frames=0,
+                seconds=0,
+                id=sid,
+                seed=resolved.get("seed"),
+                target=resolved.get("duration"),
+                started=time.time(),
+            )
+            state.pop("file", None)
+            state.pop("abc_file", None)
+            state.pop("sidecar", None)
+            state.pop("last_audio", None)
+            state.pop("session", None)
+            if controls is not None:
+                controls.close()
+                controls = None
+            # One byte of Windows shared memory for this take only. No disk file.
+            if os.name == "nt":
+                name = "FVFlash_" + uuid.uuid4().hex
+                controls = mmap.mmap(-1, 1, tagname=name)
+                state["control"] = name
+            state.pop("plan", None)
+            seq = frames = 0
+            stage = "Planning"
+            abc = ""
+            meta = {}
+            timings = {}
+            err = ""
+            last = 0
+            while True:
+                check()
+                if controls is not None and controls[0]:
+                    request = controls[0]
+                    controls[0] = 0
+                    action = {1: "pause", 2: "resume", 3: "stop"}.get(request)
+                    if action:
+                        try:
+                            call(base, route + "/" + action, {}, 15)
+                        except Exception as exc:
+                            print("[ACE FLASH] Song control:", exc, flush=True)
+                page = call(
+                    base,
+                    route + "/events?since=" + str(seq) + "&progress=1",
+                    timeout=30,
+                )
+                status = page["status"]
+                for e in page["events"]:
+                    seq = e["seq"]
+                    kind = e["event"]
+                    if kind == "metadata":
+                        meta = e["metadata"]
+                        state.update(
+                            plan=meta,
+                            target=meta.get("duration") or state.get("target"),
+                        )
+                    elif kind in ("abc", "abc_final"):
+                        abc = e["text"]
+                        stage = "Writing score"
+                    elif kind == "lm_progress":
+                        stage = {
+                            "abc": "Writing score",
+                            "music": "Writing music",
+                            "plan": "Planning",
+                        }.get(e.get("stage"), "Generating")
+                    elif kind == "stage_end":
+                        timings[e["stage"]] = e.get("seconds")
+                    elif kind in ("dit", "decoder"):
+                        timings[kind] = (timings.get(kind) or 0) + e.get("seconds", 0)
+                    elif kind == "audio":
+                        frames = e["end"]
+                        state.update(frames=frames, seconds=frames / 48000)
+                        stage = "Rendering"
+                    elif kind == "error":
+                        err = e.get("message", "")
+                if len(page["events"]) >= 256:
+                    continue
+                if status == "failed":
+                    raise RuntimeError(err or "Song failed")
+                if status in ("complete", "stopped"):
+                    break
+                if time.monotonic() - last > 0.65:
+                    last = time.monotonic()
+                    target = float(state.get("target") or 0)
+                    sec = frames / 48000
+                    msg = stage if status == "running" else status.title()
+                    if sec:
+                        msg += f" · {sec:.1f}s" + (f" / {target:g}s" if target else "")
+                    report(
+                        msg,
+                        min(95, 10 + int(85 * sec / max(target, sec, 1))),
+                        phase=status,
+                        timings=timings,
+                    )
+                time.sleep(0.3)
+            check()
+            prefix = out / (
+                "ace_"
+                + time.strftime("%Y%m%d_%H%M%S")
+                + "_"
+                + str(int(resolved.get("seed") or 0))
+                + "_"
+                + token[:8]
+                + "_sid-"
+                + (sid if re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", sid) else uuid.uuid4().hex)
+            )
+            files = []
+            if frames:
+                fmt = a["audio_format"]
+                if fmt not in ("flac", "wav", "mp3"):
+                    raise ValueError("Unknown format")
+                p = prefix.with_suffix("." + fmt)
+                data = call(base, route + "/" + fmt, timeout=180)
+                if not data:
+                    raise RuntimeError("Empty export")
+                p.write_bytes(data)
+                files.append(str(p))
+                state["file"] = str(p)
+            if abc:
+                p = prefix.with_suffix(".abc")
+                p.write_text(abc, encoding="utf8")
+                files.append(str(p))
+                state["abc_file"] = str(p)
+            if not files and not (mode == "plan" and meta):
+                raise RuntimeError("No audio or score received")
+            details = dict(
+                session=sid,
+                options=dict(opts, seed=resolved.get("seed", opts["seed"])),
+                resolved=resolved,
+                plan=meta,
+                timings=timings,
+                engine=c,
+                status=status,
+                files=files,
+                source=a.get("source"),
+                cut=a.get("cut"),
+            )
+            j = prefix.with_suffix(".json")
+            # Plans are requested outputs. Song metadata is optional.
+            if mode == "plan" or a.get("save_metadata"):
+                j.write_text(json.dumps(details, indent=2, ensure_ascii=False), encoding="utf-8")
+                state["sidecar"] = str(j)
+            if frames:
+                state["last_audio"] = files[0]
+            state["session"] = sid
+            take = dict(session=sid, files=files, seed=resolved.get("seed"), plan=meta, timings=timings)
+            takes.append(take)
+            _patch_running_json({"flash_takes": takes})
+            results.extend(files or [str(j)])
+        report(
+            "Partial song saved" if status == "stopped" else "Complete",
+            100,
+            finished=True,
+            phase=status,
+            timings=timings,
+        )
+        return results
+    except Exception:
+        for sid in batch:
+            try:
+                call(base, "sessions/" + quote(sid, safe="") + "/stop", {}, 5)
+            except Exception:
+                pass
+        raise
+    finally:
+        if controls is not None:
+            controls.close()
+
+
 def ace_music_flash_generate(job, cfg, mani):
-    """Run the official Flash CLI locally, with optional queue-owned residency."""
+    """Use the existing queue lifecycle for both basic CLI and interactive Flash jobs."""
     args = job.get("args") or {}
     root = _flash_root()
     binary = root / "runtime" / "fv_ace_music" / "acemusic.exe"
@@ -4275,6 +4617,11 @@ def ace_music_flash_generate(job, cfg, mani):
     out = root / "output" / "audio" / "ace_music"
     logs = root / "logs" / "ace_music"
     config = root / "presets" / "setsave" / "ace_music_config"
+    studio = isinstance(args.get("options"), dict) and isinstance(args.get("config"), dict) and bool(args.get("action"))
+    launch = args["config"] if studio else {}
+    if studio:
+        models = root / launch.get("models","models/ace_music_v1_flash")
+        out = root / args.get("output","output/audio/ace_music")
     env = _flash_environment()
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
     logs.mkdir(parents=True, exist_ok=True)
@@ -4297,7 +4644,13 @@ def ace_music_flash_generate(job, cfg, mani):
         lyrics = str(args.get("lyrics") or "")
         duration, seed = int(args["duration"]), int(args["seed"])
         fmt = str(args["audio_format"]).lower()
-        if not prompt or not 15 <= duration <= 600 or not 0 <= seed <= 2147483647 or fmt not in ("flac", "wav", "mp3"):
+        if studio:
+            if args["action"] not in ("song","score","both","plan","load","benchmark","cover","abc","retake"):
+                raise ValueError("Unknown ACE Flash action")
+            launch_args = _flash_launch(launch,env)
+        else:
+            launch_args = ["--models", str(models), "--out", str(library)]
+        if (not studio and (not prompt or not 15 <= duration <= 600)) or not 0 <= seed <= 2147483647 or fmt not in ("flac", "wav", "mp3"):
             raise ValueError("Invalid Flash job settings")
         for folder in (library, requests, out, logs):
             folder.mkdir(parents=True, exist_ok=True)
@@ -4310,6 +4663,27 @@ def ace_music_flash_generate(job, cfg, mani):
     keep_warm = args.get("keep_warm", True) is True
     error = None
     cleanup_error = None
+    outputs = []
+    marker = _flash_marker()
+    owner = {"worker_pid": os.getpid(), "ready": False, "config": launch}
+    live = {"token": token, "action": args.get("action"), "job_name": Path(RUNNING_JSON_FILE or "").name}
+    def publish(msg, pct=1, **fields):
+        if "token" in fields and fields["token"] != live["token"]:
+            live.clear()
+            live.update(action=args.get("action"),job_name=Path(RUNNING_JSON_FILE or "").name)
+        live.update(fields)
+        live["status"] = msg
+        owner["preview"] = live
+        if live.get("finished"):
+            _patch_running_json({"flash_preview":dict(live)})
+        marker.write_text(json.dumps(owner), encoding="utf-8")
+        _progress_set(pct, msg)
+
+    def profile(argv, limit):
+        code = run_cli(argv, 10, "ACE benchmark", log, timeout=limit)
+        if cancelled: raise _FlashCancelled()
+        if code: raise RuntimeError(f"ACE benchmark failed (exit {code})")
+
     def run_cli(argv, progress, message, log, timeout=None, allow_cancel=True):
         nonlocal cancelled
         _progress_set(progress, message)
@@ -4358,18 +4732,29 @@ def ace_music_flash_generate(job, cfg, mani):
             if _cancel_requested():
                 cancelled = True
             else:
-                # The same local Flash service is used by standalone mode. Do not run both modes concurrently.
-                service_attempted = True
-                marker = _flash_marker()
                 was_warm = marker.exists()
+                if was_warm:
+                    previous = json.loads(marker.read_text(encoding="utf-8"))
+                    if previous.get("config", {}) != launch:
+                        _flash_stop_resident()
+                        was_warm = False
+                service_attempted = True
                 marker.parent.mkdir(parents=True, exist_ok=True)
-                marker.write_text(json.dumps({"worker_pid": os.getpid(), "ready": False}), encoding="utf-8")
+                if studio:
+                    publish("Checking warm service" if was_warm else "Loading models", 3)
+                else:
+                    marker.write_text(json.dumps(owner), encoding="utf-8")
                 print("[ACE FLASH] Checking resident service" if was_warm else "[ACE FLASH] Loading models", flush=True)
                 # Upstream start is also the readiness check; do not skip it based on a marker.
-                code = run_cli(["service", "start", "--models", str(models), "--out", str(library)],
+                startup_clock = time.monotonic()
+                code = run_cli(["service", "start", *launch_args],
                                5, "Loading / compiling ACE Music Flash (first startup may take several minutes)", log, timeout=3600)
+                job["ace_startup_sec"] = time.monotonic() - startup_clock
+                job["ace_cold"] = not was_warm
                 if code != 0:
                     error = f"Flash service startup failed (exit {code})"
+                elif studio and not cancelled:
+                    outputs = _flash_session(args, env, out, token, publish, profile)
                 elif not cancelled:
                     command = ["run", prompt, "--duration", str(duration), "--seed", str(seed), "-o", str(destination), "--json"]
                     if lyrics.strip():
@@ -4382,13 +4767,22 @@ def ace_music_flash_generate(job, cfg, mani):
                         error = f"Flash generation failed (exit {code})"
                     elif not destination.is_file() or destination.stat().st_size == 0:
                         error = "Flash returned without the requested audio file"
+        except _FlashCancelled:
+            cancelled = True
         except Exception as exc:
-            error = str(exc)
+            error = str(exc) or type(exc).__name__
         finally:
             if service_attempted:
                 try:
-                    if keep_warm and not error and not cancelled and not _cancel_requested() and destination.is_file() and destination.stat().st_size:
-                        _flash_marker().write_text(json.dumps({"worker_pid": os.getpid(), "ready": True}), encoding="utf-8")
+                    if studio and (error or cancelled or _cancel_requested()):
+                        try:
+                            publish(error or "Cancelled", 1, finished=True, error=True)
+                        except OSError:
+                            pass
+                    succeeded = (bool(outputs) or args.get("action") == "load") if studio else (destination.is_file() and destination.stat().st_size)
+                    if keep_warm and not error and not cancelled and not _cancel_requested() and succeeded:
+                        owner["ready"] = True
+                        marker.write_text(json.dumps(owner), encoding="utf-8")
                         log.write("Models kept warm for next Flash job.\n")
                         print("[ACE FLASH] Models kept warm in VRAM", flush=True)
                     else:
@@ -4397,9 +4791,13 @@ def ace_music_flash_generate(job, cfg, mani):
                 except Exception as exc:
                     cleanup_error = f"Flash service cleanup failed: {exc}"
             _flash_sync_logs(emit=True)
-            try: lyric_file.unlink(missing_ok=True)
-            except OSError: pass
-    if destination.is_file() and destination.stat().st_size > 0 and not cancelled and not error:
+            if not studio:
+                try: lyric_file.unlink(missing_ok=True)
+                except OSError: pass
+    if studio and outputs and not cancelled and not error:
+        job.update(files=outputs, produced=outputs[0])
+        _patch_running_json({"files":outputs,"produced":outputs[0]})
+    elif not studio and destination.is_file() and destination.stat().st_size > 0 and not cancelled and not error:
         job["files"] = [str(destination)]
         job["produced"] = str(destination)
     if cleanup_error:
@@ -7816,191 +8214,22 @@ def _queue_session_write():
         pass
 
 
-def _queue_output_video_metadata(path):
-    """Bounded header-only probe, once per reported successful video output."""
-    try:
-        exe = getattr(_queue_output_video_metadata, 'exe', None)
-        if not exe:
-            name = 'ffprobe.exe' if os.name == 'nt' else 'ffprobe'
-            exe = next((str(x) for x in (_worker_app_root()/'presets'/'bin'/name, _worker_app_root()/'bin'/name) if x.is_file()), None) or shutil.which(name)
-            if not exe: return {}
-            _queue_output_video_metadata.exe = exe
-        raw = subprocess.check_output([exe, '-v','error','-select_streams','v:0','-show_entries','stream=width,height,nb_frames,avg_frame_rate,duration:format=duration','-of','json',str(path)], stderr=subprocess.DEVNULL, timeout=5, creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
-        obj = json.loads(raw); streams = obj.get('streams') or []
-        if not streams: return {}
-        v = streams[0]
-        def positive(x):
-            try:
-                n = float(x); return n if 0 < n < 1e9 else 0
-            except (TypeError,ValueError,OverflowError): return 0
-        fps = 0
-        try:
-            n, den = str(v.get('avg_frame_rate')).split('/'); fps = positive(float(n)/float(den))
-        except (ValueError,ZeroDivisionError,TypeError): pass
-        duration = positive(v.get('duration')) or positive((obj.get('format') or {}).get('duration'))
-        frames = int(positive(v.get('nb_frames')))
-        return {'fps':fps,'duration':duration,'frames':frames,'estimated_frames':round(duration*fps) if not frames and duration and fps else 0,'width':int(positive(v.get('width'))),'height':int(positive(v.get('height')))}
-    except (OSError,ValueError,TypeError,subprocess.SubprocessError): return {}
-
-
-def _queue_reported_outputs(job):
-    """Resolve explicit output paths only, never scan output directories."""
-    a = job.get('args') or {}
-    def paths(value):
-        if isinstance(value, (list, tuple)):
-            for v in value: yield from paths(v)
-        elif isinstance(value, dict):
-            for k in ('path','file','filename','output','out_path','output_path'):
-                if k in value: yield from paths(value[k])
-        elif isinstance(value, (str, Path)) and str(value).strip():
-            yield str(value).strip().strip('"')
-    def resolve(values):
-        found = {}
-        for value in values:
-            for raw in paths(value):
-                try:
-                    p = Path(raw)
-                    if p.suffix.lower() not in VIDEO_EXTS | IMAGE_EXTS | {'.wav','.mp3','.flac','.ogg','.m4a','.opus'}: continue
-                    candidates = [p] if p.is_absolute() else [Path(a.get('cwd') or job.get('cwd') or BASE)/p, BASE/p]
-                    if not p.is_absolute() and p.name == str(p):
-                        for root in (job.get('out_dir'), a.get('out_dir')):
-                            if root: candidates.append(Path(root)/p)
-                    for candidate in candidates:
-                        if candidate.is_file():
-                            candidate = candidate.resolve()
-                            found[os.path.normcase(str(candidate))] = str(candidate)
-                            break
-                except (OSError, ValueError, TypeError): continue
-        return list(found.values())
-    reported = [job.get(k) for k in ('files','produced','output','output_path','out_path','output_file')]
-    intended = [a.get(k) for k in ('outfile','out_file','output_path','output_file','output','out_path','save_path')]
-    existing = resolve(reported)
-    if existing: return existing
-    return resolve(intended)
-
-
-def _queue_audio_duration(path):
-    try:
-        if Path(path).suffix.lower() == '.wav':
-            import wave
-            try:
-                with wave.open(str(path), 'rb') as f: return f.getnframes()/f.getframerate()
-            except (wave.Error, EOFError): pass
-        name = 'ffprobe.exe' if os.name == 'nt' else 'ffprobe'
-        exe = next((str(x) for x in (_worker_app_root()/'presets'/'bin'/name, _worker_app_root()/'bin'/name) if x.is_file()), None) or shutil.which(name)
-        if not exe: return 0
-        raw = subprocess.check_output([exe,'-v','error','-select_streams','a:0','-show_entries','stream=duration:format=duration','-of','json',str(path)], stderr=subprocess.DEVNULL, timeout=5, creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
-        obj = json.loads(raw); streams = obj.get('streams') or []
-        if not streams: return 0
-        for value in (streams[0].get('duration'), (obj.get('format') or {}).get('duration')):
-            try:
-                n = float(value)
-                if 0 < n < 1e9: return n
-            except (ValueError,TypeError): pass
-    except Exception: pass
-    return 0
-
-
-def _queue_image_pixel_metadata(job):
-    """Read image headers once, before committing the terminal manifest."""
-    try:
-        try:
-            from helpers.queue_system import queue_image_request
-        except ImportError:
-            from queue_system import queue_image_request
-        family, requested, _ = queue_image_request(job)
-        if not family: return
-        paths = [x for x in _queue_reported_outputs(job) if Path(x).suffix.lower() in IMAGE_EXTS]
-        pixels = known = 0
-        for path in paths:
-            try:
-                if Image is None: continue
-                with Image.open(path) as im:
-                    w,h = im.size
-                if w>0 and h>0:
-                    pixels += w*h
-                    known += 1
-            except Exception: continue
-        job['image_pixel_stats'] = {'pixels':pixels,'count':len(paths),'known':known,'complete':bool(paths and known == len(paths) and (not requested or requested == len(paths)))}
-    except Exception as exc:
-        print('[worker] image pixel metadata skipped:', exc)
-
+os.environ["FRAMEVISION_WORKER"] = "1"
+if __package__:
+    from . import queue_benchmarks as _bench
+else:
+    import queue_benchmarks as _bench
+_queue_image_pixel_metadata = _bench._queue_image_pixel_metadata
 
 def _queue_terminal_event(job, code, current_running=None):
     # Called only after terminal JSON is committed; never modify job state.
     try:
-        a = job.get('args') or {}
-        cancelled = int(code) == 130 or bool(job.get('cancelled') or job.get('cancel_requested'))
-        key = 'cancelled' if cancelled else ('completed' if int(code) == 0 else 'failed')
-        _QUEUE_SESSION[key] += 1
-        _QUEUE_SESSION['render_seconds'] += max(0, int(job.get('duration_sec') or 0))
-        if key == 'completed':
-            outputs = _queue_reported_outputs(job)
-            extensions = {Path(str(x)).suffix.lower() for x in outputs if x}
-            if str(job.get('type')) in ('ace_music_flash_generate','yue2_generate','yue2'):
-                family = 'ACE Music Flash' if job.get('type') == 'ace_music_flash_generate' else 'YuE2'
-                stats = _QUEUE_SESSION.setdefault('music', {}).setdefault(family, {'jobs':0,'tracks':0,'seconds':0.0,'known':0,'processing_seconds':0,'covered_jobs':0})
-                stats['jobs'] += 1
-                stats['processing_seconds'] += max(0,int(job.get('duration_sec') or 0))
-                audio = [x for x in outputs if Path(x).suffix.lower() in {'.wav','.mp3','.flac','.ogg','.m4a','.opus'}]
-                stats['tracks'] += len(audio)
-                durations = [_queue_audio_duration(x) for x in audio]
-                stats['seconds'] += sum(durations)
-                stats['known'] += sum(x > 0 for x in durations)
-                if durations and all(x > 0 for x in durations): stats['covered_jobs'] += 1
-
-            try:
-                try:
-                    from helpers.queue_system import queue_image_request
-                except ImportError:
-                    from queue_system import queue_image_request
-                image_family, _, _ = queue_image_request(job)
-                if image_family:
-                    stats = _QUEUE_SESSION.setdefault('image_models', {}).setdefault(image_family, {'jobs':0,'images':0,'processing_seconds':0,'covered_jobs':0})
-                    stats['jobs'] += 1
-                    stats['processing_seconds'] += max(0,int(job.get('duration_sec') or 0))
-                    count = len({x for x in outputs if Path(x).suffix.lower() in IMAGE_EXTS})
-                    stats['images'] += count
-                    if count: stats['covered_jobs'] += 1
-                    meta = job.get('image_pixel_stats') or {}
-                    if meta.get('complete'):
-                        stats['pixels'] = stats.get('pixels',0) + meta['pixels']
-                        stats['pixel_images'] = stats.get('pixel_images',0) + meta['known']
-                        stats['pixel_jobs'] = stats.get('pixel_jobs',0) + 1
-                        stats['pixel_processing_seconds'] = stats.get('pixel_processing_seconds',0) + max(0,int(job.get('duration_sec') or 0))
-            except Exception as exc:
-                print('[worker] image statistics skipped:', exc)
-            if extensions & IMAGE_EXTS:
-                _QUEUE_SESSION['images'] += len({str(x) for x in outputs if x and Path(str(x)).suffix.lower() in IMAGE_EXTS})
-            if extensions & VIDEO_EXTS or str(job.get('type')) == 'minimax_h3_generate' or any(Path(str(a.get(k) or '')).suffix.lower() in VIDEO_EXTS for k in ('outfile','out_file','output_path','output_file')):
-                _QUEUE_SESSION['video_jobs'] += 1
-                try:
-                    from helpers.queue_system import queue_video_request
-                except ImportError:
-                    from queue_system import queue_video_request
-                frames, fps = queue_video_request(job)
-                if frames:
-                    _QUEUE_SESSION['video_frames'] += int(frames)
-                    _QUEUE_SESSION['video_frames_known'] += 1
-                    if fps:
-                        _QUEUE_SESSION['video_seconds'] += frames/fps
-                        _QUEUE_SESSION['video_duration_known'] += 1
-                if not extensions & VIDEO_EXTS:
-                    print('[worker] queue statistics: no accessible video output for job', job.get('id'), '| declared:', repr(job.get('produced') or a.get('outfile') or a.get('out_file')), flush=True)
-                for output in dict.fromkeys(str(x) for x in outputs if x and Path(str(x)).suffix.lower() in VIDEO_EXTS):
-                    if not Path(output).is_file(): continue
-                    _QUEUE_SESSION['output_videos'] += 1
-                    meta = _queue_output_video_metadata(output)
-                    if not meta: print('[worker] queue statistics: ffprobe metadata unavailable:', output, flush=True)
-                    if meta.get('frames'):
-                        _QUEUE_SESSION['output_frames'] += meta['frames']
-                        _QUEUE_SESSION['output_frames_known'] += 1
-                    elif meta.get('estimated_frames'):
-                        _QUEUE_SESSION['estimated_output_frames'] += meta['estimated_frames']
-                        _QUEUE_SESSION['output_frames_estimated'] += 1
-                    if meta.get('duration'):
-                        _QUEUE_SESSION['output_seconds'] += meta['duration']
-                        _QUEUE_SESSION['output_duration_known'] += 1
+        key, delta = _bench.measure(job, code)
+        _bench.merge(_QUEUE_SESSION, delta)
+        try:
+            _bench.record(BASE, job, delta)
+        except Exception as exc:
+            print('[worker] benchmark save failed:', exc, flush=True)
         _queue_session_write()
         settings_path = BASE / 'presets' / 'setsave' / 'queue_notifications.json'
         try: settings = json.loads(settings_path.read_text(encoding='utf-8'))
@@ -8206,6 +8435,8 @@ def handle_job(jpath: Path):
                                 pass
                 except Exception:
                     pass
+                for field in ("ace_startup_sec","ace_cold"):
+                    if field in job: _disk[field] = job[field]
                 job = _disk
         except Exception:
             pass

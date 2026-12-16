@@ -434,8 +434,10 @@ class QueuePane(QWidget):
         self._notify_complete.toggled.connect(save); self._notify_failure.toggled.connect(save)
         update_labels()
         section.setContentLayout(body); layout.addWidget(section)
-        stats = ToolsCollapsibleSection('Session statistics', expanded=False)
+        stats = ToolsCollapsibleSection('Queue statistics', expanded=False)
         box = QVBoxLayout(); self._session_label = QLabel('Waiting for worker statistics…'); self._session_label.setWordWrap(True)
+        from helpers.queue_benchmarks import install
+        install(self,box)
         box.addWidget(self._session_label)
         refresh = QPushButton('Refresh statistics'); refresh.clicked.connect(self._refresh_session_stats)
         stats_actions = QHBoxLayout()
@@ -452,13 +454,9 @@ class QueuePane(QWidget):
         self._refresh_session_stats()
 
     def _refresh_session_stats(self):
-        if not hasattr(self, '_session_label'): return
-        try:
-            d = json.loads((Path(self.BASE)/'presets'/'setsave'/'queue_worker_session.json').read_text(encoding='utf-8'))
-            from helpers.queue_system import queue_session_text
-            text = queue_session_text(d)
-        except (OSError, ValueError, TypeError): text = 'Waiting for updated worker statistics. Restart the worker after installing.'
-        if self._session_label.text() != text: self._session_label.setText(text)
+        if hasattr(self, '_benchmark_panel'):
+            self._benchmark_panel.refresh()
+
 
     def _apply_policies(self, w: QListWidget):
         try:
@@ -956,7 +954,7 @@ class QueuePane(QWidget):
             if getattr(self, "_workload_buckets", None) is None or any(a is not b for a,b in zip(self._workload_buckets, (pending_rows, done_rows, running_rows))):
                 self._workload_buckets = (pending_rows, done_rows, running_rows)
                 from helpers.queue_system import queue_workload_text
-                self._workload_text = queue_workload_text(pending_rows, done_rows, running_rows)
+                self._workload_text = queue_workload_text(pending_rows, done_rows, running_rows, getattr(self,"_bench_history",None))
             if self._workload_text:
                 self.counts.setText(self.counts.text() + " | " + self._workload_text)
         except Exception:

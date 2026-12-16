@@ -838,6 +838,7 @@ def queue_music_request(d):
     if not isinstance(a, dict): return None, 0, None
     t = str(d.get('type') or '').lower()
     if t not in ('ace_music_flash_generate', 'yue2_generate', 'yue2'): return None, 0, None
+    if t == 'ace_music_flash_generate' and a.get('action') in ('load','benchmark','plan'): return None, 0, None
     family = 'ACE Music Flash' if t == 'ace_music_flash_generate' else 'YuE2'
     try: seconds = float(a.get('duration_seconds') if family == 'YuE2' else a.get('duration'))
     except (ValueError, TypeError): seconds = 0
@@ -849,6 +850,12 @@ def queue_music_request(d):
             value = str(cli[i+1])
             if token in ('--model','--backend','--threads') or (token == '--session-option' and value.startswith('yue2.')) or (token == '--request-option' and value.startswith(('num_inference_steps=','cfg_scale='))):
                 flags.append((token,value))
+    if family == 'ACE Music Flash':
+        options = a.get('options') or {}
+        flags.append(('action', str(a.get('action') or 'song')))
+        flags.append(('config', json.dumps(a.get('config') or {}, sort_keys=True)))
+        for k in ('steps','num_inference_steps','batch_size','num_samples','precision','model','backend','cfg_scale'):
+            if isinstance(options,dict) and k in options: flags.append((k,str(options[k])))
     signature = (family, tuple(flags), str(a.get('audio_format') or a.get('output_format') or ''), bool(a.get('score')), bool(a.get('keep_warm', True)))
     return family, seconds, signature
 
@@ -977,44 +984,53 @@ def queue_session_text(d):
         actual = stats.get('seconds',0); elapsed = stats.get('processing_seconds',0)
         lines.append(f"{name}: {stats.get('jobs',0)} completed jobs | {stats.get('tracks',0)} tracks detected | {elapsed/60:.2f} min processing")
         lines.append(f"Music duration: {actual/60:.2f} min (actual; {stats.get('known',0)}/{stats.get('tracks',0)} files)" if stats.get('known') else 'Music duration: Unknown')
-        if actual and elapsed and stats.get('known') == stats.get('tracks') and stats.get('covered_jobs') == stats.get('jobs'): lines.append(f"Music generation speed: {actual/elapsed:.2f}x real time")
+        if stats.get('timed_jobs'):
+            lines.append(f"ACE startup / readiness: {stats['startup']:.1f}s total across {stats['timed_jobs']} jobs")
+        if stats.get('net_time'):
+            lines.append(f"Excluding startup: {stats['net_audio']/stats['net_time']:.2f}x real time ({stats['net_jobs']} timed jobs)")
+        if stats.get('full_time'):
+            lines.append(f"Including startup: {stats['full_audio']/stats['full_time']:.2f}x real time ({stats['covered_jobs']} measured jobs)")
+        elif actual and elapsed and stats.get('covered_jobs') == stats.get('jobs'):
+            lines.append(f"Music generation speed: {actual/elapsed:.2f}x real time")
     return '\n'.join(lines)
 
 
-def queue_workload_text(pending_rows, done_rows, running_rows=None):
+def benchmark_details(row):
+    d = row[1] or {}
+    a = d.get('args') or {}
+    if not isinstance(a, dict): a = {}
+    frames, fps = queue_video_request(d)
+    family, music_seconds, music_key = queue_music_request(d)
+    if family: return music_key, music_seconds, 0, float(d.get('duration_sec') or 0)
+    image_family, image_count, image_key = queue_image_request(d)
+    if image_family: return image_key, image_count, 0, float(d.get('duration_sec') or 0)
+    res = a.get('resolution') or (a.get('width'), a.get('height'))
+    model = a.get('model_label') or a.get('model') or d.get('model')
+    steps = a.get('steps')
+    key = None
+    if (d.get('type') == 'minimax_h3_generate' or a.get('engine') == 'minimax_h3') and frames and steps and res and res != (None,None):
+        cmd = a.get('cmd') or []
+        # Keep checkpoint and acceleration options separate when present.
+        flags = []
+        if isinstance(cmd, (list, tuple)):
+            for i, t in enumerate(cmd):
+                if isinstance(t, str) and t.startswith('--') and any(x in t.split('=')[0].lower() for x in ('model','checkpoint','lora','quant','sage','spectrum','shift','sampler','scheduler','spark','sla','sol','cfg')):
+                    flags.append((t, str(cmd[i+1]) if '=' not in t and i+1<len(cmd) and not str(cmd[i+1]).startswith('--') else ''))
+        key = (str(res).lower().replace(' ', '').replace('×','x'), str(steps), str(model or ''), bool(a.get('native_tela')), str(a.get('mode') or a.get('mode_name') or ''), tuple(flags), str(a.get("checkpoint") or a.get("checkpoint_path") or ""), bool(a.get('lanczos_scale_2x')), bool(a.get('glue_results')))
+    try: sec = float(d.get('duration_sec') or 0)
+    except (ValueError,TypeError): sec = 0
+    return key, frames, fps, sec
+
+def queue_workload_text(pending_rows, done_rows, running_rows=None, history=None):
     """Use cached manifests only. Never infer rendered frames from sampling percent."""
     from statistics import median
     from datetime import datetime
-    def details(row):
-        d = row[1] or {}
-        a = d.get('args') or {}
-        if not isinstance(a, dict): a = {}
-        frames, fps = queue_video_request(d)
-        family, music_seconds, music_key = queue_music_request(d)
-        if family: return music_key, music_seconds, 0, float(d.get('duration_sec') or 0)
-        image_family, image_count, image_key = queue_image_request(d)
-        if image_family: return image_key, image_count, 0, float(d.get('duration_sec') or 0)
-        res = a.get('resolution') or (a.get('width'), a.get('height'))
-        model = a.get('model_label') or a.get('model') or d.get('model')
-        steps = a.get('steps')
-        key = None
-        if (d.get('type') == 'minimax_h3_generate' or a.get('engine') == 'minimax_h3') and frames and steps and res and res != (None,None):
-            cmd = a.get('cmd') or []
-            # Keep checkpoint and acceleration options separate when present.
-            flags = []
-            if isinstance(cmd, (list, tuple)):
-                for i, t in enumerate(cmd):
-                    if isinstance(t, str) and t.startswith('--') and any(x in t.split('=')[0].lower() for x in ('model','checkpoint','lora','quant','sage','spectrum','shift','sampler','scheduler','spark','sla','sol','cfg')):
-                        flags.append((t, str(cmd[i+1]) if '=' not in t and i+1<len(cmd) and not str(cmd[i+1]).startswith('--') else ''))
-            key = (str(res).lower().replace(' ', '').replace('×','x'), str(steps), str(model or ''), bool(a.get('native_tela')), str(a.get('mode') or a.get('mode_name') or ''), tuple(flags), bool(a.get('lanczos_scale_2x')), bool(a.get('glue_results')))
-        try: sec = float(d.get('duration_sec') or 0)
-        except (ValueError,TypeError): sec = 0
-        return key, frames, fps, sec
+    details = benchmark_details
     running_rows = running_rows or {}
     if not pending_rows and not running_rows: return '0 frames remaining'
     samples = {}
     pixel_samples = {}
-    for row in done_rows.values():
+    for row in (done_rows.values() if history is None else ()):
         key, f, _, sec = details(row)
         if key and sec > 0 and f and not row[1].get('cancelled') and not row[1].get('cancel_requested'):
             if key[0] == 'image':
@@ -1036,7 +1052,8 @@ def queue_workload_text(pending_rows, done_rows, running_rows=None):
     preliminary = False
     # A terminal record can briefly coexist with its running record.
     done_runs = {(str(r[1].get('id')), r[1].get('started_at')) for r in done_rows.values() if r[1].get('id') and r[1].get('started_at')}
-    active = [(row, False) for row in pending_rows.values()] + [(row, True) for row in running_rows.values() if (str(row[1].get('id')), row[1].get('started_at')) not in done_runs]
+    active = [(row, True) for row in running_rows.values() if (str(row[1].get('id')), row[1].get('started_at')) not in done_runs] + [(row, False) for row in pending_rows.values()]
+    ace_config = getattr(history,'resident',None)
     for row, running in active:
         key, f, fps, _ = details(row)
         family, _, _ = queue_music_request(row[1])
@@ -1052,6 +1069,18 @@ def queue_workload_text(pending_rows, done_rows, running_rows=None):
         elif f: total += f; known += 1
         else: other_count += 1
         candidates = samples.get(key, []) if key and f else []
+        nearby_saved = []
+        if history is not None and key and f:
+            candidates, nearby_saved = history.lookup(key, f)
+        args = row[1].get('args') or {}
+        is_ace = row[1].get('type') == 'ace_music_flash_generate'
+        config = json.dumps(args.get('config') or {}, sort_keys=True) if is_ace else None
+        cold = config != ace_config
+        ace_config = config if is_ace and args.get('keep_warm',True) and (family or args.get('action')=='load') else None
+        legacy = False
+        if not candidates and history is not None and family == 'ACE Music Flash' and key and f:
+            candidates = history.legacy(key)
+            legacy = preliminary = True
         exact = [sec for n,sec in candidates if n == f]
         if exact:
             estimate = median(exact)
@@ -1062,12 +1091,21 @@ def queue_workload_text(pending_rows, done_rows, running_rows=None):
         elif key and key[0] == 'image' and f:
             target = key[3]*key[4]*f
             # Avoid extreme extrapolation and batch-size changes; nearest pixel sizes first.
-            nearby = [(p,sec) for p,sec in pixel_samples.get((_image_pixel_key(key),f),[]) if 0.25 <= target/p <= 4]
+            nearby = [(p,sec) for p,sec in (nearby_saved or pixel_samples.get((_image_pixel_key(key),f),[])) if 0.25 <= target/p <= 4]
             if not nearby: continue
             nearby.sort(key=lambda x: abs(__import__('math').log(target/x[0])))
             estimate = median([sec*target/p for p,sec in nearby[:8]])
             preliminary = True
         else: continue
+        if history is not None and family == 'ACE Music Flash' and not legacy:
+            extra = history.startup(config, cold)
+            if extra is None:
+                preliminary = True
+                if cold:
+                    old = [sec for n,sec in history.legacy(key) if n==f]
+                    if old: estimate = max(estimate,median(old))
+                    else: continue
+            else: estimate += extra
         if running:
             d = row[1]
             try: elapsed = max(0, datetime.now().timestamp()-datetime.fromisoformat(str(d.get('started_at'))).timestamp())

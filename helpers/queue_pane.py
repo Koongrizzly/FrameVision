@@ -440,8 +440,10 @@ class QueuePane(QWidget):
         self._notify_complete.toggled.connect(save); self._notify_failure.toggled.connect(save)
         update_labels()
         section.setContentLayout(body); layout.addWidget(section)
-        stats = ToolsCollapsibleSection('Session statistics', expanded=False)
+        stats = ToolsCollapsibleSection('Queue statistics', expanded=False)
         box = QVBoxLayout(); self._session_label = QLabel('Waiting for worker statistics…'); self._session_label.setWordWrap(True)
+        from helpers.queue_benchmarks import install
+        install(self,box)
         box.addWidget(self._session_label)
         refresh = QPushButton('Refresh statistics'); refresh.clicked.connect(self._refresh_session_stats)
         stats_actions = QHBoxLayout()
@@ -458,13 +460,9 @@ class QueuePane(QWidget):
         self._refresh_session_stats()
 
     def _refresh_session_stats(self):
-        if not hasattr(self, '_session_label'): return
-        try:
-            d = json.loads((Path(self.BASE)/'presets'/'setsave'/'queue_worker_session.json').read_text(encoding='utf-8'))
-            from helpers.queue_system import queue_session_text
-            text = queue_session_text(d)
-        except (OSError, ValueError, TypeError): text = 'Waiting for updated worker statistics. Restart the worker after installing.'
-        if self._session_label.text() != text: self._session_label.setText(text)
+        if hasattr(self, '_benchmark_panel'):
+            self._benchmark_panel.refresh()
+
 
     def _apply_policies(self, w: QListWidget):
         try:
@@ -1133,7 +1131,6 @@ class QueuePane(QWidget):
             self._populate(self.JOBS_DIRS['done'], self.lst_done, 'done')
             self._populate(self.JOBS_DIRS['failed'], self.lst_failed, 'failed')
             self._update_counts_label()
-            self._refresh_session_stats()
             self._update_worker_led()
             try:
                 from datetime import datetime as _dt
@@ -1160,12 +1157,16 @@ class QueuePane(QWidget):
             p = sum(1 for pth in self.JOBS_DIRS["pending"].glob("*.json") if self._is_main_job_json(pth))
             d = sum(1 for pth in self.JOBS_DIRS["done"].glob("*.json") if self._is_main_job_json(pth))
             f = sum(1 for pth in self.JOBS_DIRS["failed"].glob("*.json") if self._is_main_job_json(pth))
+            terminal_counts = (d,f)
+            if getattr(self,'_last_terminal_counts',None) != terminal_counts:
+                self._last_terminal_counts = terminal_counts
+                self._refresh_session_stats()
             done_show = getattr(self, "MAX_DONE_SHOW", 20)
             done_txt = f"Done {d}" if d <= done_show else f"Done {d} (showing {done_show})"
             self.counts.setText(f"Running {r} | Pending {p} | {done_txt} | Failed {f}")
             from helpers.queue_system import queue_workload_text
             rows = getattr(self, "_workload_rows", {})
-            workload = queue_workload_text(rows.get("pending", {}), rows.get("done", {}), rows.get("running", {}))
+            workload = queue_workload_text(rows.get("pending", {}), rows.get("done", {}), rows.get("running", {}), getattr(self,"_bench_history",None))
             if workload: self.counts.setText(self.counts.text() + " | " + workload)
         except Exception:
             self.counts.setText("Running ? | Pending ? | Done ? | Failed ?")

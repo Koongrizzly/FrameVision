@@ -1052,6 +1052,8 @@ class YuE2Window(QMainWindow):
     def __init__(self, parent=None, embedded=False):
         super().__init__(parent)
         self._embedded_in_framevision = bool(embedded)
+        if embedded:
+            self.setWindowFlags(Qt.WindowType.Widget)
         _ensure_dirs()
         self.settings = _read_json(SETTINGS_PATH, DEFAULTS)
         self.settings.pop("duration_seconds", None)
@@ -1086,7 +1088,12 @@ class YuE2Window(QMainWindow):
         self._background_timer = QTimer(self)
         self._background_timer.setInterval(100)
         self._background_timer.timeout.connect(self._poll_background)
-        self._refresh_runtime_status()
+        self._set_generation_enabled(False)
+        self.install_button.setEnabled(False)
+        self._startup_timer = QTimer(self)
+        self._startup_timer.setSingleShot(True)
+        self._startup_timer.setInterval(250)
+        self._startup_timer.timeout.connect(self._initial_runtime_check)
         self.log(f"[YuE2] Helper started | project={PROJECT_ROOT}")
         self.log(f"[YuE2] Log file: {self._log_file}")
 
@@ -1097,8 +1104,22 @@ class YuE2Window(QMainWindow):
             from helpers.fancy_banner import install_fancy_banner
         except ModuleNotFoundError:
             from fancy_banner import install_fancy_banner
+        self.log('[GUI] Installing banner')
         install_fancy_banner(self, 'Create Music with Yue2', 'sound')
-        
+        self.log('[GUI] Banner installed; window constructed')
+        self._startup_pending = True
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if getattr(self, '_startup_pending', False):
+            self._startup_timer.start()
+
+    def _initial_runtime_check(self):
+        if not self._startup_pending or not self.isVisible():
+            return
+        self._startup_pending = False
+        self.log('[GUI] Starting deferred runtime check')
+        self._refresh_runtime_status()
 
     # ------------------------------ UI ---------------------------------
 
@@ -2309,6 +2330,7 @@ class YuE2Window(QMainWindow):
         QMessageBox.information(self, "YuE2", f"Generation complete:\n{final_target}")
 
     def closeEvent(self, event):  # noqa: N802
+        self._startup_timer.stop()
         try:
             self.save_settings(quiet=True)
         except Exception:
@@ -2329,21 +2351,13 @@ class Yue2Pane(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self._window = YuE2Window(embedded=True)
-        try:
-            central = self._window.takeCentralWidget()
-        except Exception:
-            central = self._window.centralWidget()
-        if central is None:
-            central = QWidget()
-        try:
-            central.setParent(self)
-        except Exception:
-            pass
-
+        # Keep the QMainWindow and its central widget together. Moving the
+        # central widget after banner installation can invalidate Qt ownership.
+        self._window = YuE2Window(parent=self, embedded=True)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(central, 1)
+        layout.addWidget(self._window, 1)
+        self._window.log('[GUI] Mounted intact YuE2 window in Sound pane')
 
     def closeEvent(self, event):  # noqa: N802
         try:
