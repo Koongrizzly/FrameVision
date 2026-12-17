@@ -286,38 +286,67 @@ def reset(base):
         # Retain hashes so recovery cannot silently restore deliberately reset measurements.
         db.execute('INSERT OR REPLACE INTO summary VALUES(1,?)',(json.dumps(dict(epoch=time.time_ns(),revision=0,totals={})),))
 
-def recover(base,done):
+def _historical_code(job, failed_folder):
+    """Terminal folder is authoritative for old manifests (often still 'running')."""
+    status = str(job.get('status') or '').strip().lower().rstrip('.')
+    if (any(job.get(k) for k in ('cancelled','canceled','cancel_requested'))
+            or status in ('cancelled','canceled','aborted','cancel requested',
+                          'cancelled by user','canceled by user')
+            or str(job.get('exit_code')) == '130'):
+        return 130
+    return 1 if failed_folder or status in ('failed','error') else 0
+
+
+def recover(base,done,failed=None):
     added = duplicate = skipped = 0
+    outcomes = {'completed':0, 'failed':0, 'cancelled':0}
+    done = Path(done)
+    failed = Path(failed) if failed is not None else done.parent/'failed'
     with closing(connect(base)) as db:
-        for folder in (Path(done),Path(done)/'old_jobs'):
-            for path in folder.glob('*.json'):
-                if path.name.startswith('_') or path.name.lower().endswith(('.progress.json','.meta.json')): continue
-                try:
-                    job = json.loads(path.read_text(encoding='utf-8-sig'))
-                    if not job.get('type') or not job.get('id') or job.get('cancelled') or job.get('cancel_requested') or str(job.get('status')).lower() in ('failed','cancelled','canceled','aborted','error'):
-                        skipped += 1
-                        continue
-                    if not job.get('duration_sec'):
-                        from datetime import datetime
-                        job['duration_sec'] = job.get('elapsed_sec') or (datetime.fromisoformat(job['finished_at'])-datetime.fromisoformat(job['started_at'])).total_seconds()
-                    if not 0 < float(job['duration_sec']) < 1e9:
-                        skipped += 1
-                        continue
-                    if db.execute('SELECT 1 FROM seen WHERE id=?',(identity(job),)).fetchone():
-                        duplicate += 1
-                        continue
-                    if not job.get('image_pixel_stats',{}).get('complete'):
-                        previous = job.get('image_pixel_stats')
-                        _queue_image_pixel_metadata(job)
-                        if not job.get('image_pixel_stats',{}).get('count'):
-                            if previous: job['image_pixel_stats']=previous
-                            else: job.pop('image_pixel_stats',None)
-                    _,delta = measure(job)
-                    if record(base,job,delta,db): added += 1
-                    else: duplicate += 1
-                except sqlite3.Error: raise
-                except Exception: skipped += 1
-    return f'{added} imported · {duplicate} already recorded · {skipped} skipped'
+        for root, is_failed in ((done, False), (failed, True)):
+            for folder in (root, root/'old_jobs'):
+                for path in folder.glob('*.json'):
+                    if path.name.startswith('_') or path.name.lower().endswith(('.progress.json','.meta.json')): continue
+                    try:
+                        job = json.loads(path.read_text(encoding='utf-8-sig'))
+                        if not isinstance(job,dict) or not job.get('type') or not job.get('id'):
+                            skipped += 1
+                            continue
+                        # Preserve the existing identity scheme, including times, to
+                        # avoid counting already imported jobs or reset records again.
+                        if db.execute('SELECT 1 FROM seen WHERE id=?',(identity(job),)).fetchone():
+                            duplicate += 1
+                            continue
+                        code = _historical_code(job, is_failed)
+                        try:
+                            elapsed = float(job.get('duration_sec') or job.get('elapsed_sec') or 0)
+                            if not elapsed:
+                                from datetime import datetime
+                                elapsed = (datetime.fromisoformat(job['finished_at'])-datetime.fromisoformat(job['started_at'])).total_seconds()
+                        except (KeyError,ValueError,TypeError,OverflowError):
+                            elapsed = 0
+                        if not 0 < elapsed < 1e9:
+                            if code == 0:
+                                skipped += 1
+                                continue
+                            elapsed = 0   # A failed/cancelled outcome still counts.
+                        job['duration_sec'] = elapsed
+                        if code == 0 and not (job.get('image_pixel_stats') or {}).get('complete'):
+                            previous = job.get('image_pixel_stats')
+                            _queue_image_pixel_metadata(job)
+                            if not (job.get('image_pixel_stats') or {}).get('count'):
+                                if previous: job['image_pixel_stats']=previous
+                                else: job.pop('image_pixel_stats',None)
+                        key,delta = measure(job,code)
+                        if record(base,job,delta,db):
+                            added += 1
+                            outcomes[key] += 1
+                        else: duplicate += 1
+                    except sqlite3.Error: raise
+                    except Exception: skipped += 1
+    return (f"{added} imported ({outcomes['completed']} done, {outcomes['failed']} failed, "
+            f"{outcomes['cancelled']} cancelled) · {duplicate} already recorded · {skipped} skipped")
+
 
 class History:
     def __init__(self):
@@ -359,11 +388,108 @@ class History:
         values=self.cache.get(digest(('start',config,cold)),[])
         return median(s for _,s in values) if values else None
 
+def _duration(seconds):
+    sec = max(0, round(seconds or 0))
+    h, rem = divmod(sec,3600)
+    m, sec = divmod(rem,60)
+    if h: return f'{h}h {m:02d}m {sec:02d}s'
+    if m: return f'{m}m {sec:02d}s'
+    return f'{sec}s'
+
+
+def _music_speed(stats):
+    if stats.get('full_time') and stats.get('full_audio'):
+        return f"{stats['full_audio']/stats['full_time']:.2f}×"
+    if (stats.get('seconds') and stats.get('processing_seconds')
+            and stats.get('covered_jobs') == stats.get('jobs')):
+        return f"{stats['seconds']/stats['processing_seconds']:.2f}×"
+    return '—'
+
+
+def _image_report(stats):
+    jobs, count, elapsed = (stats.get(k,0) for k in ('jobs','images','processing_seconds'))
+    pixels, known, pixel_time = (stats.get(k,0) for k in ('pixels','pixel_images','pixel_processing_seconds'))
+    detail = [f"Jobs with detected images: {stats.get('covered_jobs',0):,}/{jobs:,}"]
+    if count and elapsed and stats.get('covered_jobs') == jobs:
+        detail.append(f"Average: {elapsed/count:.1f}s/image · {3600*count/elapsed:.1f} images/hour")
+    speed = '—'
+    if pixels and known:
+        mp = pixels/1e6
+        avg = mp/known
+        detail.append(f"Total: {mp:,.2f} million pixels · Average: {avg:.2f} MP")
+        detail.append(qs._image_resolution_equivalent(avg).capitalize())
+        detail.append(f"Measured dimensions: {known:,}/{count:,} images · {stats.get('pixel_jobs',0):,}/{jobs:,} complete jobs")
+        if pixel_time:
+            r = mp/pixel_time
+            speed = f'{r*60:.2f} MP/min'
+            detail.append(f"Pixel throughput: {speed} · {1/r:.1f}s/MP")
+            detail.append(f"Equivalent times: 720p {0.9216/r:.1f}s · Full HD {2.0736/r:.1f}s · 4K UHD {8.2944/r:.1f}s")
+            detail.append("Equivalent times assume linear pixel scaling; measured performance can vary.")
+    elif count:
+        detail.append('Pixel dimensions unavailable')
+    return [f'{jobs:,}',f'{count:,}',_duration(elapsed),speed], detail
+
+
+def _music_report(stats):
+    jobs, tracks, actual, elapsed = (stats.get(k,0) for k in ('jobs','tracks','seconds','processing_seconds'))
+    known = stats.get('known',0)
+    detail = [f"Actual audio duration: {_duration(actual)} ({known:,}/{tracks:,} files measured)" if known else 'Audio duration unavailable',
+              f"Jobs with measured output: {stats.get('covered_jobs',0):,}/{jobs:,}"]
+    speed = _music_speed(stats)
+    if speed != '—':
+        detail.append(f"Speed including startup: {speed} real time")
+    if stats.get('timed_jobs'):
+        detail.append(f"Startup / readiness: {_duration(stats.get('startup',0))} across {stats['timed_jobs']:,} jobs")
+    if stats.get('net_time'):
+        detail.append(f"Excluding startup: {stats['net_audio']/stats['net_time']:.2f}× real time ({stats.get('net_jobs',0):,} timed jobs)")
+    return [f'{jobs:,}',f'{tracks:,}',_duration(actual) if known else '—',_duration(elapsed),speed],detail
+
+
+def _video_report(d):
+    if not d.get('video_jobs'):
+        return ['No recorded video jobs.']
+    lines = [f"Completed video jobs: {d.get('video_jobs',0):,}",
+             f"Requested frames: {d.get('video_frames',0):,} ({d.get('video_frames_known',0):,} jobs with frame counts)"]
+    if d.get('output_duration_known'):
+        lines.append(f"Actual output duration: {_duration(d.get('output_seconds'))} ({d['output_duration_known']:,}/{d.get('output_videos',0):,} files measured)")
+    elif d.get('video_duration_known'):
+        lines.append(f"Requested video duration: {_duration(d.get('video_seconds'))} (actual unavailable)")
+    else:
+        lines.append('Video duration unavailable')
+    if d.get('output_frames_known') or d.get('output_frames_estimated'):
+        lines.append(f"Output frames: {d.get('output_frames',0):,} confirmed + {d.get('estimated_output_frames',0):,} estimated")
+    else:
+        lines.append('Output frames unavailable')
+    if d.get('output_duration_known') and d.get('render_seconds'):
+        lines.append(f"Output seconds per minute of all queue processing: {60*d['output_seconds']/d['render_seconds']:.2f}")
+    lines.append('Video totals include generation and media processing; saved history has no per-model video breakdown.')
+    return lines
+
+
+def _overview(d):
+    music = list((d.get('music') or {}).values())
+    tracks = sum(x.get('tracks',0) for x in music)
+    known = sum(x.get('known',0) for x in music)
+    music_jobs = sum(x.get('jobs',0) for x in music)
+    duration = sum(x.get('seconds',0) for x in music)
+    video = _duration(d['output_seconds']) if d.get('output_duration_known') else 'duration unknown'
+    music_duration = _duration(duration) + (' measured' if known < tracks else '') if known else 'duration unknown'
+    return (
+        f"Completed: {d.get('completed',0):,}  |  Failed: {d.get('failed',0):,}  |  Cancelled: {d.get('cancelled',0):,}",
+        _duration(d.get('render_seconds',0)),
+        f"{d.get('images',0):,} reported images",
+        f"{d.get('video_jobs',0):,} video jobs · {video}" if d.get('video_jobs') else 'No recorded videos',
+        f"{tracks:,} detected track{'s' if tracks != 1 else ''} · {music_duration} · {music_jobs:,} job{'s' if music_jobs != 1 else ''}" if music_jobs else 'No recognized music jobs',
+    )
+
+
 def install(owner,box):
-    from PySide6.QtCore import QObject, Signal, Slot, QRunnable, QThreadPool, QFileSystemWatcher
-    from PySide6.QtWidgets import QHBoxLayout, QPushButton, QComboBox, QMessageBox, QLabel
+    from PySide6.QtCore import QObject, Signal, Slot, QRunnable, QThreadPool, QFileSystemWatcher, Qt
+    from PySide6.QtWidgets import (QHBoxLayout, QVBoxLayout, QPushButton, QComboBox, QMessageBox, QLabel,
+                                   QGroupBox, QTabWidget, QTreeWidget, QTreeWidgetItem, QHeaderView, QWidget, QSizePolicy)
     base = Path(owner.BASE).resolve()
     done = Path(owner.JOBS_DIRS['done'])
+    failed = Path(owner.JOBS_DIRS.get('failed',done.parent/'failed'))
     session = base/'presets/setsave/queue_worker_session.json'
     owner._bench_history = history = History()
     line = QHBoxLayout()
@@ -371,15 +497,112 @@ def install(owner,box):
     mode.addItems(['Current session','Lifetime benchmarks'])
     line.addWidget(mode)
     restore = QPushButton('Recover history')
-    restore.setToolTip('Import finished and archived jobs once. Reads reported media headers where available. Repeat imports skip known jobs.')
+    restore.setToolTip('Import finished, failed, cancelled and archived jobs once. Reads successful output headers when available. Repeat imports skip known jobs.')
     clear = QPushButton('Reset benchmarks…')
     line.addWidget(restore)
     line.addWidget(clear)
+    clear.setToolTip("Explicitly resets lifetime benchmarks and ETA samples. Clearing queue history does not reset them.")
     box.addLayout(line)
     note = QLabel()
     note.setWordWrap(True)
     note.hide()
     box.addWidget(note)
+    # The host adds its legacy label after install() returns. Hide it explicitly;
+    # all reporting now lives in this compact view.
+    owner._session_label.hide()
+    headline = QLabel()
+    headline.setWordWrap(True)
+    headline.setTextFormat(Qt.TextFormat.PlainText)
+    font = headline.font()
+    font.setBold(True)
+    headline.setFont(font)
+    box.addWidget(headline)
+
+    scope = QLabel()
+    scope.setWordWrap(True)
+    scope.setTextFormat(Qt.TextFormat.PlainText)
+    box.addWidget(scope)
+
+    cards = QHBoxLayout()
+    totals = []
+    for name in ('Images','Video','Music'):
+        group = QGroupBox(name)
+        column = QVBoxLayout(group)
+        label = QLabel('—')
+        label.setWordWrap(True)
+        label.setTextFormat(Qt.TextFormat.PlainText)
+        column.addWidget(label)
+        group.setToolTip({
+            'Images':'Detected image outputs. Missing files reduce the recorded count.',
+            'Video':'Completed video jobs, including media processing, and measured output duration.',
+            'Music':'Recognized music jobs and actual measured audio duration.',
+        }[name])
+        cards.addWidget(group,1)
+        totals.append(label)
+    box.addLayout(cards)
+
+    tabs = QTabWidget()
+    tabs.setSizePolicy(QSizePolicy.Policy.Preferred,QSizePolicy.Policy.Maximum)
+    box.addWidget(tabs)
+    def tree(headers):
+        widget = QTreeWidget()
+        widget.setColumnCount(len(headers))
+        widget.setHeaderLabels(headers)
+        widget.setRootIsDecorated(True)
+        widget.setAlternatingRowColors(True)
+        widget.setUniformRowHeights(True)
+        row_height = widget.fontMetrics().height()+8
+        widget.setMinimumHeight(max(145,row_height*5))
+        widget.setMaximumHeight(max(230,row_height*8))
+        widget.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        widget.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        header = widget.header()
+        header.setStretchLastSection(False)
+        header.setMinimumSectionSize(max(70,widget.fontMetrics().horizontalAdvance("000,000")+16))
+        header.setSectionResizeMode(0,QHeaderView.ResizeMode.Stretch)
+        for i in range(1,len(headers)):
+            header.setSectionResizeMode(i,QHeaderView.ResizeMode.ResizeToContents)
+        widget.setToolTip("Expand a model using its arrow to show measurements. Scroll for more models.")
+        return widget
+
+    images = tree(['Model','Jobs','Images','Processing','Pixel speed'])
+    songs = tree(['Model','Jobs','Tracks','Audio length','Processing','Speed'])
+    video_page = QWidget()
+    video_layout = QVBoxLayout(video_page)
+    video_label = QLabel()
+    video_label.setTextFormat(Qt.TextFormat.PlainText)
+    video_label.setWordWrap(True)
+    video_layout.addWidget(video_label)
+    video_layout.addStretch(1)
+    tabs.addTab(images,'Images')
+    tabs.addTab(video_page,'Video')
+    tabs.addTab(songs,'Music')
+
+    def fill(widget,models,formatter):
+        expanded = {widget.topLevelItem(i).text(0) for i in range(widget.topLevelItemCount())
+                    if widget.topLevelItem(i).isExpanded()}
+        scroll = widget.verticalScrollBar().value()
+        widget.setUpdatesEnabled(False)
+        try:
+            widget.clear()
+            for name, stats in sorted(models.items(), key=lambda item: item[0].casefold()):
+                columns, detail = formatter(stats)
+                row = QTreeWidgetItem([str(name)] + columns)
+                row.setFlags(row.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                row.setToolTip(0,"Expand to view measurements")
+                widget.addTopLevelItem(row)
+                for text in detail:
+                    child = QTreeWidgetItem(row,[text])
+                    child.setFirstColumnSpanned(True)
+                    child.setToolTip(0,text)
+                    child.setFlags(child.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                row.setExpanded(name in expanded)
+            if not models:
+                widget.addTopLevelItem(QTreeWidgetItem(['No recorded models']))
+            widget.verticalScrollBar().setValue(scroll)
+        finally:
+            widget.setUpdatesEnabled(True)
+
     watcher = QFileSystemWatcher(owner)
 
     class Completion(QObject):
@@ -390,19 +613,39 @@ def install(owner,box):
             super().__init__()
             self.signals = Completion()
         def run(self):
-            try: msg = recover(base,done)
+            try: msg = recover(base,done,failed)
             except Exception as exc: msg = f'Recovery interrupted. Safe to retry. {exc}'
             self.signals.result.emit(msg)
 
     class Panel(QObject):
         current = None
+        shown = None
         def display(self,*_):
-            if mode.currentIndex():
-                data = history.totals
-                text = ('Lifetime benchmarks\n'+qs.queue_session_text(data).partition('\n')[2]) if data else 'No benchmarks yet. Recover history or finish a job.'
+            lifetime = bool(mode.currentIndex())
+            data = (history.totals if lifetime else self.current) or {}
+            key = (lifetime,data)
+            if self.shown == key:
+                return
+            self.shown = key
+            outcomes, processing, image_text, video_text, music_text = _overview(data)
+            headline.setText(outcomes)
+            if not data:
+                scope.setText("No benchmarks yet. Recover history or finish a job." if lifetime else "Waiting for worker statistics…")
             else:
-                text = qs.queue_session_text(self.current) if self.current else 'Waiting for worker statistics…'
-            if owner._session_label.text()!=text: owner._session_label.setText(text)
+                prefix = "Lifetime benchmarks" if lifetime else f"Worker session since {data.get('started_at','?')}"
+                scope.setText(f"{prefix}  ·  Processing: {processing}")
+            for label, message in zip(totals,(image_text,video_text,music_text)):
+                label.setText(message)
+            image_models = data.get('image_models') or {}
+            music_models = data.get('music') or {}
+            fill(images,image_models,_image_report)
+            fill(songs,music_models,_music_report)
+            video_label.setText('\n'.join(_video_report(data)))
+            tabs.setTabText(0,f'Images ({len(image_models)})')
+            tabs.setTabText(2,f'Music ({len(music_models)})')
+            # Keep the host label meaningful for compatibility with callers,
+            # while the original long text is no longer visible.
+            owner._session_label.setText(outcomes)
 
         def refresh(self,*_):
             try:

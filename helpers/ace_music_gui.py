@@ -43,6 +43,41 @@ REQUEST_DIR = ROOT / "runtime" / "fv_ace_music" / "requests"
 INSTALLER = ROOT / "presets" / "extra_env" / "install_ace_music.bat"
 
 
+ACE_RELEASE_API = "https://api.github.com/repos/ACE-Music/ACE-Music-V1-Flash/releases/latest"
+ACE_RELEASE_ROOT = "https://github.com/ACE-Music/ACE-Music-V1-Flash/releases"
+
+
+def ace_version_tuple(value):
+    match = re.fullmatch(r"(?:acemusic(?:\.exe)?\s+)?v?(\d+)\.(\d+)\.(\d+)(?:[ \t]+\(ACE Music(?: [^()\r\n]+)?\))?", str(value).strip(), re.I)
+    if not match:
+        raise ValueError(f"Unrecognized ACE version: {value}")
+    return tuple(int(part) for part in match.groups())
+
+
+def ace_release_info(release):
+    tag = release.get("tag_name", "")
+    if (release.get("draft") is not False or release.get("prerelease") is not False
+            or not re.fullmatch(r"v\d+\.\d+\.\d+", tag)):
+        raise ValueError("No supported stable ACE release")
+    assets = [a for a in release.get("assets", []) if a.get("name") == "acemusic-windows-amd64.zip"]
+    url = f"{ACE_RELEASE_ROOT}/download/{tag}/acemusic-windows-amd64.zip"
+    if (len(assets) != 1 or assets[0].get("state") != "uploaded"
+            or assets[0].get("browser_download_url") != url
+            or not re.fullmatch(r"sha256:[0-9a-f]{64}", assets[0].get("digest") or "", re.I)):
+        raise ValueError(f"{tag}: verified Windows CLI not available")
+    return tag, ace_version_tuple(tag)
+
+
+def ace_latest_release():
+    from urllib.request import Request, urlopen
+    req = Request(ACE_RELEASE_API, headers={
+        "User-Agent": "FrameVision-ACE",
+        "Accept": "application/vnd.github+json",
+    })
+    with urlopen(req, timeout=8) as response:
+        return ace_release_info(json.load(response))
+
+
 def environment():
     env = dict(os.environ)
     env.update(
@@ -657,13 +692,8 @@ class PresetManagerDialog(QtWidgets.QDialog):
             != QtWidgets.QMessageBox.Yes
         ):
             return
-        # Remember which preset the user applied, so we can name outputs nicely.
-        try:
-            self._mw._flash_last_preset_genre = str(g or "").strip()
-            self._mw._flash_last_preset_subgenre = str(s or "").strip()
-        except Exception:
-            pass
         self._mw._flash_apply_preset_payload(pd)
+        self._mw._set_output_genre(s if s.casefold() not in ("default", "general", "") else g)
 
 
 class LyricsManagerDialog(QtWidgets.QDialog):
@@ -897,7 +927,7 @@ class LyricsManagerDialog(QtWidgets.QDialog):
         self.accept()
 
 
-from PySide6 import QtGui
+from PySide6 import QtGui, QtNetwork
 from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QFileDialog,
@@ -906,7 +936,7 @@ from PySide6.QtWidgets import (
     QSlider,
 )
 from concurrent.futures import ThreadPoolExecutor
-import uuid, time, subprocess, array, shutil
+import uuid, time, subprocess, shutil
 
 MARKER = BIN.parent / "queue_resident.json"
 
@@ -999,8 +1029,9 @@ _ACTION_HELP = {
     "ACE library ↗": "Open the running ACE service in your browser to browse saved songs and scores. If Flash is idle and unloaded, queue a model load first.",
     "Service details": "View the running service’s backend, precision, model loading times and sampling defaults. Useful for investigating slow starts. Requires loaded models.",
     "Open logs": "Open the ACE diagnostic folder in Explorer. Check the newest queue log if loading or generation fails.",
-    "Refresh": "Check the version of the installed ACE executable again. This does not download an update.",
-    "Install / update": "After confirmation, open the existing external ACE installer. It can replace the ACE executable and environment. Finish active jobs first.",
+    "Refresh": "Check the installed ACE version again and look for the newest verified stable Windows CLI on GitHub. No update is installed automatically.",
+    "Check for updates": "Compare the installed version with the official stable ACE release. This does not change or download the runtime.",
+    "Install / update": "Check and install the latest stable ACE release. The updater waits for a safe queue, stops the idle worker, and tells you when to close FrameVision completely.",
     "Install SheetSage2": "Download the optional tools that turn recordings into scores for covers. Skip this for normal songs or references with an existing score. Requires extra disk space.",
     "Reset checkpoints": "Clear custom model paths and the LoRA selection, and restore strength to 1.0. Keeps the models folder and all files on disk.",
     "Reset performance": "Restore automatic precision, memory options and loop depth. Turn off forced staged loading. These settings apply to future jobs.",
@@ -1068,7 +1099,7 @@ _FIELD_HELP = {
     "output": "Where FrameVision saves new audio, scores and reports. Changing this does not move earlier exports.",
     "models": "Main folder holding the Flash language model, DiT and decoder. Use Checkpoints to override individual components.",
     "keep_warm": "After a successful song, keep Flash in GPU memory so the next Flash job starts faster. The worker releases it when another engine needs the GPU. Turn off to free memory after each job.",
-    "save_metadata": "Write an extra JSON file beside each song with inputs, seed, plan and session ID. Useful for recreating a take or making a retake after renaming the audio.",
+    "save_metadata": "Write an extra JSON file beside each song with inputs, seed, plan and session ID. Useful for recreating a take. With this off, FrameVision stores only the session link and genre in its central ACE export index.",
     "autoplay": "Start listening as soon as preview audio arrives. Leave off to start playback yourself. This does not change rendering speed.",
     "target": "Override the language model that writes the plan and music tokens. A selected checkpoint takes precedence over LM precision.",
     "dit": "Override the audio rendering model. Select a compatible Flash DiT directory or leave blank for automatic selection.",
@@ -1330,9 +1361,20 @@ class AceMusicWindow(QMainWindow):
         self.live = {}
         self.token = ""
         self.fetch = False
+        self._preview_reply = None
+        self._preview_network = QtNetwork.QNetworkAccessManager(self)
+        self._preview_network.setProxy(QtNetwork.QNetworkProxy(QtNetwork.QNetworkProxy.ProxyType.NoProxy))
         self.pcm = bytearray()
         self.sent = 0
         self.sink = None
+        self.device = None
+        self.origin = 0.0
+        self._position_floor = 0.0
+        self._audio_epoch = 0
+        self._closing = False
+        self._decode = None
+        self._decoded_pcm = bytearray()
+        self.final_loading = False
         self.playing = False
         self.local = False
         self.next_check = 0
@@ -1341,6 +1383,8 @@ class AceMusicWindow(QMainWindow):
         self.notice = 0
         self.data = read_json(SETTINGS)
         self.recent = self.data.get("recent", {})
+        self._output_genre = str(self.data.get("output_genre") or "")
+        self._genre_prompt = str(self.data.get("genre_prompt") or "")
         self.last = self.data.get("last", str(OUTPUT_DIR))
         self.timer = QtCore.QTimer(self)
         self.timer.setSingleShot(True)
@@ -1416,7 +1460,10 @@ class AceMusicWindow(QMainWindow):
         if snapshot.get("finished"):
             self.token = snapshot.get("token", "")
             self.remember(snapshot)
-        self.version_check()
+        app = QApplication.instance()
+        if app:
+            app.aboutToQuit.connect(self.shutdown)
+        self.version_check(online=False)
         if not embedded:
             self.showMaximized()
         self.state("Ready")
@@ -1456,7 +1503,8 @@ class AceMusicWindow(QMainWindow):
     append = state
 
     def async_call(self, func, callback=None, fail=None):
-        self.tasks.append((self.pool.submit(func), callback, fail))
+        if not self._closing:
+            self.tasks.append((self.pool.submit(func), callback, fail))
 
     def page(self, name, tabs=None):
         scroll = QScrollArea()
@@ -1550,6 +1598,8 @@ class AceMusicWindow(QMainWindow):
                     last=self.last,
                     volume=self.vol.value(),
                     recent=self.recent,
+                    output_genre=self._get_output_genre(),
+                    genre_prompt=self._genre_prompt if self._get_output_genre() else "",
                 ),
             )
         except OSError as e:
@@ -1920,20 +1970,17 @@ class AceMusicWindow(QMainWindow):
         t = QTabWidget()
         self.tabs.addTab(t, "Settings")
         v = self.page("General", t)
-        self.version = QLabel("Checking ACE…")
-        self.version.setToolTip(
-            "Installed ACE command-line version. Click Refresh after updating."
-        )
-        v.addWidget(row(self.version, None, button("Refresh", self.version_check)))
-        v.addWidget(
-            row(
-                button(
-                    "Install / update",
-                    self.install,
-                    "Open the existing external ACE installer after confirmation.",
-                ),
-            )
-        )
+        self.version = QLabel("Checking installed ACE…")
+        self.version.setTextFormat(Qt.PlainText)
+        self.version.setToolTip("Installed ACE command-line version.")
+        self.latest_version = QLabel("Updates not checked")
+        self.latest_version.setTextFormat(Qt.PlainText)
+        self.latest_version.setWordWrap(True)
+        self.latest_version.setToolTip("Click Check for updates to check the official ACE Music GitHub repository. No automatic online check.")
+        self.check_update_btn = button("Check for updates", self.version_check)
+        self.install_btn = button("Install / update", self.install)
+        v.addWidget(row(self.version, None, self.check_update_btn))
+        v.addWidget(row(self.latest_version, None, self.install_btn))
         f = QFormLayout()
         v.addLayout(f)
         f.addRow(
@@ -2173,6 +2220,17 @@ class AceMusicWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.warning(self, "Lyrics library", str(exc))
 
+    def _set_output_genre(self, genre):
+        self._output_genre = str(genre or "").strip()
+        self._genre_prompt = self.val("prompt").strip() if self._output_genre else ""
+        self.timer.start(500)
+
+    def _get_output_genre(self):
+        # A manually replaced description must not inherit a stale genre name.
+        if self.val("prompt").strip() == self._genre_prompt:
+            return self._output_genre
+        return ""
+
     def _flash_current_preset_payload(self):
         return dict(
             prompt=self.val("prompt"),
@@ -2193,14 +2251,64 @@ class AceMusicWindow(QMainWindow):
                 self.put(k, p["musical"][k])
         self.save_settings()
 
-    def version_check(self):
-        if not BIN.exists():
-            self.version.setText("ACE not installed")
+    def version_check(self, online=True):
+        if not self.check_update_btn.isEnabled():
             return
-        self.async_call(
-            lambda: self.command(["--version"]),
-            lambda s: self.version.setText(s.strip()),
-        )
+        self.check_update_btn.setEnabled(False)
+        if online:
+            self.latest_version.setText("Checking official release…")
+        self.version.setText("Checking installed ACE…")
+
+        def check():
+            installed = None
+            try:
+                if BIN.is_file():
+                    installed = self.command(["--version"], limit=5).strip()
+                    local_version = ace_version_tuple(installed)
+                else:
+                    installed = "Not installed"
+                    local_version = None
+            except Exception as exc:
+                return installed or "Version unavailable", None, f"Installed version check failed: {exc}"
+            if not online:
+                return installed, None, ""
+            try:
+                tag, online_version = ace_latest_release()
+                if local_version is None:
+                    status = f"{tag} available to install"
+                elif online_version > local_version:
+                    status = f"Update available: {tag}"
+                elif online_version == local_version:
+                    status = f"Up to date ({tag})"
+                else:
+                    status = f"Installed version is newer than {tag}"
+                return installed, status, ""
+            except Exception as exc:
+                return installed, None, str(exc)
+
+        def done(result):
+            installed, status, error = result
+            self.version.setText(f"Installed: {installed}")
+            self.version.setToolTip(error if not online and error else "Installed ACE command-line version.")
+            if online:
+                self.latest_version.setText(status or "Update check unavailable — try again")
+                self.latest_version.setToolTip(error or "Official stable ACE release. Install / update opens the portable updater.")
+            self.check_update_btn.setEnabled(True)
+            # Startup only reads the local executable. Manual check offers
+            # installation once, for the exact stable version just resolved.
+            if online and status:
+                match = re.fullmatch(r"Update available: v(\d+\.\d+\.\d+)", status)
+                if match and sys.platform == "win32" and QMessageBox.question(
+                    self, "ACE Music update",
+                    f"Install ACE Music v{match.group(1)} now? The updater will wait for the queue, stop the idle worker and update the runtime.",
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+                ) == QMessageBox.Yes:
+                    self.install(match.group(1))
+
+        def failed(exc):
+            done(("Version unavailable", None, str(exc)))
+
+        self.async_call(check, done, failed)
 
     def command(self, args, limit=30):
         r = subprocess.run(
@@ -2217,19 +2325,25 @@ class AceMusicWindow(QMainWindow):
             raise ValueError((r.stderr or r.stdout)[-800:])
         return r.stdout
 
-    def install(self):
+    def install(self, confirmed_version=None):
         if sys.platform == "win32" and INSTALLER.exists():
-            if (
-                QMessageBox.question(
-                    self,
-                    "ACE installer",
-                    "Open the existing external ACE installer? It can change the ACE program and Python environment. Continue only when the queue is idle.",
-                    QMessageBox.Yes | QMessageBox.No,
-                    QMessageBox.No,
-                )
-                == QMessageBox.Yes
-            ):
-                os.startfile(str(INSTALLER))
+            # The installer resolves the exact release and asks once, then
+            # coordinates the independent worker outside the GUI process.
+            try:
+                if confirmed_version:
+                    backend = INSTALLER.with_name("install_ace_music_backend.ps1")
+                    if not backend.is_file():
+                        raise OSError("ACE updater script is missing.")
+                    subprocess.Popen(
+                        ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                         "-File", str(backend), "-ConfirmedVersion", str(confirmed_version)],
+                        cwd=str(ROOT), creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0),
+                    )
+                else:
+                    os.startfile(str(INSTALLER))
+                self.state("ACE updater opened. Follow its instructions.", 10)
+            except OSError as exc:
+                QMessageBox.warning(self, "ACE updater", str(exc))
         else:
             self.state("Windows installer unavailable")
 
@@ -2293,6 +2407,7 @@ class AceMusicWindow(QMainWindow):
                 self.put("prompt", x.get("caption") or x.get("description", ""))
                 self.put("lyrics", x.get("lyrics") or "")
                 self.put("instrumental", not x.get("lyrics"))
+                self._set_output_genre(x.get("style") or x.get("family") or "")
 
         self.async_call(lambda: self.command(["examples", "--json"]), show)
 
@@ -2356,6 +2471,7 @@ class AceMusicWindow(QMainWindow):
                     options=opts,
                     runtime={"model": "flash"},
                     framevision={"format": self.val("format")},
+                    output_genre=self._get_output_genre(),
                 ),
             )
             self.state("Inputs saved • seed " + str(opts["seed"]))
@@ -2405,6 +2521,7 @@ class AceMusicWindow(QMainWindow):
                 self.put("abc_text", o["score"])
             if d.get("framevision", {}).get("format"):
                 self.put("format", d["framevision"]["format"])
+            self._set_output_genre(d.get("output_genre", ""))
             self.state("Imported • runtime and LoRA unchanged")
         except Exception as e:
             for k, v in before.items():
@@ -2441,6 +2558,23 @@ class AceMusicWindow(QMainWindow):
             match = re.search(r"_sid-([A-Za-z0-9_-]+)$", p.stem)
             if match:
                 j["session"] = match.group(1)
+        if p.is_file() and not j.get("session"):
+            # A small central index preserves session links without exporting
+            # extra JSON alongside each song when the metadata option is off.
+            records = read_json(SAVE_DIR / "ace_music_exports.json")
+            key = os.path.normcase(os.path.abspath(p))
+            entry = records.get(key)
+            if not isinstance(entry, dict):
+                # If the file was moved, match only an unambiguous original name.
+                matches = [
+                    value for path, value in records.items()
+                    if isinstance(value, dict)
+                    and os.path.normcase(Path(path).name) == os.path.normcase(p.name)
+                ]
+                if len({str(x.get("session")) for x in matches}) == 1 and matches:
+                    entry = matches[0]
+            if isinstance(entry, dict) and entry.get("session"):
+                j.update(session=entry["session"], output_genre=entry.get("output_genre", ""))
         return p, j
 
     def latest(self):
@@ -2540,6 +2674,7 @@ class AceMusicWindow(QMainWindow):
                 keep_warm=True if mode == "load" else v["keep_warm"],
                 audio_format=v["format"],
                 save_metadata=v["save_metadata"],
+                output_genre=self._get_output_genre(),
                 queue_family="ace_music_flash",
                 engine_name="ace_music_flash",
             )
@@ -2548,6 +2683,8 @@ class AceMusicWindow(QMainWindow):
                 if not p.is_file():
                     raise ValueError("Select a reference song.")
                 a.update(source=d.get("session"), reference=str(p), cut=v["cut"])
+                if mode == "retake":
+                    a["output_genre"] = d.get("output_genre", "")
                 if mode == "retake" and not a["source"]:
                     raise ValueError(
                         "Select a Flash export with its session ID or matching song JSON."
@@ -2670,33 +2807,17 @@ class AceMusicWindow(QMainWindow):
                 self.keep,
             )
         )
-        if M:
-            self.media = M.QMediaPlayer(self)
-            self.audio = M.QAudioOutput(self)
-            self.media.setAudioOutput(self.audio)
-            self.volume_changed()
-            self.media.mediaStatusChanged.connect(self.loaded)
-            self.media.errorOccurred.connect(
-                lambda *_: self.state(self.media.errorString())
-            )
-        else:
+        if not M:
             self.play.setDisabled(True)
             self.play.setToolTip(
                 "PySide6 QtMultimedia unavailable. Use ACE library for playback."
             )
 
-    def loaded(self, status):
-        if status == M.QMediaPlayer.MediaStatus.LoadedMedia and getattr(
-            self, "pending_seek", 0
-        ):
-            self.media.setPosition(self.pending_seek)
-            self.pending_seek = 0
-
     def volume_changed(self, *_):
-        if M:
-            self.audio.setVolume(self.vol.value() / 100)
-            if self.sink:
-                self.sink.setVolume(self.vol.value() / 100)
+        if self._closing:
+            return
+        if self.sink:
+            self.sink.setVolume(self.vol.value() / 100)
         self.timer.start(500)
 
     def control(self, cmd):
@@ -2723,155 +2844,277 @@ class AceMusicWindow(QMainWindow):
         except OSError as exc:
             self.state(str(exc))
 
-    def reset_audio(self):
-        if self.sink:
+    def _reset_device(self):
+        # The QIODevice returned by start() belongs to QAudioSink. Drop our
+        # wrapper before resetting the native device; never delete it ourselves.
+        self.device = None
+        if self.sink is not None:
             self.sink.reset()
-            self.sink.deleteLater()
-            self.sink = None
-        if M:
-            self.media.stop()
-            self.media.setSource(QUrl())
+
+    def _cancel_decode(self):
+        proc, self._decode = self._decode, None
+        self.final_loading = False
+        self._decoded_pcm = bytearray()
+        if proc is not None:
+            if proc.state() != QProcess.ProcessState.NotRunning:
+                proc.kill()
+            # Finished/error slots disregard a process that is no longer current.
+            # Do not destroy a running QProcess synchronously on the GUI thread.
+            if proc.state() == QProcess.ProcessState.NotRunning:
+                proc.deleteLater()
+
+    def _cancel_fetch(self):
+        reply, self._preview_reply = self._preview_reply, None
+        self.fetch = False
+        if reply is not None:
+            reply.abort()
+            reply.deleteLater()
+
+    def reset_audio(self):
+        self._audio_epoch += 1
+        self._cancel_fetch()
+        self._cancel_decode()
+        self.playing = self.local = False
+        self._reset_device()
+        self.sent = 0
+        self.origin = self._position_floor = 0.0
+        self.pcm.clear()
         self.clock.setText("0:00 / 0:00")
         self.seek.setRange(0, 0)
         self.play.setText("Play")
         if self.play.isEnabled():
             self.play.setToolTip(_help_text(_ACTION_HELP["Play"]))
-        self.playing = self.local = False
-        self.sent = 0
-        self.pcm.clear()
         self.wave.peaks.clear()
+        self.wave.pos = 0
+        self.wave.total = 1
         self.wave.update()
 
     def position(self):
-        if self.local:
-            return self.media.position() / 1000
-        return (
-            (self.origin + self.sink.processedUSecs() / 1e6)
-            if self.sink
-            else self.sent / 384000
+        if self.device is None or self.sink is None:
+            return min(self.sent, len(self.pcm)) / 384000
+        # processedUSecs can stall or change at an underrun. Cap it to audio
+        # actually submitted and do not move backwards unless the user seeks.
+        heard = self.origin + self.sink.processedUSecs() / 1e6
+        self._position_floor = min(
+            self.sent / 384000, max(self._position_floor, heard)
         )
+        return min(len(self.pcm) / 384000, self._position_floor)
 
-    def final_audio(self, p, pos, play):
-        if not M:
+    def final_audio(self, p, pos, play, preserve=False):
+        if not M or self._closing:
             return
-        if self.sink:
-            self.sink.reset()
-            self.sink.deleteLater()
-            self.sink = None
+        # Final audio uses the very same PCM output as live preview.
+        # Decode the exported track in the background without closing/reopening
+        # the audio device. Keep playing the buffered preview while it loads.
+        if not preserve:
+            self.reset_audio()
+            self.playing = bool(play)
+        else:
+            self._cancel_decode()
+        self._cancel_fetch()
         self.local = True
-        self.playing = False
-        self.pcm.clear()
-        self.pending_seek = int(pos * 1000)
-        self.media.setSource(QUrl.fromLocalFile(p))
-        self.media.setPosition(int(pos * 1000))
-        if play:
-            self.media.play()
+        self.final_loading = True
+        self._decoded_pcm = bytearray()
+        ffmpeg = next(
+            (str(x) for x in (ROOT / "presets/bin/ffmpeg.exe",
+                             ROOT / "presets/bin/ffmpeg",
+                             ROOT / "bin/ffmpeg.exe",
+                             ROOT / "bin/ffmpeg") if x.is_file()),
+            None,
+        ) or shutil.which("ffmpeg")
+        if not ffmpeg:
+            self.final_loading = False
+            self.state("Final preview unavailable: FFmpeg not found.", 10)
+            return
+        proc = QProcess(self)
+        self._decode = proc
+        proc.setProgram(ffmpeg)
+        proc.setArguments([
+            "-nostdin", "-v", "error", "-i", str(p), "-map", "0:a:0",
+            "-vn", "-ac", "2", "-ar", "48000", "-f", "f32le", "pipe:1",
+        ])
+        # Read in chunks from Qt's process notifications; no filesystem scans
+        # and no blocking decode on the GUI thread.
+        def read():
+            chunk = proc.readAllStandardOutput()
+            if self._decode is proc and not self._closing:
+                self._decoded_pcm.extend(bytes(chunk))
+                if len(self._decoded_pcm) > 512 * 1024 * 1024:
+                    self._cancel_decode()
+                    self.state("Audio is too long for the in-app preview. Open the saved file in the main player.", 10)
+
+        def done(code, status):
+            if self._decode is not proc or self._closing:
+                proc.deleteLater()
+                return
+            read()
+            if self._decode is not proc:
+                return
+            self._decode = None
+            self.final_loading = False
+            data, self._decoded_pcm = self._decoded_pcm, bytearray()
+            proc.deleteLater()
+            if code or status != QProcess.ExitStatus.NormalExit or not data:
+                self.state("Could not decode the finished audio for preview.", 10)
+                return
+            # Preserve the write cursor, including any samples already queued
+            # in the audio device. No seek back to an older playback timestamp.
+            del data[len(data) - len(data) % 8:]
+            self.pcm = data
+            if not preserve:
+                self.sent = min(len(data), max(0, int(pos * 48000)) * 8)
+            else:
+                self.sent = min(self.sent, len(data))
+            # The completed file is now authoritative, including its final tail.
+            samples = memoryview(data).cast("f")
+            self.wave.peaks = [
+                max((abs(samples[k]) for k in range(i, min(i + 9600, len(samples)), 96)), default=0)
+                for i in range(0, len(samples), 9600)
+            ]
+            self.pump()
+
+        def failed(error):
+            if error == QProcess.ProcessError.FailedToStart and self._decode is proc:
+                self._decode = None
+                self.final_loading = False
+                self._decoded_pcm = bytearray()
+                proc.deleteLater()
+                if not self._closing:
+                    self.state("Could not start FFmpeg for the finished preview.", 10)
+
+        proc.readyReadStandardOutput.connect(read)
+        proc.finished.connect(done)
+        proc.errorOccurred.connect(failed)
+        proc.start()
 
     def toggle(self):
-        if self.local:
-            if self.media.isPlaying():
-                self.media.pause()
+        if not M or self._closing:
+            return
+        if not self.playing and self.local and not self.final_loading and self.pcm and self.position() >= len(self.pcm) / 384000 - 0.02:
+            self._reset_device()
+            self.sent = 0
+            self.origin = self._position_floor = 0.0
+        self.playing = not self.playing
+        if self.device is not None and self.sink is not None:
+            if self.playing:
+                self.sink.resume()
             else:
-                self.media.play()
-        else:
-            self.playing = not self.playing
-            if self.sink:
-                if self.playing:
-                    self.sink.resume()
-                else:
-                    self.sink.suspend()
+                self.sink.suspend()
 
     def back_ten(self):
         self.seek.setValue(max(0, self.seek.value() - 10000))
         self.jump()
 
     def jump(self):
-        if self.local:
-            self.media.setPosition(self.seek.value())
-        else:
-            if self.sink:
-                self.sink.reset()
-                self.sink.deleteLater()
-                self.sink = None
-            self.sent = min(len(self.pcm), self.seek.value() * 384)
+        if self._closing:
+            return
+        self._reset_device()
+        self.sent = min(len(self.pcm), self.seek.value() * 384)
+        self.sent -= self.sent % 8
+        self.origin = self._position_floor = self.sent / 384000
 
     def pump(self):
-        if not M:
+        if not M or self._closing:
             return
         if self.playing and self.sent < len(self.pcm):
-            if not self.sink:
-                fmt = M.QAudioFormat()
-                fmt.setSampleRate(48000)
-                fmt.setChannelCount(2)
-                fmt.setSampleFormat(M.QAudioFormat.SampleFormat.Float)
-                self.sink = M.QAudioSink(fmt, self)
-                self.sink.setBufferSize(192000)
-                self.sink.setVolume(self.vol.value() / 100)
-                self.origin = self.sent / 384000
+            if self.device is None:
+                if self.sink is None:
+                    fmt = M.QAudioFormat()
+                    fmt.setSampleRate(48000)
+                    fmt.setChannelCount(2)
+                    fmt.setSampleFormat(M.QAudioFormat.SampleFormat.Float)
+                    self.sink = M.QAudioSink(fmt, self)
+                    self.sink.setBufferSize(192000)
+                    self.sink.setVolume(self.vol.value() / 100)
+                self.origin = self._position_floor = self.sent / 384000
                 self.device = self.sink.start()
-                if not self.device:
+                if self.device is None or not self.device.isOpen():
+                    self.device = None
                     self.playing = False
                     self.state("48 kHz stereo device unavailable")
                     return
-            n = self.sink.bytesFree()
+            n = min(self.sink.bytesFree(), len(self.pcm) - self.sent)
+            n -= n % 8
             if n > 0:
-                self.sent += max(
-                    0, self.device.write(bytes(self.pcm[self.sent : self.sent + n]))
-                )
+                written = self.device.write(bytes(self.pcm[self.sent : self.sent + n]))
+                if written < 0:
+                    self.playing = False
+                    self._reset_device()
+                    self.state("Preview audio output stopped.")
+                else:
+                    self.sent += written
         t = self.position()
-        length = self.media.duration() / 1000 if self.local else len(self.pcm) / 384000
+        length = len(self.pcm) / 384000
+        if (self.local and not self.final_loading and self.playing
+                and self.sent >= len(self.pcm)
+                and (self.device is None or self.sink.state() == M.QAudio.State.IdleState)):
+            self.playing = False
+            self._position_floor = length
+            t = length
         if not self.seek.isSliderDown():
             self.seek.setRange(0, int(length * 1000))
             self.seek.setValue(int(t * 1000))
         self.clock.setText(stamp(t) + " / " + stamp(length))
-        self.play.setText(
-            "Pause"
-            if (self.media.isPlaying() if self.local else self.playing)
-            else "Play"
-        )
+        self.play.setText("Pause" if self.playing else "Play")
         if self.play.isEnabled():
             self.play.setToolTip(
                 "Pause listening. Generation keeps running."
-                if self.play.text() == "Pause"
-                else _help_text(_ACTION_HELP["Play"])
+                if self.playing else _help_text(_ACTION_HELP["Play"])
             )
         self.wave.pos = t
-        self.wave.total = max(length, self.live.get("target") or 0)
+        self.wave.total = length if self.local and not self.final_loading else max(length, self.live.get("target") or 0)
         self.wave.update()
 
     def fetch_audio(self, s):
         start = len(self.pcm) // 8
         end = min(start + 480000, s["frames"])
-        if end <= start or self.fetch:
+        if self._closing or end <= start or self.fetch:
             return
+        base = str(s.get("base") or "")
+        if not re.fullmatch(r"http://127[.]0[.]0[.]1:[0-9]{1,5}", base):
+            return
+        from urllib.parse import quote
+        route = f"sessions/{quote(str(s['id']), safe='')}/pcm?start={start}&end={end}&mix=preview"
+        request = QtNetwork.QNetworkRequest(QUrl(base + "/api/" + route))
+        request.setTransferTimeout(10000)
+        request.setAttribute(
+            QtNetwork.QNetworkRequest.Attribute.RedirectPolicyAttribute,
+            QtNetwork.QNetworkRequest.RedirectPolicy.ManualRedirectPolicy,
+        )
         self.fetch = True
+        epoch = self._audio_epoch
+        reply = self._preview_reply = self._preview_network.get(request)
 
-        def get():
-            b = preview_get(
-                s["base"], f"sessions/{s['id']}/pcm?start={start}&end={end}&mix=preview"
-            )
-            if len(b) != (end - start) * 8:
-                raise ValueError("Unexpected PCM length")
-            x = array.array("f", b)
-            return b, [
-                max(map(abs, x[i : i + 9600 : 12]), default=0)
-                for i in range(0, len(x), 9600)
-            ]
-
-        def received(result):
+        def received():
+            if reply is not self._preview_reply:
+                return
+            self._preview_reply = None
             self.fetch = False
-            if self.token == s["token"] and not self.local:
-                self.pcm.extend(result[0])
-                self.wave.peaks.extend(result[1])
+            try:
+                if self._closing or epoch != self._audio_epoch or self.token != s["token"] or self.local:
+                    return
+                if reply.error() != QtNetwork.QNetworkReply.NetworkError.NoError:
+                    raise ValueError(reply.errorString())
+                data = bytes(reply.readAll())
+                if len(data) != (end - start) * 8 or len(self.pcm) != start * 8:
+                    raise ValueError("Unexpected PCM length")
+                self.pcm.extend(data)
+                x = memoryview(data).cast("f")
+                self.wave.peaks.extend(
+                    max((abs(x[k]) for k in range(i, min(i + 9600, len(x)), 96)), default=0)
+                    for i in range(0, len(x), 9600)
+                )
+            except Exception as e:
+                if not self.live.get("finished"):
+                    self.state("Preview • " + str(e), 2)
+            finally:
+                reply.deleteLater()
 
-        def fail(e):
-            self.fetch = False
-            if self.token == s["token"] and not self.live.get("finished"):
-                self.state("Preview • " + str(e), 2)
-
-        self.async_call(get, received, fail)
+        reply.finished.connect(received)
 
     def poll(self):
+        if self._closing:
+            return
         for task in self.tasks[:]:
             future, callback, fail = task
             if future.done():
@@ -2950,7 +3193,7 @@ class AceMusicWindow(QMainWindow):
             if s.get("finished"):
                 self.remember(s)
                 if s.get("file") and s.get("frames") and not self.local:
-                    self.final_audio(s["file"], self.position(), self.playing)
+                    self.final_audio(s["file"], self.position(), self.playing, preserve=True)
                 if s.get("abc_file") and s.get("action") == "score":
                     self.state("Score saved • open it on Remix & score")
                 self.state(
@@ -2970,9 +3213,29 @@ class AceMusicWindow(QMainWindow):
         if self.local or self.sink or self.playing or self.pcm:
             self.pump()
 
+    def shutdown(self):
+        if self._closing:
+            return
+        self._closing = True
+        self.tick.stop()
+        self.timer.stop()
+        try:
+            self.save_settings()
+        except Exception as exc:
+            print("ACE preview settings save:", exc)
+        self._audio_epoch += 1
+        self.playing = False
+        self._cancel_fetch()
+        self._cancel_decode()
+        self._reset_device()
+        self.pcm.clear()
+        for future, _, _ in self.tasks:
+            future.cancel()
+        self.tasks.clear()
+        self.pool.shutdown(wait=False, cancel_futures=True)
+
     def closeEvent(self, event):
-        self.save_settings()
-        self.reset_audio()
+        self.shutdown()
         event.accept()
 
 

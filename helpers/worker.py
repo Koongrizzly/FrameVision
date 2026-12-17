@@ -4342,6 +4342,43 @@ class _FlashCancelled(Exception):
     pass
 
 
+def _flash_export_prefix(out, seed, genre=""):
+    """Human-readable ACE filenames, with a suffix only for a collision."""
+    genre = re.sub(r'[<>:"/\\|?*.\x00-\x1f]', " ", str(genre or ""))
+    genre = " ".join(genre.split())[:48].strip(" .-")
+    parts = ["ACE Flash"]
+    if genre:
+        parts.append(genre)
+    parts.extend([str(int(seed)), time.strftime("%Y-%m-%d - %H-%M-%S")])
+    stem = " - ".join(parts)
+    prefix = out / stem
+    i = 2
+    while any(prefix.with_suffix(ext).exists() for ext in
+              (".flac", ".wav", ".mp3", ".abc", ".json")):
+        prefix = out / f"{stem} - {i}"
+        i += 1
+    return prefix
+
+
+def _flash_register_export(files, session, genre):
+    """Keep the internal session link even with optional song JSON disabled."""
+    path = _flash_root() / "presets" / "setsave" / "ace_music_exports.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    records = json.loads(path.read_text(encoding="utf-8-sig")) if path.exists() else {}
+    if not isinstance(records, dict):
+        raise ValueError("Invalid ACE export index")
+    for file in files:
+        key = os.path.normcase(os.path.abspath(file))
+        records[key] = {"session": session, "output_genre": str(genre or "")}
+    tmp = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
+    try:
+        tmp.write_text(json.dumps(records, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(path)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+
+
 def _flash_session(a, env, out, token, update, cli):
     """Run a single queue item inside the existing Flash service lifetime."""
     from urllib.parse import quote
@@ -4532,16 +4569,8 @@ def _flash_session(a, env, out, token, update, cli):
                     )
                 time.sleep(0.3)
             check()
-            prefix = out / (
-                "ace_"
-                + time.strftime("%Y%m%d_%H%M%S")
-                + "_"
-                + str(int(resolved.get("seed") or 0))
-                + "_"
-                + token[:8]
-                + "_sid-"
-                + (sid if re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", sid) else uuid.uuid4().hex)
-            )
+            genre = a.get("output_genre", "")
+            prefix = _flash_export_prefix(out, resolved["seed"] if resolved.get("seed") is not None else opts["seed"], genre)
             files = []
             if frames:
                 fmt = a["audio_format"]
@@ -4572,12 +4601,23 @@ def _flash_session(a, env, out, token, update, cli):
                 files=files,
                 source=a.get("source"),
                 cut=a.get("cut"),
+                output_genre=genre,
             )
             j = prefix.with_suffix(".json")
-            # Plans are requested outputs. Song metadata is optional.
+            # Plans are requested outputs. Full song metadata remains optional.
             if mode == "plan" or a.get("save_metadata"):
                 j.write_text(json.dumps(details, indent=2, ensure_ascii=False), encoding="utf-8")
                 state["sidecar"] = str(j)
+            if files:
+                try:
+                    _flash_register_export(files, sid, genre)
+                except (OSError, ValueError) as exc:
+                    # Do not lose the retake link if the central index cannot be written.
+                    print("[ACE FLASH] Export index:", exc, flush=True)
+                    if not j.exists():
+                        j.write_text(json.dumps({"session": sid, "output_genre": genre},
+                                                ensure_ascii=False), encoding="utf-8")
+                        state["sidecar"] = str(j)
             if frames:
                 state["last_audio"] = files[0]
             state["session"] = sid
@@ -4656,7 +4696,7 @@ def ace_music_flash_generate(job, cfg, mani):
             folder.mkdir(parents=True, exist_ok=True)
     except Exception as exc:
         return fail(str(exc))
-    destination = out / f"ace_flash_{stamp}_{seed}_{token[:8]}.{fmt}"
+    destination = _flash_export_prefix(out, seed, args.get("output_genre", "")).with_suffix("." + fmt)
     lyric_file = requests / f"lyrics_{token}.txt"
     cancelled = False
     service_attempted = _flash_marker().exists()
