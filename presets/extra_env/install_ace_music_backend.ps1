@@ -4,6 +4,7 @@ $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
 $bin = Join-Path $root 'runtime\fv_ace_music'
 $runtime = Join-Path $root 'environments\fv_ace_music'
 $models = Join-Path $root 'models\ace_music_v1_flash'
+$data = Join-Path $root 'data\ace-flash'
 $config = Join-Path $root 'presets\setsave\ace_music_config'
 $logs = Join-Path $root 'logs'
 $version = $null
@@ -19,7 +20,7 @@ $env:HF_HUB_CACHE = Join-Path $env:HF_HOME 'hub'
 $env:UV_CACHE_DIR = Join-Path $root 'environments\.uv_cache'
 $env:PIP_CACHE_DIR = Join-Path $root 'environments\.pip_cache'
 Remove-Item Env:ACEMUSIC_PYTHON -ErrorAction SilentlyContinue
-foreach ($p in @($bin,$models,$logs,(Join-Path $root 'output\audio\ace_music'),$env:HF_HOME,$env:UV_CACHE_DIR)) { [IO.Directory]::CreateDirectory($p) | Out-Null }
+foreach ($p in @($bin,$models,$data,$logs,(Join-Path $root 'output\audio\ace_music'),$env:HF_HOME,$env:UV_CACHE_DIR)) { [IO.Directory]::CreateDirectory($p) | Out-Null }
 function Say([string]$message) { Write-Host $message; Add-Content -LiteralPath $log -Value $message -Encoding UTF8 }
 function Run-Ace([string]$program,[string[]]$arguments) {
     Say ('> ' + $program + ' ' + ($arguments -join ' '))
@@ -221,6 +222,7 @@ $exitCode = 1
 try {
     $lock = [IO.File]::Open((Join-Path $bin 'install.lock'),[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
     Say "ACE Music Flash updater | $log"
+    Say "Song/session library: $data (selected by the FrameVision GUI and worker)."
     if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { throw 'Windows x64 required' }
     $installed = $null
     if (Test-Path -LiteralPath $exe) { $installed = Read-Version (Get-Version $exe) }
