@@ -38,8 +38,8 @@ OUTPUT_DIR = ROOT / "output" / "audio" / "ace_music"
 SAVE_DIR = ROOT / "presets" / "setsave"
 SETTINGS = SAVE_DIR / "ace_music.json"
 LOG_DIR = ROOT / "logs"
-LIBRARY_DIR = ROOT / "runtime" / "fv_ace_music" / "library"
-REQUEST_DIR = ROOT / "runtime" / "fv_ace_music" / "requests"
+LIBRARY_DIR = ROOT / "data" / "ace-flash"
+REQUEST_DIR = LIBRARY_DIR / "requests"
 INSTALLER = ROOT / "presets" / "extra_env" / "install_ace_music.bat"
 
 

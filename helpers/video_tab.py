@@ -54,6 +54,7 @@ TOOLS = (
     VideoTool('reverse_video', 'Reverse Video / Boomerang', '', '', (), '', category='tool', description=''),
     VideoTool('rife_interpolation', 'RIFE Interpolation', '', '', (), '', category='tool', description='Add FPS for smoother video'),
     VideoTool('slow_motion_speedup', 'Slow Motion / Speedup', '', '', (), '', category='tool', description=''),
+    VideoTool('taomate_refvsr', 'TaoMate-RefVSR', 'taomate_gui', 'TaoMateWindow', (), '_taomate_widget', category='tool', description='Reference-guided video upscaling'),
     VideoTool('video_vsr', 'Upscale video with VSR', 'nvidia_vsr_gui', 'Window', (), '_vsr_widget', category='tool'),
     VideoTool('video_split_glue', 'Video Split & Glue', '', '', (), '', category='tool', description=''),
     VideoTool('video_trim_lab', 'Video Trim Lab', '', '', (), '', category='tool', description=''),
@@ -315,7 +316,7 @@ class VideoGenerationPane(QWidget):
                         layout.addWidget(widget.build_footer_bar(), 0)
                     except Exception as exc:
                         print('[video_tab] HiAR footer:', exc)
-            elif tool.key in ('ltx25', 'minimax_h3'):
+            elif tool.key in ('ltx25', 'minimax_h3', 'taomate_refvsr'):
                 widget = factory(parent=page, embedded=True)
                 if not isinstance(widget, QWidget):
                     raise TypeError(f'{tool.factory} did not return a QWidget')

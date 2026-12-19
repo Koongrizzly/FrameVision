@@ -4,6 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 from PySide6 import QtCore, QtGui, QtWidgets as W
+from shiboken6 import isValid
 
 ROOT = Path(__file__).resolve().parents[1]
 PATH = ROOT / 'presets' / 'setsave' / 'personalization.json'
@@ -171,9 +172,13 @@ class WallpaperManager(QtCore.QObject):
         self.timer = QtCore.QTimer(self)
         self.timer.setSingleShot(True)
         self.timer.timeout.connect(self.apply)
-        # Application filter catches late-created pages and nested tab switches.
-        W.QApplication.instance().installEventFilter(self)
-        if self.tabs:
+        # Never inspect every QApplication event (including transient native
+        # editor/video events). Watch only active wallpaper containers.
+        self._watched = set()
+        app = W.QApplication.instance()
+        if app is not None and hasattr(app, 'paletteChanged'):
+            app.paletteChanged.connect(self.schedule)
+        if isinstance(self.tabs, W.QTabWidget) and isValid(self.tabs):
             self.tabs.currentChanged.connect(self.schedule)
         self.schedule()
 
@@ -194,44 +199,49 @@ class WallpaperManager(QtCore.QObject):
             page.destroyed.connect(lambda *_: self.pages.pop(page, None))
         return state
 
-    def _workspace(self, widget):
-        # Stop at the first cached workspace; no findChildren on navigation.
-        try:
-            while widget is not None:
-                if widget in self.pages:
-                    return widget
-                widget = widget.parentWidget()
-        except RuntimeError:
-            pass
-        return None
+    def _watch_active(self, page=None):
+        state = self.pages.get(page)
+        wanted = set()
+        if state and state['active'] and isValid(page):
+            wanted.add(page)
+            wanted.update(widget for widget in state['structures'] if isValid(widget))
+        for widget in self._watched - wanted:
+            if isValid(widget):
+                widget.removeEventFilter(self)
+        for widget in wanted - self._watched:
+            if isValid(widget):
+                widget.installEventFilter(self)
+        self._watched = wanted
 
     def eventFilter(self, obj, event):
-        if self.busy:
+        if self.busy or QtCore.QCoreApplication.closingDown():
             return False
-        et = event.type()
-        E = QtCore.QEvent.Type
-        if obj is self.root and et in (E.PaletteChange, E.ApplicationPaletteChange):
-            self.schedule()
-        elif obj is self.page and et == E.Resize:
-            self.schedule()
-        elif et in (E.ChildAdded, E.ParentChange) and isinstance(obj, W.QWidget):
-            if et == E.ChildAdded and not event.child().isWidgetType():
+        # In particular, do not inspect events or their child objects while
+        # Qt is constructing or destroying an unrelated widget.
+        try:
+            if obj not in self._watched:
                 return False
-            # Ignore transient editor internals and popup widgets.
-            if isinstance(obj, (W.QAbstractItemView, W.QTextEdit, W.QPlainTextEdit,
-                                W.QComboBox, W.QAbstractSpinBox, W.QLineEdit,
-                                W.QAbstractButton, W.QGraphicsView)):
+            if not isValid(obj) or not isValid(event):
                 return False
-            page = self._workspace(obj)
-            if page is not None:
-                state = self.pages[page]
-                if state['active']:
+            et = event.type()
+            E = QtCore.QEvent.Type
+            if obj is self.page and et in (E.Resize, E.PaletteChange, E.ApplicationPaletteChange):
+                self.schedule()
+            elif et in (E.ChildAdded, E.ChildRemoved, E.ParentChange):
+                # ChildAdded can refer to a partially constructed widget;
+                # only mark dirty here. Scan after Qt finishes building it.
+                state = self.pages.get(self.page)
+                if state and state['active']:
                     state['dirty'] = True
-                    if page is self.page:
-                        self.schedule()
+                    self.schedule()
+        except (RuntimeError, AttributeError, TypeError):
+            # A stale Shiboken wrapper during teardown is not a GUI error.
+            pass
         return False
 
     def _restore_structure(self, widget, state):
+        if not isValid(widget):
+            return
         try:
             old = widget.styleSheet()
             if STRUCT_MARK in old:
@@ -254,13 +264,18 @@ class WallpaperManager(QtCore.QObject):
         protected = (W.QAbstractItemView, W.QTextEdit, W.QPlainTextEdit,
                      W.QGraphicsView, W.QAbstractButton, W.QComboBox,
                      W.QAbstractSpinBox, W.QLineEdit, W.QLabel,
-                     W.QAbstractSlider, W.QProgressBar)
+                     W.QAbstractSlider, W.QProgressBar, W.QTabBar)
         def walk(parent):
             for widget in parent.findChildren(W.QWidget, options=QtCore.Qt.FindChildOption.FindDirectChildrenOnly):
-                if isinstance(widget, protected) or widget.isWindow():
+                if not isValid(widget) or isinstance(widget, protected) or widget.isWindow():
                     continue
                 name = (widget.objectName() + ' ' + type(widget).__name__).lower()
-                if any(x in name for x in ('webengine', 'videowidget', 'opengl', 'timelinecanvas', 'waveform', 'previewcanvas')):
+                if any(x in name for x in ('webengine', 'videowidget', 'opengl', 'timelinecanvas', 'waveform', 'previewcanvas', 'comparecanvas', 'imagecanvas', 'videocanvas', 'tabink')):
+                    continue
+                # A mis-typed native wrapper is not a plain structural QWidget.
+                if type(widget) is W.QWidget and widget.metaObject().className() != 'QWidget':
+                    continue
+                if widget.testAttribute(QtCore.Qt.WidgetAttribute.WA_NativeWindow):
                     continue
                 if isinstance(widget, W.QAbstractScrollArea) and not isinstance(widget, W.QScrollArea):
                     continue
@@ -339,14 +354,23 @@ class WallpaperManager(QtCore.QObject):
             state.update(dirty=False, panel=panel)
 
     def apply(self):
-        if self.busy or not self.tabs:
+        if self.busy or QtCore.QCoreApplication.closingDown() or not isinstance(self.tabs, W.QTabWidget) or not isValid(self.tabs):
             return
         self.busy = True
         try:
+            for page in list(self.pages):
+                if not isValid(page):
+                    self.pages.pop(page, None)
             index = self.tabs.currentIndex()
+            previous = self.page
             self.page = self.tabs.currentWidget()
-            if self.page is None:
+            if previous is not self.page:
+                self._watch_active()
+            if self.page is None or not isValid(self.page):
                 return
+            if previous is not self.page:
+                # The hidden workspace might have gained new widgets.
+                self._state(self.page)['dirty'] = True
             theme = active_theme()
             palette = W.QApplication.instance().palette()
             # Color values, not palette cacheKey, which can change on repolish.
@@ -363,6 +387,10 @@ class WallpaperManager(QtCore.QObject):
                     if i >= 0 and page is not self.page:
                         self._apply_page(page, i, theme, palette)
             self._apply_page(self.page, index, theme, palette)
+            self._watch_active(self.page)
+        except (RuntimeError, AttributeError):
+            # The workspace can disappear while a deferred update is pending.
+            self._watch_active()
         finally:
             self.busy = False
 

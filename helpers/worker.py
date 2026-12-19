@@ -4146,7 +4146,7 @@ def _flash_sync_logs(emit=False):
     """Mirror upstream diagnostics, never move or delete open runtime files."""
     root = _flash_root()
     sources = {"service.log": root / "presets" / "setsave" / "ace_music_config" / "acemusic" / "service.log"}
-    base = root / "runtime" / "fv_ace_music" / "library"
+    base = root / "data" / "ace-flash"
     for name in ("lm.log", "audio.log", "dit.log", "decoder.log"):
         candidates = [base / ".library" / "logs" / name, base / "logs" / name]
         present = [x for x in candidates if x.is_file()]
@@ -4317,7 +4317,7 @@ def _flash_launch(c, env):
     def path(v):
         return ROOT / v
 
-    flags = ["--models", str(path(c["models"])), "--out", str(RT / "library")]
+    flags = ["--models", str(path(c["models"])), "--out", str(ROOT / "data" / "ace-flash")]
     for key in ("target", "dit", "decoder", "drafter", "lora"):
         if c.get(key):
             p = path(c[key])
@@ -4652,8 +4652,8 @@ def ace_music_flash_generate(job, cfg, mani):
     binary = root / "runtime" / "fv_ace_music" / "acemusic.exe"
     models = root / "models" / "ace_music_v1_flash"
     runtime = root / "runtime" / "fv_ace_music"
-    library = runtime / "library"
-    requests = runtime / "requests"
+    library = root / "data" / "ace-flash"
+    requests = library / "requests"
     out = root / "output" / "audio" / "ace_music"
     logs = root / "logs" / "ace_music"
     config = root / "presets" / "setsave" / "ace_music_config"

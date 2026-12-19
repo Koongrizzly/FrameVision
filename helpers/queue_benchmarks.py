@@ -641,8 +641,6 @@ def install(owner,box):
             fill(images,image_models,_image_report)
             fill(songs,music_models,_music_report)
             video_label.setText('\n'.join(_video_report(data)))
-            tabs.setTabText(0,f'Images ({len(image_models)})')
-            tabs.setTabText(2,f'Music ({len(music_models)})')
             # Keep the host label meaningful for compatibility with callers,
             # while the original long text is no longer visible.
             owner._session_label.setText(outcomes)

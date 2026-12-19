@@ -134,7 +134,7 @@ def discover(env):
 
 
 def config(c, env):
-    flags = ["--models", str(path(c["models"])), "--out", str(RT / "library")]
+    flags = ["--models", str(path(c["models"])), "--out", str(ROOT / "data" / "ace-flash")]
     for key in ("target", "dit", "decoder", "drafter", "lora"):
         if c.get(key):
             p = path(c[key])

@@ -1584,6 +1584,10 @@ def _run_vsr_installer(root: Path, filename: str, *args: str) -> Optional[Tuple[
     return str(py), ["-u", str(script), *args], root
 
 
+def _run_taomate(root: Path) -> Optional[Tuple[str, List[str], Path]]:
+    return _run_vsr_installer(root, "install_taomate.py")
+
+
 def _run_fv_relayvsr(root: Path) -> Optional[Tuple[str, List[str], Path]]:
     return _run_vsr_installer(root, "relayvsr_installer.py", "--models", "4")
 
@@ -1609,6 +1613,12 @@ def _default_installs() -> List[OptionalInstall]:
             title="MiniMax H3 Video — Tela CUDA + models",
             description="Installs the shared Tela engine if missing and downloads the default MiniMax H3 FL2VA INT4 model, text encoder and VAEs. Reuses existing valid files.",
             runner=_run_tela_minimax,
+        ),
+        OptionalInstall(
+            key="taomate_refvsr",
+            title="TaoMate-RefVSR — Tela video upscaling",
+            description="Downloads the matched TaoMate adapter and latent upsampler (~3.86 GB). Requires existing Tela v0.5.24+ and compatible MiniMax H3 Ref2VA weights, text encoder and VAEs. No separate environment.",
+            runner=_run_taomate,
         ),
         OptionalInstall(
             key="seedvr2_tela_int8",
@@ -2749,7 +2759,7 @@ class OptionalInstallsDialog(QtWidgets.QDialog):
             ("sfxgen", "Sound", "SFXGen"), ("auk", "Sound", "AuK-Flash"),
             ("dotstts", "Sound", "Dots TTS"), ("qwen3tts", "Sound", "Qwen3-TTS"),
             ("ace15", "Sound", "ACE Step 1.5"), ("ace_music", "Sound", "ACE Music"),
-            ("seedvr2", "Enhancement", "SeedVR2 Upscaling"), ("gfpgan", "Enhancement", "GFPGAN Face Restoration"),
+            ("taomate", "Enhancement", "TaoMate-RefVSR"), ("seedvr2", "Enhancement", "SeedVR2 Upscaling"), ("gfpgan", "Enhancement", "GFPGAN Face Restoration"),
             ("ostris", "Training", "Ostris LoRA Trainer"),
             ("bgrem", "Tools", "Background Removal"), ("whisper", "Tools", "Whisper Transcription"),
         ]

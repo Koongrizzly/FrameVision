@@ -1402,12 +1402,6 @@ class MainWindow(QMainWindow):
         self.widescreen_quality = QComboBox(); self.widescreen_quality.addItems(list(WIDESCREEN_21_9_PRESETS)); self.widescreen_quality.setCurrentText("Medium — 1344 × 576")
         self.widescreen_quality.currentTextChanged.connect(self._sync_resolution); self.widescreen_quality.hide()
         self.resolved = QLabel()
-        self.lanczos_scale_2x = QCheckBox("Use Lanczos scaling")
-        self.lanczos_scale_2x.setChecked(False)
-        self.lanczos_scale_2x.setToolTip(
-            "When enabled, the saved video is resized to 2× its generated width and height using FFmpeg's Lanczos scaler. "
-            "Example: 1280×720 is saved as 2560×1440. This increases output resolution and file size; it does not generate additional model detail."
-        )
         self.frames = QComboBox()
         for x in FRAME_PRESETS:
             self.frames.addItem(f"{x} frames — {x / 24.0:.2f} s" + (" — experimental" if x < 90 else ""), x)
@@ -1435,7 +1429,21 @@ class MainWindow(QMainWindow):
         form.addRow("Inference engine", engine_row)
         form.addRow(self.tela_note)
         form.addRow("Mode", self.mode)
-        rr = QHBoxLayout(); rr.addWidget(self.res_class); rr.addWidget(self.widescreen_quality); rr.addWidget(self.aspect); rr.addWidget(self.resolved); rr.addWidget(self.lanczos_scale_2x); rr.addStretch(); form.addRow("Resolution", rr)
+        rr = QHBoxLayout(); rr.addWidget(self.res_class); rr.addWidget(self.widescreen_quality); rr.addWidget(self.aspect); rr.addWidget(self.resolved); rr.addStretch(); form.addRow("Resolution", rr)
+        self.taomate_enabled = QCheckBox("TaoMate-RefVSR")
+        self.taomate_scale = QComboBox()
+        for scale in (2, 3, 4): self.taomate_scale.addItem(f"{scale}x", scale)
+        self.taomate_result = QLabel()
+        tip = ("Two-stage workflow: generate the video, then restore fine details with two extra sampling steps. "
+               "With Ref2VA, TaoMate uses up to three original reference images to restore subject details. "
+               "Other modes use video-only upscaling. Requires Tela and TaoMate from Optional Installs.")
+        for widget in (self.taomate_enabled, self.taomate_scale, self.taomate_result): widget.setToolTip(tip)
+        self.taomate_row = QWidget(); tr = QHBoxLayout(self.taomate_row); tr.setContentsMargins(0,0,0,0)
+        tr.addWidget(self.taomate_enabled); tr.addWidget(self.taomate_scale); tr.addWidget(self.taomate_result); tr.addStretch()
+        form.addRow(self.taomate_row)
+        self.taomate_enabled.toggled.connect(self._taomate_toggle)
+        self.taomate_scale.currentIndexChanged.connect(self._sync_taomate)
+        self._sync_taomate()
         form.addRow("Frames", self.frames); form.addRow("", self.experimental_long_duration); form.addRow("Steps", self.steps); form.addRow("Seed", self.seed)
         v.addWidget(basic)
 
@@ -2795,6 +2803,19 @@ class MainWindow(QMainWindow):
                     out.add(str(Path(str(p)).resolve()).lower())
                 except Exception:
                     pass
+        # Combined TaoMate jobs use the existing generic command queue.
+        # Reserve their final files too, without adding them to MiniMax's
+        # continuation history (the restored resolution is different).
+        for folder in ("pending", "running", "done", "failed"):
+            for jp in (ROOT / "jobs" / folder).glob("*.json"):
+                try:
+                    record = json.loads(jp.read_text(encoding="utf-8"))
+                    args = record.get("args") or {}
+                    if args.get("minimax_taomate"):
+                        target = args.get("outfile")
+                        if target: out.add(str(Path(target).resolve()).lower())
+                except (OSError, ValueError, TypeError, AttributeError):
+                    pass
         return out
 
     def _enqueue_framevision_minimax_job(self, job):
@@ -3376,6 +3397,8 @@ class MainWindow(QMainWindow):
         else:
             self.resolved.setText(f"{w} × {h}")
 
+        self._sync_taomate()
+
     def _sync_mode(self):
         i = self.mode.currentIndex(); self.fl_group.setVisible(i == 1); self.ref_group.setVisible(i == 2)
         if hasattr(self, "refmod_group"):
@@ -3512,8 +3535,8 @@ class MainWindow(QMainWindow):
 
     def settings_dict(self):
         return {
-            "inference_engine": self.inference_engine.currentIndex(), "tela_spark": self.tela_spark.isChecked(),
-            "mode": self.mode.currentIndex(), "aspect": self.aspect.currentText(), "resolution": self.res_class.currentText(), "widescreen_quality": self.widescreen_quality.currentText(), "lanczos_scale_2x": self.lanczos_scale_2x.isChecked(), "frames": self._frame_count(), "experimental_long_duration": self.experimental_long_duration.isChecked(),
+            "taomate_enabled": self.taomate_enabled.isChecked(), "taomate_scale": self.taomate_scale.currentData(), "inference_engine": self.inference_engine.currentIndex(), "tela_spark": self.tela_spark.isChecked(),
+            "mode": self.mode.currentIndex(), "aspect": self.aspect.currentText(), "resolution": self.res_class.currentText(), "widescreen_quality": self.widescreen_quality.currentText(), "lanczos_scale_2x": False, "frames": self._frame_count(), "experimental_long_duration": self.experimental_long_duration.isChecked(),
             "steps": self.steps.value(), "seed": self.seed.value(), "prompt": self.prompt.toPlainText(), "first": self.first.path(), "last": self.last.path(),
             "continue_video": self.continue_video.path(), "continue_context_frames": int(self.continue_context.currentData() or 39),
             "glue_results": self.glue_results.isChecked(), "continue_last_result": self.continue_last_result.isChecked(),
@@ -3560,7 +3583,13 @@ class MainWindow(QMainWindow):
             if saved_res in RESOLUTION_PRESETS: self.res_class.setCurrentText(saved_res)
             else: self.res_class.setCurrentText(DEFAULT_RESOLUTION)
             self.widescreen_quality.setCurrentText(d.get("widescreen_quality", "Medium — 1344 × 576") if d.get("widescreen_quality") in WIDESCREEN_21_9_PRESETS else "Medium — 1344 × 576")
-            self.lanczos_scale_2x.setChecked(bool(d.get("lanczos_scale_2x", False)))
+            self.taomate_scale.blockSignals(True)
+            self.taomate_scale.setCurrentIndex(max(0,self.taomate_scale.findData(d.get("taomate_scale",2))))
+            self.taomate_scale.blockSignals(False)
+            self.taomate_enabled.blockSignals(True)
+            self.taomate_enabled.setChecked(bool(d.get("taomate_enabled",False)))
+            self.taomate_enabled.blockSignals(False)
+            self._sync_taomate()
             self.experimental_long_duration.setChecked(bool(d.get("experimental_long_duration", False)))
             self._sync_long_duration_mode(self.experimental_long_duration.isChecked())
             self._set_frame_count(d.get("frames", 362))
@@ -3653,6 +3682,7 @@ class MainWindow(QMainWindow):
         self.comfy_kitchen_enabled.toggled.connect(self.save_last)
         self.inference_engine.currentIndexChanged.connect(self.save_last)
         self.tela_spark.toggled.connect(self.save_last)
+        self.taomate_scale.currentIndexChanged.connect(self.save_last)
 
     def load_last(self):
         p = PRESET_DIR / "minimax_h3_gui_last.json"
@@ -5085,8 +5115,71 @@ print("FRAMEVISION_MINIMAX_ALL_DOWNLOADS_COMPLETE", flush=True)
         proc.errorOccurred.connect(lambda error: finished(-1, None) if error == QProcess.ProcessError.FailedToStart else None)
         proc.start()
 
+    def _taomate_runtime(self):
+        path = ROOT / "runtime" / "fv_tela" / "taomate.py"
+        if not path.is_file():
+            raise FileNotFoundError("Install TaoMate-RefVSR from Optional Installs first.")
+        spec = importlib.util.spec_from_file_location("fv_taomate_runtime", path)
+        t = importlib.util.module_from_spec(spec); spec.loader.exec_module(t)
+        backend = t.shared()
+        t.check_engine(backend)
+        for name in ("adapter.safetensors", "upsampler.safetensors"):
+            if not backend.valid_model(t.WEIGHTS / name):
+                raise FileNotFoundError("Missing or incomplete TaoMate weight: " + name)
+        return t
+
+    def _taomate_settings(self, B, cp, mode, w, h, seed, folder):
+        t = self._taomate_runtime()
+        scale = int(self.taomate_scale.currentData())
+        if scale != 2 and max(w*scale, h*scale) > 4096:
+            raise ValueError("TaoMate custom output is limited to 4096 pixels per side. Reduce generation resolution or scale.")
+        # TaoMate uses the Ref2VA branch even when the source was generated by FL2VA.
+        restore_cp = cp if mode == 2 else self.ref2va_model.path()
+        if not restore_cp or not Path(restore_cp).is_file():
+            restore_cp = B.native_checkpoint("Ref2VA")
+        restore_cp = Path(restore_cp).resolve()
+        if "fl2va" in restore_cp.name.lower() or not B.valid_model(restore_cp):
+            raise ValueError("Select/install a compatible MiniMax H3 Ref2VA checkpoint for TaoMate.")
+        quant = t.resolve_quant(restore_cp, "auto", B)
+        if quant in ("nvfp4", "nvfp4a8"):
+            raise ValueError("TaoMate requires a compatible non-Blackwell Ref2VA checkpoint in this integration.")
+        text_quant = next((q for q, local in t.TEXTS.items() if B.ensure_local_model(local)), None)
+        if not text_quant:
+            raise ValueError("Install the compatible Tela text encoder for TaoMate first.")
+        for _, _, local in B.FILES[2:]:
+            if not B.ensure_local_model(local):
+                raise ValueError("Required TaoMate VAE missing: " + local)
+        refs = self.ref_images.paths()[:3] if mode == 2 else []
+        if any(not Path(ref).is_file() or Path(ref).suffix.lower() not in t.IMAGE_EXTS for ref in refs):
+            raise ValueError("TaoMate needs valid reference image files.")
+        return dict(checkpoint=str(restore_cp), quant=quant, quant_mode=quant,
+                    references=refs,
+                    prompt="Restore fine details while preserving the original subjects, motion, composition and lighting.",
+                    size="2x" if scale == 2 else f"{w*scale}x{h*scale}",
+                    steps=2, denoise=0.5, seed=seed, budget="auto",
+                    text_quant=text_quant, spark=self.tela_spark.isChecked(), output=str(folder))
+
+    def _taomate_toggle(self, checked):
+        if checked:
+            try: self._taomate_runtime()
+            except Exception as exc:
+                self.taomate_enabled.blockSignals(True); self.taomate_enabled.setChecked(False); self.taomate_enabled.blockSignals(False)
+                QMessageBox.information(self, "TaoMate-RefVSR", str(exc))
+        self._sync_taomate(); self.save_last()
+
+    def _sync_taomate(self, *_):
+        if not hasattr(self, "taomate_row"): return
+        native = self.inference_engine.currentIndex() == 1
+        active = native and self.taomate_enabled.isChecked()
+        self.taomate_row.setVisible(native)
+        self.taomate_scale.setVisible(active); self.taomate_result.setVisible(active)
+        if active:
+            w,h = self._current_resolution(); scale = int(self.taomate_scale.currentData())
+            self.taomate_result.setText(f"Output: {w*scale} × {h*scale} ({h*scale}p)")
+
     def _sync_tela_engine(self, *_):
         native = self.inference_engine.currentIndex() == 1
+        self._sync_taomate()
         self.tela_note.setVisible(native); self.tela_spark.setVisible(native); self.tela_update_btn.setVisible(native)
         if hasattr(self,"ref_size"):
             self.ref_size.setEnabled(not native)
@@ -5220,16 +5313,56 @@ print("FRAMEVISION_MINIMAX_ALL_DOWNLOADS_COMPLETE", flush=True)
                 refs = prepared + self.ref_videos.paths() + self.ref_audios.paths()
                 if notes: self.append_log("\n".join(notes)+"\n")
             out = self.make_output_path(mode); base=out; n=2; used=self._framevision_reserved_outputs()
-            while out.exists() or str(out.resolve()).lower() in used:
-                out=base.with_name(f"{base.stem}_{n:03d}{base.suffix}"); n+=1
+            use_taomate = self.taomate_enabled.isChecked()
+            if use_taomate:
+                scale = int(self.taomate_scale.currentData())
+                final = out.with_name(out.stem + f"_taomate_{scale}x" + out.suffix)
+                while final.exists() or str(final.resolve()).lower() in used:
+                    out = base.with_name(f"{base.stem}_{n:03d}{base.suffix}"); n += 1
+                    final = out.with_name(out.stem + f"_taomate_{scale}x" + out.suffix)
+                # The generic queue reserves the final path, not intermediate outputs.
+                out = out.with_name(out.stem + "_source_" + uuid.uuid4().hex[:8] + out.suffix)
+            else:
+                while out.exists() or str(out.resolve()).lower() in used:
+                    out=base.with_name(f"{base.stem}_{n:03d}{base.suffix}"); n+=1
             cfg=dict(mode=native_mode, checkpoint=cp, ref_checkpoint=cp, prompt=prompt, width=w,height=h,frames=frames,steps=self.steps.value(), seed=self.seed.value() if self.seed.value()>=0 else B.secrets.randbelow(self.seed.maximum()+1),cfg=self.cfg.value(),shift=f"{self.shift.value():g}/{self.audio_shift.value():g}", scheduler=scheduler.title(),sampler=sampler,quant=hint,experimental_checkpoint=True, text_quant=text, first=self.first.path() if mode==1 else "",last=self.last.path() if mode==1 else "",references=refs,lora=loras[0][0] if loras else "",ref_lora=loras[0][0] if loras else "",lora_strength=loras[0][1] if loras else 1.0,extra_loras=loras[1:],window=0,cache="reuse",output=str(out.parent),output_file=str(out),spark=self.tela_spark.isChecked())
             cmd, out, seed = B.command(cfg)
             self._unload_prompt_builder_llm_for_generation()
             native_env=B.env(cfg)
             overrides={k:native_env[k] for k in ("TELA_MODELS","COMFYUI_MODELS","TELA_CACHE","TELA_OUTPUT_DIR","NO_COLOR","TELA_OVERWRITE","PATH")}
-            job=dict(id=uuid.uuid4().hex,mode=mode,mode_name="Tela / "+self.mode.currentText(),model_label=Path(cp).name,output=str(out),seed=seed,frames=frames,steps=self.steps.value(),resolution=f"{w} × {h}",prompt=prompt,args=cmd,native_tela=True,native_env=overrides,lanczos_scale_2x=self.lanczos_scale_2x.isChecked())
-            qid=self._enqueue_framevision_minimax_job(job)
-            self.save_last(); self.status.setText(f"Tela job added to FrameVision queue ({qid}, {frames} frames)")
+            job=dict(id=uuid.uuid4().hex,mode=mode,mode_name="Tela / "+self.mode.currentText(),model_label=Path(cp).name,output=str(out),seed=seed,frames=frames,steps=self.steps.value(),resolution=f"{w} × {h}",prompt=prompt,args=cmd,native_tela=True,native_env=overrides,lanczos_scale_2x=False)
+            if use_taomate:
+                settings = self._taomate_settings(B, cp, mode, w, h, seed, final.parent)
+                py = Path(sys.executable)
+                if py.name.lower() == "pythonw.exe": py = py.with_name("python.exe")
+                if not py.is_file(): raise ValueError("Portable Python executable missing.")
+                wrapper = ROOT / "runtime" / "fv_tela" / "minimax_taomate.py"
+                if not wrapper.is_file(): raise ValueError("MiniMax TaoMate runtime missing. Reinstall this patch.")
+                # Store long prompts and references in a JSON file instead of exceeding
+                # Windows' command-line length limit. Retain the spec for queue retries.
+                specs = ROOT / "presets" / "setsave" / "minimax_taomate_jobs"
+                specs.mkdir(parents=True, exist_ok=True)
+                spec_path = specs / (job["id"] + ".json")
+                spec = dict(command=list(map(str,cmd)), source=str(out), final=str(final),
+                            env=overrides, settings=settings)
+                spec_path.write_text(json.dumps(spec, ensure_ascii=False), encoding="utf-8")
+                try:
+                    from helpers import queue_adapter as qa
+                    payload = dict(cmd=[str(py), "-u", str(wrapper), str(spec_path)], cwd=str(ROOT),
+                        env=overrides, output=str(final), outfile=str(final), out_file=str(final),
+                        out_dir=str(final.parent), label="MiniMax H3 + TaoMate", model="MiniMax H3 + TaoMate",
+                        model_label="MiniMax H3 + TaoMate", engine="tool", category="video", minimax_taomate=True,
+                        prompt=prompt, frames=frames, num_frames=frames, steps=self.steps.value()+2,
+                        width=w*scale, height=h*scale, resolution=f"{w*scale} × {h*scale}", seed=seed)
+                    qid=qa.enqueue_external(payload)
+                    if not qid: raise RuntimeError("FrameVision queue did not accept the TaoMate job.")
+                except Exception:
+                    spec_path.unlink(missing_ok=True)
+                    raise
+            else:
+                qid=self._enqueue_framevision_minimax_job(job)
+            self.save_last()
+            self.status.setText(f"{'MiniMax + TaoMate' if use_taomate else 'Tela'} job added to FrameVision queue ({qid}, {frames} frames)")
         except Exception as exc:
             QMessageBox.warning(self,"Tela generation",str(exc))
 
@@ -5402,7 +5535,7 @@ print("FRAMEVISION_MINIMAX_ALL_DOWNLOADS_COMPLETE", flush=True)
         else:
             model_path=self.ref2va_model.path() if mode==2 or t2va_refmod_test else self.fl2va_model.path()
             model_label=Path(model_path).name if model_path else ("Ref2VA INT4 (default)" if mode==2 or t2va_refmod_test else "FL2VA INT4 (default)")
-        job={"id":uuid.uuid4().hex,"job_number":self._take_next_job_number(),"state":"pending","created_at":time.time(),"started_at":None,"finished_at":None,"elapsed":0,"mode":mode,"mode_name":("Text to video + RefMods (experimental)" if t2va_refmod_test else self.mode.currentText()),"model_label":model_label,"output":str(out),"seed":self.seed.value(),"actual_seed":None,"resolution":f"{w} × {h}","frames":frames,"steps":self.steps.value(),"prompt":prompt,"args":args,"progress":None,"phase":"Waiting","error":"","cancel_reason":"","settings":self.settings_dict(),"log_tail":"","continue_last_result":bool(continue_last),"continue_from_job_id":continue_from_job_id,"continue_from_job_number":continue_from_job_number,"manual_continue_video":manual_continue_video,"continue_context_frames":int(self.continue_context.currentData() or 39) if mode==1 else None,"glue_results":bool(glue_results),"continue_audio_memory":bool(continue_audio_memory),"lanczos_scale_2x":bool(self.lanczos_scale_2x.isChecked())}
+        job={"id":uuid.uuid4().hex,"job_number":self._take_next_job_number(),"state":"pending","created_at":time.time(),"started_at":None,"finished_at":None,"elapsed":0,"mode":mode,"mode_name":("Text to video + RefMods (experimental)" if t2va_refmod_test else self.mode.currentText()),"model_label":model_label,"output":str(out),"seed":self.seed.value(),"actual_seed":None,"resolution":f"{w} × {h}","frames":frames,"steps":self.steps.value(),"prompt":prompt,"args":args,"progress":None,"phase":"Waiting","error":"","cancel_reason":"","settings":self.settings_dict(),"log_tail":"","continue_last_result":bool(continue_last),"continue_from_job_id":continue_from_job_id,"continue_from_job_number":continue_from_job_number,"manual_continue_video":manual_continue_video,"continue_context_frames":int(self.continue_context.currentData() or 39) if mode==1 else None,"glue_results":bool(glue_results),"continue_audio_memory":bool(continue_audio_memory),"lanczos_scale_2x":False}
         if self._framevision_queue_mode():
             try:
                 qid = self._enqueue_framevision_minimax_job(job)

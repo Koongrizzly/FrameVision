@@ -4,6 +4,7 @@ import json
 import re
 import weakref
 from PySide6 import QtCore, QtGui, QtWidgets
+from shiboken6 import isValid
 
 DEFAULTS = {'tabs': 'underline', 'dynamic': False, 'reactive': False}
 SETTINGS = Path(__file__).resolve().parent.parent / 'presets' / 'setsave' / 'living_interface.json'
@@ -31,6 +32,7 @@ class TabInk(QtWidgets.QWidget):
         self.bar = bar
         self.mode = 'off'
         self.rect_now = QtCore.QRectF()
+        self._destination = QtCore.QRectF()
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_NoSystemBackground)
         self.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
@@ -38,13 +40,30 @@ class TabInk(QtWidgets.QWidget):
         self.animation.setDuration(240)
         self.animation.setEasingCurve(QtCore.QEasingCurve.Type.OutCubic)
         self.animation.valueChanged.connect(self._step)
+        self.animation.finished.connect(self._settle)
+        # Tab widths/positions can change after the currentChanged signal,
+        # without the tab bar itself being resized (text, icons, scroll, etc.).
+        self._layout_check = QtCore.QTimer(self)
+        self._layout_check.setSingleShot(True)
+        self._layout_check.timeout.connect(self._settle)
         bar.currentChanged.connect(self.select)
         bar.tabMoved.connect(lambda *_: self.sync())
         bar.installEventFilter(self)
         self.hide()
 
+    def _valid_bar(self):
+        return isinstance(self.bar, QtWidgets.QTabBar) and isValid(self.bar)
+
     def target(self):
-        return QtCore.QRectF(self.bar.tabRect(self.bar.currentIndex())) if self.bar.currentIndex() >= 0 else QtCore.QRectF()
+        if not self._valid_bar():
+            return QtCore.QRectF()
+        try:
+            index = self.bar.currentIndex()
+            if index >= 0 and index < self.bar.count() and self.bar.isTabVisible(index):
+                return QtCore.QRectF(self.bar.tabRect(index))
+        except (RuntimeError, AttributeError):
+            pass
+        return QtCore.QRectF()
 
     def configure(self, mode):
         self.mode = mode
@@ -52,8 +71,14 @@ class TabInk(QtWidgets.QWidget):
 
     def sync(self):
         self.animation.stop()
+        if not self._valid_bar():
+            self._layout_check.stop()
+            self.rect_now = self._destination = QtCore.QRectF()
+            self.hide()
+            return
         self.setGeometry(self.bar.rect())
-        self.rect_now = self.target()
+        self._destination = self.target()
+        self.rect_now = self._destination
         self.setVisible(self.mode != 'off' and self.bar.isVisible())
         # Do not raise above the tab scroll arrow buttons.
         self.raise_()
@@ -62,30 +87,72 @@ class TabInk(QtWidgets.QWidget):
         self.update()
 
     def select(self, *_):
-        if self.mode == 'off' or not self.bar.isVisible():
+        if not self._valid_bar() or self.mode == 'off' or not self.bar.isVisible():
             self.sync(); return
         end = self.target()
         start = self.rect_now if not self.rect_now.isEmpty() else end
         self.animation.stop()
-        self.animation.setStartValue(start)
-        self.animation.setEndValue(end)
-        self.animation.start()
+        self._destination = end
+        if start == end or end.isEmpty():
+            self.rect_now = end
+            self.update()
+        else:
+            self.animation.setStartValue(start)
+            self.animation.setEndValue(end)
+            self.animation.start()
         self.show()
+        self._layout_check.start(0)
 
     def _step(self, rect):
         self.rect_now = rect
         self.update()
 
-    def eventFilter(self, obj, event):
-        kind = event.type()
-        if kind == QtCore.QEvent.Type.Hide:
-            self.animation.stop(); self.hide()
-        elif kind in (QtCore.QEvent.Type.Resize, QtCore.QEvent.Type.Show, QtCore.QEvent.Type.StyleChange, QtCore.QEvent.Type.FontChange):
+    def _align_target(self):
+        # Re-read Qt's actual, current rectangle. A stale animation must
+        # never finish at an old location after the tab strip is relaid out.
+        target = self.target()
+        if target != self._destination:
+            self.animation.stop()
+            self._destination = target
+            self.rect_now = target
+            return True
+        if self.animation.state() != QtCore.QAbstractAnimation.State.Running and self.rect_now != target:
+            self.rect_now = target
+            return True
+        return False
+
+    def _settle(self):
+        if not self._valid_bar() or self.mode == 'off' or not self.bar.isVisible():
+            return
+        if self.geometry() != self.bar.rect() or self.isHidden():
             self.sync()
+        elif self._align_target():
+            self.update()
+
+    def eventFilter(self, obj, event):
+        if not self._valid_bar() or not isValid(event) or QtCore.QCoreApplication.closingDown():
+            return False
+        try:
+            kind = event.type()
+            if kind == QtCore.QEvent.Type.Hide:
+                self._layout_check.stop()
+                self.animation.stop()
+                self.hide()
+            elif kind in (QtCore.QEvent.Type.Resize, QtCore.QEvent.Type.Show,
+                          QtCore.QEvent.Type.StyleChange, QtCore.QEvent.Type.FontChange,
+                          QtCore.QEvent.Type.LayoutRequest, QtCore.QEvent.Type.LayoutDirectionChange,
+                          QtCore.QEvent.Type.PolishRequest, QtCore.QEvent.Type.Paint):
+                # Defer geometry queries until Qt is done handling its event.
+                # This also handles scrolling and text changes without polling.
+                if self.mode != 'off' and not self._layout_check.isActive():
+                    self._layout_check.start(0)
+        except (RuntimeError, AttributeError):
+            pass
         return False
 
     def paintEvent(self, event):
-        if self.mode == 'off' or self.rect_now.isEmpty(): return
+        if self.mode == 'off' or not self._valid_bar() or self.rect_now.isEmpty():
+            return
         p = QtGui.QPainter(self)
         p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
         r = self.rect_now.adjusted(4, 2, -4, -2)
@@ -366,9 +433,18 @@ class LivingInterface(QtCore.QObject):
             except RuntimeError: pass
         for root in roots:
             for tab in root.findChildren(QtWidgets.QTabWidget):
+                if not isinstance(tab, QtWidgets.QTabWidget) or not isValid(tab):
+                    continue
                 if tab not in self.wired:
                     tab.currentChanged.connect(self.schedule); self.wired.add(tab)
-                bar=tab.tabBar()
+                # Some PySide6 builds temporarily expose a tab bar as a
+                # generic QWidget. Never force-cast or animate such wrappers.
+                try:
+                    bar=tab.tabBar()
+                except (RuntimeError, AttributeError):
+                    continue
+                if not isinstance(bar, QtWidgets.QTabBar) or not isValid(bar):
+                    continue
                 if bar not in self.tabs and self.opts['tabs']!='off': self.tabs[bar]=TabInk(bar)
                 if bar in self.tabs and self.tabs[bar].mode!=self.opts['tabs']: self.tabs[bar].configure(self.opts['tabs'])
             if self.opts['dynamic'] or self.opts['tabs']!='off':
