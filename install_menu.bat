@@ -419,13 +419,7 @@ if not exist "%FV_BIN%" mkdir "%FV_BIN%" >nul 2>nul
 echo(
 echo %TITLE% Tool check: presets\bin %RST%
 
-if exist "%FV_BIN%\sd-cli.exe" (
-  echo( sd-cli.exe: OK
-) else (
-  echo( sd-cli.exe: MISSING - downloading latest stable-diffusion.cpp CUDA12 Windows build...
-  call :download_sd_cli
-  if exist "%FV_BIN%\sd-cli.exe" (echo( sd-cli.exe: OK) else echo( sd-cli.exe: STILL MISSING
-)
+call :download_sd_cli
 
 set "FV_FFMPEG_MISSING="
 for %%F in (ffmpeg.exe ffprobe.exe ffplay.exe) do if not exist "%FV_BIN%\%%F" set "FV_FFMPEG_MISSING=1"
@@ -443,8 +437,20 @@ exit /b 0
 
 :download_sd_cli
 >>"%FV_INSTALL_LOG%" echo [%DATE% %TIME%] download_sd_cli
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; $bin=(Resolve-Path 'presets\bin').Path; $tmp=Join-Path $env:TEMP ('fv_sdcli_' + [guid]::NewGuid().ToString('N')); New-Item -ItemType Directory -Force -Path $tmp | Out-Null; try { [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; $headers=@{'User-Agent'='FrameVisionInstaller'}; $rel=Invoke-RestMethod -Uri 'https://api.github.com/repos/leejet/stable-diffusion.cpp/releases/latest' -Headers $headers; $asset=$rel.assets | Where-Object { $_.name -like 'sd-master-*-bin-win-cuda12-x64.zip' } | Select-Object -First 1; if(-not $asset){ throw 'No sd-master-*-bin-win-cuda12-x64.zip asset found in latest stable-diffusion.cpp release.' }; $zip=Join-Path $tmp $asset.name; Write-Host ('Downloading ' + $asset.name); . (Join-Path $env:FV_INSTALL_ROOT 'presets\extra_env\installer_download.ps1'); Get-FVInstallerFile $asset.browser_download_url $zip $env:FV_INSTALL_ROOT; Expand-Archive -LiteralPath $zip -DestinationPath $tmp -Force; $exe=Get-ChildItem -LiteralPath $tmp -Recurse -File | Where-Object { $_.Name -eq 'sd-cli.exe' -or $_.Name -eq 'sd.exe' } | Select-Object -First 1; if(-not $exe){ throw 'sd-cli.exe/sd.exe was not found inside the downloaded archive.' }; Copy-Item -Path (Join-Path $exe.DirectoryName '*') -Destination $bin -Force -ErrorAction SilentlyContinue; if(Test-Path (Join-Path $bin 'sd.exe')){ Copy-Item -LiteralPath (Join-Path $bin 'sd.exe') -Destination (Join-Path $bin 'sd-cli.exe') -Force }; if(-not (Test-Path (Join-Path $bin 'sd-cli.exe'))){ Copy-Item -LiteralPath $exe.FullName -Destination (Join-Path $bin 'sd-cli.exe') -Force }; } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }"
-if errorlevel 1 echo %NOTE%[WARN] sd-cli download/extract failed. Check internet connection or GitHub availability.%RST%
+if exist "%ROOT%.venv\Scripts\python.exe" (
+  "%ROOT%.venv\Scripts\python.exe" -B "%ROOT%runtime\sdcli_tools.py" --root "%ROOT%."
+) else if defined PYTHON (
+  %PYTHON% -B "%ROOT%runtime\sdcli_tools.py" --root "%ROOT%."
+) else if defined PY_CMD (
+  %PY_CMD% -B "%ROOT%runtime\sdcli_tools.py" --root "%ROOT%."
+) else (
+  echo %NOTE%[WARN] Python must be available to install shared sd-cli.%RST%
+  exit /b 1
+)
+if errorlevel 1 (
+  echo %NOTE%[WARN] Shared sd-cli update failed; existing binaries were retained.%RST%
+  exit /b 1
+)
 exit /b 0
 
 :download_ffmpeg_bundle
