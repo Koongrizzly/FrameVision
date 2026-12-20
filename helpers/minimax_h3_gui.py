@@ -5381,7 +5381,7 @@ print("FRAMEVISION_MINIMAX_ALL_DOWNLOADS_COMPLETE", flush=True)
                 raise FileNotFoundError("Missing or incomplete TaoMate weight: " + name)
         return t
 
-    def _taomate_settings(self, B, cp, mode, w, h, seed, folder):
+    def _taomate_settings(self, B, cp, mode, w, h, seed, folder, references=None, refmods=None):
         t = self._taomate_runtime()
         scale = int(self.taomate_scale.currentData())
         if scale != 2 and max(w*scale, h*scale) > 4096:
@@ -5402,11 +5402,24 @@ print("FRAMEVISION_MINIMAX_ALL_DOWNLOADS_COMPLETE", flush=True)
         for _, _, local in B.FILES[2:]:
             if not B.ensure_local_model(local):
                 raise ValueError("Required TaoMate VAE missing: " + local)
-        refs = self.ref_images.paths()[:3] if mode == 2 else []
+        refs = (list(references) if references is not None else self.ref_images.paths())[:3] if mode == 2 else []
         if any(not Path(ref).is_file() or Path(ref).suffix.lower() not in t.IMAGE_EXTS for ref in refs):
             raise ValueError("TaoMate needs valid reference image files.")
+        visual_mods = []
+        if refmods:
+            path = ROOT / "runtime" / "fv_tela" / "taomate_refs.py"
+            spec = importlib.util.spec_from_file_location("framevision_tela_ref_tools", path)
+            R = importlib.util.module_from_spec(spec); spec.loader.exec_module(R)
+            for mod in refmods:
+                try:
+                    visual_mods.append(str(R.visual_refmod(mod)))
+                except ValueError:
+                    # TaoMate preserves the source audio and currently accepts standalone visual mods only.
+                    self.append_log(f"[TaoMate] {Path(mod).name} used in source generation only (not a standalone visual RefMod).\n")
+            if len(visual_mods)>4:
+                raise ValueError("TaoMate supports up to four visual RefMods; disable TaoMate or reduce the selection.")
         return dict(checkpoint=str(restore_cp), quant=quant, quant_mode=quant,
-                    references=refs,
+                    references=refs, refmods=visual_mods,
                     prompt="Restore fine details while preserving the original subjects, motion, composition and lighting.",
                     size="2x" if scale == 2 else f"{w*scale}x{h*scale}",
                     steps=2, denoise=0.5, seed=seed, budget="auto",
@@ -5744,8 +5757,17 @@ print("FRAMEVISION_MINIMAX_ALL_DOWNLOADS_COMPLETE", flush=True)
                         raise ValueError("Tela supports at most 719 frames in this release.")
                     if mode == 1 and (settings["continue_video"] or settings["continue_last_result"] or settings["glue_results"]):
                         raise ValueError("Tela continuation/glue is not supported.")
-                    if mode == 0 and settings["t2va_use_refmods"] or mode == 2 and (settings["refmods"] or settings["refpacks"] or settings["lock_source_audio"] or any(settings["ref_audio_subjects"][:len(settings["ref_audios"])])):
-                        raise ValueError("This reference/voice configuration requires Comfy/Python.")
+                    if mode == 2 and (settings["lock_source_audio"] or any(settings["ref_audio_subjects"][:len(settings["ref_audios"])])):
+                        raise ValueError("Exact source audio locking and automatic voice mapping require Comfy/Python.")
+                    if (mode == 2 or (mode == 0 and settings["t2va_use_refmods"])) and settings["refmods"] and settings["refmod_qwen_vision"]:
+                        raise ValueError("Disable RefMod Qwen3-VL visual conditioning for Tela; native RefMods use latent conditioning.")
+                    if mode == 2 and settings["refpacks"]:
+                        from helpers.refpacks import plan
+                        _, _, counts = plan(settings["refpacks"], settings["prompt"],
+                            settings["refpack_auto_outfit"], settings["refpack_raw"],
+                            len(settings["ref_images"]), 0, len(settings["ref_audios"]))
+                        if counts.get("video") or counts.get("audio"):
+                            raise ValueError("Tela currently imports image RefPacks only. Use Comfy/Python for Motion or Audio RefPacks.")
                 prepared.append(settings)
             except Exception as exc:
                 raise ValueError(f"Job {index}: {exc}") from exc
@@ -5829,16 +5851,56 @@ print("FRAMEVISION_MINIMAX_ALL_DOWNLOADS_COMPLETE", flush=True)
                 "Already queued jobs were kept. Retry only the remaining jobs.")
         return added
 
+    def _tela_saved_references(self, prompt, packs, mods, images, videos, audios):
+        """Map FrameVision image RefPacks to ordered Tela media and keep native RefMods intact."""
+        if mods and (packs or images or videos or audios):
+            raise ValueError("Clear ordinary references and RefPacks before using saved RefMods.")
+        if mods and self.refmod_qwen_vision.isChecked():
+            raise ValueError("Disable RefMod Qwen3-VL visual conditioning for Tela; native RefMods use latent conditioning.")
+        if packs and videos:
+            raise ValueError("RefPacks cannot be combined with raw reference videos.")
+        if not (packs or mods):
+            return prompt, [], []
+        # Reuse the installed TaoMate reference reader, which uses only portable Python.
+        path = ROOT / "runtime" / "fv_tela" / "taomate_refs.py"
+        spec = importlib.util.spec_from_file_location("framevision_tela_ref_tools", path)
+        R = importlib.util.module_from_spec(spec); spec.loader.exec_module(R)
+        if mods:
+            result = []
+            for mod in mods:
+                header, _ = R.read_header(mod)
+                if header.get("__metadata__", {}).get("format") == R.PACK_FORMAT:
+                    raise ValueError("Select Native H3 RefPacks in the RefPack list, not the RefMod list.")
+                result.append(str(Path(mod).resolve()))
+            return prompt, [], result
+        from helpers.refpacks import plan
+        mapping, compiled, counts = plan(packs, prompt, self.refpack_auto_outfit.isChecked(),
+            self.refpack_raw.isChecked(), len(images), 0, len(audios))
+        if counts.get("video") or counts.get("audio"):
+            raise ValueError("Tela currently imports image RefPacks only. Use Comfy/Python for Motion or Audio RefPacks, or select a native audio/video RefMod.")
+        entries, skipped = R.pack_entries([str(item[0]) for item in mapping])
+        if skipped or len(entries) != counts["image"]:
+            raise ValueError("Could not extract every selected RefPack image; render blocked.")
+        return compiled, [str(R.extract_image(entry)) for entry in entries], []
+
     def _generate_tela(self):
         try:
             if not self._framevision_queue_mode(): raise ValueError("Tela integration is currently available in FrameVision's shared queue only.")
             B = self._tela_backend()
-            mode = self.mode.currentIndex(); native_mode = ("Text2VA", "FL2VA", "Ref2VA")[mode]
+            mode = self.mode.currentIndex()
+            t2va_refmods = mode == 0 and self.t2va_use_refmods.isChecked()
+            ref_mode = mode == 2 or t2va_refmods
+            native_mode = "Ref2VA" if ref_mode else ("Text2VA", "FL2VA")[mode]
             prompt = self.prompt.toPlainText().strip()
             if not prompt: raise ValueError("Enter a prompt.")
-            if mode == 0 and self.t2va_use_refmods.isChecked(): raise ValueError("Text-to-video RefMods require Comfy/Python in this release.")
             if mode == 1 and (self.continue_video.path() or self.continue_last_result.isChecked() or self.glue_results.isChecked()): raise ValueError("Video continuation and glue require Comfy/Python in this release. Tela supports first and last frame images.")
-            if mode == 2 and (self.refpacks.paths() or self.refmods.paths()): raise ValueError("RefPacks and RefMods require Comfy/Python in this release.")
+            packs = self.refpacks.paths() if mode == 2 else []
+            mods = self.refmods.paths() if ref_mode else []
+            if t2va_refmods and not mods: raise ValueError("Select a saved RefMod or disable the T2VA RefMod option.")
+            for name in ("_refpack_creation", "_refmod_creation"):
+                proc = getattr(self, name, None)
+                if ref_mode and proc is not None and proc.state() != QProcess.ProcessState.NotRunning:
+                    raise ValueError("Finish reference creation before generating.")
             if mode == 2 and (self.lock_source_audio.isChecked() or any(c.currentData() for c in self.ref_audio_subjects[:len(self.ref_audios.paths())])): raise ValueError("Exact audio locking and automatic voice mapping require Comfy/Python in this release. Ordinary audio references are supported.")
             sampler = self.sampler.currentText()
             if sampler != "euler": raise ValueError("This Tela integration currently supports Euler. Select Euler or switch to Comfy/Python.")
@@ -5850,25 +5912,28 @@ print("FRAMEVISION_MINIMAX_ALL_DOWNLOADS_COMPLETE", flush=True)
             if frames>719: raise ValueError("This Tela integration supports single-pass clips up to 719 frames; longer continuation/windowing is not yet integrated.")
             if frames < 5 or (frames-5)%17: raise ValueError("Tela requires 17n+5 frames (e.g. 124, 243, 362, 481).")
             if mode == 1 and not (self.first.path() or self.last.path()): raise ValueError("Select a first or last frame image.")
-            refs = self.ref_images.paths()+self.ref_videos.paths()+self.ref_audios.paths() if mode == 2 else []
-            if mode == 2 and not refs: raise ValueError("Add at least one reference.")
-            if any(not Path(x).is_file() for x in refs): raise ValueError("A reference file is missing.")
-            cp = (self._find_hybrid_checkpoint() if self.use_hybrid_model.isChecked() else (self.ref2va_model.path() if mode==2 else self.fl2va_model.path()))
+            images = self.ref_images.paths() if mode == 2 else []
+            videos = self.ref_videos.paths() if mode == 2 else []
+            audios = self.ref_audios.paths() if mode == 2 else []
+            refs = images + videos + audios
+            if ref_mode and not (refs or packs or mods): raise ValueError("Add at least one reference, RefPack or RefMod.")
+            if any(not Path(x).is_file() for x in refs + packs + mods): raise ValueError("A reference file is missing.")
+            cp = (self._find_hybrid_checkpoint() if self.use_hybrid_model.isChecked() else (self.ref2va_model.path() if ref_mode else self.fl2va_model.path()))
             if self.use_hybrid_model.isChecked() and not cp: raise ValueError("Select a Hybrid checkpoint first.")
             if cp and Path(cp).is_dir():
-                candidates=[str(x) for x in B.checkpoint_candidates([cp]) if B.checkpoint_info(x)[0] and not ('fl2va' in x.name.lower() and mode==2 or 'ref2va' in x.name.lower() and mode!=2)]
+                candidates=[str(x) for x in B.checkpoint_candidates([cp]) if B.checkpoint_info(x)[0] and not ('fl2va' in x.name.lower() and ref_mode or 'ref2va' in x.name.lower() and not ref_mode)]
                 if not candidates: raise ValueError("No candidate checkpoint in the selected folder.")
                 if len(candidates)==1: cp=candidates[0]
                 else:
                     cp, accepted=QInputDialog.getItem(self,"Tela checkpoint","Select the exact checkpoint",candidates,0,False)
                     if not accepted: return
-                (self.ref2va_model if mode==2 else self.fl2va_model).edit.setText(cp)
+                (self.ref2va_model if ref_mode else self.fl2va_model).edit.setText(cp)
             cp = str(Path(cp).resolve()) if cp else B.native_checkpoint(native_mode)
             hint, label, documented = B.checkpoint_info(cp)
             if not hint: raise ValueError("Tela cannot determine this checkpoint's quantization. Choose a known INT4 or INT8 checkpoint.")
             if hint in ("nvfp4", "nvfp4a8"): raise ValueError("Native NVFP4 requires Blackwell; this first integration supports INT4/INT8/BF16 video checkpoints.")
             name=Path(cp).name.lower()
-            if ('ref2va' in name and mode!=2) or ('fl2va' in name and mode==2) or 'h3-image' in name or 'h3_image' in name:
+            if ('ref2va' in name and not ref_mode) or ('fl2va' in name and ref_mode) or 'h3-image' in name or 'h3_image' in name:
                 raise ValueError("The selected checkpoint does not match the video generation mode.")
             loras = [(row.path(), float(strength.value())) for row,strength in self.lora_rows if row.path() and float(strength.value())!=0]
             if any(not Path(path).is_file() for path,_ in loras): raise ValueError("A selected LoRA is missing.")
@@ -5891,14 +5956,20 @@ print("FRAMEVISION_MINIMAX_ALL_DOWNLOADS_COMPLETE", flush=True)
                 self._tela_approved_checkpoints = getattr(self,"_tela_approved_checkpoints",set()) | {cp}
             # Native codec selection is intentionally separate from Python model overrides.
             self.tela_note.setText("Tela: " + Path(cp).name + " · " + text.upper() + " text / INT8 VAE · automatic VRAM. Native reference sizing; Python codec overrides do not apply.")
-            if mode == 2 and self.ref_remove_backgrounds.isChecked() and self.ref_images.paths():
+            prompt, pack_images, mods = self._tela_saved_references(prompt, packs, mods, images, videos, audios)
+            if packs:
+                self.append_log(f"[Tela] Extracted {len(pack_images)} RefPack image(s); cached PNGs are passed as ordered native references.\n")
+            if mods:
+                self.append_log(f"[Tela] Using {len(mods)} native RefMod(s).\n")
+            if mode == 2 and self.ref_remove_backgrounds.isChecked() and images:
                 prepared=[]; notes=[]
-                for source in self.ref_images.paths():
+                for source in images:
                     key=hashlib.sha256(str(Path(source).resolve()).casefold().encode("utf-8")).hexdigest()[:16]
-                    images, info = _prepare_ref2va_reference_images([source], self.current_output_dir()/"_ref2va_reference_cutouts"/key)
-                    prepared.extend(images); notes.extend(info)
-                refs = prepared + self.ref_videos.paths() + self.ref_audios.paths()
+                    cutouts, info = _prepare_ref2va_reference_images([source], self.current_output_dir()/"_ref2va_reference_cutouts"/key)
+                    prepared.extend(cutouts); notes.extend(info)
+                images = prepared
                 if notes: self.append_log("\n".join(notes)+"\n")
+            refs = pack_images + images + videos + audios
             out = self.make_output_path(mode); base=out; n=2; used=self._framevision_reserved_outputs()
             use_taomate = self.taomate_enabled.isChecked()
             if use_taomate:
@@ -5912,14 +5983,14 @@ print("FRAMEVISION_MINIMAX_ALL_DOWNLOADS_COMPLETE", flush=True)
             else:
                 while out.exists() or str(out.resolve()).lower() in used:
                     out=base.with_name(f"{base.stem}_{n:03d}{base.suffix}"); n+=1
-            cfg=dict(mode=native_mode, checkpoint=cp, ref_checkpoint=cp, prompt=prompt, width=w,height=h,frames=frames,steps=self.steps.value(), seed=self.seed.value() if self.seed.value()>=0 else B.secrets.randbelow(self.seed.maximum()+1),cfg=self.cfg.value(),shift=f"{self.shift.value():g}/{self.audio_shift.value():g}", scheduler=scheduler.title(),sampler=sampler,quant=hint,experimental_checkpoint=True, text_quant=text, first=self.first.path() if mode==1 else "",last=self.last.path() if mode==1 else "",references=refs,lora=loras[0][0] if loras else "",ref_lora=loras[0][0] if loras else "",lora_strength=loras[0][1] if loras else 1.0,extra_loras=loras[1:],window=0,cache="reuse",output=str(out.parent),output_file=str(out),spark=self.tela_spark.isChecked())
+            cfg=dict(mode=native_mode, checkpoint=cp, ref_checkpoint=cp, prompt=prompt, width=w,height=h,frames=frames,steps=self.steps.value(), seed=self.seed.value() if self.seed.value()>=0 else B.secrets.randbelow(self.seed.maximum()+1),cfg=self.cfg.value(),shift=f"{self.shift.value():g}/{self.audio_shift.value():g}", scheduler=scheduler.title(),sampler=sampler,quant=hint,experimental_checkpoint=True, text_quant=text, first=self.first.path() if mode==1 else "",last=self.last.path() if mode==1 else "",references=refs,refmods=mods,lora=loras[0][0] if loras else "",ref_lora=loras[0][0] if loras else "",lora_strength=loras[0][1] if loras else 1.0,extra_loras=loras[1:],window=0,cache="reuse",output=str(out.parent),output_file=str(out),spark=self.tela_spark.isChecked())
             cmd, out, seed = B.command(cfg)
             self._unload_prompt_builder_llm_for_generation()
             native_env=B.env(cfg)
             overrides={k:native_env[k] for k in ("TELA_MODELS","COMFYUI_MODELS","TELA_CACHE","TELA_OUTPUT_DIR","NO_COLOR","TELA_OVERWRITE","PATH")}
-            job=dict(id=uuid.uuid4().hex,mode=mode,mode_name="Tela / "+self.mode.currentText(),model_label=Path(cp).name,output=str(out),seed=seed,frames=frames,steps=self.steps.value(),resolution=f"{w} × {h}",prompt=prompt,args=cmd,native_tela=True,native_env=overrides,lanczos_scale_2x=False)
+            job=dict(id=uuid.uuid4().hex,mode=mode,mode_name="Tela / "+("Text to video + RefMods" if t2va_refmods else self.mode.currentText()),model_label=Path(cp).name,output=str(out),seed=seed,frames=frames,steps=self.steps.value(),resolution=f"{w} × {h}",prompt=prompt,args=cmd,native_tela=True,native_env=overrides,lanczos_scale_2x=False)
             if use_taomate:
-                settings = self._taomate_settings(B, cp, mode, w, h, seed, final.parent)
+                settings = self._taomate_settings(B, cp, 2 if ref_mode else mode, w, h, seed, final.parent, pack_images + images if packs else ([] if mods else None), mods)
                 py = Path(sys.executable)
                 if py.name.lower() == "pythonw.exe": py = py.with_name("python.exe")
                 if not py.is_file(): raise ValueError("Portable Python executable missing.")
