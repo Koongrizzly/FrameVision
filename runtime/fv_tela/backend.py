@@ -254,9 +254,15 @@ def checkpoint_candidates(folders):
 def command(s):
     s={**DEFAULT,**s}
     mode=s['mode']
+    mods=[str(pathlib.Path(p).resolve()) for p in s.get('refmods', [])]
+    if mods and mode!='Ref2VA':
+        raise ValueError('RefMods require a Ref2VA checkpoint.')
+    for path in mods:
+        if pathlib.Path(path).suffix.lower()!='.safetensors' or not pathlib.Path(path).is_file():
+            raise ValueError('Missing or invalid RefMod: '+path)
     if mode=='Ref2VA':
         s['checkpoint']=s['ref_checkpoint']; s['lora']=s['ref_lora']; s['first']=s['last']=''
-        if not s['references']: raise ValueError('Add at least one reference image.')
+        if not s['references'] and not mods: raise ValueError('Add at least one reference or RefMod.')
         for path in s['references']:
             if not pathlib.Path(path).is_file(): raise ValueError('Missing reference: '+path)
     elif mode=='Text2VA': s['first']=s['last']=''
@@ -316,9 +322,10 @@ def command(s):
     if mode=="Ref2VA":
         sizes=s.get("reference_sizes",{})
         for path in s["references"]: a.extend(["--ref",path+(":"+sizes[path] if path in sizes else "")])
+        for path in mods: a.extend(["--refmod",path])
         a.extend(["--ref-cache",s["ref_cache"]])
-    if mode == "Ref2VA" and a.count("--ref") != len(s["references"]):
-        raise RuntimeError("Ref2VA command is missing reference images; render blocked.")
+    if mode == "Ref2VA" and (a.count("--ref") != len(s["references"]) or a.count("--refmod") != len(mods)):
+        raise RuntimeError("Ref2VA command is missing references or RefMods; render blocked.")
     return a,out,seed
 def ensure_local_model(local):
     """Reuse a canonical model or hardlink an identically named existing file.
