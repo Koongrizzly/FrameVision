@@ -475,6 +475,10 @@ def main():
     except Exception:
         pass
 
+    # Report readiness after the intro has finished and the event loop is running.
+    # A Qt timer keeps the minimum message spacing without blocking the GUI.
+    QTimer.singleShot(1200, lambda: _fv_startup_status("FrameVision ready."))
+
     sys.exit(app.exec())
 
 if __name__ == "__main__":
