@@ -15,6 +15,16 @@ if errorlevel 1 (
   pause
   exit /b 1
 )
+REM Optional source-only repair: no Conda or package changes.
+if /i "%~1"=="--vendor-only" (
+  set "PY=%CD%\environments\.minimax_h3_int4\python.exe"
+  if not exist "!PY!" (
+    echo ERROR: MiniMax H3 Python is missing. Run the normal installer.
+    exit /b 1
+  )
+  call :install_vendor
+  exit /b !ERRORLEVEL!
+)
 REM Clean legacy root copies only after the new canonical files are present.
 if exist "%CD%\presets\download_models.bat" if exist "%CD%\download_models.bat" del /q "%CD%\download_models.bat" >nul 2>&1
 if exist "%CD%\presets\requirements-runtime.txt" if exist "%CD%\requirements-runtime.txt" del /q "%CD%\requirements-runtime.txt" >nul 2>&1
@@ -208,6 +218,11 @@ if not exist "%PY%" (
   echo [1/8] Environment already exists.
 )
 
+echo Installing embedded MiniMax H3 Comfy vendor files...
+call :install_vendor
+if errorlevel 1 goto :fail
+echo.
+
 echo [2/8] Updating pip...
 "%PY%" -m pip install --no-warn-script-location --upgrade pip "setuptools<82" wheel
 if errorlevel 1 (echo INSTALL FAILED & exit /b 1)
@@ -351,3 +366,7 @@ echo.
 echo INSTALL FAILED. Error code: %ERRORLEVEL%
 pause
 exit /b 1
+
+:install_vendor
+"%PY%" -u -c "exec('''import urllib.request, tempfile, zipfile, shutil\nfrom pathlib import Path, PurePosixPath\nroot = Path.cwd()\ncommit = '080186c52d32d4d2d5fff434f98ea61323735001'\nprefix = 'MiniMax_H3_Standalone_app-' + commit + '/vendor/'\nurl = 'https://codeload.github.com/Koongrizzly/MiniMax_H3_Standalone_app/zip/' + commit\nwith tempfile.TemporaryDirectory(prefix='fv_h3_vendor_') as td:\n    archive = Path(td) / 'source.zip'\n    print('Downloading pinned MiniMax H3 vendor source...', flush=True)\n    req = urllib.request.Request(url, headers={'User-Agent': 'FrameVision-MiniMax-H3-Installer'})\n    with urllib.request.urlopen(req, timeout=120) as response, archive.open('wb') as out:\n        shutil.copyfileobj(response, out)\n    with zipfile.ZipFile(archive) as z:\n        names = [n for n in z.namelist() if n.startswith(prefix) and not n.endswith('/') and '__pycache__' not in n.split('/') and not n.endswith(('.pyc', '.pyo'))]\n        assert len(names) == 403 and prefix + 'comfy_extras/nodes_minimax_h3.py' in names and prefix + 'comfy/model_management.py' in names, 'Unexpected vendor archive'\n        assert z.testzip() is None, 'Damaged repository archive'\n        paths = [(n, PurePosixPath(n[len(prefix):])) for n in names]\n        assert all(not p.is_absolute() and '..' not in p.parts and chr(92) not in str(p) and ':' not in str(p) for n, p in paths), 'Unsafe vendor path'\n        installed = 0\n        for n, p in paths:\n            dst = root / 'vendor' / Path(*p.parts)\n            assert dst.resolve().is_relative_to(root.resolve() / 'vendor'), 'Unsafe vendor destination'\n            if dst.is_file():\n                continue\n            dst.parent.mkdir(parents=True, exist_ok=True)\n            data = z.read(n)\n            with dst.open('xb') as f:\n                try:\n                    f.write(data)\n                except BaseException:\n                    f.close()\n                    dst.unlink(missing_ok=True)\n                    raise\n            installed += 1\n        print('MiniMax H3 vendor ready: ' + str(installed) + ' missing files installed; existing files preserved.', flush=True)\n''')"
+exit /b %ERRORLEVEL%
