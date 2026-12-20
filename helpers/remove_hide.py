@@ -379,7 +379,7 @@ def build_registry() -> List[Entry]:
             id="qwentts",
             title="Qwen3 TTS",
             env_paths=["/environments/.qwen3tts/"],
-            model_paths=["/models/Qwen3-TTS*"],
+            model_paths=["/models/qwen3tts/", "/models/Qwen3-TTS*"],
             helper_paths=["/helpers/qwentts_ui.py"],
         ),
         Entry(

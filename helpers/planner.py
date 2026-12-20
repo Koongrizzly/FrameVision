@@ -2461,18 +2461,27 @@ def _apply_firered_prompt_addons(prompt: str, add_environment: bool = True) -> s
     return " ".join(str(s).split()).strip()
 
 
+def _qwen3tts_component_path(name: str) -> str:
+    models = _root() / "models"
+    preferred = models / "qwen3tts" / name
+    legacy = models / name
+    if (preferred / "config.json").is_file():
+        return str(preferred.resolve())
+    if (legacy / "config.json").is_file():
+        return str(legacy.resolve())
+    return str(preferred.resolve())
+
+
 def _qwen3tts_tokenizer_path() -> str:
-    # Qwen3 TTS expects these model folders under <root>/models/
-    return str((_root() / "models" / "Qwen3-TTS-Tokenizer-12Hz").resolve())
+    return _qwen3tts_component_path("Qwen3-TTS-Tokenizer-12Hz")
 
 
 def _qwen3tts_model_path_for_mode(mode: str) -> str:
     m = (mode or '').strip().lower()
-    root_dir = _root() / "models"
     if m == "custom":
-        return str((root_dir / "Qwen3-TTS-12Hz-1.7B-CustomVoice").resolve())
+        return _qwen3tts_component_path("Qwen3-TTS-12Hz-1.7B-CustomVoice")
     # clone / design use the Base model
-    return str((root_dir / "Qwen3-TTS-12Hz-1.7B-Base").resolve())
+    return _qwen3tts_component_path("Qwen3-TTS-12Hz-1.7B-Base")
 
 
 

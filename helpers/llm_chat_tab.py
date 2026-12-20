@@ -30,6 +30,14 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from PySide6 import QtCore, QtGui, QtWidgets
 try:
+    from helpers import magnitude_backend as _mag
+except ImportError:
+    import magnitude_backend as _mag
+
+# The same completion class is used by chat, Planner and the Telegram mixin.
+# Snapshot the active exact API ID at request construction, not from GUI text.
+_MAGNITUDE_IDS = {}
+try:
     from PySide6 import QtMultimedia, QtMultimediaWidgets
 except Exception:
     QtMultimedia = None
@@ -2720,6 +2728,55 @@ class ServerBootThread(QtCore.QThread):
             self.msleep(900)
 
 
+class MagnitudeBootThread(QtCore.QThread):
+    statusChanged = QtCore.Signal(str)
+
+    def __init__(self, root, roots, paths, model, context, install_allowed, parent=None):
+        super().__init__(parent)
+        self.model, self.context = model, context
+        self.roots, self.paths = roots, paths
+        self.install_allowed = install_allowed
+        self.mapping = {}
+        self.model_id = ""
+        self.error = ""
+        self.runtime = _mag.Runtime(
+            root, self.statusChanged.emit,
+            lambda pid, path, exe: _write_llm_gpu_lock(root, pid, path, exe),
+            lambda: _remove_llm_gpu_lock(root),
+        )
+
+    def run(self):
+        try:
+            self.runtime.ensure_installed(self.install_allowed)
+            # Installation may have taken minutes. Check the same Queue running
+            # job rule again before starting a GPU engine.
+            running = Path(self.runtime.root) / "jobs" / "running"
+            if any(p.is_file() and p.stat().st_size > 1536 for p in running.glob("*")):
+                raise RuntimeError("Queue jobs started during setup. Finish them before loading Magnitude.")
+            self.runtime.start(self.model, scan_only=not self.model)
+            self.mapping = self.runtime.scan(self.roots, self.paths)
+            self.runtime.check()
+            if self.model:
+                self.model_id = self.mapping.get(self.model, "")
+                if self.model_id:
+                    self.runtime.load(self.model_id, self.context)
+                else:
+                    self.runtime.stop()
+            else:
+                self.runtime.stop()
+        except Exception as exc:
+            self.error = str(exc)
+            self.runtime.log("ERROR: " + self.error)
+            try:
+                self.runtime.stop()
+            except Exception as stop_exc:
+                self.error += "; cleanup: " + str(stop_exc)
+
+    def requestInterruption(self):
+        super().requestInterruption()
+        self.runtime.cancelled.set()
+
+
 class ChatCompletionThread(QtCore.QThread):
     succeeded = QtCore.Signal(object)
     failed = QtCore.Signal(str)
@@ -2730,6 +2787,7 @@ class ChatCompletionThread(QtCore.QThread):
         super().__init__(parent)
         self.base_url = base_url.rstrip("/")
         self.messages = messages
+        self.magnitude_id = _MAGNITUDE_IDS.get(self.base_url, "")
         self.max_tokens = max_tokens
         self.temperature = temperature
         self.top_p = top_p
@@ -2821,13 +2879,20 @@ class ChatCompletionThread(QtCore.QThread):
             "reasoning_format": "deepseek" if self.stream_voice else "none",
             "stream_options": {"include_usage": True},
         }
-        if self.enable_thinking is not None:
+        if self.magnitude_id:
+            # Magnitude accepts the OpenAI API and owns model templates/drafting.
+            payload["model"] = self.magnitude_id
+            for key in ("top_k", "repeat_penalty", "repeat_last_n", "reasoning_format"):
+                payload.pop(key, None)
+        if self.enable_thinking is not None and not self.magnitude_id:
             # llama.cpp applies this to Qwen chat templates. This is the real
             # thinking switch; /no_think text alone is not reliable.
             payload["chat_template_kwargs"] = {
                 "enable_thinking": bool(self.enable_thinking)
             }
-        if self.response_format and not grammar_fallback_reason:
+        if self.magnitude_id and self.enable_thinking is not None:
+            payload["reasoning_effort"] = "high" if self.enable_thinking else "none"
+        if self.response_format and not grammar_fallback_reason and not self.magnitude_id:
             payload["response_format"] = self.response_format
         if self.response_format:
             # The transport's grammar is not an instruction to the model when
@@ -2855,6 +2920,7 @@ class ChatCompletionThread(QtCore.QThread):
         images: List[Dict] = []
         finish_reason = ""
         voice_checkpoint = 0
+        first_token_at = None
         try:
             with urllib.request.urlopen(req, timeout=float(self.timeout_s)) as resp:
                 for raw_line in resp:
@@ -2869,6 +2935,8 @@ class ChatCompletionThread(QtCore.QThread):
                         event = json.loads(line)
                     except Exception:
                         continue
+                    if self.magnitude_id and event.get("error"):
+                        raise RuntimeError(str(event["error"]))
                     if isinstance(event.get("usage"), dict):
                         usage = event["usage"]
                     choices = event.get("choices") or []
@@ -2887,8 +2955,15 @@ class ChatCompletionThread(QtCore.QThread):
                         or delta.get("thinking")
                         or ""
                     )
-                    content = self._append_stream_piece(content, piece)
-                    reasoning = self._append_stream_piece(reasoning, think_piece)
+                    if piece or think_piece:
+                        if first_token_at is None:
+                            first_token_at = time.perf_counter()
+                    if self.magnitude_id:
+                        content += piece
+                        reasoning += think_piece
+                    else:
+                        content = self._append_stream_piece(content, piece)
+                        reasoning = self._append_stream_piece(reasoning, think_piece)
                     if self.stream_voice and len(content) - voice_checkpoint >= 100:
                         voice_checkpoint = len(content)
                         self.voiceSnapshot.emit(content)
@@ -2943,6 +3018,8 @@ class ChatCompletionThread(QtCore.QThread):
         prompt_tokens = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
         if completion_tokens <= 0:
             completion_tokens = self._estimate_generated_tokens(content)
+        # Keep the existing end-to-end denominator so speed remains comparable
+        # and distinguish Magnitude's backend-reported decode speed from this rate.
         tokens_per_second = float(completion_tokens) / elapsed_s if completion_tokens > 0 else 0.0
         self.succeeded.emit({
             "content": content,
@@ -2953,6 +3030,11 @@ class ChatCompletionThread(QtCore.QThread):
             "prompt_tokens": prompt_tokens,
             "tokens_per_second": tokens_per_second,
             "speed_source": "api/estimate",
+            "magnitude": bool(self.magnitude_id),
+            "ttft_s": max(0.0, first_token_at - started_at) if first_token_at is not None else None,
+            "decode_tok_s": (completion_tokens / max(0.001, time.perf_counter() - first_token_at)
+                             if self.magnitude_id and first_token_at is not None and completion_tokens > 1
+                             and usage.get("completion_tokens") else None),
             "loop_detected": bool(loop_reason),
             "loop_reason": loop_reason,
             "finish_reason": finish_reason,
@@ -3255,6 +3337,12 @@ class SettingsDialog(QtWidgets.QDialog):
 
         self.ed_runner = QtWidgets.QLineEdit()
         self.btn_browse_runner = QtWidgets.QPushButton("Browse…")
+        self.chk_magnitude = QtWidgets.QCheckBox("Allow Magnitude for compatible GGUF models")
+        self.chk_magnitude.setToolTip("Optional runtime. Scans the existing model folder; uses llama.cpp for other models. Magnitude uses its own templates, drafter and sampler defaults for unsupported parameters. Manual templates stay on llama.cpp. Magnitude determines model and projector compatibility. No model downloads are requested.")
+        self.lbl_magnitude = QtWidgets.QLabel("Off — llama.cpp")
+        self.lbl_magnitude.setWordWrap(True)
+        self.btn_magnitude_scan = QtWidgets.QPushButton("Scan compatibility")
+        self.btn_magnitude_scan.setEnabled(False)
         self.cmb_model = QtWidgets.QComboBox()
         self.btn_refresh_models = QtWidgets.QPushButton("Refresh")
         self.ed_model_root = QtWidgets.QLineEdit()
@@ -3485,6 +3573,13 @@ class SettingsDialog(QtWidgets.QDialog):
         form.addWidget(lbl_model_folder, r, 0)
         form.addWidget(self.btn_browse_model_root, r, 1)
         form.addWidget(self.ed_model_root, r, 2)
+        r += 1
+
+        form.addWidget(QtWidgets.QLabel("Inference backend"), r, 0)
+        form.addWidget(self.chk_magnitude, r, 1, 1, 2)
+        r += 1
+        form.addWidget(self.btn_magnitude_scan, r, 1)
+        form.addWidget(self.lbl_magnitude, r, 2)
         r += 1
 
         lbl_template = QtWidgets.QLabel("Template")
@@ -3914,6 +4009,12 @@ class SettingsDialog(QtWidgets.QDialog):
         self.cmb_model.blockSignals(True)
         self.cmb_model.clear()
         for label, path in discover_models(self.fv_root, locked_root=locked_root):
+            owner = self.parent()
+            if self.chk_magnitude.isChecked() and owner is not None:
+                if path in getattr(owner, "_mag_mapping", {}):
+                    label += "  [Magnitude]"
+                elif path in getattr(owner, "_mag_scanned_paths", ()):
+                    label += "  [llama.cpp]"
             self.cmb_model.addItem(label, userData=path)
         self.cmb_model.blockSignals(False)
         if prev:
@@ -4018,6 +4119,15 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         self._bubble_color_user = DEFAULT_BUBBLE_USER_COLOR
 
         self.server_process: Optional[QtCore.QProcess] = None
+        self._mag_task = None
+        self._mag_runtime = None
+        self._mag_mapping = {}
+        self._mag_scanned_root = None
+        self._mag_scanned_paths = ()
+        self._mag_backend = "llama.cpp"
+        self._mag_fallback_once = False
+        self._mag_consent = False
+        self._mag_cancel_pending = False
         self.server_boot_thread: Optional[ServerBootThread] = None
         self.chat_thread: Optional[ChatCompletionThread] = None
         self.server_port: Optional[int] = None
@@ -4163,6 +4273,17 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         self.settings_dialog.select_template(*self._saved_template)
         self._last_ui_model_path = self.current_model_path()
         self._rebuild_quick_model_combo()
+        self.settings_dialog.chk_magnitude.toggled.connect(self._magnitude_toggle)
+        self.settings_dialog.btn_magnitude_scan.clicked.connect(self._magnitude_scan)
+        self.settings_dialog.btn_refresh_models.clicked.connect(self._magnitude_refresh_if_enabled)
+        self.settings_dialog.ed_model_root.editingFinished.connect(self._magnitude_root_changed)
+        self.settings_dialog.btn_browse_model_root.clicked.connect(self._magnitude_root_changed)
+        self.settings_dialog.btn_magnitude_scan.setEnabled(self.settings_dialog.chk_magnitude.isChecked())
+        app = QtCore.QCoreApplication.instance()
+        if app is not None:
+            app.aboutToQuit.connect(self._magnitude_shutdown_on_exit)
+        if self.settings_dialog.chk_magnitude.isChecked():
+            self.settings_dialog.lbl_magnitude.setText("Enabled — scans when opening settings or loading a model.")
 
         if not self.sessions:
             self._new_chat()
@@ -6045,6 +6166,8 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         data = _load_json(self.settings_path, {})
         if not isinstance(data, dict):
             data = {}
+        self.settings_dialog.chk_magnitude.setChecked(bool(data.get("magnitude_enabled", False)))
+        self._mag_consent = bool(data.get("magnitude_install_allowed", False))
         runner = data.get("runner_path", "")
         if isinstance(runner, str):
             runner = runner.strip()
@@ -6181,6 +6304,8 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
             old_settings = {}
         settings = {
             "runner_path": self.settings_dialog.ed_runner.text().strip(),
+            "magnitude_enabled": self.settings_dialog.chk_magnitude.isChecked(),
+            "magnitude_install_allowed": self._mag_consent,
             "model_root": self.settings_dialog.ed_model_root.text().strip(),
             "model_path": self.current_model_path(),
             "template_kind": self.current_template_choice()[0],
@@ -6385,6 +6510,8 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         allow = True
         try:
             if self._assistant_jobs_active():
+                allow = False
+            elif self._mag_task is not None:
                 allow = False
             elif self.chat_thread and self.chat_thread.isRunning():
                 allow = False
@@ -7603,6 +7730,8 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         self.settings_dialog.showMaximized()
         self.settings_dialog.raise_()
         self.settings_dialog.activateWindow()
+        if self.settings_dialog.chk_magnitude.isChecked() and self._mag_scanned_root != self._magnitude_root_key():
+            QtCore.QTimer.singleShot(0, self._magnitude_scan)
 
     def current_model_path(self) -> str:
         return self.settings_dialog.current_model_path()
@@ -7719,7 +7848,265 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
                 continue
             return False
 
+    def _magnitude_shutdown_on_exit(self):
+        # The embedded chat pane may not receive its own closeEvent when the
+        # main FrameVision window exits. Stop only our owned runtime.
+        task = self._mag_task
+        if task is not None:
+            self._mag_cancel_pending = True
+            task.requestInterruption()
+            if not task.wait(8000):
+                task.runtime.stop()
+                task.wait(5000)
+            else:
+                task.runtime.stop()
+        if self._mag_runtime is not None:
+            self._mag_runtime.stop()
+            self._mag_runtime = None
+        _MAGNITUDE_IDS.pop(_mag.BASE, None)
+
+    def _magnitude_root_key(self):
+        value = self.settings_dialog.ed_model_root.text().strip()
+        if value:
+            return os.path.normcase(os.path.abspath(os.path.join(self.fv_root, value)))
+        return os.path.normcase(os.path.abspath(os.path.join(self.fv_root, "models")))
+
+    def _magnitude_paths(self):
+        c = self.settings_dialog.cmb_model
+        return tuple(sorted({str(c.itemData(i)) for i in range(c.count())
+                             if c.itemData(i) and os.path.isfile(str(c.itemData(i)))}))
+
+    def _magnitude_should_try(self):
+        if self._mag_fallback_once or not self.settings_dialog.chk_magnitude.isChecked():
+            return False
+        # Magnitude uses its own chat template. Preserve manually chosen templates
+        # on llama.cpp. Let the positively matched native inventory decide which
+        # GGUFs (including models with projectors) can use Magnitude.
+        if self.current_template_choice()[0] not in ("auto", "smart"):
+            return False
+        model = self.current_model_path()
+        if not model:
+            return False
+        if self._mag_scanned_root != self._magnitude_root_key():
+            return True
+        if model not in self._mag_scanned_paths:
+            return True
+        return model in self._mag_mapping
+
+    def _magnitude_set_enabled(self, value):
+        chk = self.settings_dialog.chk_magnitude
+        old = chk.blockSignals(True)
+        chk.setChecked(value)
+        chk.blockSignals(old)
+        self.settings_dialog.btn_magnitude_scan.setEnabled(value)
+        self._queue_save()
+
+    def _magnitude_approve_install(self):
+        if _mag.find_cli() or self._mag_consent:
+            return True
+        answer = QtWidgets.QMessageBox.question(
+            self.settings_dialog, "Install optional Magnitude runtime?",
+            "Magnitude isn't installed. Download and install its official CLI?\n\n"
+            "The installer uses your Windows user profile and adds the launcher to your user PATH. "
+            "No new GGUF model downloads are requested. Existing models remain where they are.",
+            QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
+            QtWidgets.QMessageBox.No)
+        if answer == QtWidgets.QMessageBox.Yes:
+            self._mag_consent = True
+            self._queue_save()
+            return True
+        return False
+
+    def _magnitude_toggle(self, enabled):
+        if self._mag_task is not None or any(
+                th is not None and th.isRunning() for th in
+                (self.chat_thread, self._planner_skill_thread, self._telegram_agent_thread)):
+            self._magnitude_set_enabled(not enabled)
+            self.settings_dialog.lbl_magnitude.setText("Wait for the current model operation to finish.")
+            return
+        if enabled and not self._magnitude_approve_install():
+            self._magnitude_set_enabled(False)
+            self.settings_dialog.lbl_magnitude.setText("Off — installation declined")
+            return
+        self._queue_save()
+        self.settings_dialog.btn_magnitude_scan.setEnabled(enabled)
+        if enabled:
+            self._magnitude_scan()
+        else:
+            if self._mag_runtime is not None:
+                self._unload_model()
+            self.settings_dialog.lbl_magnitude.setText("Off — llama.cpp")
+            self.settings_dialog.refresh_models()
+            self._rebuild_quick_model_combo()
+
+    def _magnitude_refresh_if_enabled(self):
+        if self.settings_dialog.chk_magnitude.isChecked():
+            self._magnitude_scan()
+
+    def _magnitude_root_changed(self):
+        if self.settings_dialog.chk_magnitude.isChecked() and self._magnitude_root_key() != self._mag_scanned_root:
+            self._mag_mapping = {}
+            self._mag_scanned_root = None
+            self.settings_dialog.refresh_models()
+            self._rebuild_quick_model_combo()
+            self._magnitude_scan()
+
+    def _magnitude_scan(self):
+        if not self.settings_dialog.chk_magnitude.isChecked() or self._mag_task is not None:
+            return
+        if self._mag_runtime is not None and self._mag_runtime.alive():
+            # A rescan shouldn't unload an ongoing chat just to repaint labels.
+            self.settings_dialog.lbl_magnitude.setText("Unload the model first to rescan compatibility.")
+            return
+        self._magnitude_begin("")
+
+    def _magnitude_begin(self, model):
+        if self._mag_task is not None:
+            return
+        if any(th is not None and th.isRunning() for th in
+               (self.chat_thread, self._planner_skill_thread, self._telegram_agent_thread, self.server_boot_thread)):
+            self.settings_dialog.lbl_magnitude.setText("Wait for the current reply to finish.")
+            return
+        if self._assistant_jobs_active() or not self._confirm_no_running_queue_jobs_before_llm_load():
+            self.settings_dialog.lbl_magnitude.setText("Queue is busy — scan/load cancelled.")
+            self.pending_generate_session_id = ""
+            return
+        if not self._magnitude_approve_install():
+            self._magnitude_set_enabled(False)
+            self.pending_generate_session_id = ""
+            self._set_status("Magnitude installation declined", "idle")
+            return
+        paths = self._magnitude_paths()
+        if model and model not in paths:
+            self._set_status("Select an existing GGUF model first.", "error")
+            return
+        if not paths:
+            self.settings_dialog.lbl_magnitude.setText("No GGUFs found in the selected folder.")
+            return
+        root = self._magnitude_root_key()
+        self._cleanup_boot_thread()
+        self._stop_process_only()
+        self._mag_cancel_pending = False
+        try:
+            task = MagnitudeBootThread(self.fv_root, [root], paths, model,
+                                       int(self.settings_dialog.sp_ctx_size.value()),
+                                       self._mag_consent, self)
+        except Exception as exc:
+            self._set_status(str(exc), "error")
+            return
+        task.root_key = root
+        task.template = self.current_template_choice()
+        self._mag_task = task
+        self.settings_dialog.chk_magnitude.setEnabled(False)
+        self.settings_dialog.btn_magnitude_scan.setEnabled(False)
+        self.btn_unload.setEnabled(True)
+        self.btn_stop.setEnabled(True)
+        self._apply_send_button_guard()
+        task.statusChanged.connect(self._magnitude_progress)
+        task.finished.connect(self._magnitude_finished)
+        self._magnitude_progress("Preparing Magnitude…")
+        task.start()
+
+    def _magnitude_progress(self, text):
+        self.settings_dialog.lbl_magnitude.setText(text)
+        self._set_status(text, "loading")
+
+    def _magnitude_finished(self):
+        task = self._mag_task
+        if task is None:
+            return
+        self._mag_task = None
+        self.settings_dialog.chk_magnitude.setEnabled(True)
+        self.settings_dialog.btn_magnitude_scan.setEnabled(self.settings_dialog.chk_magnitude.isChecked())
+        cancelled = self._mag_cancel_pending or task.isInterruptionRequested()
+        self._mag_cancel_pending = False
+        if cancelled:
+            self.pending_generate_session_id = ""
+            self.pending_retry_generation = False
+        current = (task.root_key == self._magnitude_root_key()
+                   and task.paths == self._magnitude_paths())
+        if not cancelled and not task.error and current:
+            # The backend already matched native inventory and API IDs to the
+            # exact local GGUF packages, including projector sizes. Do not
+            # apply llama.cpp's separate projector heuristic to those results.
+            self._mag_mapping = dict(task.mapping)
+            try:
+                task.runtime.log("Chat GUI accepted Magnitude IDs: " + json.dumps(self._mag_mapping, ensure_ascii=False))
+            except OSError:
+                pass
+            self._mag_scanned_root = task.root_key
+            self._mag_scanned_paths = task.paths
+            names = sorted({os.path.basename(_mag.canonical(p)) for p in self._mag_mapping})
+            self.settings_dialog.lbl_magnitude.setText(
+                f"{len(names)} compatible model(s): " + ", ".join(names)
+                if names else "No compatible GGUFs identified — llama.cpp remains available.")
+            self.settings_dialog.refresh_models()
+            self._rebuild_quick_model_combo()
+        else:
+            self.settings_dialog.lbl_magnitude.setText(
+                "Scan stopped." if cancelled else
+                ((task.error + " — see " + str(task.runtime.log_path)) if task.error else "Model folder changed; scan again."))
+        usable = (not cancelled and not task.error and current and task.model_id
+                  and task.runtime.alive() and task.model == self.current_model_path()
+                  and task.template == self.current_template_choice()
+                  and task.context == self.settings_dialog.sp_ctx_size.value()
+                  and task.model in self._mag_mapping)
+        if usable:
+            self._mag_runtime = task.runtime
+            self._mag_backend = "Magnitude"
+            self.server_url = _mag.BASE
+            self.server_port = _mag.PORT
+            _MAGNITUDE_IDS[self.server_url] = task.model_id
+            self.active_mmproj_path = ""
+            self._auto_retry_templates = []
+            self._on_server_ready()
+        else:
+            try:
+                task.runtime.stop()
+            except Exception as exc:
+                self.settings_dialog.lbl_magnitude.setText("Magnitude cleanup failed: " + str(exc))
+                self._mag_runtime = task.runtime
+                self._set_status("Magnitude cleanup failed — stop it before loading another model.", "error")
+                self.btn_unload.setEnabled(True)
+                self.btn_stop.setEnabled(True)
+                task.deleteLater()
+                return
+            self.server_ready = False
+            self.btn_unload.setEnabled(False)
+            self.btn_stop.setEnabled(False)
+            self._apply_send_button_guard()
+            if task.model and not cancelled and not task.error and current and not task.model_id:
+                # A confirmed unsupported/unknown model uses the normal runner.
+                self._set_status("Not recognized by Magnitude — using llama.cpp", "idle")
+                self._append_server_log("Magnitude did not identify this exact GGUF; using llama.cpp.")
+                self._mag_fallback_once = True
+                try:
+                    self._load_selected_model()
+                finally:
+                    self._mag_fallback_once = False
+            elif task.model and task.error and not cancelled:
+                self._on_server_failed("Magnitude: " + task.error)
+                QtWidgets.QMessageBox.warning(self, "Magnitude could not load", task.error +
+                    "\n\nYou can disable Magnitude in Chat Settings to use llama.cpp. Details: " + str(task.runtime.log_path))
+            elif task.model:
+                self.pending_generate_session_id = ""
+                self._set_status("Magnitude load cancelled or selection changed", "idle")
+            else:
+                self._set_status("Magnitude scan " + ("stopped" if cancelled else "failed" if task.error else "complete"),
+                                 "error" if task.error else "idle")
+        task.deleteLater()
+        self._update_header()
+
     def _same_loaded_config(self) -> bool:
+        if self._mag_backend == "Magnitude":
+            return bool(self.settings_dialog.chk_magnitude.isChecked()
+                        and self.server_ready and self._mag_runtime and self._mag_runtime.alive()
+                        and self.loaded_model_path == self.current_model_path()
+                        and self.loaded_ctx_size == self.settings_dialog.sp_ctx_size.value()
+                        and self.loaded_template == self.current_template_choice()
+                        and self.current_template_choice()[0] in ("auto", "smart"))
+        if self.settings_dialog.chk_magnitude.isChecked() and self._magnitude_should_try():
+            return False
         return bool(
             self.server_ready
             and self.loaded_model_path
@@ -7831,6 +8218,10 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
     def _validate_runner_and_model(self) -> Tuple[str, str]:
         runner = self._runner_path()
         model = self.current_model_path()
+        if self._magnitude_should_try():
+            if not model or not os.path.isfile(model):
+                raise RuntimeError("Select an existing GGUF model first.")
+            return (_mag.find_cli() or "Magnitude", model)
         if not runner:
             raise RuntimeError("Select a llama-server runner in Settings first.")
         if not model:
@@ -7852,6 +8243,14 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
             self.server_boot_thread = None
 
     def _load_selected_model(self):
+        if self._mag_task is not None:
+            return
+        if self._same_loaded_config():
+            self._set_status("Ready" + (" — Magnitude" if self._mag_backend == "Magnitude" else ""), "ready")
+            return
+        if self._magnitude_should_try():
+            self._magnitude_begin(self.current_model_path())
+            return
         try:
             server_exe, model = self._validate_runner_and_model()
         except Exception as e:
@@ -7869,6 +8268,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
 
         self._cleanup_boot_thread()
         self._stop_process_only()
+        self._mag_backend = "llama.cpp"
         if not bool(getattr(self, "_mtp_retry_without_mtp_pending", False)):
             self._force_disable_mtp_once = False
 
@@ -8008,7 +8408,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         self.btn_unload.setEnabled(True)
         self._apply_send_button_guard()
         self.btn_stop.setEnabled(False)
-        self._set_status("Ready", "ready")
+        self._set_status("Ready — Magnitude" if self._mag_backend == "Magnitude" else "Ready", "ready")
         self._update_header()
         if isinstance(getattr(self, "_telegram_agent_pending", None), dict):
             QtCore.QTimer.singleShot(0, self._telegram_agent_continue_pending)
@@ -8058,7 +8458,16 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
             QtCore.QTimer.singleShot(250, self._load_selected_model)
 
     def _stop_process_only(self):
-        self._remove_llm_lock()
+        if self._mag_task is not None:
+            self._mag_cancel_pending = True
+            self._mag_task.requestInterruption()
+        if self._mag_runtime is not None:
+            self._mag_runtime.stop()
+            self._mag_runtime = None
+        _MAGNITUDE_IDS.pop(_mag.BASE, None)
+        self._mag_backend = "llama.cpp"
+        if self._mag_task is None:
+            self._remove_llm_lock()
         if self.server_process:
             try:
                 if self.server_process.state() != QtCore.QProcess.NotRunning:
@@ -8811,6 +9220,8 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         return self._limit_api_history(messages)
     def _prepare_auto_retry_templates(self, model_path: str, template_kind: str, template_value: str):
         self._auto_retry_templates = []
+        if self._magnitude_should_try() or self._mag_backend == "Magnitude":
+            return
         self._auto_retry_original_selection = (template_kind, template_value)
         if template_kind not in ("auto", "smart"):
             return
@@ -12239,7 +12650,14 @@ else:
                     if elapsed_s > 0:
                         extra.append(f"{elapsed_s:.1f}s")
                     suffix = f" ({', '.join(extra)})" if extra else ""
-                    self._last_llm_speed_text = f"speed: {tok_s:.1f} tok/s{suffix}"
+                    if payload.get("magnitude"):
+                        dec = payload.get("decode_tok_s")
+                        ttft = payload.get("ttft_s")
+                        extras = f" • decode ~{dec:.1f} tok/s" if isinstance(dec, (int, float)) else ""
+                        extras += f" • first token {ttft:.1f}s" if isinstance(ttft, (int, float)) else ""
+                        self._last_llm_speed_text = f"speed: {tok_s:.1f} tok/s overall{suffix}{extras}"
+                    else:
+                        self._last_llm_speed_text = f"speed: {tok_s:.1f} tok/s{suffix}"
                 else:
                     self._last_llm_speed_text = ""
                 self._current_llm_speed_text = ""
@@ -12303,7 +12721,9 @@ else:
         self._current_llm_speed_text = ""
         msg = str(message or "").strip()
         low = msg.lower()
-        if "image input is not supported" in low and not self.active_mmproj_path:
+        if "image input is not supported" in low and self._mag_backend == "Magnitude":
+            msg += "\n\nMagnitude manages its own vision projectors. If this model cannot accept images in Magnitude, disable Magnitude in Chat Settings and reload with llama.cpp."
+        elif "image input is not supported" in low and not self.active_mmproj_path:
             msg += "\n\nNo mmproj file was auto-detected next to this GGUF. Put the matching mmproj .gguf in the same model folder (or a mmproj/ subfolder) and reload the model."
         elif "image input is not supported" in low and self.active_mmproj_path:
             msg += f"\n\nmmproj currently attached: {self.active_mmproj_path}"
@@ -12322,7 +12742,7 @@ else:
                 pass
         target_session_id = str(getattr(self.chat_thread, "target_session_id", "") or self._active_generation_session_id or self.current_session_id or "")
         self._append_info_message_to_session(target_session_id, f"Generation failed: {msg}")
-        if self.server_process and self.server_process.state() != QtCore.QProcess.NotRunning:
+        if (self._mag_runtime is not None and self._mag_runtime.alive()) or (self.server_process and self.server_process.state() != QtCore.QProcess.NotRunning):
             self._set_status("Ready", "ready")
         else:
             self._set_status("Runner stopped", "error")
@@ -12338,6 +12758,10 @@ else:
         self.btn_stop.setEnabled(False)
 
     def _stop_generation(self):
+        if self._mag_task is not None:
+            self._unload_model()
+            self._set_status("Stopping Magnitude setup…", "loading")
+            return
         if self.chat_thread and self.chat_thread.isRunning():
             self._cancel_stream_voice()
             self.chat_view.add_message("info", "Stopping local generation and unloading the current model…")
@@ -12352,7 +12776,8 @@ else:
             self._set_status("Stopped", "idle")
             self._update_header()
             return
-        if self.server_process and self.server_process.state() != QtCore.QProcess.NotRunning:
+        if (self._mag_runtime is not None or
+                (self.server_process and self.server_process.state() != QtCore.QProcess.NotRunning)):
             self._unload_model()
             return
         self._set_status("Nothing running", "idle")
@@ -12746,7 +13171,7 @@ else:
             booting = bool(self.server_boot_thread and self.server_boot_thread.isRunning())
         except Exception:
             booting = False
-        if not running and not booting and not self.server_ready:
+        if not running and not booting and not self.server_ready and self._mag_task is None and self._mag_runtime is None:
             return
         try:
             self.pending_generate_session_id = ""
@@ -13297,8 +13722,8 @@ else:
             template_text = template or 'auto'
 
         if self.server_ready and self.loaded_model_path:
-            state_text = f"loaded: {loaded_model}"
-        elif self.server_process and self.server_process.state() != QtCore.QProcess.NotRunning:
+            state_text = f"loaded ({self._mag_backend}): {loaded_model}"
+        elif self._mag_task is not None or (self.server_process and self.server_process.state() != QtCore.QProcess.NotRunning):
             state_text = f"loading: {selected_model}"
         else:
             state_text = f"selected: {selected_model}"
@@ -13313,6 +13738,12 @@ else:
 
     # ---------- window ----------
     def closeEvent(self, event: QtGui.QCloseEvent):
+        if self._mag_task is not None:
+            self._mag_cancel_pending = True
+            self._mag_task.requestInterruption()
+            self._set_status("Stopping Magnitude setup; close again shortly.", "loading")
+            event.ignore()
+            return
         self.btn_conversation.setChecked(False)
         if getattr(self, '_stt_thread', None) is not None or getattr(self, '_telegram_voice_jobs', []):
             self.lbl_stt.setText('Voice tools are working; close again when finished.')

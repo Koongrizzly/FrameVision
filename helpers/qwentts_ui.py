@@ -29,7 +29,7 @@ ROOT_DIR = Path(__file__).resolve().parents[1]
 ENV_PY = ROOT_DIR / "environments" / ".qwen3tts" / "Scripts" / "python.exe"
 
 HELPERS_DIR = Path(__file__).resolve().parent
-MODELS_DIR = ROOT_DIR / "models"
+MODELS_DIR = ROOT_DIR / "models" / "qwen3tts"
 OUTPUT_DIR = ROOT_DIR / "output" / "audio" / "qwen3tts"
 PRESETS_DIR = ROOT_DIR / "presets" / "setsave"
 
@@ -52,7 +52,14 @@ def ensure_dirs():
 
 
 def repo_to_local_dir(repo_id: str) -> str:
-    return str(MODELS_DIR / repo_id.split("/")[-1])
+    name = repo_id.split("/")[-1]
+    preferred = MODELS_DIR / name
+    legacy = ROOT_DIR / "models" / name
+    if (preferred / "config.json").is_file():
+        return str(preferred)
+    if (legacy / "config.json").is_file():
+        return str(legacy)
+    return str(preferred)
 
 
 DEFAULT_TOKENIZER_DIR = repo_to_local_dir(HF_MODELS["Tokenizer"])
@@ -1186,6 +1193,7 @@ def _try_inject_repo_path(root: Path) -> None:
     add a nearby repo folder to sys.path.
     """
     candidates = [
+        root / "models" / "qwen3tts" / "repo",
         root / "repo",
         root / "repos" / "Qwen3-TTS",
         root / "Qwen3-TTS",
