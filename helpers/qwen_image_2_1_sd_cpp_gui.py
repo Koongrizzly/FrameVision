@@ -412,6 +412,11 @@ class QwenImage21Widget(QWidget):
         self.generate_btn.setMinimumWidth(150)
         self.generate_btn.clicked.connect(self.generate)
         footer.addWidget(self.generate_btn)
+        try:
+            from helpers.batch import add_image_batch_button
+        except ImportError:
+            from batch import add_image_batch_button
+        self.prompt_batch_button = add_image_batch_button(footer, self, self._submit_prompt_batch, allow_files=True, title='Qwen Image 2.1 batch', ready=lambda: self.process is None or self.process.state() == QProcess.NotRunning)
 
         root.addLayout(footer)
 
@@ -1421,6 +1426,26 @@ class QwenImage21Widget(QWidget):
         # Direct-run cancel does not apply to a job that has only been queued.
         if self.process is None or self.process.state() == QProcess.NotRunning:
             self.cancel_btn.setEnabled(False)
+
+    def _submit_prompt_batch(self, prompt, source, index, total):
+        try:
+            from helpers.batch import temporary_prompt
+        except ImportError:
+            from batch import temporary_prompt
+        old_refs = list(self.references)
+        try:
+            if source is not None: self.references = [source]
+            with temporary_prompt(self.prompt, prompt):
+                error = self._validate()
+                if error: raise ValueError(error)
+                from helpers.queue_adapter import enqueue_qwen_image_2_1_from_widget
+                jid = enqueue_qwen_image_2_1_from_widget(self)
+                if not jid: return False
+                self.state_label.setText("Queued")
+                self.log.append(f"Added batch job to queue: {jid}")
+                return True
+        finally:
+            self.references = old_refs
 
     def _enqueue_current_job(self):
         """Queue through FrameVision when its adapter exposes Qwen Image 2.1 support."""

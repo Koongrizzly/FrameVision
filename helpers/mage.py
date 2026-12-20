@@ -1031,13 +1031,18 @@ class MageUI(QWidget):
         )
         footer_layout.addWidget(self.batch_count_spin)
 
-        self.batch_button = QPushButton("Batch")
+        self.batch_button = QPushButton("Repeat")
         self.batch_button.setToolTip(
             "Run the selected number of separate generations. Each run uses seed -1, "
             "so every image gets a different random seed."
         )
         self.batch_button.clicked.connect(self.start_batch)
         footer_layout.addWidget(self.batch_button)
+        try:
+            from helpers.batch import add_image_batch_button
+        except ImportError:
+            from batch import add_image_batch_button
+        self.prompt_batch_button = add_image_batch_button(footer_layout, self, self._submit_prompt_batch, allow_files=False, title='Mage Image batch', ready=lambda: not self.busy)
 
         self.cancel_button = QPushButton("Cancel")
         self.cancel_button.setEnabled(False)
@@ -1736,13 +1741,15 @@ class MageUI(QWidget):
         }
         enqueue = getattr(_qa, "enqueue_mage_generate", None)
         if callable(enqueue):
-            enqueue(settings)
+            result = enqueue(settings)
+            if result is False: return False
         else:
             args = dict(settings)
             args.setdefault("engine", "mage_image")
             args.setdefault("queue_family", "mage")
             args.setdefault("progress_owner", "Mage Image")
-            _qa.enqueue_tool_job("tools_ffmpeg", "", str(output_dir), args, priority=610)
+            result = _qa.enqueue_tool_job("tools_ffmpeg", "", str(output_dir), args, priority=610)
+            if result is False: return False
         self.append_log(f"Added Mage Image job to FrameVision queue: {label}")
         return True
 
@@ -1827,6 +1834,15 @@ class MageUI(QWidget):
         self.pending_request = request
         self.set_busy(True, "Starting Mage backend…")
         self.ensure_backend()
+
+    def _submit_prompt_batch(self, prompt, source, index, total):
+        request = self.build_request()
+        if prompt is not None:
+            request["prompt"] = prompt
+        error = self.validate_request(request)
+        if error:
+            raise ValueError(error)
+        return self.enqueue_request(request, batch_index=index, batch_total=total)
 
     def start_batch(self) -> None:
         if self.busy:

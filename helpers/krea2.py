@@ -225,6 +225,11 @@ class Krea2Widget(QWidget):
         bottom.addWidget(self.open_output_btn)
         bottom.addWidget(self.stop_btn)
         bottom.addWidget(self.generate_btn)
+        try:
+            from helpers.batch import add_image_batch_button
+        except ImportError:
+            from batch import add_image_batch_button
+        self.prompt_batch_button = add_image_batch_button(bottom, self, self._submit_prompt_batch, allow_files=False, title='Krea 2 batch', ready=lambda: not (self.worker and self.worker.isRunning()))
         root.addLayout(bottom)
 
     def _wrap_scroll(self, page: QWidget) -> QScrollArea:
@@ -933,20 +938,22 @@ class Krea2Widget(QWidget):
     def _selected_llm_path(self) -> Path:
         return self._path_from_text(self.llm_combo.currentText())
 
-    def build_command(self) -> Tuple[List[str], Path]:
+    def build_command(self, prompt_override=None, batch_index=None) -> Tuple[List[str], Path]:
         sdcli = self._path_from_text(self.sdcli_edit.text())
         model = self._selected_model_path()
         llm = self._selected_llm_path()
         vae = self._path_from_text(self.vae_edit.text())
         out_dir = self._path_from_text(self.output_dir_edit.text())
         out_dir.mkdir(parents=True, exist_ok=True)
-        prompt = self.prompt_edit.toPlainText().strip()
+        prompt = self.prompt_edit.toPlainText().strip() if prompt_override is None else prompt_override
+        base_prompt = prompt
         loras = self._selected_loras()
         if loras:
             lora_tags = "".join(f"<lora:{path.stem}:{strength:g}>" for path, strength in loras)
             prompt = f"{prompt} {lora_tags}".strip()
-        name = _safe_name(self.prompt_edit.toPlainText().strip().splitlines()[0] if self.prompt_edit.toPlainText().strip() else "krea2")
+        name = _safe_name(base_prompt.splitlines()[0] if base_prompt.strip() else "krea2")
         stamp = time.strftime("%Y%m%d_%H%M%S")
+        if batch_index is not None: stamp += f"_b{batch_index:03d}_{time.time_ns()}"
         if self.batch_spin.value() > 1:
             output_path = out_dir / f"{stamp}_{name}_%03d.png"
         else:
@@ -1008,8 +1015,8 @@ class Krea2Widget(QWidget):
             args += extra.split()
         return args, output_path
 
-    def validate(self) -> bool:
-        prompt = self.prompt_edit.toPlainText().strip()
+    def validate(self, prompt_override=None) -> bool:
+        prompt = self.prompt_edit.toPlainText().strip() if prompt_override is None else prompt_override
         if not prompt:
             QMessageBox.information(self, "Krea 2", "Prompt is empty.")
             return False
@@ -1066,7 +1073,7 @@ class Krea2Widget(QWidget):
         except Exception:
             pass
 
-    def _enqueue_current_job(self, args: List[str], output_path: Path) -> bool:
+    def _enqueue_current_job(self, args: List[str], output_path: Path, prompt_override=None) -> bool:
         try:
             from helpers.queue_adapter import enqueue_krea2_generate  # type: ignore
         except Exception:
@@ -1077,6 +1084,7 @@ class Krea2Widget(QWidget):
                 return False
         try:
             settings = dict(self.current_settings())
+            if prompt_override is not None: settings["prompt"] = prompt_override
             prompt_preview = str(settings.get("prompt") or "").replace("\n", " ").strip()
             if len(prompt_preview) > 80:
                 prompt_preview = prompt_preview[:77].rstrip() + "..."
@@ -1103,6 +1111,11 @@ class Krea2Widget(QWidget):
         except Exception as exc:
             QMessageBox.warning(self, "Krea 2", f"Could not add job to queue:\n{exc}")
             return False
+
+    def _submit_prompt_batch(self, prompt, source, index, total):
+        if not self.validate(prompt): return False
+        args, output_path = self.build_command(prompt, index)
+        return self._enqueue_current_job(args, output_path, prompt)
 
     def generate(self):
         if self.worker and self.worker.isRunning():

@@ -3510,6 +3510,11 @@ class Txt2ImgPane(QWidget):
             pass
         btns.addWidget(self.batch_label_bottom)
         btns.addWidget(self.batch)
+        try:
+            from helpers.batch import add_image_batch_button
+        except ImportError:
+            from batch import add_image_batch_button
+        self.prompt_batch_button = add_image_batch_button(btns, self, self._submit_prompt_batch, allow_files=False, title='Text to image batch', ready=lambda: not getattr(self, "_busy_active", False), label='Prompt batch…')
         # Open output folder button (same row as Generate/Batch)
         self.open_folder_btn = QPushButton("View results")
         try:
@@ -7239,6 +7244,25 @@ class Txt2ImgPane(QWidget):
         except Exception:
             pass
 
+
+    def _submit_prompt_batch(self, prompt, source, index, total):
+        if self._is_lens_engine_selected():
+            raise ValueError("Use the Batch button in the Lens Turbo U4 panel.")
+        if not self._ensure_models_installed(): return False
+        job = self._collect_job()
+        if not job: return False
+        job["prompt"] = prompt
+        job["use_queue"] = True
+        job["run_now"] = False
+        try:
+            from helpers.batch import unique_batch_filename
+        except ImportError:
+            from batch import unique_batch_filename
+        job["filename_template"] = unique_batch_filename(job.get("filename_template") or "IMG_{seed}.png", index)
+        from helpers.queue_adapter import enqueue_txt2img
+        ok = bool(enqueue_txt2img(job))
+        if ok: self.status.setText("Enqueued")
+        return ok
 
     def _enqueue(self, run_now: bool):
             try:

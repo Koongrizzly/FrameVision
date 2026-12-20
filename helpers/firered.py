@@ -224,6 +224,11 @@ class FireRedPane(QWidget):
         self.btn_generate = QPushButton("Generate")
         self.btn_generate.setMinimumHeight(40)
         self.bottom_bar_layout.addWidget(self.btn_generate)
+        try:
+            from helpers.batch import add_image_batch_button
+        except ImportError:
+            from batch import add_image_batch_button
+        self.prompt_batch_button = add_image_batch_button(self.bottom_bar_layout, self, self._submit_prompt_batch, allow_files=True, title='FireRed batch', ready=lambda: not self.process or self.process.state() == QProcess.NotRunning)
         root.addWidget(self.bottom_bar, 0)
 
         page = QWidget()
@@ -989,6 +994,8 @@ class FireRedPane(QWidget):
         return {"main": "main_image_path", "ref2": "ref_image2_path", "ref3": "ref_image3_path"}[slot_key]
 
     def _slot_path(self, slot_key: str) -> str:
+        if slot_key == "main" and getattr(self, "_batch_source_override", None):
+            return self._batch_source_override
         return _norm(str(getattr(self, self._slot_path_attr(slot_key), "")))
 
     def _slot_label_widget(self, slot_key: str) -> QLabel:
@@ -1099,6 +1106,7 @@ class FireRedPane(QWidget):
         return out
 
     def _first_input(self) -> Optional[str]:
+        if getattr(self, "_batch_source_override", None): return self._batch_source_override
         if self.chk_reuse_last.isChecked() and hasattr(self, "_last_output_file") and self._last_output_file:
             if os.path.isfile(self._last_output_file):
                 return self._last_output_file
@@ -1211,6 +1219,7 @@ class FireRedPane(QWidget):
         if not preview:
             os.makedirs(out_dir, exist_ok=True)
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        if getattr(self, "_image_batch_active", False): stamp += datetime.now().strftime("_%f")
         ext = self.format_combo.currentText().strip().lower()
         output_file = os.path.join(out_dir, f"{prefix}_{stamp}.{ext}")
 
@@ -1420,6 +1429,30 @@ class FireRedPane(QWidget):
     # ------------------------------------------------------------------
     # Queue run
     # ------------------------------------------------------------------
+
+    def _submit_prompt_batch(self, prompt, source, index, total):
+        try:
+            from helpers.batch import temporary_prompt
+        except ImportError:
+            from batch import temporary_prompt
+        old = self.seed_edit.text()
+        blocked = self.seed_edit.blockSignals(True)
+        self._batch_source_override = source
+        try:
+            with temporary_prompt(self.prompt_edit, prompt):
+                resolved = self._resolve_runtime_seed()
+                self.seed_edit.setText(str(resolved))
+                cmd = self._build_command(seed_override=resolved)
+                errors = self._validate_command(cmd)
+                if errors: raise ValueError("\n".join(errors))
+                from helpers.queue_adapter import enqueue_firered_from_widget
+                ok = bool(enqueue_firered_from_widget(self))
+                if ok: self._log("[queue] queued FireRed batch job")
+                return ok
+        finally:
+            self._batch_source_override = None
+            self.seed_edit.setText(old)
+            self.seed_edit.blockSignals(blocked)
 
     def _generate_queue(self) -> None:
         resolved_seed = self._resolve_runtime_seed(apply_to_ui=True)

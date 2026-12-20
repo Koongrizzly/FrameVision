@@ -1195,6 +1195,11 @@ class Qwen2511IntWidget(QWidget):
         action.addWidget(self.open_output_button)
         action.addWidget(self.cancel_button)
         action.addWidget(self.generate_button)
+        try:
+            from helpers.batch import add_image_batch_button
+        except ImportError:
+            from batch import add_image_batch_button
+        self.prompt_batch_button = add_image_batch_button(action, self, self._submit_prompt_batch, allow_files=True, title='Qwen 2511 Edit batch', ready=lambda: not self.running)
         outer.addWidget(action_frame)
 
     def _scroll_page(self, content: QWidget) -> QScrollArea:
@@ -2369,6 +2374,21 @@ class Qwen2511IntWidget(QWidget):
         self.generationRequested.emit(request)
         self.ensure_backend()
 
+    def _submit_prompt_batch(self, prompt, source, index, total):
+        request = self.build_request()
+        if prompt is not None: request["prompt"] = prompt
+        if source is not None: request["references"] = [source]
+        error = self.validate_request(request)
+        if error: raise ValueError(error)
+        # Unique manual names protect every queued edit from overwriting another.
+        if not request["output"].get("auto_name"):
+            try:
+                from helpers.batch import unique_batch_filename
+            except ImportError:
+                from batch import unique_batch_filename
+            request["output"]["manual_name"] = unique_batch_filename(request["output"].get("manual_name") or "qwen_edit", index)
+        return self.enqueue_generation(request)
+
     def enqueue_generation(self, request: dict[str, Any]) -> None:
         try:
             try:
@@ -2384,6 +2404,7 @@ class Qwen2511IntWidget(QWidget):
             self.progress.setValue(1)
             self.progress.setFormat("Queued")
             self.append_log(f"Added Qwen 2511 edit to FrameVision queue: {job_id}")
+            return True
         except Exception as exc:
             self.status_label.setText("Queue failed")
             self.progress.setRange(0, 1)

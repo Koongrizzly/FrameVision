@@ -2,6 +2,7 @@
 from __future__ import annotations
 import math
 import threading
+import queue
 import wave
 import importlib.util
 
@@ -981,7 +982,7 @@ def _hide_memory_attributions(text: str) -> str:
     return raw.strip()
 
 
-def _strip_text_for_tts(text: str) -> str:
+def _strip_text_for_tts(text: str, max_chars=3500) -> str:
     """Return only the spoken answer text, never hidden/thinking sections."""
     raw = str(text or "").strip()
     if not raw:
@@ -1003,10 +1004,57 @@ def _strip_text_for_tts(text: str) -> str:
     raw = re.sub(r"[*_~>#]", "", raw)
     raw = _sanitize_text_for_tts(raw)
     raw = re.sub(r"\s+", " ", raw).strip()
-    # Keep voice snappy and prevent very long answers from generating huge wav files.
-    if len(raw) > 3500:
-        raw = raw[:3500].rsplit(" ", 1)[0].strip() + "."
+    # Callers such as Telegram can keep a bounded length; desktop narration can be complete.
+    if max_chars and len(raw) > max_chars:
+        raw = raw[:max_chars].rsplit(" ", 1)[0].strip() + "."
     return raw
+
+
+def _stream_voice_clean(text, final=False):
+    raw = str(text or "")
+    raw = re.sub(r"<(think|thinking|reasoning)>.*?</\1>", " ", raw, flags=re.I | re.S)
+    opening = re.search(r"<(?:think|thinking|reasoning)>", raw, flags=re.I)
+    if opening:
+        raw = raw[:opening.start()]
+    if re.match(r"^\s*(?:thinking|reasoning|thought process)\s*:", raw, flags=re.I):
+        answer = re.search(r"\n\s*(?:answer|final answer|response)\s*:", raw, flags=re.I)
+        raw = raw[answer.end():] if answer else ""
+    if not final:
+        raw = re.sub(r"<[^>]*$", "", raw)
+        raw = re.sub(r"!?\[[^\]\n]*$", "", raw)
+        raw = re.sub(r"!?\[[^\]\n]*\]\([^)]*$", "", raw)
+        raw = re.sub(r"https?://[^\s]+$", "", raw)
+    fence = chr(96) * 3
+    if raw.count(fence) % 2:
+        raw = raw[:raw.rfind(fence)]
+    return _strip_text_for_tts(raw, max_chars=None)
+
+
+def _stream_voice_chunks(clean, previous, final=False):
+    if previous and not clean.startswith(previous):
+        return [], previous
+    remainder = clean[len(previous):].lstrip()
+    parts, consumed = [], previous
+    while remainder:
+        minimum = 75 if not consumed else 180
+        stops = [m.end() for m in re.finditer(r'[.!?…]["”’)]?(?=\s|$)', remainder)
+                 if m.end() >= minimum and (final or m.end() < len(remainder))]
+        if stops and stops[0] <= 650:
+            end = stops[0]
+        elif len(remainder) > 550:
+            end = remainder.rfind(" ", 0, 550)
+        elif final:
+            end = len(remainder)
+        else:
+            break
+        if end <= 0:
+            end = min(len(remainder), 550)
+        part = remainder[:end].strip()
+        if part:
+            parts.append(part)
+        consumed = clean[:len(clean) - len(remainder) + end]
+        remainder = clean[len(consumed):].lstrip()
+    return parts, consumed
 
 
 def _sanitize_text_for_tts(text: str) -> str:
@@ -1058,6 +1106,18 @@ def _sanitize_text_for_tts(text: str) -> str:
 NANO_REVISION = "ad9bbdbd80e1e017f9c0a86856b62144594f5569"
 _NANO_LOCK = threading.Lock()
 _NANO_CACHE = {}
+
+
+def _nano_voice_log(fv_root, event):
+    """Small persistent trace for voice hangs; never store the spoken text."""
+    try:
+        folder = Path(fv_root) / "logs"
+        folder.mkdir(parents=True, exist_ok=True)
+        with (folder / "llm_voice.log").open("a", encoding="utf-8") as log:
+            log.write(datetime.now().isoformat(timespec="milliseconds") +
+                      " [" + threading.current_thread().name + "] " + str(event) + "\n")
+    except Exception:
+        pass
 
 
 def _nano_model_dir(fv_root):
@@ -2279,8 +2339,24 @@ class MessageBubble(QtWidgets.QFrame):
             act_edit = menu.addAction("Edit")
         else:
             act_edit = None
+        voice_host = None
+        act_say = act_resume = act_stop_voice = None
         if self.role == "assistant":
             act_retry = menu.addAction("Retry")
+            host = self.parent()
+            while host is not None:
+                if callable(getattr(host, "_replay_message_voice", None)):
+                    voice_host = host
+                    break
+                host = host.parent()
+            if voice_host is not None:
+                menu.addSeparator()
+                act_say = menu.addAction("Say it again")
+                act_say.setEnabled(voice_host._can_speak_message(self.message_id))
+                act_resume = menu.addAction("Resume speaking")
+                act_resume.setEnabled(voice_host._can_resume_message_voice(self.message_id))
+                act_stop_voice = menu.addAction("Stop talking")
+                act_stop_voice.setEnabled(voice_host._voice_activity_in_progress())
         else:
             act_retry = None
         if self.role in ("user", "assistant"):
@@ -2303,6 +2379,16 @@ class MessageBubble(QtWidgets.QFrame):
         if act_retry is not None and action == act_retry:
             self.retryRequested.emit(self.message_id)
             return
+        if voice_host is not None:
+            if act_say is not None and action == act_say:
+                voice_host._replay_message_voice(self.message_id)
+                return
+            if act_resume is not None and action == act_resume:
+                voice_host._replay_message_voice(self.message_id, resume=True)
+                return
+            if act_stop_voice is not None and action == act_stop_voice:
+                voice_host._stop_talking()
+                return
         if act_save_memory is not None and action == act_save_memory:
             self.saveToMemoryRequested.emit(self.message_id)
             return
@@ -2638,6 +2724,7 @@ class ChatCompletionThread(QtCore.QThread):
     succeeded = QtCore.Signal(object)
     failed = QtCore.Signal(str)
     speedUpdated = QtCore.Signal(str)
+    voiceSnapshot = QtCore.Signal(str)
 
     def __init__(self, base_url: str, messages: List[Dict], max_tokens: int, temperature: float, top_p: float, top_k: int = 40, repeat_penalty: float = 1.05, timeout_s: int = 600, parent=None, enable_thinking: Optional[bool] = None, response_format: Optional[Dict[str, Any]] = None):
         super().__init__(parent)
@@ -2647,6 +2734,7 @@ class ChatCompletionThread(QtCore.QThread):
         self.temperature = temperature
         self.top_p = top_p
         self.enable_thinking = enable_thinking
+        self.stream_voice = False
         self.response_format = dict(response_format or {}) if isinstance(response_format, dict) else None
         try:
             self.top_k = max(0, int(top_k))
@@ -2730,7 +2818,7 @@ class ChatCompletionThread(QtCore.QThread):
             "top_k": int(self.top_k),
             "repeat_penalty": float(self.repeat_penalty),
             "repeat_last_n": 1024,
-            "reasoning_format": "none",
+            "reasoning_format": "deepseek" if self.stream_voice else "none",
             "stream_options": {"include_usage": True},
         }
         if self.enable_thinking is not None:
@@ -2766,6 +2854,7 @@ class ChatCompletionThread(QtCore.QThread):
         loop_reason = ""
         images: List[Dict] = []
         finish_reason = ""
+        voice_checkpoint = 0
         try:
             with urllib.request.urlopen(req, timeout=float(self.timeout_s)) as resp:
                 for raw_line in resp:
@@ -2800,6 +2889,9 @@ class ChatCompletionThread(QtCore.QThread):
                     )
                     content = self._append_stream_piece(content, piece)
                     reasoning = self._append_stream_piece(reasoning, think_piece)
+                    if self.stream_voice and len(content) - voice_checkpoint >= 100:
+                        voice_checkpoint = len(content)
+                        self.voiceSnapshot.emit(content)
                     if len(content) >= 700 and (len(content) % 180 < max(1, len(piece))):
                         loop_reason = self._repetition_loop_reason(content)
                         if loop_reason:
@@ -2902,10 +2994,14 @@ class NanoTtsThread(QtCore.QThread):
         tmp = self.output_path + ".tmp.wav" if self.output_path else ""
         try:
             import numpy as np
+            root = str(Path(self.folder).parents[2])
+            _nano_voice_log(root, "Nano worker waiting for engine")
             with _NANO_LOCK:
+                _nano_voice_log(root, "Nano worker acquired engine lock")
                 if self.isInterruptionRequested():
                     self.canceled.emit(); return
                 engine = _nano_engine(self.folder)
+                _nano_voice_log(root, f"Nano engine ready ({self.voice})")
                 if not self.output_path:
                     # Warm the selected accent's text frontend as well as the ONNX graphs.
                     engine("Hello.", voice=self.voice, speed=self.speed)
@@ -2929,6 +3025,7 @@ class NanoTtsThread(QtCore.QThread):
                 if not frames:
                     raise RuntimeError("Nano Edge returned no speech")
                 os.replace(tmp, self.output_path)
+            _nano_voice_log(root, "Nano worker WAV complete")
             self.succeeded.emit(self.output_path)
         except Exception as e:
             if self.isInterruptionRequested():
@@ -2939,6 +3036,118 @@ class NanoTtsThread(QtCore.QThread):
             if tmp and os.path.isfile(tmp):
                 try: os.remove(tmp)
                 except OSError: pass
+
+
+class NanoStreamingVoiceThread(QtCore.QThread):
+    completed = QtCore.Signal(str, float)
+    failed = QtCore.Signal(str)
+
+    def __init__(self, fv_root, voice, speed, output_path, parent=None):
+        super().__init__(parent)
+        self.fv_root, self.voice, self.speed = fv_root, voice, speed
+        self.output_path = output_path
+        self.parts = queue.Queue()
+        self.muted = threading.Event()
+        self.resume_at = -1.0
+
+    def add_part(self, text):
+        if text:
+            self.parts.put(text)
+
+    def finish_input(self):
+        self.parts.put(None)
+
+    def mute(self):
+        self.muted.set()
+
+    def cancel(self):
+        self.requestInterruption()
+        self.muted.set()
+        self.parts.put(None)
+
+    def run(self):
+        tmp = self.output_path + ".tmp.wav"
+        segment = self.output_path + ".part.wav"
+        proc = None
+        total = 0
+        try:
+            import numpy as np
+            os.makedirs(os.path.dirname(self.output_path), exist_ok=True)
+            _nano_voice_log(self.fv_root, "Streaming voice worker started")
+            with wave.open(tmp, "wb") as full:
+                full.setparams((1, 2, 24000, 0, "NONE", "not compressed"))
+                while not self.isInterruptionRequested():
+                    part = self.parts.get()
+                    if part is None or self.isInterruptionRequested():
+                        break
+                    if self.muted.is_set() and self.resume_at < 0:
+                        self.resume_at = total / 24000.0
+                    pcm = bytearray()
+                    with _NANO_LOCK:
+                        if self.isInterruptionRequested():
+                            return
+                        engine = _nano_engine(_nano_model_dir(self.fv_root))
+                        for ids, tags, style in engine.processor(part, self.voice):
+                            if self.isInterruptionRequested():
+                                return
+                            audio = np.asarray(engine.synth(ids, tags, style, speed=self.speed))
+                            if not np.isfinite(audio).all():
+                                raise RuntimeError("Nano Edge produced invalid streaming audio")
+                            pcm.extend((np.clip(audio, -1, 1) * 32767).astype("<i2").tobytes())
+                    if not pcm:
+                        continue
+                    full.writeframesraw(pcm)
+                    frames = len(pcm) // 2
+                    if self.muted.is_set():
+                        if self.resume_at < 0:
+                            self.resume_at = total / 24000.0
+                    else:
+                        with wave.open(segment, "wb") as wav:
+                            wav.setparams((1, 2, 24000, 0, "NONE", "not compressed"))
+                            wav.writeframes(pcm)
+                        started = time.monotonic()
+                        proc = subprocess.Popen(
+                            [sys.executable, "-c", "import sys,winsound; winsound.PlaySound(sys.argv[1], winsound.SND_FILENAME | winsound.SND_NODEFAULT)", segment],
+                            cwd=self.fv_root, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                        while proc.poll() is None:
+                            if self.isInterruptionRequested() or self.muted.is_set():
+                                if self.resume_at < 0:
+                                    self.resume_at = total / 24000.0 + min(frames / 24000.0, max(0.0, time.monotonic() - started))
+                                proc.kill()
+                                break
+                            time.sleep(0.04)
+                        code = proc.wait()  # worker thread only
+                        proc = None
+                        if code and not self.muted.is_set() and not self.isInterruptionRequested():
+                            raise RuntimeError(f"Voice playback failed (exit {code})")
+                    total += frames
+                    if self.isInterruptionRequested():
+                        return
+            if self.isInterruptionRequested():
+                return
+            if not total:
+                raise RuntimeError("Nano Edge returned no speech")
+            if self.muted.is_set() and self.resume_at < 0:
+                self.resume_at = total / 24000.0
+            os.replace(tmp, self.output_path)
+            self.completed.emit(self.output_path, self.resume_at)
+        except Exception as exc:
+            if not self.isInterruptionRequested():
+                self.failed.emit(str(exc))
+        finally:
+            if proc is not None:
+                try:
+                    if proc.poll() is None:
+                        proc.kill()
+                    proc.wait()
+                except Exception:
+                    pass
+            for path in (tmp, segment):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
 
 
 class BubbleColorButton(QtWidgets.QPushButton):
@@ -3068,7 +3277,7 @@ class SettingsDialog(QtWidgets.QDialog):
 
         self.sp_max_tokens = QtWidgets.QSpinBox()
         self.sp_max_tokens.setRange(1, 500000)
-        self.sp_max_tokens.setValue(1200)
+        self.sp_max_tokens.setValue(4096)
 
         self.sp_generation_timeout = QtWidgets.QSpinBox()
         self.sp_generation_timeout.setRange(30, 1800)
@@ -3349,8 +3558,14 @@ class SettingsDialog(QtWidgets.QDialog):
         self.sp_nano_speed.setValue(1.0)
         self.sp_nano_speed.setSuffix("x")
         self.btn_nano_test = QtWidgets.QPushButton("Test voice")
+        self.chk_nano_stream = QtWidgets.QCheckBox("Stream voice answers")
+        self.chk_nano_stream.setChecked(True)
+        self.chk_nano_stream.setToolTip("Start speaking completed sentences while the LLM is still generating. Text-only chat is unchanged.")
+        self.cmb_nano_voice.setToolTip("Applies to the next spoken answer or voice test. Audio already rendered keeps its original voice.")
+        self.btn_nano_test.setToolTip("Stop current speech and preview the selected voice and speed.")
         voice_layout.addRow("English voice", self.cmb_nano_voice)
         voice_layout.addRow("Speaking speed", self.sp_nano_speed)
+        voice_layout.addRow(self.chk_nano_stream)
         voice_layout.addRow(self.btn_nano_test)
         lay.addWidget(voice_box)
         stt_box = QtWidgets.QGroupBox("Voice input — Parakeet v3 INT8 (CPU)")
@@ -3837,6 +4052,21 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         self._nano_test_wav = ""
         self._nano_player = None
         self._nano_audio = None
+        # Desktop speech on Windows is played by a separate lightweight Python
+        # process. No Qt media backend stop/setSource call can block the GUI.
+        self._nano_playback_process = None
+        self._nano_playback_path = ""
+        self._nano_playback_key = None
+        self._nano_playback_started = 0.0
+        self._nano_playback_offset = 0.0
+        self._nano_resume_points = {}
+        self._stream_voice_state = None
+        self._nano_retired_players = []
+        self._nano_playback_timer = None
+        app = QtCore.QCoreApplication.instance()
+        if app is not None:
+            app.aboutToQuit.connect(self._stop_windows_nano_playback)
+            app.aboutToQuit.connect(self._shutdown_stream_voice)
         self._nano_pending_session_id: str = ""
         self._nano_pending_message_id: str = ""
         self._voice_stop_requested: bool = False
@@ -4055,7 +4285,10 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         if self.current_session_id != self._conversation_session or not self.chk_answer_voice.isChecked():
             self.btn_conversation.setChecked(False); return
         player = getattr(self, '_nano_player', None)
-        playing = player is not None and player.playbackState() != QtMultimedia.QMediaPlayer.PlaybackState.StoppedState
+        playing = (self._voice_activity_in_progress()
+                   or getattr(self, '_nano_playback_process', None) is not None
+                   or bool(getattr(self, '_nano_retired_players', []))
+                   or (player is not None and player.playbackState() != QtMultimedia.QMediaPlayer.PlaybackState.StoppedState))
         busy = (getattr(self, '_stt_thread', None) is not None or not self.btn_send.isEnabled()
                 or getattr(self, '_nano_tts_thread', None) is not None or playing
                 or getattr(self, '_retired_nano_threads', []) or getattr(self, 'pending_generate_session_id', '')
@@ -4825,6 +5058,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         self.settings_dialog.cmb_nano_voice.currentTextChanged.connect(lambda *_: self._queue_save())
         self.settings_dialog.sp_nano_speed.valueChanged.connect(lambda *_: self._queue_save())
         self.settings_dialog.btn_nano_test.clicked.connect(self._test_nano_voice)
+        self.settings_dialog.chk_nano_stream.toggled.connect(lambda *_: self._queue_save())
         self.chk_answer_voice.toggled.connect(self._answer_voice_toggled)
         self.btn_stop_talking.clicked.connect(self._stop_talking)
         self.lst_attachments.itemClicked.connect(self._preview_attachment_item)
@@ -5822,7 +6056,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         except Exception:
             pass
         try:
-            self.settings_dialog.sp_max_tokens.setValue(int(data.get("max_tokens", 1200)))
+            self.settings_dialog.sp_max_tokens.setValue(int(data.get("max_tokens", 4096)))
         except Exception:
             pass
         try:
@@ -5917,6 +6151,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
             pass
         self.settings_dialog.chk_telegram_stt.setChecked(bool(data.get("telegram_stt", True)))
         self.settings_dialog.chk_telegram_tts.setChecked(bool(data.get("telegram_tts", True)))
+        self.settings_dialog.chk_nano_stream.setChecked(bool(data.get("nano_stream_voice", True)))
         self.settings_dialog.chk_stt_auto.setChecked(bool(data.get("stt_auto_send", False)))
         self.voice_answer_enabled = bool(data.get("answer_with_voice", False)) and _nano_ready(self.fv_root)
         self.chk_answer_voice.blockSignals(True)
@@ -5983,6 +6218,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
             "stt_auto_send": self.settings_dialog.chk_stt_auto.isChecked(),
             "nano_voice": self.settings_dialog.cmb_nano_voice.currentText(),
             "nano_speed": self.settings_dialog.sp_nano_speed.value(),
+            "nano_stream_voice": self.settings_dialog.chk_nano_stream.isChecked(),
             "answer_with_voice": bool(getattr(self, "chk_answer_voice", None).isChecked()) if getattr(self, "chk_answer_voice", None) is not None else bool(getattr(self, "voice_answer_enabled", False)),
             "agent_mode_enabled": bool(getattr(self, "_agent_mode_enabled", False)),
             "last_session_id": self.current_session_id or "",
@@ -7862,8 +8098,12 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
                 "attachments": list(msg.get("attachments", []) or []),
                 "timestamp": str(msg.get("timestamp", "") or datetime.now().isoformat(timespec="seconds")),
             }]
+            if msg.get("voice_wav"):
+                versions[0]["voice_wav"] = msg["voice_wav"]
             msg["versions"] = versions
             msg["active_version"] = 0
+        elif len(versions) == 1 and isinstance(versions[0], dict) and msg.get("voice_wav") and not versions[0].get("voice_wav"):
+            versions[0]["voice_wav"] = msg["voice_wav"]
         try:
             idx = int(msg.get("active_version", 0) or 0)
         except Exception:
@@ -7879,6 +8119,10 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         msg["content"] = str(v.get("content", "") or "")
         msg["thinking"] = str(v.get("thinking", "") or "")
         msg["attachments"] = list(v.get("attachments", []) or [])
+        if v.get("voice_wav"):
+            msg["voice_wav"] = v["voice_wav"]
+        else:
+            msg.pop("voice_wav", None)
 
     def _message_version_state(self, msg: Dict[str, Any]) -> Tuple[str, bool, bool]:
         versions = msg.get("versions")
@@ -8122,7 +8366,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         self._update_header()
         self._queue_save()
         self._set_status("Ready", "ready")
-        self._speak_assistant_answer(str(msg.get("content", "")), session_id, assistant_message_id)
+        self._finish_stream_or_speak(str(msg.get("content", "")), session_id, assistant_message_id)
         return True
 
     # ---------- Knowledge & Memory ----------
@@ -8684,6 +8928,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
             self,
         )
         self.chat_thread.target_session_id = target_session_id
+        self._prepare_stream_voice(self.chat_thread)
         self.chat_thread.succeeded.connect(self._on_chat_succeeded)
         self.chat_thread.failed.connect(self._on_chat_failed)
         self.chat_thread.finished.connect(self._on_chat_finished)
@@ -9795,7 +10040,6 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
                 retired = self._retired_nano_threads
             if th not in retired:
                 retired.append(th)
-            th.finished.connect(lambda t=th: self._forget_retired_nano_thread(t))
         except Exception:
             pass
 
@@ -9807,17 +10051,358 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         except Exception:
             pass
 
+    def _voice_message_key(self, session_id, message_id):
+        if not session_id or not message_id:
+            return None
+        session, msg = self._find_session_message(session_id, message_id)
+        if not session or not msg or msg.get("role") != "assistant" or msg.get("loading"):
+            return None
+        if not str(msg.get("content") or "").strip():
+            return None
+        try:
+            index = int(msg.get("active_version", 0) or 0)
+        except (ValueError, TypeError):
+            index = 0
+        return (str(session_id), str(message_id), index, str(msg.get("content") or ""))
+
+    def _message_voice_wav(self, key):
+        if key is None or self._voice_message_key(key[0], key[1]) != key:
+            return ""
+        _, msg = self._find_session_message(key[0], key[1])
+        versions = msg.get("versions")
+        wav = ""
+        if isinstance(versions, list) and versions:
+            index = key[2]
+            if 0 <= index < len(versions) and isinstance(versions[index], dict):
+                wav = str(versions[index].get("voice_wav") or "")
+            if not wav and len(versions) == 1:
+                wav = str(msg.get("voice_wav") or "")
+        else:
+            wav = str(msg.get("voice_wav") or "")
+        return wav if _is_llm_voice_temp_file(self.fv_root, wav) and os.path.isfile(wav) else ""
+
+    def _can_speak_message(self, message_id):
+        return self._voice_message_key(self.current_session_id, message_id) is not None
+
+    def _can_resume_message_voice(self, message_id):
+        key = self._voice_message_key(self.current_session_id, message_id)
+        point = self._nano_resume_points.get(key)
+        return bool(point and self._message_voice_wav(key) == point[0])
+
+    def _prepare_stream_voice(self, owner):
+        self._cancel_stream_voice()
+        if (os.name != "nt" or not self.voice_answer_enabled
+                or not self.chk_answer_voice.isChecked()
+                or not self.settings_dialog.chk_nano_stream.isChecked()
+                or not _nano_ready(self.fv_root)):
+            return
+        self._stop_talking()
+        self._voice_stop_requested = False
+        self._stream_voice_state = {
+            "owner": owner, "worker": None, "queued": "", "final": False,
+            "key": None, "muted": False, "failed": False, "cache_valid": True,
+            "voice": self.settings_dialog.cmb_nano_voice.currentText(),
+            "speed": self.settings_dialog.sp_nano_speed.value(),
+        }
+        owner.stream_voice = True
+        owner.voiceSnapshot.connect(self._stream_voice_snapshot, QtCore.Qt.ConnectionType.QueuedConnection)
+        self._set_stop_talking_visible(True)
+
+    def _stream_voice_feed(self, state, text, final=False):
+        if state["failed"]:
+            return
+        raw = text if self._memory_show_sources() else _hide_memory_attributions(text)
+        clean = _stream_voice_clean(raw, final=final)
+        if state["queued"] and not clean.startswith(state["queued"]):
+            if final:
+                # A model may revise an earlier piece or close markdown in a way
+                # that changes its text. Never label partial audio as a full replay.
+                state["cache_valid"] = False
+            return
+        parts, consumed = _stream_voice_chunks(clean, state["queued"], final)
+        if not parts:
+            return
+        worker = state["worker"]
+        if worker is None:
+            out_dir = _llm_voice_temp_dir(self.fv_root)
+            path = os.path.join(out_dir, f"llm_stream_{uuid.uuid4().hex}.wav")
+            worker = NanoStreamingVoiceThread(self.fv_root, state["voice"], state["speed"], path, self)
+            state["worker"] = worker
+            worker.completed.connect(self._stream_voice_completed, QtCore.Qt.ConnectionType.QueuedConnection)
+            worker.failed.connect(self._stream_voice_failed, QtCore.Qt.ConnectionType.QueuedConnection)
+            worker.finished.connect(self._stream_voice_finished, QtCore.Qt.ConnectionType.QueuedConnection)
+            if state["muted"]:
+                worker.mute()
+            worker.start()
+        for part in parts:
+            worker.add_part(part)
+        state["queued"] = consumed
+
+    @QtCore.Slot(str)
+    def _stream_voice_snapshot(self, text):
+        state = self._stream_voice_state
+        if state is None or self.sender() is not state["owner"] or state["final"]:
+            return
+        self._stream_voice_feed(state, text)
+
+    def _finish_stream_or_speak(self, text, session_id, message_id):
+        state = self._stream_voice_state
+        if state is None or state["owner"] is not self.chat_thread:
+            self._speak_assistant_answer(text, session_id, message_id)
+            return
+        state["final"] = True
+        state["key"] = self._voice_message_key(session_id, message_id)
+        self._stream_voice_feed(state, text, final=True)
+        worker = state["worker"]
+        if worker is not None and not state["failed"]:
+            worker.finish_input()
+        else:
+            self._stream_voice_state = None
+            self._set_stop_talking_visible(False)
+            if not state["muted"] and not state["queued"]:
+                self._speak_assistant_answer(text, session_id, message_id)
+
+    def _mute_stream_voice(self):
+        state = self._stream_voice_state
+        if state is None or state["muted"] or state["failed"]:
+            return False
+        state["muted"] = True
+        if state["worker"] is not None:
+            state["worker"].mute()
+        return True
+
+    def _cancel_stream_voice(self):
+        state = self._stream_voice_state
+        self._stream_voice_state = None
+        if state is None:
+            return
+        if not state["muted"]:
+            self._set_stop_talking_visible(False)
+        if state["worker"] is None:
+            return
+        worker = state["worker"]
+        worker.cancel()
+        if worker.isRunning():
+            self._retire_nano_thread(worker)
+
+    @QtCore.Slot()
+    def _shutdown_stream_voice(self):
+        self._cancel_stream_voice()
+        for worker in list(self._retired_nano_threads):
+            if isinstance(worker, NanoStreamingVoiceThread) and worker.isRunning():
+                worker.cancel()
+                worker.wait()
+
+    @QtCore.Slot(str, float)
+    def _stream_voice_completed(self, path, resume_at):
+        state = self._stream_voice_state
+        if state is None or self.sender() is not state["worker"]:
+            self._delete_voice_wav_file(path)
+            return
+        key = state["key"]
+        if state["cache_valid"] and key is not None and self._voice_message_key(key[0], key[1]) == key:
+            self._attach_voice_wav_to_message(key[0], key[1], path)
+            if resume_at >= 0:
+                self._remember_nano_resume(path, key, resume_at)
+        else:
+            self._delete_voice_wav_file(path)
+        if not state["muted"]:
+            self._set_stop_talking_visible(False)
+
+    @QtCore.Slot(str)
+    def _stream_voice_failed(self, message):
+        state = self._stream_voice_state
+        if state is not None and self.sender() is state["worker"]:
+            state["failed"] = True
+            if not state["muted"]:
+                self._set_stop_talking_visible(False)
+                self._set_status("Streaming voice failed: " + message[:200], "error")
+        _nano_voice_log(self.fv_root, "Streaming voice failed: " + message[:200])
+
+    @QtCore.Slot()
+    def _stream_voice_finished(self):
+        worker = self.sender()
+        state = self._stream_voice_state
+        if state is not None and worker is state["worker"]:
+            state["worker"] = None
+            if state["final"]:
+                self._stream_voice_state = None
+            else:
+                state["failed"] = True
+        self._forget_retired_nano_thread(worker)
+        if worker is not None:
+            worker.deleteLater()
+
+    def _voice_activity_in_progress(self):
+        state = self._stream_voice_state
+        if state is not None and not state["muted"] and not state["failed"]:
+            return True
+        th = self._nano_tts_thread
+        if th is not None and th.isRunning() and bool(getattr(th, "output_path", "")):
+            return True
+        proc = self._nano_playback_process
+        if proc is not None and proc.poll() is None:
+            return True
+        player = self._nano_player
+        return bool(player is not None and QtMultimedia is not None and
+                    player.playbackState() != QtMultimedia.QMediaPlayer.PlaybackState.StoppedState)
+
+    def _replay_message_voice(self, message_id, resume=False):
+        key = self._voice_message_key(self.current_session_id, message_id)
+        if key is None:
+            return
+        path = self._message_voice_wav(key)
+        point = self._nano_resume_points.get(key)
+        if resume and (not path or not point or point[0] != path):
+            self._set_status("No interrupted speech to resume", "idle")
+            return
+        if not path:
+            if self._ensure_nano_available():
+                self._speak_assistant_answer(key[3], key[0], key[1], force=True)
+            return
+        # The isolated Windows player has no reported sample cursor; replay
+        # a little before the estimated position to avoid losing words.
+        offset = max(0.0, point[1] - 0.75) if resume else 0.0
+        self._stop_talking()
+        self._voice_stop_requested = False
+        self._nano_resume_points.pop(key, None)
+        self._play_nano_wav(path, key, offset)
+
+    def _remember_nano_resume(self, path, key, seconds):
+        if key is None or self._message_voice_wav(key) != path:
+            return
+        try:
+            with wave.open(path, "rb") as wav:
+                duration = wav.getnframes() / max(1, wav.getframerate())
+            seconds = min(max(0.0, float(seconds)), max(0.0, duration - 0.05))
+            self._nano_resume_points[key] = (path, seconds)
+        except (OSError, EOFError, wave.Error, ValueError):
+            pass
+
+    def _ensure_nano_playback_timer(self):
+        if self._nano_playback_timer is None:
+            self._nano_playback_timer = QtCore.QTimer(self)
+            self._nano_playback_timer.setInterval(100)
+            self._nano_playback_timer.timeout.connect(self._poll_windows_nano_playback)
+        if not self._nano_playback_timer.isActive():
+            self._nano_playback_timer.start()
+
+    @QtCore.Slot()
+    def _stop_windows_nano_playback(self) -> bool:
+        proc = self._nano_playback_process
+        if proc is None:
+            return False
+        path = self._nano_playback_path
+        key = self._nano_playback_key
+        if proc.poll() is None and key is not None:
+            elapsed = max(0.0, time.monotonic() - self._nano_playback_started)
+            self._remember_nano_resume(path, key, self._nano_playback_offset + elapsed)
+        elif key is not None:
+            self._nano_resume_points.pop(key, None)
+        self._nano_playback_process = None
+        self._nano_playback_path = ""
+        self._nano_playback_key = None
+        is_test = bool(path and path == self._nano_test_wav)
+        if is_test:
+            self._nano_test_wav = ""
+        _nano_voice_log(self.fv_root, "Stopping isolated playback")
+        try:
+            if proc.poll() is None:
+                proc.kill()  # No wait() on the UI thread.
+        except OSError as exc:
+            _nano_voice_log(self.fv_root, f"Playback stop error: {exc}")
+        self._nano_retired_players.append((proc, path, is_test))
+        self._ensure_nano_playback_timer()
+        return True
+
+    def _start_windows_nano_playback(self, path, key=None, offset=0.0):
+        # winsound is part of Windows Python. A blocking audio driver now
+        # blocks only this disposable child, never the Qt event loop.
+        self._stop_windows_nano_playback()
+        _nano_voice_log(self.fv_root, "Launching isolated Windows WAV playback")
+        playback_code = """import sys,winsound,io,wave
+path, offset = sys.argv[1], float(sys.argv[2])
+if offset <= 0:
+    winsound.PlaySound(path, winsound.SND_FILENAME | winsound.SND_NODEFAULT)
+else:
+    data = io.BytesIO()
+    with wave.open(path, "rb") as source:
+        frame = min(max(0, int(offset * source.getframerate())), max(0, source.getnframes() - 1))
+        source.setpos(frame)
+        with wave.open(data, "wb") as target:
+            target.setparams(source.getparams())
+            target.writeframes(source.readframes(source.getnframes() - frame))
+    winsound.PlaySound(data.getvalue(), winsound.SND_MEMORY | winsound.SND_NODEFAULT)
+"""
+        started = time.monotonic()
+        proc = subprocess.Popen(
+            [sys.executable, "-c", playback_code, path, str(max(0.0, offset))],
+            cwd=self.fv_root, stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        self._nano_playback_process = proc
+        self._nano_playback_path = path
+        self._nano_playback_key = key
+        self._nano_playback_offset = max(0.0, offset)
+        self._nano_playback_started = started
+        if key is not None:
+            self._nano_resume_points.pop(key, None)
+        self._ensure_nano_playback_timer()
+        _nano_voice_log(self.fv_root, f"Playback child started, pid={proc.pid}")
+
+    @QtCore.Slot()
+    def _poll_windows_nano_playback(self):
+        for entry in list(self._nano_retired_players):
+            proc, path, delete = entry
+            if proc.poll() is not None:
+                self._nano_retired_players.remove(entry)
+                if delete:
+                    self._delete_voice_wav_file(path)
+        proc = self._nano_playback_process
+        if proc is not None:
+            code = proc.poll()
+            if code is not None:
+                path = self._nano_playback_path
+                key = self._nano_playback_key
+                self._nano_playback_process = None
+                self._nano_playback_path = ""
+                self._nano_playback_key = None
+                if key is not None:
+                    self._nano_resume_points.pop(key, None)
+                if path == self._nano_test_wav:
+                    self._nano_test_wav = ""
+                    self._delete_voice_wav_file(path)
+                _nano_voice_log(self.fv_root, f"Playback child exited: {code}")
+                self._set_stop_talking_visible(False)
+                self._set_status("Voice playback finished" if code == 0 else
+                                 f"Voice playback failed (exit {code})",
+                                 "ready" if code == 0 else "error")
+        if self._nano_playback_process is None and not self._nano_retired_players:
+            self._nano_playback_timer.stop()
+
     def _stop_nano_player_only(self) -> bool:
+        if os.name == "nt":
+            stopped = self._stop_windows_nano_playback()
+            if self._nano_test_wav:
+                path = self._nano_test_wav
+                self._nano_test_wav = ""
+                self._delete_voice_wav_file(path)
+            return stopped
         stopped = False
         try:
             player = getattr(self, "_nano_player", None)
             if player is not None:
-                player.stop()
-                try:
+                # All player operations run on the GUI thread. Avoid resetting
+                # an already idle player (especially on Windows multimedia).
+                if player.playbackState() != QtMultimedia.QMediaPlayer.PlaybackState.StoppedState:
+                    key = self._nano_playback_key
+                    if key is not None:
+                        self._remember_nano_resume(player.source().toLocalFile(), key, player.position() / 1000.0)
+                    self._nano_playback_key = None
+                    player.stop()
+                    stopped = True
+                if not player.source().isEmpty():
                     player.setSource(QtCore.QUrl())
-                except Exception:
-                    pass
-                stopped = True
         except Exception:
             pass
         test_wav = getattr(self, "_nano_test_wav", "")
@@ -9845,7 +10430,8 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         """Stop current voice generation/playback without touching the LLM response."""
         self._voice_job_id = int(getattr(self, "_voice_job_id", 0) or 0) + 1
         self._voice_stop_requested = True
-        stopped = self._stop_nano_player_only()
+        stopped = self._mute_stream_voice()
+        stopped = self._stop_nano_player_only() or stopped
         stopped = self._cancel_active_nano_thread() or stopped
         self._nano_tts_thread = None
         self._set_stop_talking_visible(False)
@@ -9866,6 +10452,19 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
             if not _is_llm_voice_temp_file(self.fv_root, p):
                 return
             if os.path.isfile(p):
+                if os.name == "nt":
+                    target = os.path.normcase(os.path.abspath(p))
+                    current = self._nano_playback_path
+                    if current and os.path.normcase(os.path.abspath(current)) == target:
+                        self._stop_windows_nano_playback()
+                    for key, point in list(self._nano_resume_points.items()):
+                        if os.path.normcase(os.path.abspath(point[0])) == target:
+                            self._nano_resume_points.pop(key, None)
+                    # Defer deletion of a WAV until its child releases the file.
+                    for i, (proc, path, delete) in enumerate(self._nano_retired_players):
+                        if path and os.path.normcase(os.path.abspath(path)) == target:
+                            self._nano_retired_players[i] = (proc, path, True)
+                            return
                 try:
                     player = getattr(self, "_nano_player", None)
                     if player is not None:
@@ -9996,16 +10595,14 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
             box.exec()
 
     def _warm_nano(self):
-        self._cancel_active_nano_thread()
         self._voice_job_id += 1
         job = self._voice_job_id
+        self._cancel_active_nano_thread()
         self._voice_stop_requested = False
         th = NanoTtsThread(_nano_model_dir(self.fv_root), self.settings_dialog.cmb_nano_voice.currentText(),
                            self.settings_dialog.sp_nano_speed.value(), "", "", self)
         self._nano_tts_thread = th
-        th.warmed.connect(lambda: self._set_status("Nano Edge voice ready", "ready") if self._is_current_voice_job(job) else None)
-        th.failed.connect(lambda msg: self._nano_warm_failed(msg, job))
-        th.finished.connect(lambda: self._on_nano_thread_finished(th, job))
+        self._connect_desktop_nano_thread(th, job, warm=True)
         self._set_status("Loading Nano Edge voice…", "loading")
         th.start()
 
@@ -10025,6 +10622,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
             self._set_status("Voice answers disabled", "idle")
 
     def _test_nano_voice(self):
+        _nano_voice_log(self.fv_root, "Test voice clicked")
         if not _nano_ready(self.fv_root):
             self._ensure_nano_available()
             return
@@ -10036,7 +10634,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
                 return
             if not force and getattr(self, "chk_answer_voice", None) is not None and not self.chk_answer_voice.isChecked():
                 return
-            spoken = _strip_text_for_tts(text if self._memory_show_sources() else _hide_memory_attributions(text))
+            spoken = _strip_text_for_tts(text if self._memory_show_sources() else _hide_memory_attributions(text), max_chars=None)
             if not spoken:
                 return
             if not _nano_ready(self.fv_root):
@@ -10050,25 +10648,26 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
             # Nano Edge is single-voice-at-a-time.  Starting a new speech while the old WAV
             # is still playing or rendering used to leave QMediaPlayer/subprocess state
             # fighting itself.  New speech now cleanly preempts the old speech.
-            self._stop_nano_player_only()
-            self._cancel_active_nano_thread()
+            # Invalidate old results before stopping playback or requesting
+            # cancellation. A queued result can never take over the new test.
             self._voice_job_id = int(getattr(self, "_voice_job_id", 0) or 0) + 1
             voice_job_id = int(self._voice_job_id)
+            self._mute_stream_voice()
+            _nano_voice_log(self.fv_root, f"Job {voice_job_id}: cancel previous synthesis")
+            self._cancel_active_nano_thread()
+            _nano_voice_log(self.fv_root, f"Job {voice_job_id}: stop previous playback")
+            self._stop_nano_player_only()
+            _nano_voice_log(self.fv_root, f"Job {voice_job_id}: previous playback stopped")
             self._voice_stop_requested = False
             self._set_stop_talking_visible(True)
 
             th = NanoTtsThread(_nano_model_dir(self.fv_root), self.settings_dialog.cmb_nano_voice.currentText(), self.settings_dialog.sp_nano_speed.value(), spoken, out_path, self)
             self._nano_pending_session_id = str(session_id or "")
             self._nano_pending_message_id = str(message_id or "")
-            th.succeeded.connect(lambda wav_path, sid=str(session_id or ""), mid=str(message_id or ""), jid=voice_job_id: self._on_nano_tts_ready(wav_path, sid, mid, jid))
-            th.failed.connect(lambda message, jid=voice_job_id: self._on_nano_tts_failed(message, jid))
-            try:
-                th.canceled.connect(lambda jid=voice_job_id: self._on_nano_tts_canceled(jid))
-            except Exception:
-                pass
-            th.finished.connect(lambda t=th, jid=voice_job_id: self._on_nano_thread_finished(t, jid))
+            self._connect_desktop_nano_thread(th, voice_job_id, session_id, message_id)
             self._nano_tts_thread = th
             self._set_status("Creating voice answer…", "loading")
+            _nano_voice_log(self.fv_root, f"Job {voice_job_id}: synth start ({th.voice})")
             th.start()
         except Exception as e:
             self._set_stop_talking_visible(False)
@@ -10076,6 +10675,56 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
                 self._set_status(f"Voice skipped: {e}", "error")
             except Exception:
                 pass
+
+    def _connect_desktop_nano_thread(self, th, job_id, session_id="", message_id="", warm=False):
+        # A QThread emits these signals from its worker thread. Use explicitly
+        # queued QObject slots, not context-less lambdas that can touch widgets,
+        # timers or QMediaPlayer from the worker on some PySide6 versions.
+        th.desktop_job_id = int(job_id)
+        th.desktop_session_id = str(session_id or "")
+        th.desktop_message_id = str(message_id or "")
+        th.desktop_voice_key = self._voice_message_key(session_id, message_id)
+        th.desktop_warm = bool(warm)
+        queued = QtCore.Qt.ConnectionType.QueuedConnection
+        th.succeeded.connect(self._desktop_nano_ready, queued)
+        th.failed.connect(self._desktop_nano_failed, queued)
+        th.canceled.connect(self._desktop_nano_canceled, queued)
+        th.warmed.connect(self._desktop_nano_warmed, queued)
+        th.finished.connect(self._desktop_nano_finished, queued)
+
+    @QtCore.Slot(str)
+    def _desktop_nano_ready(self, wav_path):
+        th = self.sender()
+        if th is not None:
+            self._on_nano_tts_ready(wav_path, th.desktop_session_id,
+                                    th.desktop_message_id, th.desktop_job_id, th.desktop_voice_key)
+
+    @QtCore.Slot(str)
+    def _desktop_nano_failed(self, message):
+        th = self.sender()
+        if th is not None:
+            if th.desktop_warm:
+                self._nano_warm_failed(message, th.desktop_job_id)
+            else:
+                self._on_nano_tts_failed(message, th.desktop_job_id)
+
+    @QtCore.Slot()
+    def _desktop_nano_canceled(self):
+        th = self.sender()
+        if th is not None:
+            self._on_nano_tts_canceled(th.desktop_job_id)
+
+    @QtCore.Slot()
+    def _desktop_nano_warmed(self):
+        th = self.sender()
+        if th is not None and self._is_current_voice_job(th.desktop_job_id):
+            self._set_status("Nano Edge voice ready", "ready")
+
+    @QtCore.Slot()
+    def _desktop_nano_finished(self):
+        th = self.sender()
+        if th is not None:
+            self._on_nano_thread_finished(th, th.desktop_job_id)
 
     def _on_nano_thread_finished(self, th: Optional[NanoTtsThread], job_id: int) -> None:
         try:
@@ -10093,8 +10742,9 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         except Exception:
             return False
 
-    def _on_nano_tts_ready(self, wav_path: str, session_id: str = "", message_id: str = "", job_id: int = 0) -> None:
+    def _on_nano_tts_ready(self, wav_path: str, session_id: str = "", message_id: str = "", job_id: int = 0, key=None) -> None:
         wav_path = str(wav_path or "")
+        _nano_voice_log(self.fv_root, f"Job {job_id}: synthesis ready")
         if (job_id and not self._is_current_voice_job(job_id)) or getattr(self, "_voice_stop_requested", False):
             self._delete_voice_wav_file(wav_path)
             return
@@ -10102,13 +10752,29 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
             if not job_id or self._is_current_voice_job(job_id):
                 self._set_stop_talking_visible(False)
             return
-        try:
-            if not session_id or not message_id:
-                self._nano_test_wav = wav_path
-            else:
-                self._attach_voice_wav_to_message(session_id, message_id, wav_path)
-        except Exception:
-            pass
+        if session_id and message_id:
+            current_key = self._voice_message_key(session_id, message_id)
+            if current_key is None or (key is not None and key != current_key):
+                self._delete_voice_wav_file(wav_path)
+                self._set_stop_talking_visible(False)
+                return
+            key = current_key
+            self._attach_voice_wav_to_message(session_id, message_id, wav_path)
+        else:
+            self._nano_test_wav = wav_path
+        self._play_nano_wav(wav_path, key)
+
+    def _play_nano_wav(self, wav_path, key=None, offset=0.0):
+        if os.name == "nt":
+            try:
+                self._start_windows_nano_playback(wav_path, key, offset)
+                self._set_stop_talking_visible(True)
+                self._set_status("Resuming voice answer" if offset > 0 else "Playing voice answer", "ready")
+            except Exception as exc:
+                _nano_voice_log(self.fv_root, f"Playback launch failed: {exc}")
+                self._set_stop_talking_visible(False)
+                self._set_status(f"Voice saved but could not play: {exc}", "error")
+            return
         if QtMultimedia is None:
             self._set_stop_talking_visible(False)
             self._set_status(f"Voice saved: {os.path.relpath(wav_path, self.fv_root)}", "ready")
@@ -10130,12 +10796,14 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
                     pass
                 self._nano_player = player
                 self._nano_audio = audio
-            else:
-                try:
-                    player.stop()
-                except Exception:
-                    pass
+            elif player.playbackState() != QtMultimedia.QMediaPlayer.PlaybackState.StoppedState:
+                player.stop()
+            self._nano_playback_key = key
+            if key is not None:
+                self._nano_resume_points.pop(key, None)
             player.setSource(QtCore.QUrl.fromLocalFile(wav_path))
+            if offset > 0:
+                player.setPosition(int(offset * 1000))
             player.play()
             self._set_stop_talking_visible(True)
             self._set_status("Playing voice answer", "ready")
@@ -10149,6 +10817,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         self._set_status("Voice answer stopped", "idle")
 
     def _on_nano_tts_failed(self, message: str, job_id: int = 0) -> None:
+        _nano_voice_log(self.fv_root, f"Job {job_id}: synthesis failed: {message}")
         if job_id and not self._is_current_voice_job(job_id):
             return
         self._set_stop_talking_visible(False)
@@ -11582,6 +12251,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         if not self._memory_show_sources():
             reply = _hide_memory_attributions(reply)
         if self._try_auto_retry_after_bad_reply(reply, s.id):
+            self._cancel_stream_voice()
             return
         self._auto_retry_templates = []
         saved_attachments: List[Dict] = []
@@ -11624,9 +12294,10 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         self._update_header()
         self._queue_save()
         self._set_status("Ready", "ready")
-        self._speak_assistant_answer(reply, s.id, mid)
+        self._finish_stream_or_speak(reply, s.id, mid)
 
     def _on_chat_failed(self, message: str):
+        self._cancel_stream_voice()
         self._auto_retry_templates = []
         self.pending_retry_generation = False
         self._current_llm_speed_text = ""
@@ -11657,6 +12328,9 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
             self._set_status("Runner stopped", "error")
 
     def _on_chat_finished(self):
+        state = self._stream_voice_state
+        if state is not None and state["owner"] is self.chat_thread and not state["final"]:
+            self._cancel_stream_voice()
         self.chat_thread = None
         self._active_generation_session_id = ""
         self._memory_context_mode_for_next_generation = "auto"
@@ -11665,6 +12339,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
 
     def _stop_generation(self):
         if self.chat_thread and self.chat_thread.isRunning():
+            self._cancel_stream_voice()
             self.chat_view.add_message("info", "Stopping local generation and unloading the current model…")
             self.pending_generate_session_id = ""
             self._active_generation_session_id = ""
@@ -12648,6 +13323,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
             self._voice_capture_timer.stop()
         self.pending_generate_session_id = ""
         self._stop_talking()
+        self._cancel_stream_voice()
         for th in list(self._retired_nano_threads):
             th.requestInterruption()
             th.wait()

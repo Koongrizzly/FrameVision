@@ -10,11 +10,14 @@ from PySide6.QtGui import QDesktopServices, QTextCursor
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QFormLayout, QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QCheckBox, QLabel,
     QPushButton, QListWidget, QFileDialog, QMessageBox, QPlainTextEdit, QTabWidget,
-    QScrollArea, QAbstractSpinBox, QProgressBar)
+    QScrollArea, QAbstractSpinBox, QProgressBar, QDialog, QDialogButtonBox, QAbstractItemView)
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("fv_taomate_runtime", ROOT/"runtime/fv_tela/taomate.py")
 t = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(t)
+_refs_spec = importlib.util.spec_from_file_location("fv_taomate_refs", ROOT/"runtime/fv_tela/taomate_refs.py")
+ref_tools = importlib.util.module_from_spec(_refs_spec)
+_refs_spec.loader.exec_module(ref_tools)
 SETTINGS = ROOT/"presets/setsave/taomate_settings.json"
 
 class NoWheelCombo(QComboBox):
@@ -91,13 +94,27 @@ class TaoMateWindow(QMainWindow):
         self.quant.currentTextChanged.connect(self.update_checkpoint_hint)
         self.update_checkpoint_hint()
         self.references = QListWidget()
-        self.references.addItems([p for p in self.saved.get("references", []) if Path(p).is_file()][:4])
+        saved_refs = self.saved.get("references", []) or []
+        saved_mods = self.saved.get("refmods", []) or []
+        self.references.addItems([str(p) for p in (saved_refs + saved_mods) if Path(p).is_file()][:4])
         self.references.setMinimumHeight(120)
-        main_layout.addWidget(QLabel("Reference images (optional, up to 4)"))
+        self.references.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        main_layout.addWidget(QLabel("References (optional, up to 4)"))
         main_layout.addWidget(self.references)
         row = QHBoxLayout(); main_layout.addLayout(row)
-        self.button(row, "Add images…", self.pick_refs); self.button(row, "Remove selected", self.remove_refs)
+        self.button(row, "Add images…", self.pick_refs)
+        self.button(row, "Add RefPacks…", self.pick_refpacks).setToolTip(
+            "Extract stored visual pixels from native FrameVision RefPacks or bundle JSONs. Choose the images to use. Original packs are unchanged.")
+        self.button(row, "Add RefMods…", self.pick_refmods).setToolTip(
+            "Experimental: pass saved visual H3 RefMods directly to Tela using --refmod. No voice RefMods or mixing with reference images.")
+        row = QHBoxLayout(); main_layout.addLayout(row)
+        self.button(row, "Remove selected", self.remove_refs)
+        self.button(row, "Move up", lambda: self.move_ref(-1))
+        self.button(row, "Move down", lambda: self.move_ref(1))
         self.button(row, "Clear", self.references.clear)
+        row.addStretch()
+        note = QLabel("RefPacks use their saved image pixels. RefMods use pre-encoded latents (experimental). Choose images/RefPacks OR RefMods.")
+        note.setWordWrap(True); main_layout.addWidget(note)
         main_layout.addWidget(QLabel("Prompt"))
         self.prompt = QPlainTextEdit(self.saved.get("prompt", "Restore fine details while preserving the original subjects, motion, composition and lighting."))
         self.prompt.setMaximumHeight(110); main_layout.addWidget(self.prompt)
@@ -157,15 +174,99 @@ class TaoMateWindow(QMainWindow):
         if files:
             self.inputs=files; self.input.setText(files[0] if len(files)==1 else f"{len(files)} videos selected — {Path(files[0]).name}, …")
             self.saved["input_dir"]=str(Path(files[0]).parent)
+    def _ref_paths(self):
+        return [self.references.item(i).text() for i in range(self.references.count())]
+
+    def _reference_slots(self, mods=False):
+        paths = self._ref_paths()
+        if any((Path(p).suffix.lower() == ".safetensors") != mods for p in paths):
+            self.error("Clear the current references before switching between images/RefPacks and RefMods.")
+            return 0
+        remaining = 4 - len(paths)
+        if remaining <= 0:
+            self.error("Four reference slots are already in use. Remove a reference first.")
+        return max(0, remaining)
+
     def pick_refs(self):
+        slots = self._reference_slots()
+        if not slots: return
         files,_=QFileDialog.getOpenFileNames(self,"Choose reference images",self.saved.get("refs_dir",""),"Images (*.png *.jpg *.jpeg *.webp *.bmp *.tiff *.tif)")
-        current={self.references.item(i).text() for i in range(self.references.count())}
-        for p in files:
-            if p not in current and self.references.count()<4:
-                self.references.addItem(p); current.add(p)
+        current=set(self._ref_paths())
+        new = [p for p in dict.fromkeys(files) if p not in current]
+        if len(new)>slots:
+            self.error(f"Choose at most {slots} more reference image(s)."); return
+        self.references.addItems(new)
         if files: self.saved["refs_dir"]=str(Path(files[0]).parent)
+
+    def pick_refpacks(self):
+        slots = self._reference_slots()
+        if not slots: return
+        files,_ = QFileDialog.getOpenFileNames(self, "Choose native RefPacks or bundles",
+                    self.saved.get("refpacks_dir", str(ref_tools.PACK_LIBRARY)),
+                    "Native RefPacks (*.safetensors *.json)")
+        if not files: return
+        self.saved["refpacks_dir"] = str(Path(files[0]).parent)
+        try:
+            entries, skipped = ref_tools.pack_entries(files)
+            if not entries:
+                raise ValueError("No still-image references found. TaoMate requires visual image packs; motion and audio packs are not used.")
+            dlg = QDialog(self); dlg.setWindowTitle("Choose RefPack images"); dlg.resize(650, 400)
+            layout = QVBoxLayout(dlg)
+            info = QLabel(f"Select up to {slots} image(s). The selected images will be extracted from the original RefPack without modifying it.")
+            info.setWordWrap(True); layout.addWidget(info)
+            if skipped:
+                note = QLabel("Skipped non-image entries: " + ", ".join(skipped)); note.setWordWrap(True); layout.addWidget(note)
+            choices = QListWidget()
+            choices.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+            choices.addItems([entry["label"] for entry in entries])
+            layout.addWidget(choices, 1)
+            for i in range(min(slots, len(entries))):
+                choices.item(i).setSelected(True)
+            buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+            def accept():
+                if not 1 <= len(choices.selectedItems()) <= slots:
+                    QMessageBox.warning(dlg, "RefPack images", f"Select between one and {slots} images.")
+                    return
+                dlg.accept()
+            buttons.accepted.connect(accept); buttons.rejected.connect(dlg.reject); layout.addWidget(buttons)
+            if dlg.exec() != QDialog.DialogCode.Accepted: return
+            selected = [entries[i] for i in range(len(entries)) if choices.item(i).isSelected()]
+            paths = [str(ref_tools.extract_image(entry)) for entry in selected]
+            current = set(self._ref_paths())
+            self.references.addItems([p for p in dict.fromkeys(paths) if p not in current])
+            self.status.setText("RefPack images loaded — ready to validate or upscale.")
+        except Exception as exc:
+            self.error(exc)
+
+    def pick_refmods(self):
+        slots = self._reference_slots(mods=True)
+        if not slots: return
+        files,_ = QFileDialog.getOpenFileNames(self, "Choose experimental visual H3 RefMods",
+                    self.saved.get("refmods_dir", str(ref_tools.MOD_LIBRARY)),
+                    "H3 RefMods (*.safetensors)")
+        if not files: return
+        self.saved["refmods_dir"] = str(Path(files[0]).parent)
+        try:
+            current = set(self._ref_paths())
+            paths = [str(ref_tools.visual_refmod(p)) for p in dict.fromkeys(files)]
+            paths = [p for p in paths if p not in current]
+            if len(paths) > slots:
+                raise ValueError(f"Choose at most {slots} more RefMod(s).")
+            self.references.addItems(paths)
+            self.status.setText("Experimental RefMods loaded — Tela compatibility is checked at render time.")
+        except Exception as exc:
+            self.error(exc)
+
     def remove_refs(self):
         for item in self.references.selectedItems(): self.references.takeItem(self.references.row(item))
+
+    def move_ref(self, direction):
+        row = self.references.currentRow()
+        new = row + direction
+        if row >= 0 and 0 <= new < self.references.count():
+            item = self.references.takeItem(row)
+            self.references.insertItem(new, item); self.references.setCurrentRow(new)
+
     def pick_output(self):
         p=QFileDialog.getExistingDirectory(self,"Output folder",self.output.text())
         if p: self.output.setText(p)
@@ -186,7 +287,8 @@ class TaoMateWindow(QMainWindow):
         return {**self.saved,"input":self.inputs[0] if len(self.inputs)==1 else "",
                 "inputs":self.inputs, "output":self.output.text().strip(),"checkpoint":self.checkpoint.currentText().strip(),
                 "quant":self.quant.currentText(), "quant_mode":self.quant.currentText(),
-                "references":[self.references.item(i).text() for i in range(self.references.count())],
+                "references":[p for p in self._ref_paths() if Path(p).suffix.lower() != ".safetensors"],
+                "refmods":[p for p in self._ref_paths() if Path(p).suffix.lower() == ".safetensors"],
                 "prompt":self.prompt.toPlainText(),"size":self.size.currentText().strip(),
                 "steps":self.steps.value(),"denoise":self.denoise.value(),"seed":self.seed.value(),
                 "budget":self.budget.currentText(),"text_quant":self.text_quant.currentText(),"spark":self.spark.isChecked()}
@@ -208,11 +310,12 @@ class TaoMateWindow(QMainWindow):
             jobs=self.planned()
             j=jobs[0]
             self.status.setText(f"Validated {len(jobs)} video(s) — first output {j['width']} × {j['height']}, DiT {j['dit_quant']}. No inference run.")
+            self.write_log("\nValidated command: " + subprocess.list2cmdline(j["cmd"]) + "\n")
         except Exception as exc: self.error(exc)
     def queue(self):
         try:
             jobs=self.planned()
-            if len(jobs)>1 and QMessageBox.question(self,"Batch references","Apply the same reference images and prompt to all selected videos?")!=QMessageBox.StandardButton.Yes: return
+            if len(jobs)>1 and QMessageBox.question(self,"Batch references","Apply the same references and prompt to all selected videos?")!=QMessageBox.StandardButton.Yes: return
             try: from helpers import queue_adapter as qa
             except ImportError: import queue_adapter as qa
             enqueue=getattr(qa,"enqueue_external",None)
@@ -235,7 +338,7 @@ class TaoMateWindow(QMainWindow):
         if self.proc: return
         try:
             jobs=self.planned()
-            if len(jobs)>1 and QMessageBox.question(self,"Batch references","Apply the same reference images and prompt to all selected videos?")!=QMessageBox.StandardButton.Yes: return
+            if len(jobs)>1 and QMessageBox.question(self,"Batch references","Apply the same references and prompt to all selected videos?")!=QMessageBox.StandardButton.Yes: return
             if self.player: self.player.stop()
             self.save_settings(); self.jobs=jobs; self.cancelled=False; self.set_busy(True)
             self.progress.setRange(0,len(jobs)); self.progress.setValue(0)

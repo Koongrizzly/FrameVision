@@ -814,6 +814,11 @@ class MainWindow(QtWidgets.QMainWindow):
         except Exception:
             pass
         bottom_layout.addWidget(self.btn_run, 1)
+        try:
+            from helpers.batch import add_image_batch_button
+        except ImportError:
+            from batch import add_image_batch_button
+        self.prompt_batch_button = add_image_batch_button(bottom_layout, self, self._submit_prompt_batch, allow_files=True, title='Flux Klein batch', ready=lambda: not self.runner.is_running())
         bottom_layout.addWidget(self.btn_open_out, 0)
         outer.addWidget(bottom, 0)
 
@@ -1413,6 +1418,35 @@ class MainWindow(QtWidgets.QMainWindow):
         except Exception:
             pass
         QtWidgets.QMessageBox.information(self, "Queue", "This editor now adds jobs to the FrameVision queue. Open the Queue tab in the main app to review, run, or cancel jobs.")
+
+    def _submit_prompt_batch(self, prompt, source, index, total):
+        try:
+            from helpers.batch import temporary_prompt, unique_batch_filename
+        except ImportError:
+            from batch import temporary_prompt, unique_batch_filename
+        old_refs = list(self.cfg.ref_images)
+        old_name = self.out_name_edit.text()
+        blocked = self.out_name_edit.blockSignals(True)
+        try:
+            if source is not None: self.cfg.ref_images = [source]
+            with temporary_prompt(self.prompt_edit, prompt):
+                from helpers.queue_adapter import enqueue_flux_klein_from_widget
+                name = old_name or "flux_klein.png"
+                self.out_name_edit.setText(unique_batch_filename(name, index))
+                error = self._validate()
+                if error: raise ValueError(error)
+                if any(not Path(p).is_file() for p in self.cfg.ref_images):
+                    raise ValueError("A reference image is missing.")
+                jid = enqueue_flux_klein_from_widget(self)
+                if not jid: return False
+                self.lbl_status.setText("Queued")
+                self._append_log(f"[queue] queued Flux Klein batch job -> {jid}")
+                return True
+        finally:
+            self.out_name_edit.setText(old_name)
+            self.out_name_edit.blockSignals(blocked)
+            self.cfg.ref_images = old_refs
+            self._collect_state()
 
     def _run(self):
         err = self._validate()

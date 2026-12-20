@@ -1104,13 +1104,18 @@ class MageEditUI(QWidget):
         )
         footer_layout.addWidget(self.batch_count_spin)
 
-        self.batch_button = QPushButton("Batch")
+        self.batch_button = QPushButton("Repeat")
         self.batch_button.setToolTip(
             "Run the selected number of separate generations. Each run uses seed -1, "
             "so every image gets a different random seed."
         )
         self.batch_button.clicked.connect(self.start_batch)
         footer_layout.addWidget(self.batch_button)
+        try:
+            from helpers.batch import add_image_batch_button
+        except ImportError:
+            from batch import add_image_batch_button
+        self.prompt_batch_button = add_image_batch_button(footer_layout, self, self._submit_prompt_batch, allow_files=True, title='Mage Edit batch', ready=lambda: not self.busy)
 
         self.cancel_button = QPushButton("Cancel")
         self.cancel_button.setEnabled(False)
@@ -1795,6 +1800,7 @@ class MageEditUI(QWidget):
         except Exception:
             from queue_adapter import enqueue_mage_edit_request
         job_path = enqueue_mage_edit_request(request, root=self.root)
+        if not job_path: raise RuntimeError("The queue rejected the Mage Edit request.")
         self.append_log(f"Added Mage Edit job to FrameVision queue: {Path(job_path).name}")
         self.status_label.setText("Added to FrameVision queue")
         return Path(job_path)
@@ -1923,6 +1929,17 @@ class MageEditUI(QWidget):
         self.pending_request = request
         self.set_busy(True, "Starting Mage backend…")
         self.ensure_backend()
+
+    def _submit_prompt_batch(self, prompt, source, index, total):
+        request = self.build_request()
+        if prompt is not None:
+            request["prompt"] = prompt
+        if source is not None:
+            request["references"] = [source]
+        error = self.validate_request(request)
+        if error:
+            raise ValueError(error)
+        return bool(self.enqueue_framevision_request(request))
 
     def start_batch(self) -> None:
         if self.busy:

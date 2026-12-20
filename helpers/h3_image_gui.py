@@ -496,6 +496,11 @@ class GUI(QMainWindow):
             logtab.hide()
 
         self.action_row = self.hbox(self.go, self.open_folder_btn)
+        try:
+            from helpers.batch import add_image_batch_button
+        except ImportError:
+            from batch import add_image_batch_button
+        self.prompt_batch_button = add_image_batch_button(self.action_row.layout(), self, self._submit_prompt_batch, allow_files=lambda: self.mode.currentText() == 'Edit', title='MiniMax Image batch', ready=lambda: not self.busy)
         self.action_row.setContentsMargins(0, 4, 0, 0)
         self.centralWidget().layout().addWidget(self.action_row, 0)
         if self.owner is not None:
@@ -846,8 +851,10 @@ class GUI(QMainWindow):
                 QMessageBox.warning(self, 'H3 image installer', str(exc))
         return False
 
-    def _prepare_request(self):
+    def _prepare_request(self, prompt_override=None, source_override=None):
         d = self.gather()
+        if prompt_override is not None: d["prompt"] = prompt_override
+        if source_override is not None: d["references"] = [source_override]
         is_edit = d['mode'] == 'Edit'
         if not d['prompt'].strip():
             raise H3Error('Enter a prompt.')
@@ -881,6 +888,21 @@ class GUI(QMainWindow):
             'enhanced_details': bool(d.get('enhanced_details', False) and not is_edit),
             'detail_influence': float(d.get('detail_influence', 0.25)),
         }
+
+    def _submit_prompt_batch(self, prompt, source, index, total):
+        if not self.ensure_environment(): return False
+        request = self._prepare_request(prompt, source)
+        try:
+            from helpers.batch import unique_batch_filename
+        except ImportError:
+            from batch import unique_batch_filename
+        request["filename_prefix"] = unique_batch_filename(request["filename_prefix"], index)
+        from helpers.queue_adapter import enqueue_h3_image_request
+        qid = enqueue_h3_image_request(request, root=str(ROOT))
+        if not qid: return False
+        self.status.setText('Queued')
+        self.log(f'Queued H3 image batch job: {qid}')
+        return True
 
     def add_to_queue(self):
         if self.busy:

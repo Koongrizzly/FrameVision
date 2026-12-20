@@ -801,6 +801,11 @@ try:
             buttons.addWidget(self.use_queue)
             buttons.addStretch(1)
             buttons.addWidget(self.generate_btn)
+            try:
+                from helpers.batch import add_image_batch_button
+            except ImportError:
+                from batch import add_image_batch_button
+            self.prompt_batch_button = add_image_batch_button(buttons, self, self._submit_prompt_batch, title="Chroma batch", ready=lambda: self.generate_btn.isEnabled())
             buttons.addWidget(self.download_btn)
             buttons.addWidget(self.open_btn)
 
@@ -915,6 +920,19 @@ try:
                 _QMessageBox.warning(self, "Missing environment", "Run the Chroma optional install first.")
                 return
             self.run_process([str(py), str(Path(__file__).resolve()), "--download-only"])
+
+        def _submit_prompt_batch(self, prompt, source, index, total):
+            if not env_python().exists():
+                raise RuntimeError("Run the Chroma optional install first.")
+            data = self.collect_settings()
+            data["prompt"] = prompt
+            data["use_queue"] = True
+            from helpers.queue_adapter import enqueue_chroma_generate
+            job_path = enqueue_chroma_generate(data)
+            if not job_path: return False
+            self.output_path.setText(str(job_path))
+            self.status.setText(self.status_text() + "\nQueued Chroma job: " + str(job_path))
+            return True
 
         def generate(self) -> None:
             py = env_python()

@@ -572,8 +572,8 @@ def _theme_row(page: QWidget, main_window: QWidget) -> QWidget:
     h.addWidget(box)
     h.addWidget(btn)
     h.addWidget(safe_btn)
-    studio_btn = QPushButton("Theme studio")
-    studio_btn.setToolTip("Preview themes and configure optional workspace backgrounds without applying a global theme.")
+    studio_btn = QPushButton("Wallpaper")
+    studio_btn.setToolTip("Choose or remove one wallpaper for the whole application.")
     def open_studio():
         from helpers.personalization import show_dialog
         show_dialog(main_window, box)

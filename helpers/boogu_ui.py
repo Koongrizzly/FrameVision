@@ -433,6 +433,11 @@ class BooguUI(QWidget):
         self.n_generate.setToolTip("Run sd-cli with the Create tab settings. Button stays visible while the form scrolls.")
         self.n_generate.clicked.connect(lambda: self.generate("normal"))
         self.normal_tab.bottom_layout.addWidget(self.n_generate, 0)
+        try:
+            from helpers.batch import add_image_batch_button
+        except ImportError:
+            from batch import add_image_batch_button
+        self.prompt_batch_button = add_image_batch_button(self.normal_tab.bottom_layout, self, lambda p, f, i, n: self._submit_prompt_batch("normal", p, f, i, n), allow_files=False, title='Boogu Image batch', ready=lambda: self.process is None)
 
     def build_edit_tab(self) -> None:
         form = self.make_form_group("Instruction edit", self.edit_tab)
@@ -523,6 +528,11 @@ class BooguUI(QWidget):
         self.e_generate.setToolTip("Run sd-cli with the Edit tab settings. Button stays visible while the form scrolls.")
         self.e_generate.clicked.connect(lambda: self.generate("edit"))
         self.edit_tab.bottom_layout.addWidget(self.e_generate, 0)
+        try:
+            from helpers.batch import add_image_batch_button
+        except ImportError:
+            from batch import add_image_batch_button
+        self.prompt_batch_button = add_image_batch_button(self.edit_tab.bottom_layout, self, lambda p, f, i, n: self._submit_prompt_batch("edit", p, f, i, n), allow_files=True, title='Boogu Edit batch', ready=lambda: self.process is None)
 
     def build_settings_tab(self) -> None:
         paths_form = self.make_form_group("Paths", self.settings_tab)
@@ -936,11 +946,12 @@ class BooguUI(QWidget):
         except Exception:
             pass
 
-    def build_command(self, mode: str) -> List[str]:
+    def build_command(self, mode: str, prompt_override=None, source_override=None, batch_index=None) -> List[str]:
         self.pull_ui_to_config()
         p = self.config["paths"]
         rt = self.config["runtime"]
-        section = self.config["normal"] if mode == "normal" else self.config["edit"]
+        section = dict(self.config["normal"] if mode == "normal" else self.config["edit"])
+        if prompt_override is not None: section["prompt"] = prompt_override
 
         sd_cli = rel_or_abs(p["sd_cli"])
         model = rel_or_abs(p["turbo_model"] if mode == "normal" else p["edit_model"])
@@ -948,8 +959,10 @@ class BooguUI(QWidget):
         llm = rel_or_abs(p["llm"])
         out_dir = rel_or_abs(p["normal_output_subfolder"] if mode == "normal" else p["edit_output_subfolder"])
         out_dir.mkdir(parents=True, exist_ok=True)
-        output = out_dir / f"boogu_{mode}_{now_stamp()}_%03d.png"
-        preview = out_dir / f"boogu_{mode}_{now_stamp()}_preview.png"
+        stamp = now_stamp()
+        if batch_index is not None: stamp += f"_b{batch_index:03d}_{datetime.now().strftime('%f')}"
+        output = out_dir / f"boogu_{mode}_{stamp}_%03d.png"
+        preview = out_dir / f"boogu_{mode}_{stamp}_preview.png"
 
         cmd = [
             str(sd_cli),
@@ -981,7 +994,7 @@ class BooguUI(QWidget):
             llm_vision = rel_or_abs(p["llm_vision"])
             cmd += ["--llm_vision", str(llm_vision)]
             cmd += ["--img-cfg-scale", str(section["img_cfg_scale"]), "--strength", str(section["strength"])]
-            for ref in self.reference_images:
+            for ref in ([source_override] if source_override is not None else self.reference_images):
                 cmd += ["--ref-image", str(Path(ref))]
             if section.get("increase_ref_index"):
                 cmd.append("--increase-ref-index")
@@ -1015,7 +1028,7 @@ class BooguUI(QWidget):
 
         return cmd
 
-    def validate_command(self, mode: str, cmd: List[str]) -> bool:
+    def validate_command(self, mode: str, cmd: List[str], refs_override=None) -> bool:
         missing = []
         for i, token in enumerate(cmd):
             if token in {"--diffusion-model", "--llm", "--vae", "--llm_vision"} and i + 1 < len(cmd):
@@ -1025,7 +1038,7 @@ class BooguUI(QWidget):
         sd = Path(cmd[0])
         if not sd.exists():
             missing.insert(0, f"sd-cli: {sd}")
-        if mode == "edit" and not self.reference_images:
+        if mode == "edit" and not (self.reference_images if refs_override is None else refs_override):
             missing.append("reference image: add at least one image in the Edit tab")
         if missing:
             QMessageBox.warning(self, "Boogu Image", "Missing required files:\n\n" + "\n".join(missing))
@@ -1033,6 +1046,30 @@ class BooguUI(QWidget):
             for item in missing:
                 self.log(f"  {item}")
             return False
+        return True
+
+    def _submit_prompt_batch(self, mode, prompt, source, index, total):
+        cmd = self.build_command(mode, prompt, source, index)
+        refs = [source] if source is not None else self.reference_images
+        if not self.validate_command(mode, cmd, refs): return False
+        section = self.config["normal" if mode == "normal" else "edit"]
+        text = section.get("prompt", "") if prompt is None else prompt
+        if not text.strip(): raise ValueError("Enter a prompt.")
+        if mode == "edit" and any(not Path(p).is_file() for p in refs):
+            raise ValueError("A reference image is missing.")
+        paths = self.config.get("paths", {})
+        out_key = "normal_output_subfolder" if mode == "normal" else "edit_output_subfolder"
+        out_dir = rel_or_abs(paths.get(out_key, "output/images/boogu" if mode == "normal" else "output/edits/boogu"))
+        from helpers import queue_adapter as qa
+        result = qa.enqueue_boogu_generate({
+            "mode": mode, "cmd": cmd, "ffmpeg_cmd": cmd, "cwd": str(APP_ROOT),
+            "output_dir": str(out_dir), "scan_dir": str(out_dir), "scan_ext": ".png",
+            "prompt": text, "width": section.get("width", 1024), "height": section.get("height", 1024),
+            "steps": section.get("steps", 4), "seed": section.get("seed", -1),
+            "label": "Boogu Image " + ("edit" if mode == "edit" else "create"),
+        })
+        if result is False: return False
+        self.log("Added Boogu Image batch job to FrameVision queue.")
         return True
 
     def generate(self, mode: str) -> None:

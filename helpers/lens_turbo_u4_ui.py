@@ -1176,6 +1176,11 @@ class LensTurboWindow(QMainWindow):
         self.stop_btn.clicked.connect(self.stop_generation)
         self.open_output_btn.clicked.connect(self.view_results)
         buttons_layout.addWidget(self.generate_btn)
+        try:
+            from helpers.batch import add_image_batch_button
+        except ImportError:
+            from batch import add_image_batch_button
+        self.prompt_batch_button = add_image_batch_button(buttons_layout, self, self._submit_prompt_batch, allow_files=False, title='Lens Turbo U4 batch', ready=lambda: not self.worker, label='Prompt batch…')
         buttons_layout.addWidget(self.stop_btn)
         buttons_layout.addWidget(self.open_output_btn)
         gen_outer_layout.addWidget(buttons, 0)
@@ -2255,6 +2260,17 @@ class LensTurboWindow(QMainWindow):
         self.refresh_queue_views()
         if not self.worker:
             self.start_next_job()
+
+    def _submit_prompt_batch(self, prompt, source, index, total):
+        from helpers.queue_adapter import enqueue_lens_turbo_u4
+        seed_text = self.seed_edit.text().strip()
+        seed = random.randint(0, 2**31 - 1) if self.seed_random_btn.isChecked() or not seed_text else int(seed_text)
+        params = self.gather_params(seed)
+        params["prompt"] = prompt
+        job = {"prompt": prompt, "seed": seed, "params": params, "output_dir": params.get("output_dir"), "run_now": False}
+        ok = bool(enqueue_lens_turbo_u4(job))
+        if ok: self.status_label.setText("Added Lens batch job to FrameVision queue")
+        return ok
 
     def enqueue_framevision_jobs(self, prompt: str, base_seed: int | None, random_seed_enabled: bool, batch_jobs: int) -> None:
         try:

@@ -344,6 +344,11 @@ class Ideogram46Widget(W.QWidget):
             buttons.addWidget(b)
         outer.addLayout(buttons)
         self.generate.clicked.connect(self.run_generation)
+        try:
+            from helpers.batch import add_image_batch_button
+        except ImportError:
+            from batch import add_image_batch_button
+        self.prompt_batch_button = add_image_batch_button(buttons, self, self._submit_prompt_batch, allow_files=lambda: self.mode.currentIndex() == 1, title='Ideogram 4.6 batch', ready=lambda: not self.proc)
         self.queue_button.clicked.connect(self.queue_generation)
         self.cancel.clicked.connect(self.stop)
         self.open_folder.clicked.connect(self.open_output)
@@ -691,8 +696,8 @@ class Ideogram46Widget(W.QWidget):
     def _current_mode_name(self) -> str:
         return "edit" if self.mode.currentIndex() == 1 else "generate"
 
-    def _validate_inputs(self, require_install: bool = True):
-        prompt = self.prompt.toPlainText().strip()
+    def _validate_inputs(self, require_install: bool = True, prompt_override=None, source_override=None, update_seed=True):
+        prompt = self.prompt.toPlainText().strip() if prompt_override is None else prompt_override
         q = self.quant.currentText()
         n, s = QUANTS[q]
         model = MODEL / n
@@ -707,7 +712,7 @@ class Ideogram46Widget(W.QWidget):
             W.QMessageBox.warning(self, "Install required", "Use Verify Install in Settings to install the selected model and runtime.")
             return None
 
-        refs = self.reference_paths() if self.mode.currentIndex() == 1 else []
+        refs = ([source_override] if source_override is not None else self.reference_paths()) if self.mode.currentIndex() == 1 else []
         if self.mode.currentIndex() == 1 and (not refs or not all(Path(p).is_file() for p in refs)):
             W.QMessageBox.warning(self, "References required", "Add valid reference images.")
             return None
@@ -728,7 +733,7 @@ class Ideogram46Widget(W.QWidget):
             return None
 
         seed = random.randint(0, 2_147_483_647) if self.random.isChecked() else self.seed.value()
-        self.seed.setValue(seed)
+        if update_seed: self.seed.setValue(seed)
         return {
             'prompt': prompt,
             'mode': self._current_mode_name(),
@@ -749,6 +754,15 @@ class Ideogram46Widget(W.QWidget):
             'aspect_preset': self.aspect_preset.currentText(),
             'resolution_preset': self.resolution_preset.currentText(),
         }
+
+    def _submit_prompt_batch(self, prompt, source, index, total):
+        settings = self._validate_inputs(prompt_override=prompt, source_override=source, update_seed=False)
+        if not settings: return False
+        from helpers.queue_adapter import enqueue_ideogram46_generate
+        job_path = enqueue_ideogram46_generate(settings, priority=610)
+        if not job_path: return False
+        self.status.setText(f"Queued Ideogram 4.6 job: {job_path}")
+        return True
 
     def queue_generation(self):
         if self.proc:

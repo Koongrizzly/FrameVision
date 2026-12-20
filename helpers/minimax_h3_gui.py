@@ -1,5 +1,5 @@
 from __future__ import annotations
-import json, os, sys, subprocess, time, socket, urllib.request, re, uuid, html, shutil, hashlib, tempfile, threading, zipfile, importlib.util
+import json, os, sys, subprocess, time, socket, urllib.request, re, uuid, html, shutil, hashlib, tempfile, threading, zipfile, importlib.util, copy, math
 import urllib.parse
 from datetime import datetime
 from pathlib import Path
@@ -38,7 +38,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit, QLineEdit, QFileDialog, QMessageBox, QTabWidget, QScrollArea,
     QCheckBox, QListWidget, QListWidgetItem, QFrame, QTreeWidget, QTreeWidgetItem,
     QHeaderView, QMenu, QSplitter, QSlider, QProgressBar, QGraphicsView, QGraphicsScene,
-    QDialog, QDialogButtonBox, QAbstractItemView, QLayout, QSizePolicy, QInputDialog
+    QDialog, QDialogButtonBox, QAbstractItemView, QLayout, QSizePolicy, QInputDialog, QProgressDialog
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1111,6 +1111,274 @@ class SupportedCheckpointDialog(QDialog):
             self.accept()
 
 
+class BatchBuilderDialog(QDialog):
+    def __init__(self, parent, save_folder, queue_callback):
+        super().__init__(parent)
+        self.setWindowTitle('Create MiniMax H3 batch')
+        self.resize(1050, 760)
+        self.save_folder = Path(save_folder)
+        self.queue_callback = queue_callback
+        self.jobs = [{'name':'clip_001','prompt':''}]
+        self.current = 0
+        self._loading = False
+        root = QVBoxLayout(self)
+        split = QSplitter(Qt.Orientation.Horizontal)
+        left = QWidget(); ll = QVBoxLayout(left)
+        ll.addWidget(QLabel('Clips'))
+        self.job_list = QListWidget(); self.job_list.setMinimumWidth(195)
+        ll.addWidget(self.job_list)
+        buttons = QHBoxLayout()
+        add = QPushButton('+ Add prompt'); add.clicked.connect(self.add_job)
+        remove = QPushButton('Remove'); remove.clicked.connect(self.remove_job)
+        buttons.addWidget(add); buttons.addWidget(remove); ll.addLayout(buttons)
+        ordering = QHBoxLayout()
+        up = QPushButton('Up'); down = QPushButton('Down')
+        up.clicked.connect(lambda: self.move_job(-1)); down.clicked.connect(lambda: self.move_job(1))
+        ordering.addWidget(up); ordering.addWidget(down); ll.addLayout(ordering)
+        split.addWidget(left)
+        scroll = QScrollArea(); scroll.setWidgetResizable(True)
+        content = QWidget(); form = QFormLayout(content)
+        self.name = QLineEdit(); self.name.setPlaceholderText('Optional filename')
+        form.addRow('Clip name', self.name)
+        self.mode = QComboBox()
+        self.mode.addItem('Use current', None)
+        for label, value in (('Text to video (T2VA)', 't2va'), ('Image / Continue Video (FL2VA)', 'fl2va'), ('Reference to video (Ref2VA)', 'ref2va')):
+            self.mode.addItem(label, value)
+        form.addRow('Mode', self.mode)
+        self.inherit_references = QCheckBox('Reuse current media inputs for this clip')
+        self.inherit_references.setToolTip('Otherwise unspecified references, RefMods and continuation inputs are cleared for this clip.')
+        form.addRow('', self.inherit_references)
+        self.prompt = QPlainTextEdit(); self.prompt.setPlaceholderText('Enter the full generation prompt')
+        self.prompt.setMinimumHeight(175)
+        form.addRow('Prompt', self.prompt)
+        self.resolution = QComboBox()
+        self.resolution.addItems(['Use current', *RESOLUTION_PRESETS, *WIDESCREEN_21_9_PRESETS])
+        form.addRow('Resolution', self.resolution)
+        self.frames = QSpinBox(); self.frames.setRange(0, 2385)
+        self.frames.setSpecialValueText('Use current'); self.frames.setSingleStep(17)
+        form.addRow('Frames', self.frames)
+        self.steps = QSpinBox(); self.steps.setRange(0, 100); self.steps.setSpecialValueText('Use current')
+        form.addRow('Steps', self.steps)
+        self.seed = QSpinBox(); self.seed.setRange(-2, 98_999_999)
+        self.seed.setSpecialValueText('Use current')
+        self.seed.setToolTip('-2 = inherit; -1 = random seed')
+        form.addRow('Seed', self.seed)
+        self.cfg = QLineEdit(); self.cfg.setPlaceholderText('Use current')
+        self.shift = QLineEdit(); self.shift.setPlaceholderText('Use current')
+        self.audio_shift = QLineEdit(); self.audio_shift.setPlaceholderText('Use current')
+        form.addRow('CFG',self.cfg); form.addRow('Shift',self.shift); form.addRow('Audio shift',self.audio_shift)
+        self.sampler = QLineEdit(); self.sampler.setPlaceholderText('Use current')
+        self.scheduler = QLineEdit(); self.scheduler.setPlaceholderText('Use current')
+        form.addRow('Sampler',self.sampler); form.addRow('Scheduler',self.scheduler)
+        self.single_paths = {}
+        for key, label, filt in (
+                ('first', 'First frame (FL2VA)', 'Images (*.png *.jpg *.jpeg *.webp *.bmp)'),
+                ('last', 'Last frame (FL2VA)', 'Images (*.png *.jpg *.jpeg *.webp *.bmp)'),
+                ('continue_video', 'Continue video (FL2VA)', 'Videos (*.mp4 *.mov *.mkv *.webm *.avi)')):
+            row = QWidget(); layout = QHBoxLayout(row); layout.setContentsMargins(0,0,0,0)
+            edit = QLineEdit(); edit.setPlaceholderText('Optional path')
+            browse = QPushButton('Browse…')
+            browse.clicked.connect(lambda _checked=False, e=edit, f=filt: self.browse_single(e, f))
+            layout.addWidget(edit, 1); layout.addWidget(browse)
+            form.addRow(label, row); self.single_paths[key] = edit
+        self.paths = {}
+        for key, label, filter_str in (
+            ('ref_images','Reference images (ordered)','Images (*.png *.jpg *.jpeg *.webp *.bmp)'),
+            ('ref_videos','Reference videos (ordered)','Videos (*.mp4 *.mov *.mkv *.webm *.avi)'),
+            ('ref_audios','Reference audio (ordered)','Audio (*.wav *.mp3 *.flac *.ogg *.m4a)'),
+            ('refmods','RefMods (ordered)','RefMods (*.safetensors *.pt *.pth)'),
+            ('refpacks','RefPacks (ordered)','Native RefPacks (*.safetensors *.json)')):
+            row = QWidget(); layout = QVBoxLayout(row); layout.setContentsMargins(0,0,0,0)
+            edit = QPlainTextEdit(); edit.setPlaceholderText('None — one path per line')
+            edit.setMaximumHeight(67)
+            browse = QPushButton('Add files...'); browse.clicked.connect(lambda _checked=False, k=key, f=filter_str: self.browse(k,f))
+            layout.addWidget(edit); layout.addWidget(browse)
+            form.addRow(label,row); self.paths[key] = edit
+        self.exact_audio = QCheckBox('Use reference audio as exact output source')
+        self.qwen_refmod = QCheckBox('Enable RefMod Qwen vision')
+        form.addRow('',self.exact_audio); form.addRow('',self.qwen_refmod)
+        self.extra = QPlainTextEdit(); self.extra.setMaximumHeight(80)
+        self.extra.setPlaceholderText('Optional additional JSON settings: {"loras": [], "audio_subjects": [0]}')
+        form.addRow('Advanced overrides (JSON)',self.extra)
+        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
+        scroll.setWidget(content); split.addWidget(scroll); split.setStretchFactor(1,3)
+        self.wheel_filter = NoWheelFilter(self)
+        for widget in content.findChildren(QWidget):
+            if isinstance(widget, (QComboBox, QSpinBox, QDoubleSpinBox)):
+                widget.installEventFilter(self.wheel_filter)
+        root.addWidget(split)
+        footer = QHBoxLayout()
+        save = QPushButton('Save JSON...'); save.clicked.connect(self.save_json)
+        queue = QPushButton('Add batch to queue'); queue.clicked.connect(self.queue_jobs)
+        close = QPushButton('Close'); close.clicked.connect(self.reject)
+        footer.addStretch(); footer.addWidget(save); footer.addWidget(queue); footer.addWidget(close)
+        root.addLayout(footer)
+        self.job_list.currentRowChanged.connect(self.change_job)
+        self._refresh_list(); self._load(0)
+
+    def browse(self, key, filt):
+        files, _ = QFileDialog.getOpenFileNames(self,'Add reference files',str(self.save_folder.parent.parent),filt)
+        if files:
+            edit=self.paths[key]
+            previous=edit.toPlainText().strip()
+            edit.setPlainText((previous+'\n' if previous else '')+'\n'.join(files))
+
+    def browse_single(self, edit, filt):
+        selected, _ = QFileDialog.getOpenFileName(self, 'Select media', str(ROOT), filt)
+        if selected:
+            edit.setText(selected)
+
+    def _collect(self):
+        spec = {'prompt':self.prompt.toPlainText().strip()}
+        if self.mode.currentData() is not None: spec['mode'] = self.mode.currentData()
+        if self.inherit_references.isChecked(): spec['inherit_references'] = True
+        for key, edit in self.single_paths.items():
+            if edit.text().strip(): spec[key] = edit.text().strip().strip('"')
+        if self.name.text().strip(): spec['name']=self.name.text().strip()
+        if self.resolution.currentIndex(): spec['resolution']=self.resolution.currentText()
+        if self.frames.value(): spec['frames']=self.frames.value()
+        if self.steps.value(): spec['steps']=self.steps.value()
+        if self.seed.value() != -2: spec['seed']=self.seed.value()
+        for key,widget in [('cfg',self.cfg),('shift',self.shift),('audio_shift',self.audio_shift)]:
+            if widget.text().strip(): spec[key]=float(widget.text().strip())
+        for key,widget in [('sampler',self.sampler),('scheduler',self.scheduler)]:
+            if widget.text().strip(): spec[key]=widget.text().strip()
+        for key,widget in self.paths.items():
+            paths=[p.strip().strip('"') for p in widget.toPlainText().splitlines() if p.strip()]
+            if paths: spec[key]=paths
+        if self.exact_audio.isChecked(): spec['lock_source_audio']=True
+        if self.qwen_refmod.isChecked(): spec['refmod_qwen_vision']=True
+        if self.extra.toPlainText().strip():
+            extra=json.loads(self.extra.toPlainText())
+            if not isinstance(extra,dict): raise ValueError('Advanced overrides must be a JSON object.')
+            overlap=set(extra)&set(spec)
+            if overlap: raise ValueError('Duplicate advanced setting: '+', '.join(sorted(overlap)))
+            spec.update(extra)
+        return spec
+
+    def _store(self):
+        if not self._loading and 0<=self.current<len(self.jobs):
+            self.jobs[self.current]=self._collect()
+
+    def _load(self, index):
+        self._loading=True
+        try:
+            spec=self.jobs[index]
+            self.name.setText(spec.get('name',''))
+            self.mode.setCurrentIndex(max(0, self.mode.findData(spec.get('mode'))))
+            self.inherit_references.setChecked(bool(spec.get('inherit_references', False)))
+            for key, edit in self.single_paths.items(): edit.setText(spec.get(key, ''))
+            self.prompt.setPlainText(spec.get('prompt',''))
+            res=spec.get('resolution','Use current'); i=self.resolution.findText(str(res))
+            self.resolution.setCurrentIndex(max(0,i))
+            self.frames.setValue(int(spec.get('frames',0)))
+            self.steps.setValue(int(spec.get('steps',0)))
+            self.seed.setValue(int(spec.get('seed',-2)))
+            for k,w in [('cfg',self.cfg),('shift',self.shift),('audio_shift',self.audio_shift),
+                        ('sampler',self.sampler),('scheduler',self.scheduler)]:
+                w.setText(str(spec[k]) if k in spec else '')
+            for k,w in self.paths.items(): w.setPlainText('\n'.join(spec.get(k,[])))
+            self.exact_audio.setChecked(bool(spec.get('lock_source_audio',False)))
+            self.qwen_refmod.setChecked(bool(spec.get('refmod_qwen_vision',False)))
+            core={'prompt','mode','name','resolution','frames','steps','seed','cfg','shift','audio_shift',
+                  'sampler','scheduler','ref_images','ref_videos','ref_audios','refmods',
+                  'lock_source_audio','refmod_qwen_vision','refpacks','first','last','continue_video','inherit_references'}
+            extra={k:v for k,v in spec.items() if k not in core}
+            self.extra.setPlainText(json.dumps(extra,indent=2) if extra else '')
+            self.current=index; self.job_list.setCurrentRow(index)
+        finally: self._loading=False
+
+    def _refresh_list(self):
+        self.job_list.blockSignals(True); self.job_list.clear()
+        for index,job in enumerate(self.jobs,1):
+            self.job_list.addItem(f'{index:03d}  {job.get("name") or job.get("prompt", "")[:24] or "New prompt"}')
+        self.job_list.setCurrentRow(self.current)
+        self.job_list.blockSignals(False)
+
+    def change_job(self,index):
+        if self._loading or index<0 or index==self.current: return
+        try: self._store()
+        except Exception as e:
+            QMessageBox.warning(self,'Invalid setting',str(e)); self._refresh_list(); return
+        self._load(index); self._refresh_list()
+
+    def add_job(self):
+        try: self._store()
+        except Exception as e: QMessageBox.warning(self,'Invalid setting',str(e)); return
+        used = {job.get('name') for job in self.jobs}
+        n = len(self.jobs)+1
+        while f'clip_{n:03d}' in used: n += 1
+        self.jobs.append({'name':f'clip_{n:03d}','prompt':''})
+        self._load(len(self.jobs)-1); self._refresh_list(); self.prompt.setFocus()
+
+    def remove_job(self):
+        if len(self.jobs)==1:
+            QMessageBox.information(self,'Batch','At least one prompt is required.'); return
+        self.jobs.pop(self.current); self._load(min(self.current,len(self.jobs)-1)); self._refresh_list()
+
+    def move_job(self,direction):
+        try: self._store()
+        except Exception as e: QMessageBox.warning(self,'Invalid setting',str(e)); return
+        other=self.current+direction
+        if not 0<=other<len(self.jobs): return
+        self.jobs[self.current],self.jobs[other]=self.jobs[other],self.jobs[self.current]
+        self._load(other); self._refresh_list()
+
+    def _validated(self):
+        self._store()
+        result=[]
+        for index,spec in enumerate(self.jobs,1):
+            from runtime.minimax_batch_import import normalize_spec
+            entry=copy.deepcopy(spec)
+            normalize_spec(entry,index)
+            # Editor paths are relative to the app root. Export absolute paths
+            # so reopening a saved file under presets/setsave doesn't shift them.
+            def absolute(value):
+                if not value: return value
+                p = Path(value).expanduser()
+                return str(p if p.is_absolute() else (ROOT / p).resolve())
+            for key in ('ref_images','ref_videos','ref_audios','refmods','refpacks'):
+                if key in entry: entry[key] = [absolute(p) for p in entry[key]]
+            for key in ('first','last','continue_video','output_folder','fl2va_model','ref2va_model','hybrid_model','text_encoder_model','video_vae_model','audio_vae_model'):
+                if key in entry: entry[key] = absolute(entry[key])
+            if isinstance(entry.get('loras'), list):
+                for lora in entry['loras']:
+                    if isinstance(lora, dict) and 'path' in lora: lora['path'] = absolute(lora['path'])
+            result.append(entry)
+        return result
+
+    def save_json(self):
+        try: jobs=self._validated()
+        except Exception as e: QMessageBox.warning(self,'Batch validation',str(e)); return
+        self.save_folder.mkdir(parents=True,exist_ok=True)
+        filename,ok=QInputDialog.getText(self,'Save batch JSON','File name (presets/setsave):', text='minimax_batch.json')
+        if not ok or not filename.strip(): return
+        filename=Path(filename.strip()).name
+        if not filename.lower().endswith('.json'): filename += '.json'
+        path=self.save_folder/filename
+        if path.exists() and QMessageBox.question(self,'Overwrite batch',f'Replace {filename}?',
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes: return
+        try:
+            path.write_text(json.dumps(jobs,indent=2,ensure_ascii=False)+'\n',encoding='utf-8')
+            QMessageBox.information(self,'Batch saved',f'Saved {len(jobs)} prompts to:\n{path}')
+        except Exception as e: QMessageBox.warning(self,'Save failed',str(e))
+
+    def queue_jobs(self):
+        try: jobs=self._validated()
+        except Exception as e: QMessageBox.warning(self,'Batch validation',str(e)); return
+        # The callback applies the current GUI settings to all jobs and performs
+        # the normal native generator validation and queue submission.
+        added = self.queue_callback(jobs)
+        if added == len(jobs):
+            self.accept()
+        elif added:
+            self.jobs = self.jobs[added:]
+            self.current = 0
+            self._load(0)
+            self._refresh_list()
+
+
 class MainWindow(QMainWindow):
     update_check_finished = Signal(object)
     update_check_failed = Signal(object)
@@ -1329,7 +1597,7 @@ class MainWindow(QMainWindow):
         self.gen = QPushButton("Generate"); self.gen.setObjectName("primary"); self.gen.clicked.connect(self._main_generate_action)
         self.cancel = QPushButton("Cancel"); self.cancel.clicked.connect(self.cancel_job); self.cancel.setEnabled(False)
         val = QPushButton("Validate install"); val.clicked.connect(self.validate_install)
-        self.install_minimax = QPushButton("Install MiniMax H3 model & repo")
+        self.install_minimax = QPushButton("Install / Repair MiniMax H3")
         self.install_minimax.clicked.connect(self._start_minimax_bootstrap)
         self.install_minimax_progress = QProgressBar()
         self.install_minimax_progress.setRange(0, 0)
@@ -1449,7 +1717,15 @@ class MainWindow(QMainWindow):
 
         pg = QGroupBox("Prompt"); pgl = QVBoxLayout(pg)
         self.prompt = QPlainTextEdit(); self.prompt.setPlaceholderText("Describe the full MiniMax H3 video, including sound/dialogue/music directions when wanted."); self.prompt.setMinimumHeight(150)
-        insert_desc = QPushButton("Insert subject descriptions"); insert_desc.clicked.connect(self._insert_subject_descriptions); pgl.addWidget(insert_desc)
+        batch_row = QHBoxLayout()
+        self.import_batch_button = QPushButton("Import TXT / JSON batch…")
+        self.import_batch_button.setToolTip("Import numbered prompts or structured MiniMax jobs. Uses the current Generate tab settings unless overridden.")
+        self.import_batch_button.clicked.connect(self._import_generation_batch)
+        self.create_batch_button = QPushButton("Create batch…")
+        self.create_batch_button.clicked.connect(self._create_generation_batch)
+        insert_desc = QPushButton("Insert subject descriptions"); insert_desc.clicked.connect(self._insert_subject_descriptions)
+        batch_row.addWidget(self.import_batch_button); batch_row.addWidget(self.create_batch_button); batch_row.addWidget(insert_desc)
+        pgl.addLayout(batch_row)
         pgl.addWidget(self.prompt); v.addWidget(pg)
 
         self.fl_group = QGroupBox("FL2VA visual conditioning"); fl = QFormLayout(self.fl_group)
@@ -3006,9 +3282,10 @@ class MainWindow(QMainWindow):
         v.addWidget(self.play_result_queue_player)
 
         self.auto_update_enabled = QCheckBox("Auto update app")
-        self.auto_update_enabled.setChecked(True)
+        self.auto_update_enabled.setChecked(False)
+        self.auto_update_enabled.setEnabled(False)
         self.auto_update_enabled.setToolTip(
-            "When enabled, checks for application updates 10 seconds after startup."
+            "Disabled in FrameVision: use FrameVision updates and the dedicated MiniMax backend installer."
         )
         v.addWidget(self.auto_update_enabled)
 
@@ -3573,7 +3850,7 @@ class MainWindow(QMainWindow):
             "loras": [{"path": row.path(), "strength": strength.value()} for row, strength in self.lora_rows],
         }
 
-    def apply_settings(self, d):
+    def apply_settings(self, d, *, strict=False):
         try:
             self.inference_engine.setCurrentIndex(1 if d.get("inference_engine", 0)==1 else 0)
             self.tela_spark.setChecked(bool(d.get("tela_spark",True)))
@@ -3615,7 +3892,7 @@ class MainWindow(QMainWindow):
             self.extended_logging.setChecked(bool(d.get("extended_logging", False)))
             self.tile_debugging.setChecked(bool(d.get("tile_debugging", False)))
             self.system_hud_toggle.setChecked(False if self._embedded else bool(d.get("system_hud", True)))
-            self.auto_update_enabled.setChecked(bool(d.get("auto_update_enabled", True)))
+            self.auto_update_enabled.setChecked(False)
             # In embedded/FrameVision mode the MiniMax font-size control is
             # intentionally disabled and hidden, so do not restore a standalone
             # font override from settings.
@@ -3666,9 +3943,11 @@ class MainWindow(QMainWindow):
                 row.edit.setText(str(item.get("path", ""))); strength.setValue(float(item.get("strength", 1.0)))
         except Exception as e:
             self.append_log(f"Preset warning: {e}\n")
+            if strict: raise
         self._sync_resolution(); self._sync_mode()
 
     def save_last(self):
+        if getattr(self, "_batch_submitting", False): return
         PRESET_DIR.mkdir(parents=True, exist_ok=True); (PRESET_DIR / "minimax_h3_gui_last.json").write_text(json.dumps(self.settings_dict(), indent=2), encoding="utf-8")
 
     def _connect_acceleration_persistence(self):
@@ -3710,6 +3989,7 @@ class MainWindow(QMainWindow):
         }
 
     def _save_lora_state(self, *args):
+        if getattr(self, "_batch_submitting", False): return
         try:
             PRESET_DIR.mkdir(parents=True, exist_ok=True)
             LORA_STATE_FILE.write_text(json.dumps(self._lora_state_dict(), indent=2), encoding="utf-8")
@@ -4175,14 +4455,22 @@ class MainWindow(QMainWindow):
             if value: args += [flag, value]
         return args
 
+    def _minimax_missing_backend_files(self):
+        manifest = ROOT / "presets" / "extra_env" / "minimax_h3_vendor_manifest.json"
+        required = ["presets/extra_env/install_minimax_h3_vendor.py",
+                    "helpers/generate.py", "helpers/generate_ref.py", "helpers/refpacks.py",
+                    "runtime/headless_h3.py", "runtime/sample_worker.py", "runtime/sample_worker_ref.py",
+                    "runtime/refmod_support/core.py", "runtime/validate_install.py", "runtime/validate_models.py"]
+        try:
+            required.extend(json.loads(manifest.read_text(encoding="utf-8"))["files"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return [str(manifest)]
+        return [name for name in required if not (ROOT / name).is_file()]
+
     def _minimax_bootstrap_ready(self):
-        # Require the repo runtime/vendor plus the MiniMax model folder.  This
-        # covers both fresh installs and damaged/partially deleted installations.
-        return (
-            (ROOT / "runtime").is_dir()
-            and (ROOT / "vendor").is_dir()
-            and (ROOT / "models" / "minimax_h3").is_dir()
-        )
+        return (PYTHON.is_file()
+                and (ROOT / "models" / "minimax_h3").is_dir()
+                and not self._minimax_missing_backend_files())
 
     def _refresh_bootstrap_button(self):
         if not hasattr(self, "install_minimax"):
@@ -4199,7 +4487,7 @@ class MainWindow(QMainWindow):
         ready = self._minimax_bootstrap_ready()
         self.install_minimax.setVisible(not ready)
         self.install_minimax.setEnabled(not ready)
-        self.install_minimax.setText("Install MiniMax H3 model & repo")
+        self.install_minimax.setText("Install / Repair MiniMax H3")
         self.install_minimax_progress.setVisible(False)
 
     def _set_bootstrap_stage(self, text):
@@ -4224,6 +4512,11 @@ class MainWindow(QMainWindow):
                 f"The FrameVision MiniMax installer was not found:\n\n{installer}",
             )
             return
+        missing_local = [name for name in self._minimax_missing_backend_files() if not name.startswith("vendor/")]
+        if missing_local:
+            QMessageBox.critical(self, "FrameVision files missing",
+                "Restore these files from your FrameVision release, not GrizzlyMax:\n" + "\n".join(missing_local))
+            return
         self._bootstrap_running = True
         self._bootstrap_log = LOG_DIR / "minimax_h3_install.log"
         try:
@@ -4233,81 +4526,13 @@ class MainWindow(QMainWindow):
             self._bootstrap_install_failed(f"Cannot create installer log: {exc}")
             return
         self._refresh_bootstrap_button()
-        self._set_bootstrap_stage("Downloading MiniMax H3 repository…")
+        self._set_bootstrap_stage("Checking MiniMax H3 backend installation…")
         threading.Thread(target=self._bootstrap_repo_worker, daemon=True).start()
 
-    @staticmethod
-    def _bootstrap_repo_rel_allowed(rel: str) -> bool:
-        rel = str(rel).replace("\\", "/").lstrip("/")
-        if not rel or rel.endswith("/"):
-            return False
-        low = rel.lower()
-        # BeatSyncFX is maintained independently by FrameVision.
-        if low.split("/", 1)[0] in {"beatsyncfx", "beatsyncfx_fv"}:
-            return False
-        # Never touch FrameVision's imported MiniMax helper/queue integration.
-        if low == "helpers" or low.startswith("helpers/"):
-            return False
-        if low.startswith("runtime/fv_tela/") or low=="presets/extra_env/install_tela.bat":
-            return False
-        # Standalone launch/document/install files do not belong in FrameVision root.
-        if "/" not in rel and low in {"readme.md", "start.bat", "install.bat"}:
-            return False
-        # Keep FrameVision's relocated/non-interactive wrapper installer intact.
-        if low in {"presets/extra_env/install.bat", "presets/extra_env/install_mmh3.bat", "runtime/validate_models.py"}:
-            return False
-        if "__pycache__" in {part.lower() for part in rel.split("/")} or low.endswith((".pyc", ".pyo")):
-            return False
-        return True
-
     def _bootstrap_repo_worker(self):
-        temp_dir = None
-        try:
-            temp_dir = Path(tempfile.mkdtemp(prefix="framevision_minimax_h3_"))
-            zip_path = temp_dir / "repo.zip"
-            req = urllib.request.Request(
-                APP_UPDATE_ZIP,
-                headers={
-                    "User-Agent": "FrameVision-MiniMax-H3-Installer/1.0",
-                    "Accept": "application/vnd.github+json",
-                },
-            )
-            with urllib.request.urlopen(req, timeout=90) as response, zip_path.open("wb") as out:
-                shutil.copyfileobj(response, out, length=1024 * 1024)
-
-            extract_dir = temp_dir / "extract"
-            extract_dir.mkdir(parents=True, exist_ok=True)
-            with zipfile.ZipFile(zip_path, "r") as zf:
-                zf.extractall(extract_dir, members=[
-                    member for member in zf.infolist()
-                    if len(member.filename.replace("\\", "/").split("/")) < 2
-                    or member.filename.replace("\\", "/").split("/")[1].lower()
-                    not in {"beatsyncfx", "beatsyncfx_fv"}
-                ])
-            roots = [x for x in extract_dir.iterdir() if x.is_dir()]
-            if len(roots) != 1:
-                raise RuntimeError("Unexpected GitHub repository ZIP layout.")
-            source_root = roots[0]
-
-            copied = 0
-            for src in source_root.rglob("*"):
-                if not src.is_file():
-                    continue
-                rel = src.relative_to(source_root).as_posix()
-                if not self._bootstrap_repo_rel_allowed(rel):
-                    continue
-                dst = ROOT / Path(rel)
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                tmp = dst.with_name(dst.name + ".minimax_install_tmp")
-                shutil.copy2(src, tmp)
-                os.replace(tmp, dst)
-                copied += 1
-            self.bootstrap_repo_finished.emit({"copied": copied})
-        except Exception as exc:
-            self.bootstrap_failed.emit(f"Repository setup failed: {type(exc).__name__}: {exc}")
-        finally:
-            if temp_dir is not None:
-                shutil.rmtree(temp_dir, ignore_errors=True)
+        # The FrameVision installer now fetches only the pinned vendor backend.
+        # Never copy any standalone app files over FrameVision.
+        self.bootstrap_repo_finished.emit({"copied": 0})
 
     def _bootstrap_repo_ready(self, payload):
         if not self._bootstrap_running:
@@ -4319,7 +4544,12 @@ class MainWindow(QMainWindow):
         self._bootstrap_stage = "environment"
         proc.setWorkingDirectory(str(ROOT))
         proc.setProgram("cmd.exe")
-        proc.setArguments(["/d", "/c", str(installer)])
+        missing = self._minimax_missing_backend_files()
+        self._bootstrap_vendor_only = (PYTHON.is_file() and bool(missing)
+            and all(name.startswith("vendor/") for name in missing)
+            and (ROOT / "models" / "minimax_h3").is_dir())
+        proc.setArguments(["/d", "/c", str(installer)] +
+                          (["--repair-vendor"] if self._bootstrap_vendor_only else []))
         env = QProcessEnvironment.systemEnvironment()
         env.insert("MINIMAX_H3_GUI_INSTALL", "1")
         proc.setProcessEnvironment(env)
@@ -4359,6 +4589,13 @@ class MainWindow(QMainWindow):
             return
         if not PYTHON.is_file():
             self._bootstrap_install_failed(f"Environment installer finished, but Python was not found at:\n{PYTHON}")
+            return
+        if getattr(self, "_bootstrap_vendor_only", False):
+            self._bootstrap_running = False
+            self._bootstrap_stage = ""
+            self._set_bootstrap_stage("MiniMax H3 Comfy backend repaired")
+            self._refresh_bootstrap_button()
+            self.validate_install()
             return
         self._set_bootstrap_stage("Verifying MiniMax H3 runtime before downloads…")
         proc = QProcess(self)
@@ -4438,7 +4675,7 @@ print("FRAMEVISION_MINIMAX_ALL_DOWNLOADS_COMPLETE", flush=True)
         if hasattr(self, "install_minimax"):
             self.install_minimax.setVisible(True)
             self.install_minimax.setEnabled(True)
-            self.install_minimax.setText("Install MiniMax H3 model & repo")
+            self.install_minimax.setText("Install / Repair MiniMax H3")
             self.install_minimax_progress.setVisible(False)
         log_path = getattr(self, "_bootstrap_log", LOG_DIR / "minimax_h3_install.log")
         try:
@@ -4481,12 +4718,18 @@ print("FRAMEVISION_MINIMAX_ALL_DOWNLOADS_COMPLETE", flush=True)
         return h.hexdigest()
 
     def _startup_update_check(self):
+        if not self.auto_update_enabled.isEnabled():
+            return
         if getattr(self, "_closing", False):
             return
         if hasattr(self, "auto_update_enabled") and self.auto_update_enabled.isChecked():
             self._check_for_updates(manual=False)
 
     def _check_for_updates(self, manual=False):
+        if not self.auto_update_enabled.isEnabled():
+            if manual:
+                QMessageBox.information(self, "MiniMax H3", "Standalone updates are disabled in FrameVision. Use Install / Repair MiniMax H3 for the backend.")
+            return
         if self._update_check_running:
             if manual:
                 QMessageBox.information(self, "Application update", "An update check is already running.")
@@ -4685,6 +4928,13 @@ print("FRAMEVISION_MINIMAX_ALL_DOWNLOADS_COMPLETE", flush=True)
             return
         if not PYTHON.is_file():
             self.status.setText("Environment missing")
+            self._refresh_bootstrap_button()
+            return
+        missing = self._minimax_missing_backend_files()
+        if missing:
+            self.status.setText("MiniMax Comfy backend files missing — Install / Repair")
+            self.append_log("Missing MiniMax backend files: " + ", ".join(missing[:8]) + "\n")
+            self._refresh_bootstrap_button()
             return
         self.status.setText("Validating…")
         args = ["-m", "runtime.validate_models", "--install-check"] + self.model_override_args()
@@ -4733,6 +4983,10 @@ print("FRAMEVISION_MINIMAX_ALL_DOWNLOADS_COMPLETE", flush=True)
         GGUF/llama-server or Ollama model cannot quietly keep several GiB of VRAM
         occupied when video generation begins. Failures are non-fatal but are logged.
         """
+        if getattr(self, "_batch_submitting", False):
+            if getattr(self, "_batch_builder_unloaded", False):
+                return
+            self._batch_builder_unloaded = True
         if not self.builder_port or not self._builder_status_on_port(self.builder_port):
             return
         base = f"http://127.0.0.1:{int(self.builder_port)}"
@@ -5242,6 +5496,340 @@ print("FRAMEVISION_MINIMAX_ALL_DOWNLOADS_COMPLETE", flush=True)
                 self._tela_install_proc = None; self.gen.setEnabled(True); self.status.setText("Tela installer could not start"); p.deleteLater()
         p.readyReadStandardOutput.connect(drain); p.finished.connect(finish); p.errorOccurred.connect(failed); p.start()
 
+    def _create_generation_batch(self):
+        if getattr(self, "_batch_submitting", False):
+            return
+        BatchBuilderDialog(self, PRESET_DIR, self._queue_created_generation_batch).exec()
+
+    def _queue_created_generation_batch(self, specs):
+        return self._queue_generation_batch_specs(specs, ROOT)
+
+    def _import_generation_batch(self):
+        if getattr(self, "_batch_submitting", False):
+            return
+        history = PRESET_DIR / "minimax_batch_history.json"
+        start = str(PRESET_DIR if PRESET_DIR.is_dir() else ROOT)
+        try:
+            previous = json.loads(history.read_text(encoding="utf-8")).get("folder", "")
+            if previous and Path(previous).is_dir():
+                start = previous
+        except Exception:
+            pass
+        selected, _ = QFileDialog.getOpenFileName(self, "Import generation batch", start,
+                                                  "Batch files (*.txt *.json)")
+        if not selected:
+            return
+        try:
+            from runtime.minimax_batch_import import parse_file
+            specs = parse_file(selected)
+        except Exception as exc:
+            QMessageBox.warning(self, "Batch import failed", str(exc))
+            return
+        try:
+            PRESET_DIR.mkdir(parents=True, exist_ok=True)
+            history.write_text(json.dumps({"folder": str(Path(selected).parent)}, indent=2), encoding="utf-8")
+        except OSError:
+            pass
+        self._queue_generation_batch_specs(specs, Path(selected).parent)
+
+    def _batch_resolution_settings(self, spec, settings):
+        # Resolve against FrameVision's *current* preset tables (not old GrizzlyMax sizes).
+        resolution = spec.get("resolution")
+        width, height = spec.get("width"), spec.get("height")
+        if resolution is not None:
+            value = str(resolution).lower().replace(" ", "").replace("×", "x")
+            shortcuts = {"320p": (576, 320), "384p": (736, 384), "448p": (832, 448),
+                         "480p": (832, 480), "544p": (960, 544), "576p": (1024, 576),
+                         "640p": (1152, 640), "704p": (1280, 704), "720p": (1280, 704),
+                         "768p": (1344, 768), "896p": (1600, 896), "1080p": (1920, 1088)}
+            if width is not None or height is not None:
+                raise ValueError("Choose resolution or width/height, not both.")
+            if resolution in RESOLUTION_PRESETS:
+                settings["resolution"] = resolution
+                return
+            if resolution in WIDESCREEN_21_9_PRESETS:
+                settings.update(aspect="21:9", widescreen_quality=resolution)
+                return
+            if value in shortcuts:
+                # A quality label preserves the inherited aspect ratio.
+                for name, dims in RESOLUTION_PRESETS.items():
+                    if dims["16:9"] == shortcuts[value]:
+                        if settings["aspect"] == "21:9":
+                            raise ValueError("Choose a 21:9 resolution preset or specify a different aspect.")
+                        settings["resolution"] = name
+                        return
+            elif re.fullmatch(r"\d+x\d+", value):
+                width, height = map(int, value.split("x"))
+                # 1280x720 is the GUI's label for the native 1280x704 preset.
+                if (width, height) == (1280, 720):
+                    width, height = 1280, 704
+            else:
+                raise ValueError(f"Unsupported resolution: {resolution}")
+        if width is None and height is None:
+            return
+        if type(width) is not int or type(height) is not int:
+            raise ValueError("Both width and height must be integers.")
+        for name, dims in RESOLUTION_PRESETS.items():
+            for aspect, size in dims.items():
+                if size == (width, height):
+                    settings.update(resolution=name, aspect=aspect)
+                    return
+        for name, size in WIDESCREEN_21_9_PRESETS.items():
+            if size == (width, height):
+                settings.update(aspect="21:9", widescreen_quality=name)
+                return
+        raise ValueError(f"Resolution {width} x {height} is not an H3 preset.")
+
+    def _prepare_generation_batch(self, specs, source_dir, snapshot=None):
+        """Freeze one baseline; prepare the entire import before submitting jobs."""
+        from runtime.minimax_batch_import import normalize_spec
+        snapshot = copy.deepcopy(self.settings_dict() if snapshot is None else snapshot)
+        prepared, notes = [], []
+        source_dir = Path(source_dir)
+        meta = {"name", "width", "height", "resolution", "audio_subject",
+                "audio_subjects", "inherit_references"}
+        media_lists = {"ref_images": 9, "ref_videos": 3, "ref_audios": 3, "refmods": 8, "refpacks": 25}
+        media_scalars = ("first", "last", "continue_video")
+        media_flags = ("lock_source_audio", "refmod_qwen_vision", "t2va_use_refmods",
+                       "continue_last_result", "glue_results", "continue_audio_memory")
+        path_fields = (*media_scalars, "output_folder", "hybrid_model", "fl2va_model",
+                       "ref2va_model", "text_encoder_model", "video_vae_model", "audio_vae_model")
+
+        def resolve(value):
+            if not isinstance(value, str):
+                raise ValueError("Expected a text file path.")
+            if not value:
+                return ""
+            p = Path(value).expanduser()
+            return str(p if p.is_absolute() else (source_dir / p).resolve())
+
+        for index, raw in enumerate(specs, 1):
+            try:
+                spec = normalize_spec(copy.deepcopy(raw), index)
+                settings = copy.deepcopy(snapshot)
+                if not spec.get("inherit_references", False):
+                    # Structured production jobs must not accidentally pick up stale input.
+                    for key in media_lists:
+                        settings[key] = []
+                    for key in media_scalars:
+                        settings[key] = ""
+                    for key in media_flags:
+                        settings[key] = False
+                    settings["ref_audio_subjects"] = [0, 0, 0]
+                for key, value in spec.items():
+                    if key in meta:
+                        continue
+                    if key not in snapshot:
+                        raise ValueError(f"{key} is not supported by this FrameVision version.")
+                    if isinstance(snapshot[key], bool) and type(value) is not bool:
+                        raise ValueError(f"{key} must be a JSON boolean.")
+                    if key == "mode":
+                        if isinstance(value, str):
+                            value = {"t2va": 0, "text2va": 0, "text to video": 0, "fl2va": 1,
+                                     "image to video": 1, "ref2va": 2, "reference to video": 2,
+                                     "text to video (t2va)": 0, "image / continue video (fl2va)": 1,
+                                     "reference to video (ref2va)": 2}.get(value.strip().lower(), value)
+                        if type(value) is not int or value not in (0, 1, 2):
+                            raise ValueError("Invalid mode; use t2va, fl2va or ref2va.")
+                    elif key == "inference_engine":
+                        if isinstance(value, str):
+                            value = {"tela": 1, "comfy": 0, "python": 0, "comfy / python": 0,
+                                     "tela — native cuda": 1}.get(value.strip().lower(), value)
+                        if type(value) is not int or value not in (0, 1):
+                            raise ValueError("Invalid inference_engine; use Tela or Comfy.")
+                    elif key in media_lists:
+                        value = [resolve(p) for p in value]
+                    elif key in path_fields:
+                        value = resolve(value)
+                    elif isinstance(snapshot[key], int) and not isinstance(snapshot[key], bool):
+                        if type(value) is not int:
+                            raise ValueError(f"{key} must be an integer.")
+                    elif isinstance(snapshot[key], float):
+                        if type(value) not in (int, float) or not math.isfinite(value):
+                            raise ValueError(f"{key} must be a finite number.")
+                    elif isinstance(snapshot[key], str) and not isinstance(value, str):
+                        raise ValueError(f"{key} must be text.")
+                    settings[key] = value
+
+                if "name" in spec and "output_name" not in spec:
+                    if not isinstance(spec["name"], str):
+                        raise ValueError("name must be text.")
+                    settings["output_name"] = spec["name"]
+                if settings["aspect"] not in ("16:9", "9:16", "1:1", "21:9"):
+                    raise ValueError("Unsupported aspect ratio.")
+                self._batch_resolution_settings(spec, settings)
+                if settings["widescreen_quality"] not in WIDESCREEN_21_9_PRESETS:
+                    raise ValueError("Unsupported widescreen quality.")
+                requested = settings["frames"]
+                if type(requested) is not int or not 1 <= requested <= EXPERIMENTAL_FRAME_MAX:
+                    raise ValueError(f"frames must be between 1 and {EXPERIMENTAL_FRAME_MAX}.")
+                if "frames" in spec and requested > NORMAL_FRAME_MAX and "experimental_long_duration" not in spec:
+                    settings["experimental_long_duration"] = True
+                if requested > NORMAL_FRAME_MAX and not settings["experimental_long_duration"]:
+                    raise ValueError("Long frame count requires experimental_long_duration.")
+                presets = EXPERIMENTAL_FRAME_PRESETS if settings["experimental_long_duration"] else FRAME_PRESETS
+                settings["frames"] = min(presets, key=lambda n: (abs(n-requested), n))
+                if settings["frames"] != requested:
+                    notes.append(f"{index}: {requested} → {settings['frames']} frames")
+                for key, widget in (("steps", self.steps), ("seed", self.seed), ("cfg", self.cfg),
+                                    ("shift", self.shift), ("audio_shift", self.audio_shift)):
+                    if not widget.minimum() <= settings[key] <= widget.maximum():
+                        raise ValueError(f"{key} outside {widget.minimum()}–{widget.maximum()}.")
+                if settings["sampler"] not in SAMPLERS or settings["scheduler"] not in SCHEDULERS + (["native"] if settings["inference_engine"] == 1 else []):
+                    raise ValueError("Unsupported sampler or scheduler.")
+                if settings["ref_size"] not in ("match", "max"):
+                    raise ValueError("ref_size must be match or max.")
+                if settings["taomate_scale"] not in (2, 3, 4):
+                    raise ValueError("taomate_scale must be 2, 3 or 4.")
+                if settings["continue_context_frames"] not in (22, 39, 56, 73, 90, 107):
+                    raise ValueError("Unsupported continuation context frame count.")
+                subjects = ([spec["audio_subject"]] if "audio_subject" in spec else
+                            spec.get("audio_subjects", [0, 0, 0] if "ref_audios" in spec else settings["ref_audio_subjects"]))
+                if len(subjects) > 3 or any(type(n) is not int or not 0 <= n <= 9 for n in subjects):
+                    raise ValueError("Audio subject mapping accepts up to 3 integers from 0 to 9.")
+                settings["ref_audio_subjects"] = list(subjects) + [0] * (3-len(subjects))
+                for key, limit in media_lists.items():
+                    if len(settings[key]) > limit:
+                        raise ValueError(f"{key} accepts at most {limit} files.")
+                if "loras" in spec:
+                    loras = spec["loras"]
+                    if not isinstance(loras, list) or len(loras) > len(self.lora_rows):
+                        raise ValueError("Invalid LoRA list or too many LoRAs.")
+                    resolved = []
+                    for lora in loras:
+                        if not isinstance(lora, dict) or set(lora) - {"path", "strength"} or "path" not in lora:
+                            raise ValueError("Each LoRA requires a path and optional strength.")
+                        strength = lora.get("strength", 1.0)
+                        if type(strength) not in (int, float) or not math.isfinite(strength) or not -10 <= strength <= 10:
+                            raise ValueError("Invalid LoRA strength.")
+                        resolved.append({"path": resolve(lora["path"]), "strength": float(strength)})
+                    settings["loras"] = resolved + [{"path": "", "strength": 1.0}] * (len(self.lora_rows)-len(resolved))
+                for lora in settings["loras"]:
+                    if lora["path"] and lora["strength"] != 0 and not Path(lora["path"]).is_file():
+                        raise ValueError(f"Missing LoRA: {lora['path']}")
+                mode = settings["mode"]
+                if mode == 1:
+                    if not any(settings[k] for k in (*media_scalars, "continue_last_result")):
+                        raise ValueError("FL2VA needs a first/last image or continuation.")
+                    if settings["continue_video"] and settings["continue_last_result"]:
+                        raise ValueError("Choose one continuation source.")
+                    if settings["first"] and (settings["continue_video"] or settings["continue_last_result"]):
+                        raise ValueError("First frame conflicts with continuation.")
+                    if settings["glue_results"] and not (settings["continue_video"] or settings["continue_last_result"]):
+                        raise ValueError("Glue requires continuation.")
+                    for key in media_scalars:
+                        if settings[key] and not Path(settings[key]).is_file():
+                            raise ValueError(f"Missing {key}: {settings[key]}")
+                if mode == 2:
+                    if not any(settings[key] for key in media_lists):
+                        raise ValueError("Ref2VA needs at least one reference image/video/audio, RefMod or RefPack.")
+                    if settings["refmods"] and any(settings[k] for k in ("ref_images", "ref_videos", "ref_audios", "refpacks")):
+                        raise ValueError("Do not mix RefMods with normal references or RefPacks.")
+                    if settings["refpacks"] and settings["ref_videos"]:
+                        raise ValueError("RefPacks cannot be combined with raw reference videos.")
+                    if settings["lock_source_audio"] and not settings["ref_audios"]:
+                        raise ValueError("Exact source audio requires Audio 1.")
+                if mode == 0 and settings["t2va_use_refmods"] and not settings["refmods"]:
+                    raise ValueError("T2VA RefMods enabled without references.")
+                active_lists = media_lists if mode == 2 else ("refmods",) if mode == 0 and settings["t2va_use_refmods"] else ()
+                for key in active_lists:
+                    for p in settings[key]:
+                        if not Path(p).is_file():
+                            raise ValueError(f"Missing {key}: {p}")
+                if settings["inference_engine"] == 1:
+                    if not self._framevision_queue_mode():
+                        raise ValueError("Tela requires the shared FrameVision queue.")
+                    if settings["sampler"] != "euler" or settings["scheduler"] not in ("simple", "beta", "native"):
+                        raise ValueError("Tela requires Euler with Simple, Beta or Native scheduler.")
+                    if settings["frames"] > NORMAL_FRAME_MAX:
+                        raise ValueError("Tela supports at most 719 frames in this release.")
+                    if mode == 1 and (settings["continue_video"] or settings["continue_last_result"] or settings["glue_results"]):
+                        raise ValueError("Tela continuation/glue is not supported.")
+                    if mode == 0 and settings["t2va_use_refmods"] or mode == 2 and (settings["refmods"] or settings["refpacks"] or settings["lock_source_audio"] or any(settings["ref_audio_subjects"][:len(settings["ref_audios"])])):
+                        raise ValueError("This reference/voice configuration requires Comfy/Python.")
+                prepared.append(settings)
+            except Exception as exc:
+                raise ValueError(f"Job {index}: {exc}") from exc
+        if not prepared:
+            raise ValueError("Batch is empty.")
+        return snapshot, prepared, notes
+
+    def _queue_generation_batch_specs(self, specs, source_dir):
+        if getattr(self, "_batch_submitting", False):
+            return 0
+        try:
+            snapshot, prepared, notes = self._prepare_generation_batch(specs, source_dir)
+        except Exception as exc:
+            QMessageBox.warning(self, "Batch import failed", str(exc))
+            return 0
+        summary = (f"Add {len(prepared)} generation jobs to the current queue?\n\n"
+                   "Missing generation settings inherit the current GUI. Structured jobs clear "
+                   "unspecified media inputs; numbered prompt lists reuse current inputs.")
+        if notes:
+            summary += "\n\nFrame normalization:\n" + "\n".join(notes[:10])
+            if len(notes) > 10:
+                summary += f"\n... and {len(notes)-10} more"
+        if QMessageBox.question(self, "Import batch", summary,
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes) != QMessageBox.StandardButton.Yes:
+            return 0
+        added = 0
+        failure = ""
+        progress = QProgressDialog("Preparing jobs…", "Stop adding jobs", 0, len(prepared),
+                                   QApplication.activeModalWidget() or self)
+        progress.setWindowModality(Qt.WindowModality.ApplicationModal)
+        progress.setMinimumDuration(0)
+        progress.setAutoClose(False)
+        progress.setAutoReset(False)
+        self._batch_submitting = True
+        self._batch_builder_unloaded = False
+        try:
+            for index, settings in enumerate(prepared, 1):
+                progress.setLabelText(f"Preparing job {index} of {len(prepared)}…")
+                progress.setValue(added)
+                if progress.wasCanceled():
+                    failure = "Stopped by user."
+                    break
+                self.apply_settings(settings, strict=True)
+                # Catch clamped/unsupported GUI settings instead of submitting a different job.
+                actual = self.settings_dict()
+                for key, value in settings.items():
+                    if key not in actual or key == "loras" or key == "output_name":
+                        continue
+                    if actual[key] != value:
+                        raise ValueError(f"Job {index}: {key} could not be applied ({value!r} → {actual[key]!r}).")
+                if actual["loras"] != settings["loras"]:
+                    raise ValueError(f"Job {index}: LoRA settings could not be applied.")
+                if not self.generate():
+                    failure = "Generation was not accepted. Check the preceding message."
+                    break
+                added += 1
+        except Exception as exc:
+            failure = str(exc)
+        finally:
+            restored = False
+            try:
+                self.apply_settings(snapshot, strict=True)
+                restored = True
+            except Exception as exc:
+                failure += f"\nCould not fully restore GUI settings: {exc}"
+            finally:
+                self._batch_submitting = False
+                self._batch_builder_unloaded = False
+                progress.close()
+            if restored:
+                try:
+                    self.save_last()
+                    self._save_lora_state()
+                except Exception as exc:
+                    failure += f"\nCould not save restored settings: {exc}"
+        self.status.setText(f"Added {added} of {len(prepared)} batch jobs")
+        if added != len(prepared) or failure:
+            QMessageBox.warning(self, "Batch incomplete",
+                f"Queued {added} of {len(prepared)} jobs.\n{failure}\n"
+                "Already queued jobs were kept. Retry only the remaining jobs.")
+        return added
+
     def _generate_tela(self):
         try:
             if not self._framevision_queue_mode(): raise ValueError("Tela integration is currently available in FrameVision's shared queue only.")
@@ -5363,15 +5951,22 @@ print("FRAMEVISION_MINIMAX_ALL_DOWNLOADS_COMPLETE", flush=True)
                 qid=self._enqueue_framevision_minimax_job(job)
             self.save_last()
             self.status.setText(f"{'MiniMax + TaoMate' if use_taomate else 'Tela'} job added to FrameVision queue ({qid}, {frames} frames)")
+            return True
         except Exception as exc:
             QMessageBox.warning(self,"Tela generation",str(exc))
 
     def generate(self):
         if self.inference_engine.currentIndex() == 1:
-            self._generate_tela(); return
+            return self._generate_tela()
         prompt=self.prompt.toPlainText().strip()
         if not prompt: QMessageBox.warning(self,"Prompt required","Enter a prompt before adding the job to the queue."); return
         if not PYTHON.is_file(): QMessageBox.critical(self,"Environment missing",f"Missing {PYTHON}"); return
+        missing = self._minimax_missing_backend_files()
+        if missing:
+            self._refresh_bootstrap_button()
+            QMessageBox.warning(self, "MiniMax H3 backend missing",
+                                "Use Install / Repair MiniMax H3. Missing files include:\n" + "\n".join(missing[:8]))
+            return
         mode=self.mode.currentIndex()
         hybrid_checkpoint = ""
         if self.use_hybrid_model.isChecked():
@@ -5544,9 +6139,10 @@ print("FRAMEVISION_MINIMAX_ALL_DOWNLOADS_COMPLETE", flush=True)
                 return
             self.save_last()
             self.status.setText(f"MiniMax job added to FrameVision queue ({qid})")
-            return
+            return True
         self.queue_jobs.append(job); self.save_last(); self._save_queue_state(); self._refresh_queue_views(); self.status.setText("Job added to queue")
         self._start_next_pending()
+        return True
 
     def _apply_lanczos_scale_2x(self, output_path):
         """Replace a completed MiniMax MP4 with a 2× Lanczos-scaled copy."""
