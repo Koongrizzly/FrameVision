@@ -10,7 +10,7 @@ MODELS = {'Q4_K_M': ('ideogram_4.6-Q4_K_M.gguf', 5_800_000_000), 'Q8_0': ('ideog
 SHARED = {'qwen3-vl-8b-instruct-q4_k_m.gguf': 1024**3, 'flux2-vae.safetensors': 50*1024**2}
 
 def paths(root):
-    return root/'models'/'ideogram4_gguf', root/'runtime'/'fv_sdcpp'/'ideogram46'
+    return root/'models'/'ideogram4_gguf', root/'presets'/'bin'
 
 def valid(path, minimum, magic=None):
     try:
@@ -28,9 +28,7 @@ def model_ok(folder, quant):
     return valid(folder/name,size,b'GGUF')
 
 def runtime_ok(folder):
-    try:
-        return (folder/'release.txt').read_text().strip()==RELEASE and (folder/'sd-cli.exe').is_file() and any(folder.glob('cudart*.dll')) and probe(folder)
-    except OSError: return False
+    return (folder/'sd-cli.exe').is_file() and probe(folder)
 
 def probe(folder):
     try:
@@ -77,32 +75,13 @@ def download(url, dest, minimum, magic=None):
             time.sleep(2)
 
 def install_runtime(folder):
-    if runtime_ok(folder): log('[skip] compatible CUDA runtime'); return
-    folder.parent.mkdir(parents=True,exist_ok=True)
-    cache=folder.parent/'ideogram46_downloads'; cache.mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=folder.parent,prefix='ideogram46_stage_') as td:
-        stage=Path(td)/'runtime'; stage.mkdir()
-        for asset in ASSETS:
-            archive=cache/asset
-            download(f'https://github.com/leejet/stable-diffusion.cpp/releases/download/{RELEASE}/{asset}',archive,10*1024**2,b'PK')
-            with zipfile.ZipFile(archive) as z:
-                for info in z.infolist():
-                    if info.is_dir(): continue
-                    name=Path(info.filename.replace('\\','/')).name
-                    if not name or ':' in name or name in ('.','..'): raise RuntimeError('Invalid ZIP entry')
-                    with z.open(info) as src,(stage/name).open('wb') as dst: shutil.copyfileobj(src,dst)
-        if not probe(stage): raise RuntimeError('New sd-cli cannot start; check NVIDIA driver and CUDA DLLs')
-        (stage/'release.txt').write_text(RELEASE)
-        if not runtime_ok(stage): raise RuntimeError('CUDA runtime validation failed')
-        backup=folder.with_name(folder.name+'.backup')
-        if backup.exists(): shutil.rmtree(backup)
-        if folder.exists(): folder.rename(backup)
-        try: stage.rename(folder)
-        except Exception:
-            if backup.exists(): backup.rename(folder)
-            raise
-        if backup.exists(): shutil.rmtree(backup)
-    shutil.rmtree(cache,ignore_errors=True)
+    import sys
+    from pathlib import Path
+    root = Path(ROOT).resolve()
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+    from runtime.sdcli_tools import ensure_sdcli
+    return ensure_sdcli(root, required_flags=('--llm',))
 
 def install(quants):
     folder, runtime=paths(ROOT)
@@ -137,7 +116,7 @@ def main():
         quants=a.quant or choose()
         if not quants: return 0
         # Windows kernel lock releases automatically even when the process crashes.
-        lock=ROOT/'runtime'/'fv_sdcpp'/'ideogram46.install.lock'; lock.parent.mkdir(parents=True,exist_ok=True)
+        lock=ROOT/'presets'/'bin'/'ideogram46.install.lock'; lock.parent.mkdir(parents=True,exist_ok=True)
         with lock.open('a+b') as f:
             if os.name=='nt':
                 import msvcrt

@@ -1143,20 +1143,12 @@ def _install_gguf(args: argparse.Namespace, root: Path, target: Path) -> int:
     sdcpp_meta = None
     sdcpp_ok = True
 
-    # Shared sd-cli/dlls: if already installed, don't download again.
-    if _sdcli_present(shared_bin):
-        log("[zimage-gguf] sdcpp already present in shared bin; skipping download")
-    else:
-        try:
-            latest = json.loads(http_get(SDCPP_LATEST_API).decode("utf-8", errors="replace"))
-            want_cuda = _nvidia_present()
-            log(f"[zimage-gguf] NVIDIA detected: {want_cuda}")
-            sdcpp_meta = _select_and_install_sdcpp(latest, want_cuda=want_cuda, tmp=tmp, bin_dir=shared_bin)
-        except Exception as e:
-            sdcpp_ok = False
-            log(f"[zimage-gguf] WARN: GGUF backend (sd-cli.exe) could not be installed: {e}")
-            _print_sdcpp_requirements_hint()
-            # Continue anyway: model files can still be downloaded.
+    # All image installers share one release-aware, driver-compatible binary bundle.
+    import sys
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+    from runtime.sdcli_tools import ensure_sdcli
+    ensure_sdcli(root, log=log)
 
     # Record exactly which sd-cli.exe binary was installed (important when using the moving 'latest' URL).
     if sdcpp_ok:

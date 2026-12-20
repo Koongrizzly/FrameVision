@@ -173,16 +173,13 @@ def extract_sd_cpp(zip_path: Path) -> None:
 
 
 def install_sd_cli(force: bool = True) -> None:
-    tag, name, url = latest_sd_cpp_cuda12_asset()
-    print(f"\nLatest stable-diffusion.cpp release: {tag}")
-    print(f"Selected asset: {name}")
-    PRESETS_BIN.mkdir(parents=True, exist_ok=True)
-    zip_path = PRESETS_BIN / name
-    if zip_path.exists() and not force:
-        extract_sd_cpp(zip_path)
-        return
-    download(url, zip_path, label=name)
-    extract_sd_cpp(zip_path)
+    import sys
+    from pathlib import Path
+    root = Path(APP_ROOT).resolve()
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+    from runtime.sdcli_tools import ensure_sdcli
+    return ensure_sdcli(root, required_flags=())
 
 
 def hf_file_url(repo_id: str, path: str) -> str:

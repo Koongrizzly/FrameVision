@@ -51,7 +51,7 @@ for %%I in ("%SCRIPT_DIR%..\..") do set "ROOT=%%~fI"
 set "MODELS_DIR=%ROOT%\models\Qwen-Image-2512 GGUF"
 
 
-set "BIN_DIR=%ROOT%\presets\bin\extra_sdcli"
+set "BIN_DIR=%ROOT%\presets\bin"
 
 
 set "DL_SCRIPT=%ROOT%\presets\extra_env\qwen2512_download.py"

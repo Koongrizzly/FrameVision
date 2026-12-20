@@ -195,31 +195,13 @@ def safe_extract_zip(zip_path: Path, extract_dir: Path) -> None:
 
 
 def install_sd_cli(bin_dir: Path, *, force: bool = True) -> None:
-    bin_dir.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="framevision_sdcpp_") as td:
-        tmp_dir = Path(td)
-        zip_path = tmp_dir / "sd-master-f3fd359-bin-win-cuda12-x64.zip"
-        url_download(SDCPP_ZIP_URL, zip_path, force=True, min_bytes=10 * 1024 * 1024)
-
-        extract_dir = tmp_dir / "extract"
-        print("[extract] stable-diffusion.cpp CUDA12 package")
-        safe_extract_zip(zip_path, extract_dir)
-
-        files = [p for p in extract_dir.rglob("*") if p.is_file()]
-        if not any(p.name.lower() == "sd-cli.exe" for p in files):
-            raise RuntimeError("The downloaded stable-diffusion.cpp zip did not contain sd-cli.exe")
-
-        copied = 0
-        for src in files:
-            # Put the runnable package flat in presets/bin. This matches how
-            # FrameVision already calls presets/bin/sd-cli.exe and keeps DLLs nearby.
-            dest = bin_dir / src.name
-            if dest.exists() and not force:
-                continue
-            shutil.copy2(src, dest)
-            copied += 1
-
-        print(f"[ok] copied {copied} stable-diffusion.cpp file(s) to {bin_dir}")
+    import sys
+    from pathlib import Path
+    root = Path(Path(__file__).resolve().parents[2]).resolve()
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+    from runtime.sdcli_tools import ensure_sdcli
+    return ensure_sdcli(root, required_flags=('--llm',))
 
     # Temporary directory removes the downloaded zip and extracted files here.
 

@@ -159,47 +159,14 @@ def _copy_sd_bundle(from_dir: Path, to_dir: Path) -> int:
 
 
 def ensure_sdcli_bundle(root: Path, progress: Optional[ProgressCb] = None, force: bool = False) -> Tuple[bool, List[Path]]:
-    """Ensure sd-cli.exe + runtime DLLs exist in both presets/bin and models/qwen2511gguf/bin.
-
-    Returns (installed, [target_dirs]).
-    """
-    presets_bin = _shared_sdcli_dir(root)
-    models_bin = _qwen2511_models_bin_dir(root)
-
-    need = force or (not _sdcli_present(presets_bin)) or (not _sdcli_present(models_bin))
-    if not need:
-        return (False, [presets_bin, models_bin])
-
-    cache_dir = (_models_root() / "_sdcpp_cache").resolve()
-    zip_path = cache_dir / SDCPP_ZIP_NAME
-    if force or not zip_path.exists():
-        _download_file(SDCPP_ZIP_URL, zip_path, progress=progress)
-
-    extract_dir = cache_dir / "extracted"
-    if force and extract_dir.exists():
-        shutil.rmtree(extract_dir, ignore_errors=True)
-    _extract_zip(zip_path, extract_dir)
-
-    # Find the folder that actually contains sd-cli.exe
-    cand = None
-    for d in [extract_dir] + [p for p in extract_dir.rglob("*") if p.is_dir()]:
-        if (d / "sd-cli.exe").exists():
-            cand = d
-            break
-    if cand is None:
-        raise RuntimeError(f"sd-cli.exe not found after extracting: {zip_path}")
-
-    c1 = _copy_sd_bundle(cand, presets_bin)
-    c2 = _copy_sd_bundle(cand, models_bin)
-
-    # Final sanity: ensure sd-cli.exe exists at least
-    if not (presets_bin / "sd-cli.exe").exists():
-        raise RuntimeError(f"sd-cli.exe still missing in {presets_bin}")
-    if not (models_bin / "sd-cli.exe").exists():
-        # copy direct if filtered copy skipped it (shouldn't)
-        shutil.copy2(presets_bin / "sd-cli.exe", models_bin / "sd-cli.exe")
-
-    return (True, [presets_bin, models_bin])
+    import sys
+    from pathlib import Path
+    root = Path(root).resolve()
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+    from runtime.sdcli_tools import ensure_sdcli
+    exe = ensure_sdcli(root, required_flags=('--llm',))
+    return True, [exe.parent]
 
 def _models_root() -> Path:
     return _project_root() / "models" / "qwen2511gguf"

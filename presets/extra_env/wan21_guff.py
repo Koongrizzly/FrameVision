@@ -128,7 +128,7 @@ def models_root(root: Path) -> Path:
 
 
 def sdcpp_root(root: Path) -> Path:
-    return root / ".wan21gguf_env" / "sdcpp"
+    return root / "presets" / "bin"
 
 
 def ensure_dirs(root: Path) -> None:
@@ -231,47 +231,13 @@ def pick_windows_asset(assets: List[dict]) -> Optional[Tuple[str, str]]:
 
 
 def ensure_sdcpp(root: Path) -> Path:
-    out_dir = sdcpp_root(root)
-    out_dir.mkdir(parents=True, exist_ok=True)
-
-    sdcli = None
-    for cand in ["sd-cli.exe", "bin/Release/sd-cli.exe", "bin\\Release\\sd-cli.exe"]:
-        p = out_dir / cand
-        if p.exists():
-            sdcli = p
-            break
-    if sdcli:
-        print(f"[OK] sd-cli already present: {sdcli}")
-        return sdcli
-
-    print("[DL] Fetching stable-diffusion.cpp latest release assets...")
-    assets = github_latest_release_assets("leejet", "stable-diffusion.cpp")
-    pick = pick_windows_asset(assets)
-    if not pick:
-        raise SystemExit("Could not find a suitable Windows build asset in latest release.")
-
-    name, url = pick
-    zip_path = out_dir / name
-    print(f"[DL] {name}")
-    _download_file(url, zip_path)
-
-    print("[EXTRACT] ...")
-    with zipfile.ZipFile(zip_path, "r") as zf:
-        zf.extractall(out_dir)
-
-    # Try locate sd-cli.exe
-    found = list(out_dir.rglob("sd-cli.exe"))
-    if not found:
-        raise SystemExit(f"Downloaded/extracted build but could not find sd-cli.exe under: {out_dir}")
-
-    sdcli = found[0]
-    # For convenience, place a copy at out_dir/sd-cli.exe
-    if sdcli.parent != out_dir:
-        shutil.copy2(sdcli, out_dir / "sd-cli.exe")
-        sdcli = out_dir / "sd-cli.exe"
-
-    print(f"[OK] sd-cli ready: {sdcli}")
-    return sdcli
+    import sys
+    from pathlib import Path
+    root = Path(root).resolve()
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+    from runtime.sdcli_tools import ensure_sdcli
+    return ensure_sdcli(root, required_flags=())
 
 
 # ------------------------------ Settings --------------------------------

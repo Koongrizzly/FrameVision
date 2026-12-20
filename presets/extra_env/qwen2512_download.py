@@ -240,120 +240,13 @@ def _candidate_assets(assets: list[dict], want: str) -> list[dict]:
 
 
 def ensure_sd_cli(bin_dir: Path, *, backend: str = "vulkan") -> None:
-    """
-    Install a *known-working* stable-diffusion.cpp Windows bundle into bin_dir.
-
-    We intentionally pin to the same CUDA12 bundle used by the Z-Image installer:
-      https://github.com/leejet/stable-diffusion.cpp/releases/download/master-445-860a78e/sd-master-860a78e-bin-win-cuda12-x64.zip
-
-    Reason: "latest" assets frequently change names/layout and may ship "mini" builds.
-    """
-    bin_dir.mkdir(parents=True, exist_ok=True)
-
-    sdcli = bin_dir / "sd-cli.exe"
-    sdexe = bin_dir / "sd.exe"
-    diffdll = bin_dir / "diffusers.dll"
-    stabledll = bin_dir / "stable-diffusion.dll"
-
-    # If it already exists and looks complete, keep it.
-    if sdcli.exists() and (diffdll.exists() or stabledll.exists()) and (sdexe.exists() or sdcli.exists()):
-        print(f"[QWEN2512] OK  sd-cli already present: {sdcli}")
-        return
-
-    # Download the pinned bundle (cache it under bin_dir).
-    bundle_url = "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-445-860a78e/sd-master-860a78e-bin-win-cuda12-x64.zip"
-    bundle_name = os.path.basename(bundle_url)
-    archive = bin_dir / bundle_name
-
-    print("[QWEN2512] Installing stable-diffusion.cpp pinned bundle…")
-    print(f"[QWEN2512] URL: {bundle_url}")
-    print(f"[QWEN2512] Target: {archive}")
-
-    # Always download if missing or suspiciously small (< 50MB). Prevents bad partial downloads.
-    need_dl = True
-    if archive.exists():
-        try:
-            if archive.stat().st_size > 50 * 1024 * 1024:
-                need_dl = False
-        except Exception:
-            need_dl = True
-
-    if need_dl:
-        _download_file(bundle_url, archive)
-    else:
-        gb = archive.stat().st_size / (1024**3)
-        print(f"[QWEN2512] OK  {bundle_name} already downloaded ({gb:.2f} GB)")
-
-    # Extract only relevant payload into bin_dir (flat), regardless of subfolders inside the zip.
-    import zipfile
-    extracted = 0
-    with zipfile.ZipFile(archive, "r") as z:
-        for info in z.infolist():
-            if info.is_dir():
-                continue
-            bn = os.path.basename(info.filename)
-            if not bn:
-                continue
-            low = bn.lower()
-
-            # Keep ONLY the runtime files we care about.
-            if low not in ("sd.exe", "sd-cli.exe", "diffusers.dll", "stable-diffusion.dll"):
-                continue
-
-            outp = bin_dir / bn
-            with z.open(info, "r") as src, open(outp, "wb") as dst:
-                shutil.copyfileobj(src, dst)
-            extracted += 1
-
-    if extracted == 0:
-        raise RuntimeError(f"Pinned sd bundle extracted 0 files. Unexpected zip layout: {archive.name}")
-
-    # Normalize naming differences.
-    if not diffdll.exists() and stabledll.exists():
-        # Some builds renamed the dll. FrameVision expects diffusers.dll, so provide it.
-        try:
-            shutil.copy2(stabledll, diffdll)
-            print("[QWEN2512] OK  Created diffusers.dll from stable-diffusion.dll")
-        except Exception as e:
-            raise RuntimeError(f"Failed to create diffusers.dll from stable-diffusion.dll: {e}")
-
-    # Ensure we have both exes (some builds may ship only one).
-    if not sdcli.exists() and sdexe.exists():
-        shutil.copy2(sdexe, sdcli)
-        print("[QWEN2512] OK  Created sd-cli.exe from sd.exe")
-    if not sdexe.exists() and sdcli.exists():
-        shutil.copy2(sdcli, sdexe)
-        print("[QWEN2512] OK  Created sd.exe from sd-cli.exe")
-
-    # Final validation.
-    if not sdcli.exists():
-        raise RuntimeError("sd-cli.exe is missing after extraction.")
-    if not sdexe.exists():
-        raise RuntimeError("sd.exe is missing after extraction.")
-    if not diffdll.exists():
-        raise RuntimeError("diffusers.dll is missing after extraction (and stable-diffusion.dll was not present).")
-
-    # Guard against mini/partial builds (tiny dll).
-    dll_size = diffdll.stat().st_size if diffdll.exists() else 0
-    if dll_size < 100 * 1024 * 1024:
-        raise RuntimeError(
-            f"Installed diffusers.dll looks too small ({dll_size/1024/1024:.1f} MB) — likely a mini/partial build. "
-            "Pinned bundle should provide a large CUDA build; if this persists, the download may be corrupted."
-        )
-
-    print(f"[QWEN2512] OK  Installed stable-diffusion.cpp files to: {bin_dir}")
-    print(f"[QWEN2512] OK  sd-cli: {sdcli}")
-    print(f"[QWEN2512] OK  sd.exe:  {sdexe}")
-    print(f"[QWEN2512] OK  dll:    {diffdll} ({dll_size/1024/1024:.0f} MB)")
-
-    # Cleanup: delete the downloaded archive after a successful extract + validation.
-    # This saves disk space; the installer can always re-download if needed.
-    try:
-        if archive.exists():
-            archive.unlink()
-            print(f"[QWEN2512] OK  Deleted downloaded archive: {archive.name}")
-    except Exception as e:
-        print(f"[QWEN2512] WARN  Could not delete archive {archive.name}: {e}")
+    import sys
+    from pathlib import Path
+    root = Path(Path(__file__).resolve().parents[2]).resolve()
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+    from runtime.sdcli_tools import ensure_sdcli
+    return ensure_sdcli(root, required_flags=('--llm',))
 
 def _print_quants() -> None:
     print("[QWEN2512] Available Qwen-Image-2512 quantizations (select with --qwen-quant):")
@@ -366,7 +259,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", required=True, help="FrameVision root path")
     ap.add_argument("--models-dir", required=True, help="Destination folder for GGUF/weights")
-    ap.add_argument("--bin-dir", default="", help="Destination folder for the Qwen-specific sd-cli.exe + DLLs (optional). Default: <root>/presets/bin/extra_sdcli")
+    ap.add_argument("--bin-dir", default="", help="Destination folder for the Shared sd-cli folder (legacy option; installation uses <root>/presets/bin)")
     ap.add_argument("--ensure-cli", action="store_true", help="(Legacy) Explicitly ensure sd-cli into bin-dir")
     ap.add_argument("--no-cli", action="store_true", help="Do not download sd-cli/dll (models only)")
     ap.add_argument(
@@ -431,9 +324,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     # NOTE: Optional-installs runner historically called this script without --ensure-cli.
     # We now ensure the CLI by default unless the caller explicitly requests --no-cli.
     if not args.no_cli:
-        # Default bin dir: <root>/presets/bin/extra_sdcli (Qwen-specific special sd-cli build)
-        bin_dir = Path(args.bin_dir).resolve() if args.bin_dir else (root / "presets" / "bin" / "extra_sdcli")
-        print(f"[QWEN2512] Extra sd-cli dir: {bin_dir}")
+        # Default bin dir: <root>/presets/bin (shared sd-cli build)
+        bin_dir = Path(args.bin_dir).resolve() if args.bin_dir else (root / "presets" / "bin")
+        print(f"[QWEN2512] Shared sd-cli dir: {bin_dir}")
         ensure_sd_cli(bin_dir, backend=args.cli_backend)
 
     print("[QWEN2512] DONE.")

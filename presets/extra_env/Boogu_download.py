@@ -370,21 +370,13 @@ def unpack_sd_cli(zip_path: Path, target_dir: Path) -> None:
 
 
 def install_latest_sd_cli() -> None:
-    bin_dir = APP_ROOT / BIN_DIR
-    bin_dir.mkdir(parents=True, exist_ok=True)
-
-    name, url = find_latest_sd_cli_asset()
-    zip_target = bin_dir / name
-
-    download_file(url, zip_target, name)
-    log("Unpacking sd-cli")
-    unpack_sd_cli(zip_target, bin_dir)
-
-    try:
-        zip_target.unlink()
-        log("Removed downloaded sd-cli zip")
-    except OSError as exc:
-        log(f"Could not remove zip: {exc}")
+    import sys
+    from pathlib import Path
+    root = Path(APP_ROOT).resolve()
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+    from runtime.sdcli_tools import ensure_sdcli
+    return ensure_sdcli(root, required_flags=())
 
 
 def selected_model_names(selection: str) -> List[str]:
