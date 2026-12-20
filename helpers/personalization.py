@@ -101,19 +101,33 @@ def wallpaper_file(path, size, palette, opacity=DEFAULT_OPACITY):
     return target
 
 
-def wallpaper_qss(path, palette):
+def wallpaper_qss(path, palette, opacity=DEFAULT_OPACITY):
     panel = palette.color(QtGui.QPalette.ColorRole.Base)
-    panel_color = f'rgba({panel.red()},{panel.green()},{panel.blue()},217)'
-    # One stylesheet on the main surface, matching ordinary containers only.
-    # No per-child style mutations, no traversal of media widget internals.
+    alpha = round(255 * (100 - opacity) / 100)
+    panel_color = f'rgba({panel.red()},{panel.green()},{panel.blue()},{alpha})'
+    # Structural layers stay clear so their opacity never stacks. Only the
+    # actual panels / editor surfaces get the inverse of wallpaper opacity.
+    # Preserve text, borders, hover/selection colors and actual video pixels.
     root = 'QWidget[fvWallpaperRoot="true"]'
-    return f'''
-{root} .QWidget, {root} QScrollArea, {root} QWidget#qt_scrollarea_viewport,
-{root} QStackedWidget {{ background: transparent; }}
-{root} QTabWidget::pane {{ background: transparent; }}
-{root} QGroupBox {{ background: {panel_color}; }}
+    clear = (' .QWidget', ' .QFrame', ' QSplitter', ' QScrollArea',
+             ' QScrollArea > QWidget#qt_scrollarea_viewport', ' QStackedWidget',
+             ' QTabWidget::pane', ' QLabel')
+    panels = (' QGroupBox', ' QLineEdit', ' QComboBox', ' QSpinBox',
+              ' QDoubleSpinBox', ' QTextEdit', ' QPlainTextEdit',
+              ' QTreeView', ' QListView', ' QTableView')
+    clear_selectors = ', '.join(root + selector for selector in clear)
+    panel_selectors = ', '.join(root + selector for selector in panels)
+    item_selectors = ', '.join(root + selector for selector in
+                               (' QTreeView', ' QListView', ' QTableView'))
+    return f"""
+{clear_selectors} {{ background-color: transparent; background-image: none; }}
+{panel_selectors} {{ background-color: {panel_color}; background-image: none; }}
+{item_selectors} {{ alternate-background-color: {panel_color}; }}
+{root} QWidget[fvWallpaperScreen="true"], {root} QVideoWidget {{
+    background-color: #000000; background-image: none;
+}}
 {root} {{ background: transparent; border-image: url("{path.as_posix()}") 0 0 0 0 stretch stretch; }}
-'''
+"""
 
 
 class WallpaperManager(QtCore.QObject):
@@ -149,7 +163,7 @@ class WallpaperManager(QtCore.QObject):
             return
         old = surface.styleSheet()
         base = old.split(MARK, 1)[0]
-        if not self.path:
+        if not self.path or self.opacity == 0:
             if MARK in old:
                 surface.setStyleSheet(base)
             if surface.property('fvWallpaperRoot'):
@@ -168,11 +182,18 @@ class WallpaperManager(QtCore.QObject):
                 if size.width() < 200 or size.height() < 200:
                     size = self.root.size()
                 target = wallpaper_file(self.path, size, palette, self.opacity)
-                self._qss = wallpaper_qss(target, palette)
+                self._qss = wallpaper_qss(target, palette, self.opacity)
                 self._signature = signature
         except (OSError, ValueError, TypeError):
             return
         self._surface = surface
+        # The main player uses root.video.label for its actual picture.
+        # Mark this one known surface only; never walk or restyle its children.
+        video = getattr(self.root, 'video', None)
+        screen = getattr(video, 'label', None)
+        if isinstance(screen, W.QWidget) and isValid(screen):
+            if not screen.property('fvWallpaperScreen'):
+                screen.setProperty('fvWallpaperScreen', True)
         if not surface.property('fvWallpaperRoot'):
             self._prior_styled = surface.testAttribute(QtCore.Qt.WidgetAttribute.WA_StyledBackground)
             surface.setProperty('fvWallpaperRoot', True)
@@ -236,13 +257,13 @@ def show_dialog(root, _theme_box=None):
     label.setWordWrap(True)
     layout.addWidget(label)
     opacity_row = W.QHBoxLayout()
-    opacity_label = W.QLabel('Wallpaper opacity')
+    opacity_label = W.QLabel('Wallpaper visibility')
     opacity = W.QSlider(QtCore.Qt.Orientation.Horizontal)
     opacity.setRange(0, 100)
     opacity.setValue(mgr.opacity)
     opacity.setTracking(False)
     opacity_value = W.QLabel(f'{mgr.opacity}%')
-    opacity_tip = '0% is fully transparent; 100% is fully visible. Default: 30%. Changes apply after releasing the slider.'
+    opacity_tip = '0% restores the normal theme. 100% shows the full wallpaper with transparent panel backgrounds. The player screen stays opaque. Default: 30%. Applied after releasing the slider.'
     for widget in (opacity_label, opacity, opacity_value):
         widget.setToolTip(opacity_tip)
     opacity_row.addWidget(opacity_label)

@@ -4456,15 +4456,14 @@ class MainWindow(QMainWindow):
         return args
 
     def _minimax_missing_backend_files(self):
-        manifest = ROOT / "presets" / "extra_env" / "minimax_h3_vendor_manifest.json"
-        required = ["presets/extra_env/install_minimax_h3_vendor.py",
-                    "helpers/generate.py", "helpers/generate_ref.py", "helpers/refpacks.py",
+        # Check essential backend files directly; install_mmh3.bat owns vendor setup.
+        required = ["helpers/generate.py", "helpers/generate_ref.py", "helpers/refpacks.py",
                     "runtime/headless_h3.py", "runtime/sample_worker.py", "runtime/sample_worker_ref.py",
-                    "runtime/refmod_support/core.py", "runtime/validate_install.py", "runtime/validate_models.py"]
-        try:
-            required.extend(json.loads(manifest.read_text(encoding="utf-8"))["files"])
-        except (OSError, ValueError, KeyError, TypeError):
-            return [str(manifest)]
+                    "runtime/refmod_support/core.py", "runtime/validate_install.py", "runtime/validate_models.py",
+                    "vendor/comfy/model_management.py", "vendor/comfy/sd.py", "vendor/nodes.py",
+                    "vendor/folder_paths.py", "vendor/comfy_extras/nodes_minimax_h3.py",
+                    "vendor/comfy_api/latest/__init__.py",
+                    "vendor/h3_sla/__init__.py", "vendor/sol_attention/__init__.py"]
         return [name for name in required if not (ROOT / name).is_file()]
 
     def _minimax_bootstrap_ready(self):
@@ -4549,7 +4548,7 @@ class MainWindow(QMainWindow):
             and all(name.startswith("vendor/") for name in missing)
             and (ROOT / "models" / "minimax_h3").is_dir())
         proc.setArguments(["/d", "/c", str(installer)] +
-                          (["--repair-vendor"] if self._bootstrap_vendor_only else []))
+                          (["--vendor-only"] if self._bootstrap_vendor_only else []))
         env = QProcessEnvironment.systemEnvironment()
         env.insert("MINIMAX_H3_GUI_INSTALL", "1")
         proc.setProcessEnvironment(env)
