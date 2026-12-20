@@ -95,51 +95,7 @@ def _save_settings(root: Path, d: dict) -> None:
         pass
 
 def _find_sd_cli(root: Path) -> str:
-    """Resolve sd-cli.exe.
-
-    This tool can download its own sd-cli into /qwen2512/bin, but we also support reusing any existing sd-cli on the system.
-    We try common locations first, then scan /models/* for sd-cli.exe, then PATH.
-    """
-    # Common bundled locations
-    candidates = [
-        root / ".qwen2512" / "bin" / "sd-cli.exe",
-        root / "presets" / "bin" / "sd-cli.exe",
-        root / "sd-cli.exe",
-        root / "models" / "Z-Image-Turbo GGUF" / "bin" / "sd-cli.exe",
-        root / "stable-diffusion.cpp" / "build" / "Release" / "sd-cli.exe",
-    ]
-    for c in candidates:
-        try:
-            if c.exists():
-                return str(c)
-        except Exception:
-            pass
-
-    # Scan existing model tool folders (fast: only one level deep under /models)
-    models_dir = root / "models"
-    try:
-        if models_dir.exists():
-            for child in models_dir.iterdir():
-                if not child.is_dir():
-                    continue
-                for c in (child / "sd-cli.exe", child / "bin" / "sd-cli.exe"):
-                    try:
-                        if c.exists():
-                            return str(c)
-                    except Exception:
-                        pass
-    except Exception:
-        pass
-
-    # PATH lookup
-    for name in ("sd-cli.exe", "sd-cli"):
-        try:
-            w = shutil.which(name)
-            if w:
-                return w
-        except Exception:
-            pass
-    return "sd-cli"
+    return str(root / "presets" / "bin" / "sd-cli.exe")
 
 def _pick_file(model_dir: Path, must_contain: list[str], suffix: str) -> Path | None:
     try:
@@ -578,14 +534,14 @@ def install_qwen2512_tool(tools_pane, section) -> None:
         try:
             exe = cmd[0]
             _append(f"[info] sd-cli: {exe}")
-            want = root / ".qwen2512" / "bin" / "sd-cli.exe"
+            want = root / "presets" / "bin" / "sd-cli.exe"
             try:
                 if str(exe).lower().endswith("sd-cli.exe") and Path(exe).exists():
                     if want.exists() and Path(exe).resolve() != want.resolve():
-                        _append("[warn] You are NOT using qwen2512/bin/sd-cli.exe. This is fine for quick tests, but can break later if that folder disappears.")
+                        _append("[warn] You are NOT using presets/bin/sd-cli.exe. This is fine for quick tests, but can break later if that folder disappears.")
                 else:
                     if not want.exists():
-                        _append("[warn] .qwen2512/bin/sd-cli.exe not found yet. Run Install / Update… to download a self-contained sd-cli for this tool.")
+                        _append("[warn] presets/bin/sd-cli.exe not found yet. Run Install / Update… to download a shared sd-cli bundle.")
             except Exception:
                 pass
         except Exception:
@@ -596,7 +552,7 @@ def install_qwen2512_tool(tools_pane, section) -> None:
         if cmd and (cmd[0] == "sd-cli" or cmd[0].endswith("sd-cli.exe")):
             try:
                 if os.path.sep not in cmd[0] and not shutil.which(cmd[0]):
-                    _append("[ERR] sd-cli not found. Install via the tool's installer, or put sd-cli.exe in /.qwen2512/bin, /bin, /presets/bin, the app root, or add it to PATH.")
+                    _append("[ERR] sd-cli not found. Install via the tool's installer, or put sd-cli.exe in /presets/bin.")
             except Exception:
                 pass
         tools_pane._qwen2512_proc = _run_process(cmd, root)

@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 INSTALLER = ROOT / "presets" / "extra_env" / "ideogram46.py"
 SETTINGS = ROOT / "presets" / "setsave" / "ideogram46.json"
 MODEL = ROOT / "models" / "ideogram4_gguf"
-RUNTIME = ROOT / "runtime" / "fv_sdcpp" / "ideogram46"
+RUNTIME = ROOT / "presets" / "bin"
 
 QUANTS = {
     "Q4_K_M": ("ideogram_4.6-Q4_K_M.gguf", 5_800_000_000),

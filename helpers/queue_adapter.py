@@ -495,7 +495,7 @@ def enqueue_ideogram46_generate(settings: dict, priority: int = 610):
         'gguf_diffusion_file': diff_file,
         'gguf_llm_file': llm_file,
         'gguf_vae_file': vae_file,
-        'sd_cli_path': _text('sd_cli_path') or str(root / 'runtime' / 'fv_sdcpp' / 'ideogram46' / ('sd-cli.exe' if os.name == 'nt' else 'sd-cli')),
+        'sd_cli_path': _text('sd_cli_path') or str(root / 'presets' / 'bin' / ('sd-cli.exe' if os.name == 'nt' else 'sd-cli')),
         'output_dir': str(out_dir),
         'out_file': out_file,
         'outfile': out_file,

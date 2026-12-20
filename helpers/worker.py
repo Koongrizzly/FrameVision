@@ -6200,7 +6200,7 @@ def qwen2511_image_edit(job, cfg, mani):
     sdcli_path = str(args.get("sdcli_path") or args.get("sdcli") or "").strip()
     if not sdcli_path:
         try:
-            sdcli_path = str((ROOT / ".qwen2512" / "bin" / "sd-cli.exe"))
+            sdcli_path = str((ROOT / "presets" / "bin" / "sd-cli.exe"))
         except Exception:
             sdcli_path = "sd-cli.exe"
 
@@ -7309,7 +7309,7 @@ def ideogram46_generate(job, cfg, mani):
     mode = str(args.get('mode') or 'generate').strip().lower() or 'generate'
     root = ROOT
     model_dir = root / 'models' / 'ideogram4_gguf'
-    runtime_dir = root / 'runtime' / 'fv_sdcpp' / 'ideogram46'
+    runtime_dir = root / 'presets' / 'bin'
     quant = str(args.get('quant') or 'Q4_K_M')
 
     def _resolve_path(value, default_dir):

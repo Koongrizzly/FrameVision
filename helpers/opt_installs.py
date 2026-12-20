@@ -1031,6 +1031,7 @@ def _run_qwen2511_gguf(root: Path, variant: str) -> Optional[Tuple[str, List[str
         str(script),
         "--variants",
         variant,
+        "--ensure-cli",
         "--root",
         str(root),
         "--models-dir",

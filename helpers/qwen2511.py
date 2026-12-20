@@ -288,7 +288,7 @@ class ImagePreviewPopup(QtWidgets.QDialog):
 
 
 APP_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-DEFAULT_SDCLI = os.path.join(APP_ROOT, ".qwen2512", "bin", "sd-cli.exe")
+DEFAULT_SDCLI = os.path.join(APP_ROOT, "presets", "bin", "sd-cli.exe")
 
 SETSAVE_PATH = os.path.join(APP_ROOT, "presets", "setsave", "qwen2511.json")
 DOWNLOAD_SCRIPT = os.path.join(APP_ROOT, "presets", "extra_env", "qwen2511_download.py")
