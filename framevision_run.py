@@ -1,3 +1,34 @@
+# --- FrameVision CMD startup status (keep normal output in startup log) ---
+import sys as _fv_startup_sys
+import time as _fv_startup_time
+
+_fv_startup_last_status = None
+
+
+def _fv_startup_status(message):
+    """Show only intentional startup messages in the attached Windows console."""
+    global _fv_startup_last_status
+    if _fv_startup_sys.platform != "win32":
+        return
+    try:
+        # start.bat redirects stdout/stderr to the startup log. CONOUT$ bypasses
+        # that redirection for these four messages only.
+        with open("CONOUT$", "w", encoding="utf-8") as console:
+            if _fv_startup_last_status is not None:
+                remaining = 1.2 - (_fv_startup_time.monotonic() - _fv_startup_last_status)
+                if remaining > 0:
+                    _fv_startup_time.sleep(remaining)
+            print(message, file=console, flush=True)
+            _fv_startup_last_status = _fv_startup_time.monotonic()
+    except Exception:
+        # Launches without an attached console must still start normally.
+        pass
+
+
+_fv_startup_status("FrameVision loading...")
+# --- End CMD startup status ---
+
+
 # --- FrameVision startup profiler bootstrap ---
 try:
     from helpers.startup_profiler import get_startup_profiler
@@ -262,6 +293,8 @@ with _fv_profile_section("import PySide6 Qt classes"):
 with _fv_profile_section("import helpers.framevision_app"):
     import helpers.framevision_app as app_mod
 
+_fv_startup_status("All settings loaded.")
+
 with _fv_profile_section("import startup helper utilities"):
     from helpers.no_wheel_guard import install_no_wheel_guard
     from helpers.ui_fixups import schedule_all_ui_fixes
@@ -343,6 +376,8 @@ def main():
     # Windows otherwise keeps the generic Python taskbar identity/icon.
     _set_framevision_windows_app_id()
 
+    _fv_startup_status("Loading GUI...")
+
     with _fv_profile_section("QApplication creation"):
         app = QApplication(sys.argv)
         app.setApplicationName("FrameVision")
@@ -384,6 +419,8 @@ def main():
 
     with _fv_profile_section("tab integration second pass"):
         integrate_into_main_window(win)
+
+    _fv_startup_status("Loading Intro screen...")
 
     with _fv_profile_section("intro screen check/run"):
         run_intro_if_enabled(win)
