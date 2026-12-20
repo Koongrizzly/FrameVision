@@ -43,7 +43,7 @@ def cuda_ceiling():
     if not exe:
         return None
     text = run(exe)
-    match = re.search(r'CUDA Version:\s*(\d+)\.(\d+)', text)
+    match = re.search(r'CUDA\s+(?:UMD\s+)?Version\s*:\s*(\d+)\.(\d+)', text, re.I)
     if not match:
         raise RuntimeError('NVIDIA driver did not report a CUDA version. Existing sd-cli left intact.')
     return tuple(map(int, match.groups()))
