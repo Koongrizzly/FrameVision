@@ -8,12 +8,12 @@ pushd "%ROOT%" >nul
 
 echo [Qwen3-TTS] One-click installer
 echo ----------------------------------------------------------
-echo This will create environments\.qwen3tts and download models into models\
+echo This will create environments\.qwen3tts and download models into models\qwen3tts\
 echo.
 
 REM Create folders
 if not exist "environments" mkdir "environments"
-if not exist "models" mkdir "models"
+if not exist "models\qwen3tts" mkdir "models\qwen3tts"
 if not exist "output" mkdir "output"
 if not exist "presets\setsave" mkdir "presets\setsave"
 
@@ -92,10 +92,19 @@ where git >nul 2>nul
 if errorlevel 1 (
   echo Git not found. Skipping repo clone.
 ) else (
-  if not exist "repo" (
-    git clone https://github.com/QwenLM/Qwen3-TTS.git "repo"
+  if exist "models\qwen3tts\repo\qwen_tts" (
+    echo Qwen3-TTS repo already exists under models\qwen3tts\repo. Skipping clone.
+  ) else if exist "repo\qwen_tts" (
+    echo Reusing existing legacy root repo. No duplicate clone; no files moved.
+    echo New installations use models\qwen3tts\repo.
   ) else (
-    echo Repo folder already exists. Skipping clone.
+    git clone https://github.com/QwenLM/Qwen3-TTS.git "models\qwen3tts\repo"
+    if errorlevel 1 (
+      echo ERROR: Qwen3-TTS repository clone failed.
+      popd >nul
+      pause
+      exit /b 1
+    )
   )
 )
 

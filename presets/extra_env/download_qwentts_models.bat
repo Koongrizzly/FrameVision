@@ -7,10 +7,10 @@ set "ROOT=%SCRIPT_DIR%..\..\"
 pushd "%ROOT%" >nul
 
 echo.
-echo [Qwen3-TTS] Downloading models to models\
+echo [Qwen3-TTS] Downloading models to models\qwen3tts\
 echo ----------------------------------------------------------
 
-if not exist "models" mkdir "models"
+if not exist "models\qwen3tts" mkdir "models\qwen3tts"
 
 if not exist "environments\.qwen3tts\Scripts\python.exe" (
   echo ERROR: Environment not found at environments\.qwen3tts
@@ -34,7 +34,10 @@ if errorlevel 1 (
 )
 
 REM CustomVoice model
-%HF_CMD% download Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice --local-dir "models\Qwen3-TTS-12Hz-1.7B-CustomVoice"
+REM Reuse a pre-existing legacy installation instead of downloading duplicate weights.
+set "CUSTOMVOICE_DIR=models\qwen3tts\Qwen3-TTS-12Hz-1.7B-CustomVoice"
+if not exist "%CUSTOMVOICE_DIR%\config.json" if exist "models\Qwen3-TTS-12Hz-1.7B-CustomVoice\config.json" set "CUSTOMVOICE_DIR=models\Qwen3-TTS-12Hz-1.7B-CustomVoice"
+%HF_CMD% download Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice --local-dir "%CUSTOMVOICE_DIR%"
 if errorlevel 1 (
   echo ERROR: Failed to download CustomVoice model.
   popd >nul
@@ -42,7 +45,10 @@ if errorlevel 1 (
 )
 
 REM Tokenizer
-%HF_CMD% download Qwen/Qwen3-TTS-Tokenizer-12Hz --local-dir "models\Qwen3-TTS-Tokenizer-12Hz"
+REM Reuse a pre-existing legacy installation instead of downloading duplicate weights.
+set "TOKENIZER_DIR=models\qwen3tts\Qwen3-TTS-Tokenizer-12Hz"
+if not exist "%TOKENIZER_DIR%\config.json" if exist "models\Qwen3-TTS-Tokenizer-12Hz\config.json" set "TOKENIZER_DIR=models\Qwen3-TTS-Tokenizer-12Hz"
+%HF_CMD% download Qwen/Qwen3-TTS-Tokenizer-12Hz --local-dir "%TOKENIZER_DIR%"
 if errorlevel 1 (
   echo ERROR: Failed to download Tokenizer.
   popd >nul
