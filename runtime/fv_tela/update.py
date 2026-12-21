@@ -44,7 +44,7 @@ def latest_release():
     asset = next((a for name in ASSETS for a in data.get('assets', []) if a.get('name') == name), None)
     if not asset:
         raise RuntimeError('The latest release has no compatible Windows CUDA 12.8 package.')
-    return {'tag': tag, 'size': asset.get('size', 0), 'old': installed_version()}
+    return {'tag': tag, 'size': asset.get('size', 0), 'old': installed_version(), 'notes': data.get('body') or ''}
 
 
 def ensure_idle():
@@ -95,6 +95,56 @@ def restart_after_exit(pid):
     elif ctypes.get_last_error() != 87:  # ERROR_INVALID_PARAMETER: process already exited
         return
     os.startfile(str(ROOT / 'start.bat'))
+
+
+
+# FrameVision Tela changelog v1
+def _show_tela_changelog(parent, info):
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QDialog, QVBoxLayout, QLabel, QPlainTextEdit, QDialogButtonBox
+    dialog = QDialog(parent)
+    dialog.setWindowTitle("Tela changelog — " + str(info["tag"]))
+    dialog.setWindowModality(Qt.WindowModality.WindowModal)
+    dialog.resize(820, 560)
+    layout = QVBoxLayout(dialog)
+    label = QLabel("Release notes for " + str(info["tag"]), dialog)
+    layout.addWidget(label)
+    notes = QPlainTextEdit(dialog)
+    notes.setReadOnly(True)
+    body = info.get("notes")
+    # Render upstream content as plain text, never execute embedded HTML.
+    notes.setPlainText(body.strip() if isinstance(body, str) and body.strip()
+                       else "No release notes were provided for this release.")
+    layout.addWidget(notes, 1)
+    buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close, parent=dialog)
+    buttons.rejected.connect(dialog.reject)
+    layout.addWidget(buttons)
+    dialog.exec()
+
+
+def _confirm_tela_release(owner, info, title, message):
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QMessageBox
+    # Reading notes does not approve the download. Return to the confirmation
+    # after viewing, with No still the default and Escape still cancelling.
+    while True:
+        box = QMessageBox(owner)
+        box.setWindowTitle(title)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setText(message)
+        box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        box.setDefaultButton(QMessageBox.StandardButton.No)
+        box.setEscapeButton(QMessageBox.StandardButton.No)
+        changelog = box.addButton("Changelog", QMessageBox.ButtonRole.ActionRole)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is changelog:
+            _show_tela_changelog(owner, info)
+            continue
+        if clicked is box.button(QMessageBox.StandardButton.Yes):
+            return QMessageBox.StandardButton.Yes
+        return QMessageBox.StandardButton.No
 
 
 def check_for_update(owner):
@@ -175,7 +225,7 @@ def check_for_update(owner):
             if not newer:
                 finish(); QMessageBox.information(owner, 'Tela update', f'Installed: {old}\nLatest stable: {new}\n\nNo update needed.'); return
             progress.hide()
-            yes = QMessageBox.question(owner, 'Tela update available', f'Installed: {old}\nNew version: {new}\nDownload: {info["size"]/1024**2:.0f} MiB\n\nInstall the new engine and restart FrameVision?\nExisting models and settings are preserved. Save any open work first.', QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+            yes = _confirm_tela_release(owner, info, 'Tela update available', f'Installed: {old}\nNew version: {new}\nDownload: {info["size"]/1024**2:.0f} MiB\n\nInstall the new engine and restart FrameVision?\nExisting models and settings are preserved. Save any open work first.')
             if yes != QMessageBox.StandardButton.Yes:
                 finish(); return
             try:
