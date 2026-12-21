@@ -213,9 +213,13 @@ class FrameVisionAssistantRouter:
         self.assistant_origin = str(assistant_origin or "llama_chat").strip() or "llama_chat"
         self.remote_chat_id = str(remote_chat_id or "").strip()
         self.registry = _load_json(self.registry_path, _default_registry())
-        self.registry["default_image_model"] = "krea2"
+        self.registry.setdefault("models", {})["h3_image"] = {
+            "label": "MiniMax H3 Image", "aliases": ["minimax image", "minimax h3 image", "h3 image"],
+            "output_dir": "output/images", "engine": "h3_image",
+        }
+        self.registry["default_image_model"] = "h3_image"
         self.registry["default_width"] = 1920
-        self.registry["default_height"] = 1088
+        self.registry["default_height"] = 1080
 
     def reset_state(self) -> None:
         """Clear only this router instance's conversational wizard state."""
@@ -280,8 +284,8 @@ class FrameVisionAssistantRouter:
                 model_note = " I will use Flux Klein after you give the edit." if model_id == "flux_klein" else " I will use HiDream after you give the edit." if model_id == "hidream" else ""
                 return "What should I change in the attached image?" + model_note + "\n\nExample: `replace the background with a beach festival scene`."
             if waiting == "edit_model_choice":
-                return "Use Flux Klein or HiDream?\n\n- Flux Klein = small edits / add or remove something in the existing image\n- HiDream = bigger edits / replace backgrounds / reference-image rebuilds."
-            return "Please choose `Flux Klein` or `HiDream`."
+                return "Use MiniMax H3 Image, Flux Klein or HiDream?\n\n- Flux Klein = small edits / add or remove something in the existing image\n- HiDream = bigger edits / replace backgrounds / reference-image rebuilds."
+            return "Please choose MiniMax H3 Image, Flux Klein or HiDream."
         if intent == "text_to_image":
             if waiting == "image_prompt":
                 return "What should be in the image? Example: `a bee on a flower`."
@@ -318,7 +322,7 @@ class FrameVisionAssistantRouter:
         if state.get("pending_intent") == "text_to_image":
             return self._handle_pending_image(text, state)
 
-        if text and self._is_ltx_video_request(text):
+        if text and self._is_ltx_video_request(text) and not self._is_image_command(text):
             return self._start_ltx_video_flow(text, attachments or [])
 
         if image_paths and text:
@@ -360,15 +364,16 @@ class FrameVisionAssistantRouter:
 
         prompt = self._extract_image_prompt(text)
         if prompt:
-            self._save_state({
-                "pending_intent": "text_to_image",
-                "prompt": prompt,
-                "waiting_for": "workflow_choice",
-                "created_at": time.time(),
-            })
+            pre_model=self._parse_model_id(text)
+            pre_size=self._parse_size(text)
+            requested={"pending_intent":"text_to_image","prompt":prompt,"waiting_for":"workflow_choice","created_at":time.time()}
+            if pre_model: requested["model_id"]=pre_model
+            if pre_size:
+                requested.update(width=pre_size[0],height=pre_size[1])
+            self._save_state(requested)
             return AssistantRouteResult(
                 True,
-                "Use the default, or tell me the model/size you want.\n\nDefault = Krea 2 GGUF at 1920×1088.\nExample custom reply: `Krea 2 1080p landscape`.\nAvailable: Z-Image GGUF, Lens, Chroma, Krea 2, Flux Klein, HiDream.",
+                "Use the default, or tell me the model/size you want.\n\nDefault = MiniMax H3 Image at 1920×1080.\nExample custom reply: `Krea 2 1080p landscape`.\nAvailable: MiniMax H3 Image, Z-Image GGUF, Lens, Chroma, Krea 2, Flux Klein, HiDream.",
             )
 
         # Catch bare commands like "create an image" before the LLM can answer
@@ -465,6 +470,7 @@ class FrameVisionAssistantRouter:
         if vids:
             state["attached_video_paths"] = vids
         explicit = self._parse_video_engine(text)
+        if explicit=="minimax_h3" and "tela" in text.lower(): state["backend"]="tela"
         if explicit:
             state["video_engine"] = explicit
             self._save_state(state)
@@ -498,7 +504,8 @@ class FrameVisionAssistantRouter:
         if engine == "minimax_h3":
             state["waiting_for"] = "minimax_mode_choice"
             self._save_state(state)
-            return AssistantRouteResult(True, "MiniMax H3 selected. Use `text to video`, `image to video`, `reference video`, or `continue video`?")
+            backend="Tela" if state.get("backend")=="tela" or str(self._minimax_h3_saved_settings().get("inference_engine","0"))=="1" else "Comfy/Python"
+            return AssistantRouteResult(True, f"MiniMax H3 ({backend}) selected. Use `text to video`, `image to video`, `reference video`, or `continue video`?")
         state["waiting_for"] = "video_engine_choice"
         self._save_state(state)
         return AssistantRouteResult(True, "Choose `LTX 2.3`, `LTX 2.5`, or `MiniMax H3`.")
@@ -525,6 +532,7 @@ class FrameVisionAssistantRouter:
             if not engine:
                 return AssistantRouteResult(True, "Please choose `LTX 2.3`, `LTX 2.5`, or `MiniMax H3`.")
             state["video_engine"] = engine
+            if engine=="minimax_h3" and "tela" in raw.lower(): state["backend"]="tela"
             return self._enter_video_engine(state)
 
         engine = str(state.get("video_engine") or "ltx23")
@@ -994,6 +1002,56 @@ class FrameVisionAssistantRouter:
             seed = int(state_seed)
         else:
             seed = int(saved.get("seed", -1) if saved.get("seed") is not None else -1)
+        if str(saved.get("inference_engine","0"))=="1" or "tela" in str(state.get("backend","")).lower():
+            if mode_name=="continue":
+                return AssistantRouteResult(True,"Tela continuation is not supported by the installed MiniMax GUI. Select Comfy/Python in MiniMax Settings to continue a video.")
+            try:
+                from runtime.fv_tela import backend as B
+                from helpers.queue_adapter import enqueue_minimax_h3_job
+                native_mode={"text":"Text2VA","image":"FL2VA","reference":"Ref2VA"}[mode_name]
+                if frames==480: frames=481
+                if frames>719 or frames<5 or (frames-5)%17: raise ValueError("Tela requires 17n+5 frames (124, 243, 362, 481 etc.), maximum 719.")
+                cp=str(saved.get("hybrid_model") if saved.get("use_hybrid_model") else saved.get("ref2va_model" if mode==2 else "fl2va_model") or "")
+                if not cp:
+                    cp=B.native_checkpoint(native_mode)
+                elif Path(cp).is_dir():
+                    candidates=[x for x in B.checkpoint_candidates([cp]) if B.checkpoint_info(x)[2]]
+                    candidates=[x for x in candidates if not ("ref2va" in x.name.lower() and mode!=2 or "fl2va" in x.name.lower() and mode==2)]
+                    if len(candidates)!=1: raise ValueError("Select the exact Tela checkpoint in MiniMax Settings.")
+                    cp=str(candidates[0])
+                elif not Path(cp).is_file(): raise ValueError("Saved MiniMax checkpoint is missing: "+cp)
+                hint,label,documented=B.checkpoint_info(cp)
+                if not hint or not documented: raise ValueError("Select a documented Tela-compatible checkpoint in MiniMax Settings.")
+                loras=self._minimax_h3_saved_loras(saved)
+                pairs=[(x["path"],float(x["strength"])) for x in loras]
+                refs=list(state.get("reference_image_paths") or [])
+                first=str(state.get("input_image_path") or "") if mode==1 else ""
+                out_dir=Path(state.get("output_dir") or saved.get("output_folder") or self.root/"output/video/minimax_h3")
+                name=self._sanitize_ltx_filename(str(state.get("output_name") or "")) or "minimax_h3"
+                outfile=out_dir/(name+"_"+uuid.uuid4().hex[:12]+".mp4")
+                cfg=dict(mode=native_mode,checkpoint=cp,ref_checkpoint=cp,prompt=prompt,width=width,height=height,frames=frames,steps=int(saved.get("steps") or 15),seed=seed,cfg=float(saved.get("cfg",1)),shift=f"{saved.get('shift',12)}/{saved.get('audio_shift',3)}",scheduler=str(saved.get("scheduler") or "simple").title(),sampler=str(saved.get("sampler") or "euler"),quant=hint,text_quant=B.native_text(),experimental_checkpoint=True,first=first,references=refs,lora=pairs[0][0] if pairs else "",ref_lora=pairs[0][0] if pairs else "",lora_strength=pairs[0][1] if pairs else 1.,extra_loras=pairs[1:],cache="reuse",output=str(out_dir),output_file=str(outfile),spark=bool(saved.get("tela_spark",True)))
+                if cfg["sampler"]!="euler": raise ValueError("Tela requires Euler in this integration. Select Euler in MiniMax Settings.")
+                if cfg["scheduler"] not in ("Simple","Beta","Native"): raise ValueError("Tela supports Simple, Beta or Native scheduler.")
+                selected_text=Path(str(saved.get("text_encoder_model") or ""))
+                if selected_text.is_file():
+                    for quant,local in (("w4a8",B.FILES[1][2]),("int8","text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors")):
+                        if selected_text.name.casefold()==Path(local).name.casefold():
+                            if B.ensure_local_model(local): cfg["text_quant"]=quant
+                            break
+                missing=B.needed_models(native_mode,cp,cfg["text_quant"])
+                if missing: raise ValueError("Missing Tela models. Use Optional Installs or the MiniMax Tela installer.")
+                cmd,outfile,seed=B.command(cfg)
+                env=B.env(cfg)
+                overrides={k:env[k] for k in ("TELA_MODELS","COMFYUI_MODELS","TELA_CACHE","TELA_OUTPUT_DIR","NO_COLOR","TELA_OVERWRITE","PATH")}
+                job=dict(id=uuid.uuid4().hex,mode=mode,mode_name="Tela / "+native_mode,model_label=Path(cp).name,output=str(outfile),seed=seed,frames=frames,steps=cfg["steps"],resolution=f"{width} × {height}",prompt=prompt,args=cmd,native_tela=True,native_env=overrides,lanczos_scale_2x=False,**self._assistant_chat_result_flags())
+                qid=enqueue_minimax_h3_job(job)
+                if not qid: raise RuntimeError("Queue did not accept Tela job.")
+            except Exception as exc:
+                return AssistantRouteResult(True,f"Could not queue MiniMax H3 / Tela: {exc}")
+            self._clear_state()
+            result=AssistantRouteResult(True,f"Queued MiniMax H3 / Tela at {width}×{height}, {frames} frames.",True,"minimax_h3","MiniMax H3 / Tela",prompt,width,height,time.time(),"video",tuple(refs+[first] if first else refs),str(outfile))
+            result.queue_id=str(qid)
+            return result
         script = "helpers/generate_ref.py" if mode == 2 else "helpers/generate.py"
         args = [script, "--width", str(width), "--height", str(height), "--frames", str(frames), "--steps", str(int(saved.get("steps", 15) or 15)), "--cfg", str(float(saved.get("cfg", 1.0) or 1.0)), "--shift", str(float(saved.get("shift", 12) or 12)), "--audio-shift", str(float(saved.get("audio_shift", 3) or 3)), "--seed", str(seed), "--sampler", str(saved.get("sampler") or "euler"), "--scheduler", str(saved.get("scheduler") or "simple"), "--prompt", prompt]
         if mode_name == "image":
@@ -1482,7 +1540,7 @@ class FrameVisionAssistantRouter:
         s = re.sub(r"^\s*(?:use\s+)?(?:this|the)?\s*(?:attached\s+)?(?:image|picture|photo)\s+(?:as\s+)?(?:a\s+)?(?:reference\s+)?", "", s, flags=re.IGNORECASE)
         s = re.sub(r"^\s*(?:with|using)\s+", "", s, flags=re.IGNORECASE)
         # Remove one explicit supported edit model alias.
-        for model_id in ("flux_klein", "hidream"):
+        for model_id in ("flux_klein", "hidream", "h3_image"):
             cfg = self._model_cfg(model_id)
             aliases = list(cfg.get("aliases") or []) + [model_id]
             aliases.sort(key=len, reverse=True)
@@ -1500,6 +1558,7 @@ class FrameVisionAssistantRouter:
             count=1,
             flags=re.IGNORECASE,
         )
+        s = re.sub(r"\b(?:720p|1080p|1440p|2160p|[4-8]k|uhd|full hd)\b(?:\s+(?:landscape|portrait|square))?", " ", s, flags=re.I)
         s = re.sub(r"\b(?:with|using|at|in)\b\s*(?=$)", " ", s, flags=re.IGNORECASE)
         s = re.sub(r"\b(?:with|using|at|in)\b\s+(?:with|using|at|in)\b", " ", s, flags=re.IGNORECASE)
         s = re.sub(r"^\s*(?:with|using|to|and|:|-)+\s*", "", s, flags=re.IGNORECASE)
@@ -1559,7 +1618,7 @@ class FrameVisionAssistantRouter:
             "waiting_for": "edit_instruction",
             "created_at": time.time(),
         }
-        if model_id in ("flux_klein", "hidream"):
+        if model_id in ("flux_klein", "hidream", "h3_image"):
             state["model_id"] = model_id
         try:
             req_w, req_h = int(requested_size[0]), int(requested_size[1])
@@ -1580,6 +1639,10 @@ class FrameVisionAssistantRouter:
         )
 
     def _ask_for_edit_model(self, prompt: str, image_paths: list[str], requested_size: tuple[int, int] = (0, 0)) -> AssistantRouteResult:
+        if not all(requested_size):
+            w,h=self._first_image_size(image_paths)
+            if w and h and self._default_image_for_size(w,h)=="h3_image":
+                return self._queue_image_edit(prompt,"h3_image",image_paths,w,h)
         suggested = self._suggest_edit_model_id(prompt)
         state = {
             "pending_intent": "image_edit",
@@ -1599,16 +1662,18 @@ class FrameVisionAssistantRouter:
         first = "HiDream" if suggested == "hidream" else "Flux Klein" if suggested == "flux_klein" else "Flux Klein or HiDream"
         return AssistantRouteResult(
             True,
-            f"Use Flux Klein or HiDream?\n\n- Flux Klein = small edits / add or remove something in the existing image\n- HiDream = bigger edits / replace backgrounds / reference-image rebuilds\n\nSuggested: {first}.",
+            f"Use MiniMax H3 Image, Flux Klein or HiDream?\n\n- Flux Klein = small edits / add or remove something in the existing image\n- HiDream = bigger edits / replace backgrounds / reference-image rebuilds\n\nSuggested: {first}.",
         )
 
     def _handle_attached_image_edit_request(self, text: str, image_paths: list[str]) -> Optional[AssistantRouteResult]:
         if not self._is_image_edit_text(text):
             return None
         model_id = self._parse_model_id(text)
-        if model_id and model_id not in ("flux_klein", "hidream"):
-            return AssistantRouteResult(True, "For attached-image edits I can use Flux Klein or HiDream. Use Flux Klein for small edits, or HiDream for bigger/reference-image edits.")
+        if model_id and model_id not in ("flux_klein", "hidream", "h3_image"):
+            return AssistantRouteResult(True, "For attached-image edits I can use MiniMax H3 Image, Flux Klein or HiDream. Use Flux Klein for small edits, or HiDream for bigger/reference-image edits.")
         requested_size = self._extract_requested_edit_size(text)
+        if not model_id and all(requested_size) and self._default_image_for_size(*requested_size)=="h3_image":
+            model_id="h3_image"
         prompt = self._strip_edit_command(text)
         if not prompt:
             prompt = self._clean_prompt(text)
@@ -1618,7 +1683,7 @@ class FrameVisionAssistantRouter:
         if self._edit_prompt_is_missing_or_bare(prompt):
             return self._ask_for_edit_instruction(image_paths, model_id=model_id or "", requested_size=requested_size)
 
-        if model_id in ("flux_klein", "hidream"):
+        if model_id in ("flux_klein", "hidream", "h3_image"):
             return self._queue_image_edit(prompt, model_id, image_paths, requested_width=requested_size[0], requested_height=requested_size[1])
 
         return self._ask_for_edit_model(prompt, image_paths, requested_size=requested_size)
@@ -1647,10 +1712,12 @@ class FrameVisionAssistantRouter:
             parsed_size = self._extract_requested_edit_size(text)
             if parsed_size[0] > 0 and parsed_size[1] > 0:
                 req_w, req_h = parsed_size
-            if parsed_model in ("flux_klein", "hidream"):
+            if parsed_model in ("flux_klein", "hidream", "h3_image"):
                 model_id = parsed_model
                 prompt = self._strip_edit_command(text)
-            if model_id in ("flux_klein", "hidream"):
+            if not model_id and req_w and req_h and self._default_image_for_size(req_w,req_h)=="h3_image":
+                model_id="h3_image"
+            if model_id in ("flux_klein", "hidream", "h3_image"):
                 return self._queue_image_edit(prompt, model_id, image_paths, requested_width=req_w, requested_height=req_h)
             return self._ask_for_edit_model(prompt, image_paths, requested_size=(req_w, req_h))
 
@@ -1668,8 +1735,10 @@ class FrameVisionAssistantRouter:
                 model_id = "flux_klein"
             elif "hidream" in low or "hi dream" in low:
                 model_id = "hidream"
-        if model_id not in ("flux_klein", "hidream"):
-            return AssistantRouteResult(True, "Please choose `Flux Klein` or `HiDream`.")
+        if not model_id and req_w and req_h and self._default_image_for_size(req_w,req_h)=="h3_image":
+            model_id="h3_image"
+        if model_id not in ("flux_klein", "hidream", "h3_image"):
+            return AssistantRouteResult(True, "Please choose MiniMax H3 Image, Flux Klein or HiDream.")
         return self._queue_image_edit(prompt, model_id, image_paths, requested_width=req_w, requested_height=req_h)
 
     def _first_image_size(self, image_paths: list[str]) -> tuple[int, int]:
@@ -1802,10 +1871,9 @@ class FrameVisionAssistantRouter:
     def _extract_direct_request_prompt(self, text: str) -> str:
         raw = str(text or "")
         # Best/clearest form: everything after a separator becomes the actual prompt.
-        for sep in (":", " -> ", " — ", " - "):
-            if sep in raw:
-                right = raw.split(sep, 1)[1]
-                return self._clean_prompt(right)
+        match=re.search(r"(?<!\d):|:(?!\d)| -> | — | - ",raw)
+        if match:
+            return self._clean_prompt(raw[match.end():])
 
         # Fallback: if user wrote model+size in one shot without a colon, strip the
         # command prefix and known model/size parts as best as we can.
@@ -1840,12 +1908,14 @@ class FrameVisionAssistantRouter:
             return None
         parsed_model = self._parse_model_id(text)
         parsed_size = self._parse_size(text)
+        if self._image_command_is_options_only(text):
+            return None
 
         # Only auto-queue one-shot requests when the user gave enough structure.
         # This keeps simple prompts like "create an image of a bee" on the friendly
         # default/custom path, while allowing smarter single-line commands such as:
         # "create an image with flux klein 1024x1024: a bee on a flower"
-        structured = bool(parsed_size or parsed_model) and any(sep in str(text or "") for sep in (":", " -> ", " — ", " - "))
+        structured = bool(parsed_size or parsed_model) and bool(re.search(r"(?<!\d):|:(?!\d)| -> | — | - ",str(text or "")))
         if not structured:
             return None
 
@@ -1854,11 +1924,11 @@ class FrameVisionAssistantRouter:
             if unknown:
                 raise ValueError(f"I do not know the image model `{unknown}` yet. Available image models: {self._available_model_names()}.")
 
-        model_id = parsed_model or str(self.registry.get("default_image_model") or "zimage_gguf")
+        model_id = parsed_model or self._default_image_for_size(*parsed_size) if parsed_size else parsed_model
         if not parsed_size:
             raise ValueError("What size should I use? Example: `1920x1088`, `1280x704`, or `2048x2048`.")
         width, height = parsed_size
-        ok, msg, width, height = self._validate_size(width, height)
+        ok, msg, width, height = self._validate_size(width, height, model_id)
         if not ok:
             raise ValueError(msg)
 
@@ -1908,7 +1978,7 @@ class FrameVisionAssistantRouter:
         s = re.sub(r"^\s*(?:create|make|generate|render|queue)\s+(?:me\s+)?(?:an?\s+)?(?:image|picture|photo|render)\b", " ", s, flags=re.IGNORECASE)
         # Explicit sizes and common shorthand/aspect words.
         s = re.sub(r"(?<!\d)\d{3,5}\s*(?:x|×|by)\s*\d{3,5}(?!\d)", " ", s, flags=re.IGNORECASE)
-        s = re.sub(r"\b(?:720p|1080p|full\s*hd|landscape|portrait|vertical|horizontal|square|16\s*:\s*9|9\s*:\s*16|1\s*:\s*1|default|custom)\b", " ", s, flags=re.IGNORECASE)
+        s = re.sub(r"\b(?:720p|1080p|1440p|2160p|[4-8]k|uhd|full\s*hd|landscape|portrait|vertical|horizontal|square|16\s*:\s*9|9\s*:\s*16|1\s*:\s*1|default|custom)\b", " ", s, flags=re.IGNORECASE)
         # Remove one/all known model aliases.
         aliases = []
         for model_id, cfg in dict(self.registry.get("models") or {}).items():
@@ -1960,8 +2030,10 @@ class FrameVisionAssistantRouter:
                 w, h = int(state.get("width") or 0), int(state.get("height") or 0)
             except Exception:
                 w = h = 0
+            if not model_id and w > 0 and h > 0:
+                model_id = self._default_image_for_size(w, h)
             if model_id and w > 0 and h > 0:
-                ok, msg, w, h = self._validate_size(w, h)
+                ok, msg, w, h = self._validate_size(w, h, model_id)
                 if not ok:
                     state["waiting_for"] = "custom_model_and_size"
                     self._save_state(state)
@@ -1974,7 +2046,7 @@ class FrameVisionAssistantRouter:
                 return AssistantRouteResult(True, f"I have {label} selected. What size should I use? Example: `1280x704`, `1080p landscape`, or `1024x1024`.")
             return AssistantRouteResult(
                 True,
-                "Use the default, or tell me the model/size you want.\n\nDefault = Krea 2 GGUF at 1920×1088.\nExample custom reply: `Krea 2 1080p landscape`.\nAvailable: Z-Image GGUF, Lens, Chroma, Krea 2, Flux Klein, HiDream.",
+                "Use the default, or tell me the model/size you want.\n\nDefault = MiniMax H3 Image at 1920×1080.\nExample custom reply: `Krea 2 1080p landscape`.\nAvailable: MiniMax H3 Image, Z-Image GGUF, Lens, Chroma, Krea 2, Flux Klein, HiDream.",
             )
 
         if not prompt:
@@ -1984,9 +2056,12 @@ class FrameVisionAssistantRouter:
             return AssistantRouteResult(True, "I still need the image prompt. What should be in the image?")
 
         if low in ("default", "use default", "defaults"):
-            model_id = str(self.registry.get("default_image_model") or "zimage_gguf")
+            model_id = stored_model or str(self.registry.get("default_image_model") or "h3_image")
             width = int(self.registry.get("default_width") or 1376)
             height = int(self.registry.get("default_height") or 768)
+            if stored_w and stored_h:
+                width, height = stored_w, stored_h
+                model_id = stored_model or self._default_image_for_size(width,height)
             return self._queue_image(prompt, model_id, width, height)
 
         if low == "custom":
@@ -2008,6 +2083,8 @@ class FrameVisionAssistantRouter:
             state["width"], state["height"] = stored_w, stored_h
 
         if parsed_model or parsed_size or waiting_for in {"custom_model_and_size", "retry_or_change"}:
+            if not stored_model and stored_w > 0 and stored_h > 0:
+                stored_model = self._default_image_for_size(stored_w, stored_h)
             if not stored_model:
                 state["waiting_for"] = "custom_model_and_size"
                 self._save_state(state)
@@ -2017,7 +2094,7 @@ class FrameVisionAssistantRouter:
                 self._save_state(state)
                 label = str(self._model_cfg(stored_model).get("label") or stored_model)
                 return AssistantRouteResult(True, f"{label} selected. What size should I use? Example: `1280x704`, `1080p landscape`, or `1024x1024`.")
-            ok, msg, width, height = self._validate_size(stored_w, stored_h)
+            ok, msg, width, height = self._validate_size(stored_w, stored_h, stored_model)
             if not ok:
                 state["waiting_for"] = "custom_model_and_size"
                 self._save_state(state)
@@ -2084,6 +2161,10 @@ class FrameVisionAssistantRouter:
         alias_hits.sort(reverse=True)
         return self._canonical_image_model_id(str(alias_hits[0][1]))
 
+    @staticmethod
+    def _default_image_for_size(width, height):
+        return "h3_image" if min(width,height)>=1080 or max(width,height)>=1920 else "krea2"
+
     def _parse_size(self, text: str) -> Optional[Tuple[int, int]]:
         raw = str(text or "")
         m = re.search(r"(?<!\d)(\d{3,5})\s*(?:x|×|by)\s*(\d{3,5})(?!\d)", raw, flags=re.IGNORECASE)
@@ -2103,13 +2184,21 @@ class FrameVisionAssistantRouter:
             "720p": (1280, 720),
             "1080p": (1920, 1080),
             "full hd": (1920, 1080),
+            "1440p": (2560, 1440),
+            "2160p": (3840, 2160),
+            "4k": (3840, 2160),
+            "uhd": (3840, 2160),
+            "5k": (5120, 2880),
+            "6k": (6144, 3456),
+            "7k": (7168, 4032),
+            "8k": (7680, 4320),
         }
         for key, (w, h) in presets.items():
             if key in low:
                 if orientation == "portrait":
                     return h, w
                 if orientation == "square":
-                    side = 1024 if key == "720p" else 1536
+                    side = 1024 if key == "720p" else 1536 if key in ("1080p","full hd") else min(w,h)
                     return side, side
                 return w, h
         return None
@@ -2122,12 +2211,11 @@ class FrameVisionAssistantRouter:
         """
         raw = str(text or "")
         # In one-shot requests, only inspect the left side before the actual prompt.
-        for sep in (":", " -> ", " — ", " - "):
-            if sep in raw:
-                raw = raw.split(sep, 1)[0]
-                break
+        match=re.search(r"(?<!\d):|:(?!\d)| -> | — | - ",raw)
+        if match: raw=raw[:match.start()]
         raw = re.sub(r"(?<!\d)\d{3,5}\s*(?:x|×|by)\s*\d{3,5}(?!\d)", " ", raw, flags=re.IGNORECASE)
-        raw = re.sub(r"\b(create|make|generate|queue|use|using|model|with|at|size|resolution|image|picture|photo|render|default|custom|an|a|of|me)\b", " ", raw, flags=re.IGNORECASE)
+        raw = re.sub(r"\b(?:720p|1080p|1440p|2160p|[4-8]k|uhd|full hd|landscape|portrait|square|vertical|horizontal)\b", " ", raw, flags=re.I)
+        raw = re.sub(r"\b(create|make|generate|queue|use|using|model|with|at|size|resolution|image|picture|photo|render|default|custom|an|a|of|me|in)\b", " ", raw, flags=re.IGNORECASE)
         raw = re.sub(r"[^a-zA-Z0-9\-_. ]+", " ", raw)
         raw = re.sub(r"\s+", " ", raw).strip()
         if not raw:
@@ -2141,7 +2229,7 @@ class FrameVisionAssistantRouter:
     def _available_model_names(self) -> str:
         return ", ".join(str(v.get("label") or k) for k, v in (self.registry.get("models") or {}).items())
 
-    def _validate_size(self, width: int, height: int) -> Tuple[bool, str, int, int]:
+    def _validate_size(self, width: int, height: int, model_id: str = "") -> Tuple[bool, str, int, int]:
         try:
             width = int(width)
             height = int(height)
@@ -2149,6 +2237,10 @@ class FrameVisionAssistantRouter:
             return False, "That size was not readable. Use something like `1280x704`.", 0, 0
         if width <= 0 or height <= 0:
             return False, "Width and height must be above zero.", width, height
+        if model_id == "h3_image" or (not model_id and self._default_image_for_size(width,height)=="h3_image"):
+            if min(width,height)<256 or max(width,height)>8192:
+                return False, "MiniMax H3 Image accepts dimensions from 256 to 8192 (larger sizes depend on VRAM).", width,height
+            return True, "", width,height
         max_w = int(self.registry.get("max_custom_width") or 2048)
         max_h = int(self.registry.get("max_custom_height") or 2048)
         max_area = int(self.registry.get("max_custom_area") or (2048 * 2048))
@@ -2306,6 +2398,8 @@ class FrameVisionAssistantRouter:
 
     def _queue_image(self, prompt: str, model_id: str, width: int, height: int, output_dir: str = "") -> AssistantRouteResult:
         model_id = self._canonical_image_model_id(model_id)
+        if model_id == "h3_image":
+            return self._queue_h3_agent_image(prompt,width,height,(),output_dir)
         cfg = self._model_cfg(model_id)
         if not cfg:
             # An older external registry can use a non-canonical key. Fall back to
@@ -2364,9 +2458,27 @@ class FrameVisionAssistantRouter:
         })
         return AssistantRouteResult(True, f"I could not add the {label} job to the FrameVision queue." + (f"\n\nError: {err}" if err else "") + "\n\nYou can change the model/size and retry, for example: `use Krea 2 instead`.", False, model_id, label, prompt, width, height, time.time(), "create", ())
 
+    def _queue_h3_agent_image(self, prompt, width, height, refs=(), output_dir=""):
+        from helpers.assistant_media_backends import h3_image_request
+        ok,msg,width,height=self._validate_size(width,height,"h3_image")
+        if not ok: return AssistantRouteResult(True,msg)
+        try:
+            job,out,prefix=h3_image_request(self.root,prompt,width,height,random.randint(1,2147483647),refs,output_dir,self._assistant_chat_result_flags())
+        except Exception as exc:
+            return AssistantRouteResult(True,f"Could not queue MiniMax H3 Image: {exc}")
+        self._clear_state()
+        result=AssistantRouteResult(True,f"Queued MiniMax H3 Image at {width}×{height}.",True,"h3_image","MiniMax H3 Image",prompt,width,height,time.time(),"edit" if refs else "create",tuple(refs))
+        result.queue_id=job
+        result.output_dir=out
+        result.output_prefix=prefix
+        return result
+
     def _queue_image_edit(self, prompt: str, model_id: str, image_paths: list[str], requested_width: int = 0, requested_height: int = 0) -> AssistantRouteResult:
+        if model_id == "h3_image":
+            w,h=(requested_width,requested_height) if requested_width and requested_height else self._first_image_size(image_paths)
+            return self._queue_h3_agent_image(prompt,w or 1920,h or 1088,image_paths)
         cfg = self._model_cfg(model_id)
-        if model_id not in ("flux_klein", "hidream") or not cfg:
+        if model_id not in ("flux_klein", "hidream", "h3_image") or not cfg:
             self._clear_state()
             return AssistantRouteResult(True, "Attached-image edits currently support Flux Klein and HiDream.")
         label = str(cfg.get("label") or model_id)
@@ -2386,7 +2498,7 @@ class FrameVisionAssistantRouter:
         if model_id == "hidream":
             width, height = self._hidream_reference_safe_size(image_paths, requested_width, requested_height)
         elif requested_width > 0 and requested_height > 0:
-            ok_size, _msg, width, height = self._validate_size(requested_width, requested_height)
+            ok_size, _msg, width, height = self._validate_size(requested_width, requested_height,model_id)
             if not ok_size:
                 width, height = self._default_edit_size(model_id, image_paths)
         else:

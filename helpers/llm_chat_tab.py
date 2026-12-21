@@ -3889,30 +3889,60 @@ class SettingsDialog(QtWidgets.QDialog):
             <p>FrameVision includes an application-specific execution harness that routes natural language requests to supported tools, collects and validates parameters, and submits jobs to the existing queue and worker. The local LLM handles conversation and creative tasks, while dedicated Python workflows handle execution.</p>
             <p>The harness uses model and tool metadata, saved settings and workflow-specific checks. Completed generation results can be returned to the chat. Installation and destructive model removal require confirmation.</p>
 
+            <h3>Local language models and settings</h3>
+            <p>FrameVision scans the selected GGUF model folder (normally <b>models/llama</b>). Use <b>Refresh</b> after adding models. llama.cpp is the standard inference runtime; the optional Magnitude runtime can scan for compatible GGUF models and leaves other models on llama.cpp. No separate model downloads are required for Magnitude scanning.</p>
+            <p>Use an appropriate model for the task: a general chat or storytelling model for creative work, a coding model for code, and a vision-capable model for understanding images. For llama.cpp vision models, place the matching <b>mmproj</b> GGUF beside the model or in its mmproj subfolder and reload.</p>
+            <p>Context size determines how much conversation and attached text the model can process; Max tokens limits answer length within that context. Increase them when writing long stories, shot lists or code, provided your model and memory allow it. Chat templates, system prompts, sampling options and compatible MTP acceleration can be configured in Settings.</p>
+
             <h3>Persistent memory and FrameVision knowledge</h3>
             <p>You can save useful information to memory or projects from the chat, and files placed in <b>assets/memories/user_files</b> can be used for memory tasks.</p>
             <p>The chat also has access to the FrameVision knowledge base, so it can answer questions about the app without starting a workflow.</p>
+            <p>Right-click any user or assistant message to <b>Save to memory</b>, <b>Save to project</b>, or save the message (or selected text) to a file. The Knowledge &amp; Memory settings also let you enable retrieval and optionally show which memory sources were used in a reply.</p>
             <h3>Skills (Pinned Chats)</h3>
             <p>Pinned chats are reusable specialist instructions for local LLMs. Create and reuse your own skills for tasks that benefit from specialized prompting. Agent workflows can also use selected pinned chats as skills, for example the advanced FrameVision prompt writer. The Planner can select relevant pinned-chat skills for story enhancement.</p>
+
+            <h3>Voice chat and hands-free conversation</h3>
+            <p><b>Nano Edge TTS</b> runs on the CPU and reads the final answer aloud, not the model's thinking text. Enable <b>Answer with voice</b> to hear replies. You can select an English voice, speaking speed, and test the voice in Settings. <b>Stream voice answers</b> starts speaking completed sentences while the LLM is still generating.</p>
+            <p><b>Parakeet v3 INT8</b> provides local multilingual speech recognition on the CPU. Hold <b>Mic</b> to record and release to transcribe, or select <b>Voice file</b> to transcribe a recording. Voice input tools install on first use. Automatic submission of desktop transcriptions is optional.</p>
+            <p>Use <b>Conversation</b> for hands-free listening and spoken replies. Adjust the silence delay and microphone sensitivity to suit your surroundings. Press Conversation again or say <i>stop listening</i> to end the session. Right-click a spoken reply for <b>Say it again</b>, <b>Resume speaking</b> or <b>Stop talking</b>; available actions depend on the current speech state.</p>
+
+            <h3>Attachments and generated media</h3>
+            <p>Use the <b>+</b> button to attach images, videos, audio files, or text/code files, or paste a screenshot from the clipboard. Image understanding depends on the loaded vision-capable LLM; a text-only LLM can still send an image to a supported Agent workflow as a reference or source.</p>
+            <p>Right-click a generated image to edit it, create a video from it, or upscale it. Right-click a generated video to upscale it or access supported video actions. You can also attach an existing source file to start an edit or upscale.</p>
 
             <h3>Guided agent workflows and available tools</h3>
             <p>You can include known details directly in your first request. Supported workflows reuse recognized parameters and ask follow-up questions for missing information.</p>
 
             <h3>Create image</h3>
-            <p>Checks the available image models and lets you select one to create an image. Supported models include Z-Image GGUF, Lens, Chroma, Krea 2, Flux Klein and HiDream. Common aspect presets include 1:1, 9:16 and 16:9, with larger custom resolutions also supported where the selected model allows them.</p>
+            <p>Checks the available image models and lets you select one to create an image. Supported models include MiniMax H3 Image (default for 1080p and above), Z-Image GGUF, Lens, Chroma, Krea 2, Flux Klein and HiDream. Common aspect presets include 1:1, 9:16 and 16:9, with larger custom resolutions also supported where the selected model allows them.</p>
+
+            <p>For a size below 1080p, the default creation model is Krea 2 unless you choose another model. The default 1080p workflow uses MiniMax H3 Image through the existing image backend. Larger custom sizes, including 4K and 8K options, depend on the installed checkpoint and available VRAM. Example: <i>create an image 4k portrait: a woman in a futuristic city</i>.</p>
 
             <h3>Edit image</h3>
-            <p>Uses the available FrameVision image-edit workflows, including Flux Klein for lighter edits and HiDream for larger or reference-image based edits.</p>
+            <p>Uses the available FrameVision image-edit workflows, including MiniMax H3 Image (1080p and above), Flux Klein for lighter edits and HiDream for reference-image based edits.</p>
+
+            <p>Attach one or more reference images when applicable. Example: <i>edit this image at 1080p: replace the background with a winter forest</i>. You can specify Flux Klein, HiDream or MiniMax H3 Image to override the automatic choice.</p>
 
             <h3>Upscale image / upscale video</h3>
-            <p>Starts the FrameVision upscaling wizard and collects the source file and desired output settings before queueing the job.</p>
+            <p>SeedVR2 7B through Tela is the image default. RelayVSR is the video default; request SeedVR2 explicitly to use it for video. Choose x2, x3 or x4.</p>
+
+            <p>RelayVSR uses the native x4 INT8 checkpoint for video; x2 and x3 are delivered at the requested smaller output scale. SeedVR2 uses the native Tela 7B checkpoint for images, and can be requested for video. Attach a source first, or provide it when the wizard asks.</p>
+            <ul>
+                <li><i>Upscale image x2</i> — SeedVR2 7B.</li>
+                <li><i>Upscale video x3</i> — RelayVSR.</li>
+                <li><i>Upscale video with SeedVR2 x2</i> — explicitly use Tela SeedVR2 instead.</li>
+            </ul>
 
             <h3>Create video</h3>
             <p>The video wizard now supports <b>LTX 2.3</b>, <b>LTX 2.5</b> and <b>MiniMax H3</b>. You can specify the model in the first message, for example <i>create a video with MiniMax</i>.</p>
             <p>LTX workflows can collect the normal video settings and input media. MiniMax supports text/image/reference/continue-video paths and can accept reference images where applicable. Existing model-specific FrameVision settings are reused instead of inventing a second configuration.</p>
 
+            <p>The MiniMax video wizard follows your saved <b>Comfy/Python or Tela</b> inference engine, including supported saved checkpoint, steps, seed, CFG, shifts, sampler, scheduler and LoRAs. Example: <i>create a video with MiniMax H3 Tela</i>. Direct Tela Agent jobs support text, image and uploaded-reference generation; video continuation/glue requires Comfy/Python. Saved RefPacks, RefMods and TaoMate are not automatically applied by this Agent path; use the full MiniMax GUI for those advanced workflows.</p>
+
             <h3>Create music</h3>
-            <p>Uses ACE-Step Music 1.5. The wizard checks the FrameVision genre/subgenre presets first and uses the matching preset instead of inventing its own genre prompt. It can collect duration, title, lyrics or instrumental choice and other required details. Custom style prompting is only used when no suitable preset is selected.</p>
+            <p>Uses ACE Music V1 Flash by default when installed, otherwise ACE-Step 1.5. YuE2 is selectable on request (natural song length). The wizard checks the FrameVision genre/subgenre presets first and uses the matching preset instead of inventing its own genre prompt. It can collect duration, title, lyrics or instrumental choice and other required details. Custom style prompting is only used when no suitable preset is selected.</p>
+
+            <p>Say <i>create music</i> to use Flash if installed, or <i>create music with YuE2</i> / <i>create music with ACE-Step 1.5</i> to choose a different backend. Flash uses the new genre preset library when available and its existing export naming; YuE2 uses its natural song length rather than guaranteeing a requested duration. Both can generate songs with lyrics or instrumental music.</p>
 
             <h3>Planner</h3>
             <p>Use natural requests such as <i>use the planner</i> or <i>create a video with the planner</i>. The Agent can collect the idea, visual style, duration, music choice and optional model/settings, then start the existing Planner workflow.</p>
@@ -3933,6 +3963,11 @@ class SettingsDialog(QtWidgets.QDialog):
 
             <h3>Queue integration and local execution</h3>
             <p>The agent harness connects supported workflows to FrameVision’s existing queue and generation backends. You can monitor jobs in Queue, and supported results can be returned to chat. Local GGUF chat does not require a cloud LLM service.</p>
+
+            <p>For jobs launched through the chat, <b>Show generated results only in chat</b> stops the Queue's automatic playback setting from opening supported results in the main player. Use the Queue tab for monitoring and cancelling submitted jobs.</p>
+
+            <h3>Telegram remote control</h3>
+            <p>Telegram is optional. Configure the bot token and permitted user IDs in Settings, then enable and apply the remote control connection. It uses outbound long polling, not an inbound server port. Supported remote requests can return generated media to Telegram, and voice messages can be transcribed or answered with speech. The dedicated Telegram music wizard currently retains ACE-Step 1.5; the newer music selection described above applies to desktop LLM Chat.</p>
 
             <h3>Behavior and useful notes</h3>
             <ul>
@@ -4768,6 +4803,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         """Run an existing desktop wizard step for one Telegram chat without sharing its state."""
         replies = []
         old_state = getattr(self, state_attr, None)
+        old_remote = getattr(self,"_assistant_remote_wizard",False)
         old_reply = getattr(self, "_append_framevision_assistant_reply")
         old_status = getattr(self, "_set_status")
         old_track_music = getattr(self, "_track_ace15_music_job", None)
@@ -4775,6 +4811,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         old_music_clip_origin_override = getattr(self, "_music_clip_agent_origin_override", None)
         try:
             setattr(self, state_attr, state)
+            self._assistant_remote_wizard = True
             self._append_framevision_assistant_reply = lambda text, *a, **k: replies.append(str(text or ""))
             if state_attr == "_pending_music_clip_agent_request":
                 # The hidden widget outlives this synchronous Telegram wizard call.
@@ -4793,6 +4830,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
             return result, new_state, replies
         finally:
             setattr(self, state_attr, old_state)
+            self._assistant_remote_wizard=old_remote
             self._append_framevision_assistant_reply = old_reply
             self._set_status = old_status
             if old_track_music is not None:
@@ -6727,7 +6765,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
     def _extract_job_audio_path(self, data: Dict[str, Any]) -> str:
         if not isinstance(data, dict):
             return ""
-        keys = ("produced", "output", "out_path", "output_path", "result_path", "audio_path", "music_path")
+        keys = ("produced", "output", "out_path", "output_path", "result_path", "audio_path", "music_path", "outfile", "out_file")
         for key in keys:
             produced = str(data.get(key) or "").strip()
             if produced and os.path.isfile(produced) and Path(produced).suffix.lower() in self._audio_exts_for_assistant():
@@ -6903,6 +6941,10 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         return used
 
     def _job_matches_assistant_track(self, data: Dict[str, Any], track: Dict[str, Any]) -> bool:
+        qid=str(track.get("queue_id") or "")
+        if qid:
+            token=Path(qid).stem.split("_",1)[0]
+            return str(data.get("id") or "")==token or str(data.get("id") or "")==qid
         prompt_norm = self._normalize_prompt_for_match(str(track.get("prompt") or ""))
         if not prompt_norm:
             return False
@@ -6945,9 +6987,9 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
             age = 999.0
         # Do not scan done JSON immediately. Some workers touch/move old done
         # files, and prompt/model matching alone can pick the previous result.
-        if age < 4.0:
+        if age < 4.0 and not track.get("queue_id"):
             return None
-        min_time = max(0.0, queued_at + 0.25)
+        min_time = 0.0 if track.get("queue_id") else max(0.0, queued_at + 0.25)
         used_paths = self._assistant_used_image_paths(str(track.get("id") or ""))
 
         best = None
@@ -7044,7 +7086,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         queued_at = time.time()
         route_mode = str(getattr(route, "mode", "") or "")
         if route_mode == "video":
-            progress_text = "Hang on, creating the requested video with LTX 2.3"
+            progress_text = "Hang on, creating the requested video with " + model_label
         elif route_mode == "edit":
             progress_text = "Hang on, editing the image"
         else:
@@ -7067,6 +7109,9 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
             "mode": str(getattr(route, "mode", "") or "create"),
             "input_images": list(getattr(route, "input_images", ()) or ()),
             "expected_output_path": str(getattr(route, "output_path", "") or ""),
+            "queue_id": str(getattr(route,"queue_id","") or ""),
+            "expected_output_dir": str(getattr(route,"output_dir","") or ""),
+            "output_prefix": str(getattr(route,"output_prefix","") or ""),
             "created_at": datetime.now().isoformat(timespec="seconds"),
         })
         self._save_assistant_jobs()
@@ -7078,10 +7123,10 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
             return
         queued_at = time.time()
         is_video_src = str(source_kind or "image").lower() == "video"
-        msg_id = self._append_assistant_progress_message("Hang on, upscaling the video with SeedVR2" if is_video_src else "Hang on, upscaling the image", loading=True)
+        msg_id = self._append_assistant_progress_message("Hang on, upscaling the video" if is_video_src else "Hang on, upscaling the image", loading=True)
         if not msg_id:
             return
-        prompt = f"Upscale to {int(resolution)}p"
+        prompt = f"Upscale ×{int(resolution)}" if int(resolution)<=4 else f"Upscale to {int(resolution)}p"
         self._assistant_jobs.append({
             "id": str(uuid.uuid4()),
             "session_id": s.id,
@@ -7104,12 +7149,12 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         self._save_assistant_jobs()
         self._apply_send_button_guard()
 
-    def _track_ace15_music_job(self, title_hint: str, genre: str, subgenre: str, duration: float, cfg_path: str, out_dir: str) -> None:
+    def _track_ace15_music_job(self, title_hint: str, genre: str, subgenre: str, duration: float, cfg_path: str, out_dir: str, media_state=None) -> None:
         s = self._current_session()
         if not s:
             return
         queued_at = time.time()
-        msg_id = self._append_assistant_progress_message("Hang on, creating the music with Ace-Step 1.5", loading=True)
+        msg_id = self._append_assistant_progress_message("Hang on, creating the requested music", loading=True)
         if not msg_id:
             return
         title_hint = self._ace15_sanitize_filename_part(title_hint or "")
@@ -7136,6 +7181,11 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
             "expected_output_dir": str(out_dir or ""),
             "created_at": datetime.now().isoformat(timespec="seconds"),
         })
+        if media_state and media_state.get("music_engine") not in (None,"ace_step_15"):
+            from helpers.assistant_media_backends import LABELS
+            engine=media_state["music_engine"]
+            track=self._assistant_jobs[-1]
+            track.update(model_id=engine,model_label=LABELS[engine],queue_id=media_state.get("_media_queue_id",""),expected_output_path=media_state.get("_media_expected",""),prompt=media_state.get("_media_caption",""),prompt_norm=self._normalize_prompt_for_match(media_state.get("_media_caption","")))
         self._save_assistant_jobs()
         self._apply_send_button_guard()
 
@@ -7177,6 +7227,13 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
             mode_now = str(track.get("mode") or "")
             expected_path = str(track.get("expected_output_path") or "").strip()
             done_job = self._scan_done_jobs_for_track(track)
+            qid=str(track.get("queue_id") or "")
+            if qid and not done_job:
+                token=Path(qid).stem.split("_",1)[0]
+                active=any(any(f.name.startswith(token+"_") or f.stem==token for f in (Path(self.fv_root)/"jobs"/stage).glob("*.json")) for stage in ("pending","running"))
+                if active:
+                    keep.append(track)
+                    continue
 
             audio_path = ""
             image_path = ""
@@ -7185,19 +7242,23 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
                 audio_path = expected_path if expected_path and os.path.isfile(expected_path) and Path(expected_path).suffix.lower() in self._audio_exts_for_assistant() else ""
                 if not audio_path:
                     audio_path = self._extract_job_audio_path(done_job) if done_job else ""
-                if not audio_path:
+                if not audio_path and not qid:
                     audio_path = self._scan_output_audio_for_track(track)
             elif mode_now == "video":
                 video_path = expected_path if expected_path and os.path.isfile(expected_path) and Path(expected_path).suffix.lower() in self._video_exts_for_assistant() else ""
                 if not video_path:
                     video_path = self._extract_job_video_path(done_job) if done_job else ""
-                if not video_path:
+                if not video_path and not qid:
                     video_path = self._scan_output_video_for_track(track)
             else:
                 image_path = expected_path if expected_path and os.path.isfile(expected_path) else ""
                 if not image_path:
                     image_path = self._extract_job_image_path(done_job) if done_job else ""
-                if not image_path:
+                if not image_path and done_job and track.get("output_prefix"):
+                    folder=Path(track.get("expected_output_dir") or "")
+                    hits=list(folder.glob(track["output_prefix"]+"_*.png"))
+                    if len(hits)==1: image_path=str(hits[0])
+                if not image_path and not qid:
                     image_path = self._scan_output_images_for_track(track)
 
             model_label = str(track.get("model_label") or "FrameVision model")
@@ -7256,7 +7317,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
                 genre = str(track.get("genre") or "").strip()
                 sub = str(track.get("subgenre") or "").strip()
                 dur = float(track.get("duration") or 0.0)
-                dur_txt = f" ({int(round(dur))}s)" if dur > 0 else ""
+                dur_txt = f" ({int(round(dur))}s requested)" if dur > 0 and track.get("model_id")!="yue2" else ""
                 style_txt = f"{genre} / {sub}" if genre and sub else (sub or genre or "music")
                 text_done = f"Created music with {model_label}: {style_txt}{dur_txt}."
                 self._update_session_message(str(track.get("session_id") or ""), str(track.get("message_id") or ""), content=text_done, attachments=attachments, loading=False)
@@ -7279,10 +7340,11 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
                 elif mode_now == "upscale":
                     res = int(track.get("resolution") or 0)
                     src_name = os.path.basename(str((track.get("input_images") or [""])[0] or ""))
+                    res_label=f"×{res}" if res<=4 else f"{res}p"
                     if res > 0 and src_name:
-                        text_done = f"Upscaled image with {model_label} to {res}p: {src_name}"
+                        text_done = f"Upscaled image with {model_label} to {res_label}: {src_name}"
                     elif res > 0:
-                        text_done = f"Upscaled image with {model_label} to {res}p."
+                        text_done = f"Upscaled image with {model_label} to {res_label}."
                     else:
                         text_done = f"Upscaled image with {model_label}."
                 else:
@@ -9456,6 +9518,23 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         return Path(_llama_default_output_dir(self.fv_root, "audio"))
 
     def _ace15_load_presets(self) -> Dict[str, Any]:
+        pending=getattr(self,"_pending_ace15_music_request",None) or {}
+        if pending.get("music_engine")=="ace_music_flash":
+            try:
+                from helpers.assistant_media_backends import settings
+                data=settings(self.fv_root,"aceflashpresets/flash_presetmanager.json")
+                genres=data.get("genres")
+                if isinstance(genres,dict) and genres:
+                    for group in genres.values():
+                        for preset in group.get("subgenres",{}).values():
+                            if isinstance(preset,dict):
+                                preset.setdefault("caption",preset.get("prompt",""))
+                                musical=preset.get("musical")
+                                if isinstance(musical,dict):
+                                    for key,value in musical.items(): preset.setdefault(key,value)
+                    return data
+            except Exception:
+                pass
         path = self._ace15_preset_manager_path()
         try:
             if path.exists():
@@ -9914,6 +9993,13 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         }
 
     def _queue_ace15_music(self, state: Dict[str, Any]) -> Tuple[bool, str, str]:
+        from helpers.assistant_media_backends import music_engine, queue_music
+        state.setdefault("music_engine","ace_step_15" if getattr(self,"_assistant_remote_wizard",False) else music_engine(self.fv_root))
+        if state["music_engine"] != "ace_step_15":
+            try:
+                return queue_music(self.fv_root,state,self._assistant_chat_result_flags())
+            except Exception as exc:
+                return False,str(exc),""
         env_py = self._ace15_env_python()
         cli_py = self._ace15_cli_path()
         project_root = self._ace15_project_root()
@@ -10017,6 +10103,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
             "create image",
             "edit an image",
             "edit image",
+            "edit this image",
             "upscale image",
             "upscale video",
             "create a video",
@@ -10029,10 +10116,10 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         ])
 
     def _is_ace15_music_start_command(self, text: str) -> bool:
-        return self._wizard_first_line_has_prefix(text, ["create music"])
+        return self._wizard_first_line_has_prefix(text, ["create music","create a song","create song","generate music","make music","make a song"])
 
     def _is_seedvr2_upscale_start_command(self, text: str) -> bool:
-        return self._wizard_first_line_has_prefix(text, ["upscale image", "upscale video"])
+        return self._wizard_first_line_has_prefix(text, ["upscale image", "upscale video","upscale this image","upscale this video","upscale"])
 
     # ----------------------------- wizard undo trigger words -----------------------------
     def _wizard_is_cancel_command(self, text: str) -> bool:
@@ -10147,8 +10234,12 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         return True
 
     def _start_ace15_music_flow(self, requested_text: str = ""):
+        from helpers.assistant_media_backends import music_engine,LABELS
+        engine="ace_step_15" if getattr(self,"_assistant_remote_wizard",False) else music_engine(self.fv_root,requested_text)
         mode = self._ace15_parse_lyrics_mode(requested_text)
+        self._append_framevision_assistant_reply(f"Music model: {LABELS[engine]}. You can request another model by saying use ACE Flash, use ACE-Step or use YuE2." + (" YuE2 uses natural song length, not an exact duration." if engine=="yue2" else ""))
         self._set_pending_ace15_music_state({
+            "music_engine": engine,
             "stage": "lyrics_text" if mode == "lyrics" else "genre" if mode == "instrumental" else "lyrics_mode",
             "lyrics_mode": mode,
             "lyrics": "",
@@ -10189,6 +10280,12 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
             return True
         state = self._wizard_clone_state(state)
         stage = str(state.get("stage") or "")
+        if not getattr(self,"_assistant_remote_wizard",False) and re.fullmatch(r"(?:use|switch to)\s+(?:ace(?:[ -]?music)?(?:\s+v1)?\s+flash|ace[ -]?step(?:\s+1\.5)?|yue\s*2)",raw,re.I):
+            from helpers.assistant_media_backends import music_engine,LABELS
+            state["music_engine"]=music_engine(self.fv_root,raw)
+            self._set_pending_ace15_music_state(state)
+            self._append_framevision_assistant_reply("Using "+LABELS[state["music_engine"]]+". "+self._ace15_question_for_state(state))
+            return True
         if stage == "lyrics_mode":
             mode = self._ace15_parse_lyrics_mode(raw)
             if not mode:
@@ -10325,9 +10422,14 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
             if seconds <= 0:
                 self._append_framevision_assistant_reply("Please give the duration, for example `3 minutes`, `180 seconds`, or `2:30`. You can also say cancel.")
                 return True
+            if state.get("music_engine")=="ace_music_flash" and not 15<=seconds<=600:
+                self._append_framevision_assistant_reply("ACE Flash accepts 15–600 seconds. Please choose a duration in that range.")
+                return True
             state["duration"] = seconds
             state["stage"] = "title_yes_no"
             self._set_pending_ace15_music_state(state)
+            if state.get("music_engine")=="ace_music_flash":
+                return self._finish_ace15_music_flow(state)
             self._append_framevision_assistant_reply("Ok, I have what I need. Do you want a title for the filename?")
             return True
         if stage == "title_yes_no":
@@ -10355,14 +10457,17 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
             return True
         ok, info, out_dir = self._queue_ace15_music(state)
         self._set_pending_ace15_music_state(None)
+        from helpers.assistant_media_backends import LABELS
+        engine=state.get("music_engine","ace_step_15")
+        model_label=LABELS[engine]
         if ok:
             dur = int(float(state.get("duration") or 0))
             title = str(state.get("title") or "").strip()
-            title_line = f"\nTitle: `{title}`" if title else ""
+            title_line = f"\nTitle: `{title}`" if title and engine!="ace_music_flash" else ""
             self._append_framevision_assistant_reply(
-                f"Queued Ace-Step 1.5 music: `{genre} / {sub}` for {dur} seconds.{title_line}\n\nConfig: `{info}`"
+                f"Queued {model_label} music: `{genre} / {sub}`"+(f" for {dur} seconds." if engine!="yue2" else " (natural length).")+title_line
             )
-            self._track_ace15_music_job(title, genre, sub, float(state.get("duration") or 0), info, out_dir)
+            self._track_ace15_music_job(title, genre, sub, float(state.get("duration") or 0), info, out_dir, media_state=state)
             try:
                 self._unload_llm_for_queue_job()
             except Exception:
@@ -10372,7 +10477,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
             except Exception:
                 pass
         else:
-            self._append_framevision_assistant_reply(f"I could not queue Ace-Step music.\n\nError: {info}")
+            self._append_framevision_assistant_reply(f"I could not queue {model_label} music.\n\nError: {info}")
             try:
                 self._set_status("Ace-Step queue failed", "error")
             except Exception:
@@ -12526,11 +12631,11 @@ else:
             self._start_ace15_music_flow(requested_text=text)
             return
 
-        if self._agent_triggers_enabled() and getattr(self, "_pending_seedvr2_request", None) is not None and text:
+        if self._agent_triggers_enabled() and getattr(self, "_pending_seedvr2_request", None) is not None and (text or attachments):
             s = self._append_user_message_to_current_session(text, attachments)
             if not s:
                 return
-            if self._handle_pending_seedvr2_message(text):
+            if self._handle_pending_seedvr2_message(text,attachments):
                 return
 
         if self._agent_triggers_enabled() and self._looks_like_seedvr2_upscale_request(text, attachments):
@@ -12541,6 +12646,12 @@ else:
             is_video_src = bool(src_paths and Path(src_paths[0]).suffix.lower() in {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"})
             requested_resolution = self._seedvr2_parse_resolution_choice(text, [720, 1080, 1440] if is_video_src else None)
             self._start_seedvr2_upscale_flow(src_paths[0], requested_text=text, requested_resolution=requested_resolution)
+            return
+
+        if self._agent_triggers_enabled() and self._is_seedvr2_upscale_start_command(text) and not self._media_attachment_paths_for_seedvr2(attachments):
+            if self._append_user_message_to_current_session(text,attachments):
+                self._set_pending_seedvr2_state(dict(stage="choose_source",request=text))
+                self._append_framevision_assistant_reply("Attach the image or video you want to upscale.")
             return
 
         # FrameVision Assistant command router.
@@ -12892,7 +13003,7 @@ else:
         act_video = menu.addAction("Use image to create a video")
         act_delete = menu.addAction("Delete this image")
         menu.addSeparator()
-        act_seedvr2 = menu.addAction("Upscale with SeedVR2")
+        act_seedvr2 = menu.addAction("Upscale image")
         base = widget if widget is not None else self
         chosen = menu.exec(base.mapToGlobal(pos))
         if chosen == act_open:
@@ -12923,7 +13034,7 @@ else:
         menu = QtWidgets.QMenu(self)
         if is_video:
             act_continue = menu.addAction("Continue this video")
-            act_seedvr2 = menu.addAction("Upscale with SeedVR2")
+            act_seedvr2 = menu.addAction("Upscale video")
             menu.addSeparator()
         else:
             act_continue = None
@@ -13420,262 +13531,72 @@ else:
                 pass
         return self._assistant_write_pending_job(job)
 
-    def _queue_seedvr2_upscale(self, image_path: str, model_path: Path, resolution: int, source_kind: str = "image") -> Tuple[bool, str]:
-        src = Path(image_path).resolve()
-        cli = self._seedvr2_cli_path()
-        env_py = self._seedvr2_env_python()
-        runner = self._seedvr2_runner_path()
-        if not src.exists():
-            return False, "That source file no longer exists on disk."
-        if not cli.exists():
-            return False, f"SeedVR2 CLI was not found: {cli}"
-        if not env_py.exists():
-            return False, f"SeedVR2 environment python was not found: {env_py}"
-        is_video_src = str(source_kind or "image").lower() == "video" or src.suffix.lower() in {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
-        outfile = self._seedvr2_output_path_for_video(src, int(resolution)) if is_video_src else self._seedvr2_output_path_for_image(src, int(resolution))
-        ffmpeg = Path(self.fv_root) / "presets" / "bin" / ("ffmpeg.exe" if os.name == "nt" else "ffmpeg")
-        ffprobe = Path(self.fv_root) / "presets" / "bin" / ("ffprobe.exe" if os.name == "nt" else "ffprobe")
-        cfg = self._seedvr2_config()
-        if is_video_src:
-            batch_size = 4 if int(resolution) == 720 else 2
-            chunk_size = 50 if int(resolution) == 720 else 20
-            temporal_overlap = 1
-            prepend_frames = 1
-            output_format = "mp4"
-        else:
-            batch_size = int(cfg.get("batch_size", 2) or 2)
-            chunk_size = int(cfg.get("chunk_size", 20) or 20)
-            temporal_overlap = int(cfg.get("temporal_overlap", 0) or 0)
-            prepend_frames = int(cfg.get("prepend_frames", 0) or 0)
-            output_format = str(cfg.get("output_format") or "png")
-        seed_forward = [
-            "--output", str(outfile),
-            "--output_format", str(output_format),
-            "--video_backend", str(cfg.get("video_backend") or "ffmpeg"),
-            "--model_dir", str(model_path.parent),
-            "--dit_model", model_path.name,
-            "--resolution", str(int(resolution)),
-            "--batch_size", str(int(batch_size)),
-            "--chunk_size", str(int(chunk_size)),
-            "--temporal_overlap", str(int(temporal_overlap)),
-            "--prepend_frames", str(int(prepend_frames)),
-            "--color_correction", str(cfg.get("color_correction") or "lab"),
-            "--attention_mode", str(cfg.get("attention_mode") or "auto"),
-        ]
-        if runner is not None:
-            cmd = [str(env_py), "-X", "utf8", str(runner),
-                   "--cli", str(cli),
-                   "--input", str(src),
-                   "--ffmpeg", str(ffmpeg),
-                   "--ffprobe", str(ffprobe),
-                   "--work_root", str(self.fv_root),
-                   "--"] + seed_forward
-            cwd = str(cli.parent)
-        else:
-            cmd = [str(env_py), "-X", "utf8", str(cli), str(src)] + seed_forward
-            cwd = str(cli.parent)
-        env = os.environ.copy()
-        try:
-            if os.name == "nt":
-                env["PATH"] = str(Path(self.fv_root) / "presets" / "bin") + ";" + env.get("PATH", "")
-            else:
-                env["PATH"] = str(Path(self.fv_root) / "presets" / "bin") + ":" + env.get("PATH", "")
-        except Exception:
-            pass
-        env.setdefault("PYTHONUTF8", "1")
-        env.setdefault("PYTHONIOENCODING", "utf-8")
-        job = {
-            "id": uuid.uuid4().hex,
-            "type": "external_cmd",
-            "title": f"SeedVR2 {'video ' if is_video_src else ''}upscale: {src.name}",
-            "name": "Upscale (SeedVR2)",
-            "category": "upscale",
-            "engine": "seedvr2",
-            "cmd": cmd,
-            "cwd": cwd,
-            "env": env,
-            "open_on_success": False if bool(self._assistant_chat_only_results_enabled()) else bool(self._seedvr2_config().get("open_on_success", True)),
-            "assistant_chat_only": bool(self._assistant_chat_only_results_enabled()),
-            "output": str(outfile),
-            "out_path": str(outfile),
-            "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "status": "pending",
-        }
-        ok = self._assistant_enqueue_external_job(job)
-        return ok, str(outfile)
-
     def _start_seedvr2_upscale_flow(self, image_path: str, requested_text: str = "", requested_resolution: int = 0):
-        img_path = os.path.abspath(str(image_path or ""))
-        if not img_path or not os.path.isfile(img_path):
-            self._append_framevision_assistant_reply("That source file could not be found on disk anymore.")
+        from helpers.assistant_media_backends import VIDEO_SUFFIXES,scale_from_text,LABELS
+        source=Path(image_path).resolve()
+        if not source.is_file():
+            self._append_framevision_assistant_reply("Source file not found. Attach it again.")
             return
-        source_kind = "video" if Path(img_path).suffix.lower() in {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"} else "image"
-        models = self._seedvr2_scan_models()
-        if not models:
-            self._append_framevision_assistant_reply(
-                "I could not find any SeedVR2 GGUF models in `models/SEEDVR2`. Please install or copy a SeedVR2 model there first."
-            )
-            return
-        groups = self._seedvr2_group_models(models)
-        families = [fam for fam in self._seedvr2_config().get("model_families_order", ["3B", "7B", "9B"]) if fam in groups]
-        if not families:
-            families = list(groups.keys())
-        requested_family = self._seedvr2_requested_family_from_text(requested_text, families)
-        chosen_family = requested_family if requested_family in families else (families[0] if len(families) == 1 else "")
-        self._set_pending_seedvr2_state({
-            "stage": "choose_model" if len(families) > 1 and not chosen_family else "choose_resolution",
-            "source_path": img_path,
-            "source_name": os.path.basename(img_path),
-            "source_kind": source_kind,
-            "groups": {k: [str(p) for p in v] for k, v in groups.items()},
-            "families": families,
-            "family": chosen_family,
-        })
-        allowed_initial_res = ([720, 1080, 1440] if source_kind == "video" else [int(x) for x in self._seedvr2_config().get("resolutions", [1080, 1440, 2160])])
-        if chosen_family and requested_resolution in allowed_initial_res:
-            model_path = self._seedvr2_pick_best_model(chosen_family, {k: [Path(x) for x in v] for k, v in self._pending_seedvr2_request.get("groups", {}).items()})
-            if model_path is not None:
-                ok, out_info = self._queue_seedvr2_upscale(img_path, model_path, requested_resolution, source_kind=source_kind)
-                self._set_pending_seedvr2_state(None)
-                if ok:
-                    self._append_framevision_assistant_reply(
-                        f"Queued SeedVR2 upscale for `{os.path.basename(img_path)}` using `{model_path.name}` at {requested_resolution}p.\n\n"
-                        f"Output: `{out_info}`"
-                    )
-                    self._track_seedvr2_upscale_job(img_path, model_path.name, requested_resolution, out_info, source_kind=source_kind)
-                    try:
-                        self._unload_llm_for_queue_job()
-                    except Exception:
-                        pass
-                    try:
-                        self._set_status("SeedVR2 job queued", "ready")
-                    except Exception:
-                        pass
-                else:
-                    self._append_framevision_assistant_reply(f"I could not queue the SeedVR2 upscale.\n\nError: {out_info}")
-                    try:
-                        self._set_status("SeedVR2 queue failed", "error")
-                    except Exception:
-                        pass
-                return
-        if len(families) > 1 and not chosen_family:
-            labels = []
-            family_labels = dict(self._seedvr2_config().get("model_family_labels") or {})
-            for fam in families:
-                labels.append(str(family_labels.get(fam) or fam))
-            self._append_framevision_assistant_reply(
-                f"SeedVR2 upscale selected for `{os.path.basename(img_path)}`.\n\n"
-                f"Which model do you want to use: {' or '.join(labels)}? After that I will ask for one of the configured output sizes. You can also say `undo` or `cancel`."
-            )
-            try:
-                self._set_status("Waiting for SeedVR2 model choice", "ready")
-            except Exception:
-                pass
-            return
-        fam = self._pending_seedvr2_request.get("family", "") or (families[0] if families else "")
-        chosen = self._seedvr2_pick_best_model(fam, {k: [Path(x) for x in v] for k, v in self._pending_seedvr2_request.get("groups", {}).items()})
-        model_name = chosen.name if chosen is not None else "the detected model"
-        self._append_framevision_assistant_reply(
-            f"SeedVR2 upscale selected for `{os.path.basename(img_path)}` using `{model_name}`.\n\n"
-            f"Choose the target resolution: {', '.join(str(x) + 'p' for x in ([720, 1080, 1440] if source_kind == 'video' else self._seedvr2_config().get('resolutions', [1080, 1440, 2160])))}. You can also say `undo` or `cancel`."
-        )
-        try:
-            self._set_status("Waiting for SeedVR2 resolution", "ready")
-        except Exception:
-            pass
+        video=source.suffix.lower() in VIDEO_SUFFIXES
+        engine="seedvr2" if not video or re.search(r"seed\s*vr\s*2",requested_text,re.I) else "relayvsr"
+        state=dict(stage="choose_scale",source_path=str(source),source_kind="video" if video else "image",engine=engine,request=requested_text)
+        self._set_pending_seedvr2_state(state)
+        scale=scale_from_text(requested_text)
+        if scale in (2,3,4):
+            self._finish_modern_upscale(state,scale)
+        else:
+            self._append_framevision_assistant_reply(f"{LABELS[engine]} selected. Choose x2, x3 or x4 (or default for x2).")
 
-    def _handle_pending_seedvr2_message(self, text: str) -> bool:
-        state = getattr(self, "_pending_seedvr2_request", None)
-        if not isinstance(state, dict):
-            return False
-        raw = str(text or "").strip()
-        low = raw.lower()
-        if not raw:
-            return True
-        if self._wizard_is_undo_command(raw):
-            return self._undo_seedvr2_state(state)
-        if self._wizard_is_cancel_command(raw):
+    def _handle_pending_seedvr2_message(self, text: str, attachments=None) -> bool:
+        from helpers.assistant_media_backends import scale_from_text,LABELS
+        state=getattr(self,"_pending_seedvr2_request",None)
+        if not isinstance(state,dict): return False
+        if self._wizard_is_cancel_command(text) or self._wizard_is_undo_command(text):
             self._set_pending_seedvr2_state(None)
-            self._append_framevision_assistant_reply("Cancelled the pending SeedVR2 upscale.")
-            try:
-                self._set_status("Ready", "ready")
-            except Exception:
-                pass
+            self._append_framevision_assistant_reply("Cancelled the pending upscale.")
             return True
-
-        state = self._wizard_clone_state(state)
-        groups = {k: [Path(x) for x in v] for k, v in (state.get("groups", {}) or {}).items()}
-        families = list(state.get("families") or [])
-        stage = str(state.get("stage") or "")
-        source_kind = str(state.get("source_kind") or "image")
-
-        if stage == "choose_model":
-            fam = self._seedvr2_parse_family_choice(raw, families)
-            if not fam:
-                opts = ", ".join(families) if families else "3B"
-                self._append_framevision_assistant_reply(f"Please choose one of these SeedVR2 model groups: {opts}. You can also say cancel.")
+        state=dict(state)
+        if state.get("stage")=="choose_source":
+            sources=self._media_attachment_paths_for_seedvr2(attachments)
+            if not sources:
+                self._append_framevision_assistant_reply("Attach an image or video, or say cancel.")
                 return True
-            state["family"] = fam
-            state["stage"] = "choose_resolution"
+            request=str(state.get("request",""))+" "+str(text or "")
+            self._set_pending_seedvr2_state(None)
+            self._start_seedvr2_upscale_flow(sources[0],request)
+            return True
+        if state.get("source_kind")=="video":
+            if re.search(r"seed\s*vr\s*2",text,re.I): state["engine"]="seedvr2"
+            elif re.search(r"relay\s*vsr",text,re.I): state["engine"]="relayvsr"
+        state.setdefault("engine","relayvsr" if state.get("source_kind")=="video" else "seedvr2")
+        state["request"]=str(state.get("request",""))+" "+text
+        scale=scale_from_text(text)
+        if text.strip().lower() in ("default","use default","2","3","4"): scale=int(text) if text.strip().isdigit() else 2
+        if scale not in (2,3,4):
             self._set_pending_seedvr2_state(state)
-            chosen = self._seedvr2_pick_best_model(fam, groups)
-            model_name = chosen.name if chosen is not None else fam
-            self._append_framevision_assistant_reply(
-                f"Okay, I will use `{model_name}`.\n\nChoose the target resolution: {', '.join(str(x) + 'p' for x in self._seedvr2_config().get('resolutions', [1080, 1440, 2160]))}."
-            )
-            try:
-                self._set_status("Waiting for SeedVR2 resolution", "ready")
-            except Exception:
-                pass
+            self._append_framevision_assistant_reply(f"{LABELS[state['engine']]} selected. Choose x2, x3 or x4.")
             return True
+        self._finish_modern_upscale(state,scale)
+        return True
 
-        if stage == "choose_resolution":
-            allowed_resolutions = [720, 1080, 1440] if source_kind == "video" else [int(x) for x in self._seedvr2_config().get("resolutions", [1080, 1440, 2160])]
-            resolution = self._seedvr2_parse_resolution_choice(raw, allowed_resolutions)
-            if resolution not in allowed_resolutions:
-                self._append_framevision_assistant_reply(
-                    f"Please choose one of the configured target resolutions: {', '.join(str(x) + 'p' for x in allowed_resolutions)}. You can also say cancel."
-                )
-                return True
-            fam = str(state.get("family") or "")
-            if not fam and families:
-                fam = families[0]
-            model_path = self._seedvr2_pick_best_model(fam, groups)
-            if model_path is None:
-                flat = []
-                for arr in groups.values():
-                    flat.extend(arr)
-                model_path = flat[-1] if flat else None
-            if model_path is None:
-                self._set_pending_seedvr2_state(None)
-                self._append_framevision_assistant_reply("I could not find a usable SeedVR2 model anymore.")
-                return True
-            ok, out_info = self._queue_seedvr2_upscale(str(state.get("source_path") or ""), model_path, resolution, source_kind=source_kind)
+    def _finish_modern_upscale(self,state,scale):
+        from helpers.assistant_media_backends import queue_upscale,LABELS
+        engine=state["engine"]
+        try:
+            out,qid=queue_upscale(self.fv_root,state["source_path"],engine,scale,self._assistant_chat_result_flags(),state.get("request",""))
+        except Exception as exc:
             self._set_pending_seedvr2_state(None)
-            if ok:
-                self._append_framevision_assistant_reply(
-                    f"Queued SeedVR2 upscale for `{state.get('source_name') or os.path.basename(str(state.get('source_path') or 'image'))}` using `{model_path.name}` at {resolution}p.\n\n"
-                    f"Output: `{out_info}`"
-                )
-                source_path = str(state.get("source_path") or "")
-                self._track_seedvr2_upscale_job(source_path, model_path.name, resolution, out_info, source_kind=source_kind)
-                try:
-                    self._unload_llm_for_queue_job()
-                except Exception:
-                    pass
-                try:
-                    self._set_status("SeedVR2 job queued", "ready")
-                except Exception:
-                    pass
-            else:
-                self._append_framevision_assistant_reply(f"I could not queue the SeedVR2 upscale.\n\nError: {out_info}")
-                try:
-                    self._set_status("SeedVR2 queue failed", "error")
-                except Exception:
-                    pass
-            return True
-
-        return False
+            self._append_framevision_assistant_reply(f"Could not queue {LABELS[engine]}: {exc}")
+            return
+        self._set_pending_seedvr2_state(None)
+        self._append_framevision_assistant_reply(f"Queued {LABELS[engine]} ×{scale}. Output: `{out}`")
+        count=len(self._assistant_jobs)
+        self._track_seedvr2_upscale_job(state["source_path"],LABELS[engine],scale,out,state["source_kind"])
+        if len(self._assistant_jobs)>count:
+            self._assistant_jobs[-1].update(model_id=engine,queue_id=qid)
+            self._save_assistant_jobs()
+        try: self._unload_llm_for_queue_job()
+        except Exception: pass
 
     def _attachment_context_menu(self, pos):
         if not self.pending_attachments:

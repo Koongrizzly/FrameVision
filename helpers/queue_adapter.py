@@ -2205,6 +2205,7 @@ def enqueue_minimax_h3_job(minimax_job: dict):
         'music_recreated_to_new_name': bool(src.get('music_recreated_to_new_name')),
         'music_assembly': bool(src.get('music_assembly')),
         'runner': 'minimax_h3_exact_command',
+        **{k:src[k] for k in ("assistant_origin","assistant_chat_only","assistant_remote_chat_id","telegram_chat_id") if k in src},
         'env': dict(src.get('native_env') or {}) if native else {'PYTHONIOENCODING':'utf-8','PYTHONUTF8':'1'},
     }
     # Keep the original MiniMax id as the FrameVision id so chained jobs can point
@@ -2840,6 +2841,7 @@ def enqueue_h3_image_request(request: dict, root=None, priority: int = 600):
         'references': refs,
         'ref_images': refs,
         'request_file': str(request_path),
+        **{k:clean[k] for k in ("assistant_origin","assistant_chat_only","assistant_remote_chat_id","telegram_chat_id") if k in clean},
         'mode': mode,
         'seed': clean.get('seed'),
         'steps': clean.get('steps'),
