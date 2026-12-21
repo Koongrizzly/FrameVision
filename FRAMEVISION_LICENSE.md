@@ -6,7 +6,7 @@ FrameVision uses a split-license structure.
 
 The FrameVision main application is licensed under the MIT License.
 
-Copyright (c) 2026 koon grizzly
+Copyright (c) 2027 koon grizzly
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of the FrameVision main application and associated documentation files
