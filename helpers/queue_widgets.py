@@ -126,27 +126,82 @@ def _ensure_video_preview(video_path: Path, thumbs_dir: Path, scale_width: int =
 from PySide6.QtCore import QObject, QTimer
 from PySide6.QtWidgets import QCheckBox
 
-def resolve_job_output(data: dict, job_path: Path) -> Optional[Path]:
-    """Resolve output without creating or touching Qt widgets."""
+def _source_paths(data: dict) -> set[Path]:
+    """Collect known input paths, including MiniMax continuation/glue sources."""
+    args = data.get("args") if isinstance(data.get("args"), dict) else {}
+    paths = set()
+
+    def add(value):
+        if isinstance(value, (list, tuple)):
+            for item in value:
+                add(item)
+        elif isinstance(value, (str, Path)) and value:
+            try:
+                p = Path(value).expanduser()
+                paths.add(p.resolve())
+                if not p.is_absolute() and args.get("cwd"):
+                    paths.add((Path(args["cwd"]) / p).resolve())
+            except (OSError, ValueError, TypeError, RuntimeError):
+                pass
+
+    keys = ("input", "infile", "input_path", "in_path", "source", "source_path",
+            "src", "input_file", "input_files", "inputs", "manual_continue_video",
+            "resolved_continue_source", "continue_video", "continue_source",
+            "glue_source", "reference_images", "ref_images", "reference_image",
+            "ltx_temp_video_frame_paths", "start_image", "end_image",
+            "start_video", "end_video", "audio_path", "image_path", "video_path")
+    for record in (data, args):
+        for key in keys:
+            add(record.get(key))
+        for key in ("cmd", "ffmpeg_cmd"):
+            cmd = record.get(key)
+            if isinstance(cmd, (list, tuple)):
+                flags = {"-i", "--input", "--input-file", "--input-video", "--input-image",
+                         "--continue-video", "--glue-source", "--end-video", "--start-video",
+                         "--reference-image", "--audio", "--image", "--video"}
+                for i, token in enumerate(cmd):
+                    flag, sep, value = str(token).partition("=")
+                    if flag.lower() in flags:
+                        add(value if sep else (cmd[i + 1] if i + 1 < len(cmd) else None))
+    return paths
+
+
+def resolve_job_output(data: dict, job_path: Path, *, explicit_only=False) -> Optional[Path]:
+    """Resolve media; never guess from a folder for failed jobs or deletion."""
     d = data or {}
     args = d.get("args") if isinstance(d.get("args"), dict) else {}
-    # Fast path: direct 'produced' field if it points to a real file (helps ace_text2music WAV, etc.)
+    explicit_only = explicit_only or Path(job_path).parent.name.lower() == "failed"
+    sources = _source_paths(d)
+    src = d.get("input") or args.get("infile") or args.get("input")
+    try:
+        src_path = Path(src).expanduser() if src else None
+    except (TypeError, ValueError):
+        src_path = None
+
+    def _is_source(p: Path) -> bool:
+        try:
+            if p.resolve() in sources:
+                return True
+            # Also protect existing aliases/hard links to an input.
+            for source in sources if explicit_only else ():
+                try:
+                    if p.samefile(source):
+                        return True
+                except OSError:
+                    pass
+            return False
+        except (OSError, ValueError, RuntimeError):
+            return True
+
+    # Fast path for worker-recorded outputs (including non-standard extensions).
     try:
         produced_val = d.get("produced")
         if isinstance(produced_val, str):
             p = Path(produced_val).expanduser()
-            if p.is_file():
+            if p.is_file() and not _is_source(p):
                 return p
     except Exception:
         pass
-
-    # Identify source (never return this)
-    src_path = None
-    try:
-        src = d.get("input") or args.get("infile") or args.get("input")
-        src_path = Path(src).expanduser() if src else None
-    except Exception:
-        src_path = None
 
     # Helper to normalize a value into a Path (respect out_dir when relative)
     def _as_path(val) -> Optional[Path]:
@@ -178,14 +233,16 @@ def resolve_job_output(data: dict, job_path: Path) -> Optional[Path]:
                 return None
             if p.suffix.lower() not in media_exts:
                 return None
-            if src_path and p.resolve() == src_path.resolve():
+            if _is_source(p):
                 return None
             return p
         except Exception:
             return None
 
     # 0) Prefer explicit single-file fields in common schemas
-    single_keys = ("produced","outfile","output","result","file","path")
+    single_keys = ("produced", "outfile", "out_file", "output", "result")
+    if not explicit_only:
+        single_keys += ("file", "path")
     for k in single_keys:
         p = _valid_file(_as_path((d.get(k) if k in d else args.get(k))))
         if p:
@@ -194,12 +251,15 @@ def resolve_job_output(data: dict, job_path: Path) -> Optional[Path]:
     # 0b) Prefer list fields if present
     list_keys = ("outputs","produced_files","results","files","artifacts","saved")
     for k in list_keys:
-        seq = d.get(k) or args.get(k)
+        seq = d.get(k) or (args.get(k) if not explicit_only or k != "files" else None)
         if isinstance(seq, (list, tuple)):
             for item in seq:
                 p = _valid_file(_as_path(item))
                 if p:
                     return p
+
+    if explicit_only:
+        return None
 
     # 1) If explicit outfile exists but is a directory, look inside that
     out = args.get("outfile") or d.get("outfile")
@@ -273,7 +333,7 @@ def resolve_job_output(data: dict, job_path: Path) -> Optional[Path]:
                     continue
                 if p.suffix.lower() not in media_exts:
                     continue
-                if src_path and p.resolve() == src_path.resolve():
+                if _is_source(p):
                     continue
                 st = p.stat()
                 mtime = st.st_mtime
@@ -913,7 +973,7 @@ class JobRowWidget(QWidget):
         self.btn_del = QToolButton()
         trash_icon = self.style().standardIcon(QStyle.SP_TrashIcon) or self.style().standardIcon(QStyle.SP_DialogCloseButton)
         self.btn_del.setIcon(trash_icon)
-        self.btn_del.setToolTip("Delete output and remove from queue")
+        self.btn_del.setToolTip("Remove failed job (keep all media)" if status == "failed" else "Delete recorded output and remove from queue")
         self.btn_del.setAutoRaise(True)
         self.btn_del.clicked.connect(self._delete_job)
 
@@ -1092,7 +1152,8 @@ class JobRowWidget(QWidget):
         Done/Failed:
           - Open output folder
           - Play output media
-          - Delete output + remove from queue
+          - Done: delete recorded output + remove from queue
+          - Failed: remove job only (keep all media)
           - View job JSON
         """
         status = (self._status_from_fs() or self.status).lower()
@@ -1187,7 +1248,7 @@ class JobRowWidget(QWidget):
 # --- Default (done/failed/other) ---
         act_open = QAction(self.style().standardIcon(QStyle.SP_DirOpenIcon), "Open output folder", self)
         act_play = QAction(self.style().standardIcon(QStyle.SP_MediaPlay), "Play output media", self)
-        act_del = QAction(self.style().standardIcon(QStyle.SP_TrashIcon), "Delete output + remove from queue", self)
+        act_del = QAction(self.style().standardIcon(QStyle.SP_TrashIcon), "Remove failed job (keep all media)" if status == "failed" else "Delete recorded output + remove from queue", self)
         act_view = QAction(self.style().standardIcon(QStyle.SP_FileIcon), "View job JSON", self)
 
         act_open.triggered.connect(self._open_folder)
@@ -2364,6 +2425,7 @@ class JobRowWidget(QWidget):
         self.btn_open.setVisible(term)
         self.btn_play.setVisible(term)
         self.btn_del.setVisible(term)
+        self.btn_del.setToolTip("Remove failed job (keep all media)" if status == "failed" else "Delete recorded output and remove from queue")
 
     # ---------- Internal player helpers ----------
     def _set_current_path_if_any(self, scope, path_str: str) -> None:
@@ -2534,38 +2596,36 @@ class JobRowWidget(QWidget):
         self._notify_queue_order_changed()
 
     def _delete_job(self) -> None:
-        d = self.data or {}
-        args = d.get("args") if isinstance(d.get("args"), dict) else {}
+        # Trust the queue directory, not cached status/output data. A failed
+        # job must NEVER delete media, even if a partial output is recorded.
+        jp = Path(self.job_path)
+        status = jp.parent.name.lower()
+        if status not in ("pending", "done", "failed") or jp.suffix.lower() != ".json" or not jp.is_file():
+            return
 
-        # Identify source for safety
-        src = d.get("input") or args.get("infile") or args.get("input")
-        src_path = Path(src).expanduser() if src else None
+        if status == "done" and str(self.status).lower() == "done":
+            # Never use the playback resolver's folder-discovery fallback for
+            # destructive operations. Read the actual current record instead.
+            try:
+                data = json.loads(jp.read_text(encoding="utf-8"))
+                out_file = resolve_job_output(data, jp, explicit_only=True)
+                if out_file is not None and out_file.is_file():
+                    out_file.unlink()
+            except Exception:
+                pass
 
-        # Try to delete resolved output file
+        # Remove only the job record and its own cancel/progress sidecars.
         try:
-            out_file = self._resolve_output_file(allow_discovery=True)
-            if out_file and out_file.exists():
-                if not src_path or out_file.resolve() != src_path.resolve():
-                    try:
-                        out_file.unlink()
-                    except Exception:
-                        pass
-        except Exception:
-            pass
-
-        # Remove the job JSON from the queue, including cancel/progress sidecars.
-        try:
-            jp = Path(self.job_path)
-            for side in (jp.with_suffix(jp.suffix + ".cancel"), jp.with_suffix(".progress.json"), jp.with_suffix(jp.suffix + ".progress.json")):
-                try:
-                    if side.exists():
-                        side.unlink()
-                except Exception:
-                    pass
-            if jp.exists():
-                jp.unlink()
-        except Exception:
-            pass
+            jp.unlink()
+        except OSError:
+            return
+        for side in (jp.with_suffix(jp.suffix + ".cancel"), jp.with_suffix(".progress.json"),
+                     jp.with_suffix(jp.suffix + ".progress.json")):
+            try:
+                side.unlink(missing_ok=True)
+            except OSError:
+                pass
+        self._notify_queue_order_changed()
 
         # Hide/remove this row from UI
         try:
