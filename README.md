@@ -13,7 +13,8 @@ Create, Edit, Upscale, Play
 ---
 <details>
 <summary><b>FrameVision v2.6.3 – December 26 2026 Changelog</b></summary>
-🆕 New features added since last update
+
+### 🆕 New features added since last update
 - TaoMate RefVSR — standalone video upscaler and integrated MiniMax upscaling.
 - Meta DeFormer — AI audio separation into 12 instrument stems, waveform previews, VRAM management and silent stem removal.
 - Magnitude — local LLM integration with DFlash2 speculative decoding options.
@@ -22,7 +23,8 @@ Create, Edit, Upscale, Play
 - Theme Studio — custom wallpapers, transparency and personalization.
 - Persistent performance benchmarks — generation statistics retained across restarts and queue cleanup.
 - Hands-free LLM conversations with voice playback.
-🎵 Music & Audio improvements
+
+### 🎵 Music & Audio improvements
 - ACE Music Flash updates through v0.4.1. with updated GUI.
 - Improved queue integration and model reuse.
 - Continuation, session handling and VRAM handoff fixes.
@@ -30,12 +32,14 @@ Create, Edit, Upscale, Play
 - YuE2 crash fix.
 - Sound Editor stability patch.
 - Parakeet standalone improvements.
-🎞️ Music Clip Creator
+
+### 🎞️ Music Clip Creator
 - Tela backend improvements.
 - Persistent generation settings.
 - Improved rendering logs.
 - NVENC encoding fixes.
-🤖 LLM Chat & AI Agent
+
+### 🤖 LLM Chat & AI Agent
 - Magnitude backend integration allows much faster use of LLM models such as Qwen4
 - Drafter model selection and downloading.
 - Improved model readiness and performance statistics.
@@ -43,10 +47,12 @@ Create, Edit, Upscale, Play
 - Repetition and statistics fixes.
 - Expanded AI Agent support for ACE Music Flash, YuE2, RelayVSR, SeedVR2 Tela, MiniMax Image and Video.
 - Updated information panel.
-🎨 Interface & Personalization
+
+### 🎨 Interface & Personalization
 - Updated some themes.
 - Personalization crash fixes.
-🔧 Installers & Maintenance
+
+### 🔧 Installers & Maintenance
 - Tela update checker fixes.
 - Integrated Tela changelog.
 - SeedVR2 compatibility fixes.
