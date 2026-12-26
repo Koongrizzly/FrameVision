@@ -33,6 +33,10 @@ try:
     from helpers import magnitude_backend as _mag
 except ImportError:
     import magnitude_backend as _mag
+try:
+    from helpers import fv_gpu_handoff as _gpu_handoff
+except ImportError:
+    import fv_gpu_handoff as _gpu_handoff
 
 # The same completion class is used by chat, Planner and the Telegram mixin.
 # Snapshot the active exact API ID at request construction, not from GUI text.
@@ -2777,6 +2781,45 @@ class MagnitudeBootThread(QtCore.QThread):
         self.runtime.cancelled.set()
 
 
+class MagnitudeDrafterThread(QtCore.QThread):
+    """Explicit, unloaded-model configuration only; never used by normal loads."""
+    statusChanged = QtCore.Signal(str)
+
+    def __init__(self, root, model, ident, mode, argument, parent=None):
+        super().__init__(parent)
+        self.model, self.ident = model, ident
+        self.mode, self.argument = mode, argument
+        self.result = {}
+        self.error = ""
+        self.runtime = _mag.Runtime(
+            root, self.statusChanged.emit,
+            lambda pid, path, exe: _write_llm_gpu_lock(root, pid, path, exe),
+            lambda: _remove_llm_gpu_lock(root),
+        )
+
+    def run(self):
+        try:
+            self.runtime.ensure_installed(False)
+            running = Path(self.runtime.root) / "jobs" / "running"
+            if any(p.is_file() and p.stat().st_size > 1536 for p in running.glob("*")):
+                raise RuntimeError("Queue jobs started. Finish them before configuring Magnitude.")
+            # Own a temporary service. Do not modify a standalone server.
+            self.runtime.start(self.model, scan_only=False)
+            self.result = _mag.configure_drafter(self.runtime, self.ident, self.mode, self.argument)
+        except Exception as exc:
+            self.error = str(exc)
+            self.runtime.log("Drafter ERROR: " + self.error)
+        finally:
+            try:
+                self.runtime.stop()
+            except Exception as exc:
+                self.error = (self.error + "; " if self.error else "") + "Cleanup failed: " + str(exc)
+
+    def requestInterruption(self):
+        super().requestInterruption()
+        self.runtime.cancelled.set()
+
+
 class ChatCompletionThread(QtCore.QThread):
     succeeded = QtCore.Signal(object)
     failed = QtCore.Signal(str)
@@ -2854,14 +2897,23 @@ class ChatCompletionThread(QtCore.QThread):
             if a == b == c and len(set(a)) > 8:
                 return f"the same {block_len}-character block repeated three times"
 
-        # Catch repeated non-trivial lines/paragraphs even when blank-line spacing differs.
-        units = [re.sub(r"\s+", " ", x).strip() for x in re.split(r"\n+", tail)]
-        units = [x for x in units if len(x) >= 60]
-        if len(units) >= 3 and units[-1] == units[-2] == units[-3]:
+        # Preserve intervening nonblank lines, even short code lines. Filtering
+        # them out made unrelated functions look like three repeated headings.
+        units = [re.sub(r"\s+", " ", x).strip() for x in tail.splitlines()]
+        units = [x for x in units if x]
+
+        def meaningful(line):
+            # Decorative separators, borders and punctuation are not prose loops.
+            return len(line) >= 60 and sum(ch.isalnum() for ch in line) >= 12
+
+        if (len(units) >= 3 and meaningful(units[-1])
+                and units[-1] == units[-2] == units[-3]):
             return "the same line or paragraph repeated three times"
 
-        # Catch a two-paragraph cycle repeated three times: A B A B A B.
-        if len(units) >= 6 and units[-6:-4] == units[-4:-2] == units[-2:]:
+        # Only adjacent A B A B A B may count, not recurring section headings
+        # interspersed with unrelated short code or text.
+        if (len(units) >= 6 and all(meaningful(x) for x in units[-2:])
+                and units[-6:-4] == units[-4:-2] == units[-2:]):
             return "the same paragraph pair repeated three times"
         return ""
 
@@ -3007,8 +3059,6 @@ class ChatCompletionThread(QtCore.QThread):
         content, inline_reasoning = _split_inline_reasoning(content)
         if not reasoning:
             reasoning = inline_reasoning
-        if not content:
-            content = "[Model returned an empty response]"
         completion_tokens = int(
             usage.get("completion_tokens")
             or usage.get("output_tokens")
@@ -3016,10 +3066,18 @@ class ChatCompletionThread(QtCore.QThread):
             or 0
         )
         prompt_tokens = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
-        if completion_tokens <= 0:
-            completion_tokens = self._estimate_generated_tokens(content)
-        # Keep the existing end-to-end denominator so speed remains comparable
-        # and distinguish Magnitude's backend-reported decode speed from this rate.
+        tokens_estimated = completion_tokens <= 0
+        if tokens_estimated:
+            # When the stream is interrupted, final API usage often never
+            # arrives. Estimate all received output (including thinking),
+            # not just the visible reply. Do not count the UI placeholder.
+            answer = "" if content == "[Model returned an empty response]" else content
+            completion_tokens = (self._estimate_generated_tokens(answer)
+                                 + self._estimate_generated_tokens(reasoning))
+        if not content:
+            content = "[Model returned an empty response]"
+        # Keep the end-to-end denominator for comparable complete requests.
+        # A partial/estimated count is not an authoritative decode measurement.
         tokens_per_second = float(completion_tokens) / elapsed_s if completion_tokens > 0 else 0.0
         self.succeeded.emit({
             "content": content,
@@ -3029,12 +3087,12 @@ class ChatCompletionThread(QtCore.QThread):
             "completion_tokens": completion_tokens,
             "prompt_tokens": prompt_tokens,
             "tokens_per_second": tokens_per_second,
-            "speed_source": "api/estimate",
+            "speed_source": "estimate" if tokens_estimated else "api",
             "magnitude": bool(self.magnitude_id),
             "ttft_s": max(0.0, first_token_at - started_at) if first_token_at is not None else None,
             "decode_tok_s": (completion_tokens / max(0.001, time.perf_counter() - first_token_at)
                              if self.magnitude_id and first_token_at is not None and completion_tokens > 1
-                             and usage.get("completion_tokens") else None),
+                             and not tokens_estimated and not loop_reason else None),
             "loop_detected": bool(loop_reason),
             "loop_reason": loop_reason,
             "finish_reason": finish_reason,
@@ -3343,6 +3401,10 @@ class SettingsDialog(QtWidgets.QDialog):
         self.lbl_magnitude.setWordWrap(True)
         self.btn_magnitude_scan = QtWidgets.QPushButton("Scan compatibility")
         self.btn_magnitude_scan.setEnabled(False)
+        self.btn_magnitude_drafter = QtWidgets.QPushButton("Choose drafter…")
+        self.btn_magnitude_drafter.setToolTip("Optional: unload the model, scan compatibility, then inspect and change the selected model's native Magnitude drafter. No extra queries during normal loads.")
+        self.lbl_magnitude_drafter = QtWidgets.QLabel("Optional — native Magnitude setting is unchanged unless you choose a drafter.")
+        self.lbl_magnitude_drafter.setWordWrap(True)
         self.cmb_model = QtWidgets.QComboBox()
         self.btn_refresh_models = QtWidgets.QPushButton("Refresh")
         self.ed_model_root = QtWidgets.QLineEdit()
@@ -3580,6 +3642,10 @@ class SettingsDialog(QtWidgets.QDialog):
         r += 1
         form.addWidget(self.btn_magnitude_scan, r, 1)
         form.addWidget(self.lbl_magnitude, r, 2)
+        r += 1
+        form.addWidget(QtWidgets.QLabel("Magnitude drafter"), r, 0)
+        form.addWidget(self.btn_magnitude_drafter, r, 1)
+        form.addWidget(self.lbl_magnitude_drafter, r, 2)
         r += 1
 
         lbl_template = QtWidgets.QLabel("Template")
@@ -4310,6 +4376,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         self._rebuild_quick_model_combo()
         self.settings_dialog.chk_magnitude.toggled.connect(self._magnitude_toggle)
         self.settings_dialog.btn_magnitude_scan.clicked.connect(self._magnitude_scan)
+        self.settings_dialog.btn_magnitude_drafter.clicked.connect(self._magnitude_choose_drafter)
         self.settings_dialog.btn_refresh_models.clicked.connect(self._magnitude_refresh_if_enabled)
         self.settings_dialog.ed_model_root.editingFinished.connect(self._magnitude_root_changed)
         self.settings_dialog.btn_browse_model_root.clicked.connect(self._magnitude_root_changed)
@@ -8022,6 +8089,133 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
             return
         self._magnitude_begin("")
 
+    def _magnitude_choose_drafter(self):
+        self._magnitude_drafter_begin(self.current_model_path())
+
+    def _magnitude_drafter_begin(self, model, mode=None, argument=None, expected_id=None):
+        dlg = self.settings_dialog
+        label = dlg.lbl_magnitude_drafter
+        if self._mag_task is not None or any(th is not None and th.isRunning() for th in
+                (self.chat_thread, self._planner_skill_thread, self._telegram_agent_thread, self.server_boot_thread)):
+            label.setText("Wait for the current model operation.")
+            return
+        if not dlg.chk_magnitude.isChecked():
+            label.setText("Enable Magnitude first.")
+            return
+        if (self.server_ready or self._mag_runtime is not None or
+                (self.server_process and self.server_process.state() != QtCore.QProcess.NotRunning)):
+            label.setText("Unload the model first.")
+            return
+        ident = self._mag_mapping.get(model)
+        if (not ident or self._mag_scanned_root != self._magnitude_root_key()
+                or model != self.current_model_path() or model not in self._mag_scanned_paths
+                or not os.path.isfile(model) or (expected_id is not None and ident != expected_id)):
+            label.setText("Select the compatible GGUF and run Scan compatibility first.")
+            return
+        if self._assistant_jobs_active() or not self._confirm_no_running_queue_jobs_before_llm_load():
+            label.setText("Queue is busy — configuration cancelled.")
+            return
+        try:
+            task = MagnitudeDrafterThread(self.fv_root, model, ident, mode, argument, self)
+        except Exception as exc:
+            label.setText(str(exc))
+            return
+        self._mag_task = task
+        self._mag_cancel_pending = False
+        dlg.chk_magnitude.setEnabled(False)
+        dlg.btn_magnitude_scan.setEnabled(False)
+        dlg.btn_magnitude_drafter.setEnabled(False)
+        self.btn_stop.setEnabled(True)
+        self._apply_send_button_guard()
+        task.statusChanged.connect(self._magnitude_drafter_progress)
+        task.finished.connect(self._magnitude_drafter_finished)
+        self._magnitude_drafter_progress("Checking selected model’s drafter…" if mode is None else "Preparing drafter change…")
+        task.start()
+
+    def _magnitude_drafter_progress(self, text):
+        self.settings_dialog.lbl_magnitude_drafter.setText(text)
+        self._set_status(text, "loading")
+
+    def _magnitude_drafter_finished(self):
+        task = self._mag_task
+        if task is None or not isinstance(task, MagnitudeDrafterThread):
+            return
+        dlg = self.settings_dialog
+        label = dlg.lbl_magnitude_drafter
+        cancelled = self._mag_cancel_pending or task.isInterruptionRequested()
+        self._mag_task = None
+        self._mag_cancel_pending = False
+        dlg.chk_magnitude.setEnabled(True)
+        dlg.btn_magnitude_scan.setEnabled(dlg.chk_magnitude.isChecked())
+        dlg.btn_magnitude_drafter.setEnabled(True)
+        self.btn_stop.setEnabled(False)
+        self._apply_send_button_guard()
+        result, error, model, ident, mode = task.result, task.error, task.model, task.ident, task.mode
+        # A failed cleanup must not allow a second GPU runner to start.
+        if task.runtime.alive():
+            self._mag_runtime = task.runtime
+            self.btn_unload.setEnabled(True)
+            self.btn_stop.setEnabled(True)
+            error = error or "Temporary Magnitude service did not exit. Unload before retrying."
+        log_path = str(task.runtime.log_path)
+        task.deleteLater()
+        if cancelled or error:
+            label.setText("Configuration cancelled." if cancelled and not error else error + " — see " + log_path)
+            self._set_status("Drafter configuration stopped" if cancelled else "Drafter configuration failed", "idle" if cancelled else "error")
+            return
+        if mode is not None:
+            label.setText(os.path.basename(model) + " — " + result.get("message", "Configuration finished."))
+            self._set_status("Drafter configuration finished", "idle")
+            return
+        self._set_status("Drafter options available", "idle")
+        if model != self.current_model_path() or not dlg.isVisible():
+            label.setText("Model or settings changed. Open Choose drafter again.")
+            return
+        # The task has finished and cleaned up before displaying the chooser.
+        QtCore.QTimer.singleShot(0, lambda: self._magnitude_drafter_dialog(model, ident, result))
+
+    def _magnitude_drafter_dialog(self, model, ident, info):
+        dlg = self.settings_dialog
+        if self._mag_task is not None or model != self.current_model_path() or not dlg.isVisible():
+            return
+        modes = ["auto"] + [m for m in ("mtp", "dflash2") if m in info.get("options", {})] + ["none"]
+        labels = []
+        for mode in modes:
+            candidate = info.get("recommended") if mode == "auto" else info.get("options", {}).get(mode)
+            text = _mag.DRAFTER_LABELS[mode]
+            if candidate and not candidate["present"]:
+                size = candidate.get("size")
+                text += f" — download ~{size / 1e6:.0f} MB" if size is not None else " — download may be needed"
+            if mode == info.get("configured"):
+                text += " (current setting)"
+            labels.append(text)
+        current = modes.index(info["configured"]) if info.get("configured") in modes else 0
+        choice, ok = QtWidgets.QInputDialog.getItem(dlg, "Magnitude drafter", os.path.basename(model) +
+            "\nChoose the native drafter setting. Changes apply on the next load.", labels, current, False)
+        if not ok:
+            dlg.lbl_magnitude_drafter.setText("No change made.")
+            return
+        mode = modes[labels.index(choice)]
+        if mode == info.get("configured"):
+            dlg.lbl_magnitude_drafter.setText("Already configured: " + _mag.DRAFTER_LABELS[mode] + ".")
+            return
+        argument = _mag.drafter_argument(info, mode)
+        if mode in ("dflash2", "auto"):
+            candidate = info.get("recommended") if mode == "auto" else info.get("options", {}).get(mode)
+            size = candidate.get("size") if candidate else None
+            note = f"\nReported drafter size: {size / 1e6:.0f} MB." if size else ""
+            text = ("Allow Magnitude to change its native drafter setting to " + _mag.DRAFTER_LABELS[mode] +
+                    "?\n\n" + ("Repository/file: " + argument + "\n" if mode == "dflash2" else
+                    "Magnitude will choose the drafter automatically.\n") + note +
+                    "\nMagnitude may download a drafter or a newer revision even if one is cached. "
+                    "The main GGUF will not be replaced. No future approval is stored.")
+            if QtWidgets.QMessageBox.question(dlg, "Change Magnitude drafter?", text,
+                    QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
+                    QtWidgets.QMessageBox.No) != QtWidgets.QMessageBox.Yes:
+                dlg.lbl_magnitude_drafter.setText("No change made.")
+                return
+        self._magnitude_drafter_begin(model, mode, argument, expected_id=ident)
+
     def _magnitude_begin(self, model):
         if self._mag_task is not None:
             return
@@ -8305,6 +8499,8 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
             self.server_boot_thread = None
 
     def _load_selected_model(self):
+        if getattr(self, "_ace_handoff_waiting", False):
+            return
         if self._mag_task is not None:
             return
         if self._same_loaded_config():
@@ -8367,11 +8563,41 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         self._set_status("Loading…", "loading")
         self._update_header()
 
-        proc.start()
-        if not proc.waitForStarted(2500):
-            err = proc.errorString() or "Failed to start the local runner."
+        # The worker owns ACE. Ask it to release VRAM before we spawn a
+        # GPU runner; retain the temporary reservation until llm.lock exists.
+        self._ace_handoff_waiting = True
+        dialog = QtWidgets.QProgressDialog("Checking ACE / GPU availability…", "Cancel", 0, 0, self)
+        dialog.setWindowTitle("Preparing local model")
+        dialog.setWindowModality(QtCore.Qt.WindowModality.WindowModal)
+        dialog.setMinimumDuration(0)
+        dialog.setAutoClose(False)
+        dialog.show()
+        def check_handoff():
+            QtWidgets.QApplication.processEvents()
+            if dialog.wasCanceled() or self.server_process is not proc:
+                raise RuntimeError("LLM load cancelled.")
+        try:
+            with _gpu_handoff.startup_handoff(self.fv_root, check_handoff):
+                dialog.hide()
+                try:
+                    proc.start()
+                    if not proc.waitForStarted(2500):
+                        raise RuntimeError(proc.errorString() or "Failed to start the local runner.")
+                    self._write_llm_lock(model, server_exe)
+                    _gpu_handoff.ensure_llm_lock(self.fv_root, proc.processId())
+                except Exception:
+                    # Do not leave an unprotected GPU process running, or
+                    # treat a deliberate abort as an MTP startup failure.
+                    self._server_mtp_args_active = False
+                    if proc.state() != QtCore.QProcess.ProcessState.NotRunning:
+                        proc.kill()
+                        proc.waitForFinished(5000)
+                    raise
+        except Exception as exc:
             self._remove_llm_lock()
-            self._set_status(err, "error")
+            self.server_ready = False
+            self.server_process = None
+            self._set_status(str(exc), "error")
             self.btn_load.setEnabled(True)
             self.btn_unload.setEnabled(False)
             self._apply_send_button_guard()
@@ -8379,9 +8605,13 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
             self._server_mtp_args_active = False
             self._force_disable_mtp_once = False
             self._mtp_retry_without_mtp_pending = False
+            self.pending_generate_session_id = ""
+            self.pending_retry_generation = False
             return
-
-        self._write_llm_lock(model, server_exe)
+        finally:
+            dialog.close()
+            dialog.deleteLater()
+            self._ace_handoff_waiting = False
 
         self.server_boot_thread = ServerBootThread(self.server_url, 240, self)
         self.server_boot_thread.statusChanged.connect(self._on_boot_status)
@@ -12754,10 +12984,15 @@ else:
                 tok_s = float(payload.get("tokens_per_second") or 0.0)
                 gen_tok = int(payload.get("completion_tokens") or 0)
                 elapsed_s = float(payload.get("elapsed_s") or 0.0)
+                estimated = payload.get("speed_source") == "estimate"
+                approximate = "~" if estimated else ""
+                stat_notes = " • estimated (thinking + answer)" if estimated else ""
+                if payload.get("loop_detected"):
+                    stat_notes += " • stopped early"
                 if tok_s > 0:
                     extra = []
                     if gen_tok > 0:
-                        extra.append(f"{gen_tok} tok")
+                        extra.append(f"{approximate}{gen_tok} tok")
                     if elapsed_s > 0:
                         extra.append(f"{elapsed_s:.1f}s")
                     suffix = f" ({', '.join(extra)})" if extra else ""
@@ -12766,9 +13001,9 @@ else:
                         ttft = payload.get("ttft_s")
                         extras = f" • decode ~{dec:.1f} tok/s" if isinstance(dec, (int, float)) else ""
                         extras += f" • first token {ttft:.1f}s" if isinstance(ttft, (int, float)) else ""
-                        self._last_llm_speed_text = f"speed: {tok_s:.1f} tok/s overall{suffix}{extras}"
+                        self._last_llm_speed_text = f"speed: {approximate}{tok_s:.1f} tok/s overall{suffix}{extras}{stat_notes}"
                     else:
-                        self._last_llm_speed_text = f"speed: {tok_s:.1f} tok/s{suffix}"
+                        self._last_llm_speed_text = f"speed: {approximate}{tok_s:.1f} tok/s{suffix}{stat_notes}"
                 else:
                     self._last_llm_speed_text = ""
                 self._current_llm_speed_text = ""

@@ -16,6 +16,10 @@ def _infer_image_format_from_input(job_args):
 import json, time, subprocess, os, re, shutil, sys, uuid
 from pathlib import Path
 try:
+    from . import fv_gpu_handoff as _gpu_handoff
+except ImportError:
+    import fv_gpu_handoff as _gpu_handoff
+try:
     from PIL import Image
 except Exception:
     Image = None
@@ -4134,50 +4138,74 @@ def _flash_environment():
 
 
 def _flash_log_dir():
-    path = _flash_root() / "logs" / "ace_music"
+    path = _flash_root() / "logs"
     path.mkdir(parents=True, exist_ok=True)
     return path
 
 
-_flash_log_positions = {}
+class _FlashJobLogs:
+    """Collect only bytes written during this job; never copy or truncate upstream logs."""
+    def __init__(self):
+        self.positions = {}
+        root = _flash_root()
+        base = root / "data" / "ace-flash"
+        self.sources = [root / "presets" / "setsave" / "ace_music_config" / "acemusic" / "service.log"]
+        self.sources += [folder / name for folder in (base / ".library" / "logs", base / "logs")
+                         for name in ("lm.log", "audio.log", "dit.log", "decoder.log")]
+        for src in self.sources:
+            try:
+                st = src.stat()
+                self.positions[src] = ((st.st_dev, st.st_ino), st.st_size, b"")
+            except OSError:
+                # Missing files may be created by this job; locked files
+                # cannot be safely baselined until they become readable.
+                self.positions[src] = None if not src.exists() else "baseline"
 
-
-def _flash_sync_logs(emit=False):
-    """Mirror upstream diagnostics, never move or delete open runtime files."""
-    root = _flash_root()
-    sources = {"service.log": root / "presets" / "setsave" / "ace_music_config" / "acemusic" / "service.log"}
-    base = root / "data" / "ace-flash"
-    for name in ("lm.log", "audio.log", "dit.log", "decoder.log"):
-        candidates = [base / ".library" / "logs" / name, base / "logs" / name]
-        present = [x for x in candidates if x.is_file()]
-        if present:
-            sources[name] = max(present, key=lambda x: x.stat().st_mtime_ns)
-    for name, src in sources.items():
-        try:
-            st = src.stat()
-            dst = _flash_log_dir() / name
-            sig = (str(src), st.st_mtime_ns, st.st_size)
-            previous = _flash_log_positions.get(name)
-            if previous and previous[0] == sig and dst.exists():
+    def poll(self, log, final=False):
+        for src in self.sources:
+            try:
+                with src.open("rb") as stream:
+                    st = os.fstat(stream.fileno())
+                    identity = (st.st_dev, st.st_ino)
+                    previous = self.positions.get(src)
+                    if previous == "baseline":
+                        self.positions[src] = (identity, st.st_size, b"")
+                        continue
+                    offset, pending = (previous[1], previous[2]) if (
+                        previous and previous[0] == identity and st.st_size >= previous[1]) else (0, b"")
+                    stream.seek(offset)
+                    # Only read up to this snapshot, not an endlessly growing file.
+                    while offset < st.st_size:
+                        data = stream.read(min(65536, st.st_size - offset))
+                        if not data:
+                            break
+                        offset += len(data)
+                        lines = (pending + data).split(b"\n")
+                        pending = lines.pop()
+                        for line in lines:
+                            log.write(f"[ACE {src.name}] " + line.decode("utf-8", "replace").rstrip("\r") + "\n")
+                        # Long progress lines must not grow an unbounded buffer.
+                        if len(pending) > 65536:
+                            log.write(f"[ACE {src.name}] " + pending.decode("utf-8", "replace") + "\n")
+                            pending = b""
+                    if final and pending:
+                        log.write(f"[ACE {src.name}] " + pending.decode("utf-8", "replace").rstrip("\r") + "\n")
+                        pending = b""
+                    self.positions[src] = (identity, offset, pending)
+            except OSError:
+                # Upstream may briefly lock a file on Windows; retry on next poll.
                 continue
-            offset = previous[1] if previous and previous[0][0] == str(src) and st.st_size >= previous[1] else 0
-            # Snapshot, not a destructive relocation. Copy into a temporary file
-            # before replacement so a viewer cannot see a half-written snapshot.
-            tmp = dst.with_suffix(".log.tmp")
-            with src.open("rb") as inp, tmp.open("wb") as out:
-                shutil.copyfileobj(inp, out)
-            tmp.replace(dst)
-            if emit:
-                with src.open("rb") as inp:
-                    inp.seek(max(offset, st.st_size - 32768))
-                    for line in inp.read(32768).decode("utf-8", "replace").splitlines():
-                        low = line.lower()
-                        if any(word in low for word in ("error", "failed", "loading model", "warmup", "torch.compile", "capturing cuda", "generation", "samples", "shutdown")):
-                            print(f"[ACE FLASH {name}] {line[:500]}", flush=True)
-            _flash_log_positions[name] = (sig, st.st_size)
-        except OSError:
-            # Upstream may briefly lock a file on Windows. Retry on next poll.
-            continue
+        log.flush()
+
+
+def _flash_service_idle(env):
+    """Fail closed: only a confirmed healthy and idle ACE service may be retained."""
+    try:
+        info = _flash_http(_flash_address(env), "info", timeout=5)
+        return (info.get("readiness") == "ready" and info.get("busy") is False
+                and info.get("running") == [] and info.get("queued") == [])
+    except Exception:
+        return False
 
 
 def _flash_active_processes():
@@ -4208,13 +4236,21 @@ def _flash_active_processes():
     return found
 
 
-def _flash_stop_resident():
+def _flash_stop_resident(log=None, collector=None):
     """Do not clear ownership until the stop command AND process check succeed."""
     root = _flash_root()
-    logs = _flash_log_dir()
+    from contextlib import nullcontext
+    standalone_log = log is None
+    if standalone_log:
+        path = _flash_log_dir() / f"ace_music_unload_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:8]}.log"
+        context = path.open("a", encoding="utf-8")
+    else:
+        context = nullcontext(log)
+    if collector is None:
+        collector = _FlashJobLogs()
     binary = root / "runtime" / "fv_ace_music" / "acemusic.exe"
     print("[ACE FLASH] Unloading resident models", flush=True)
-    with (logs / "residency.log").open("a", encoding="utf-8") as log:
+    with context as log:
         log.write(time.strftime("%Y-%m-%d %H:%M:%S") + " Unloading Flash\n"); log.flush()
         try:
             result = subprocess.run([str(binary), "service", "stop"], cwd=str(root), env=_flash_environment(),
@@ -4235,7 +4271,94 @@ def _flash_stop_resident():
             log.write(f"Unload verification failed: {exc}\n")
             raise
         finally:
-            _flash_sync_logs(emit=True)
+            collector.poll(log, final=standalone_log)
+
+
+def _flash_release_if_safe():
+    """Only release the worker-owned resident service, and only while idle."""
+    marker = _flash_marker()
+    if not marker.exists():
+        return
+    owner = json.loads(marker.read_text(encoding="utf-8"))
+    # A stale marker is not a reason to kill a live process.
+    if not _flash_active_processes():
+        marker.unlink(missing_ok=True)
+        return
+    if owner.get("ready") is not True or not _flash_service_idle(_flash_environment()):
+        raise RuntimeError("ACE is busy or its idle state cannot be verified. Finish its current activity and retry.")
+    _flash_stop_resident()
+
+
+def _flash_idle_minutes():
+    try:
+        settings = json.loads((_flash_root() / "presets" / "setsave" / "ace_music.json").read_text(encoding="utf-8"))
+        return max(0, min(1440, int(settings.get("keep_warm_idle_minutes", 5))))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return 5
+
+
+_flash_idle_next_check = 0.0
+_flash_idle_busy_until = 0.0
+_flash_idle_last_since = None
+
+
+def _flash_idle_tick():
+    """Runs only between queue jobs, including while the queue is paused."""
+    global _flash_idle_next_check, _flash_idle_busy_until, _flash_idle_last_since
+    now = time.monotonic()
+    if now < _flash_idle_next_check:
+        return
+    _flash_idle_next_check = now + 5
+    marker = _flash_marker()
+    try:
+        if not marker.exists():
+            _flash_idle_busy_until = 0
+            _flash_idle_last_since = None
+            return
+        minutes = _flash_idle_minutes()
+        if not minutes:
+            return
+        owner = json.loads(marker.read_text(encoding="utf-8"))
+        if owner.get("ready") is not True:
+            return
+        since = float(owner.get("idle_since") or marker.stat().st_mtime)
+        if since != _flash_idle_last_since:
+            _flash_idle_last_since = since
+            _flash_idle_busy_until = 0
+        if time.time() - since < minutes * 60 or now < _flash_idle_busy_until:
+            return
+        try:
+            _flash_release_if_safe()
+            print("[ACE FLASH] Idle timeout: GPU memory released", flush=True)
+        except Exception as exc:
+            # Browser-side activity or unknown state: leave it alone and retry
+            # after another idle interval, not every second.
+            _flash_idle_busy_until = now + minutes * 60
+            print("[ACE FLASH] Idle unload deferred:", exc, flush=True)
+    except (OSError, ValueError, TypeError) as exc:
+        print("[ACE FLASH] Idle check deferred:", exc, flush=True)
+
+
+def _llm_startup_handoff_tick():
+    """The worker acknowledges only between jobs; never touches pause flags."""
+    request = _gpu_handoff.active_request(BASE)
+    if not request:
+        return False
+    if not request.get("token"):
+        return True
+    ack = _gpu_handoff.read(_gpu_handoff.paths(BASE)[1])
+    if ack.get("token") != request["token"]:
+        error = ""
+        try:
+            _flash_release_if_safe()
+        except Exception as exc:
+            error = str(exc)
+        try:
+            _gpu_handoff.acknowledge(BASE, request, error)
+        except OSError as exc:
+            print("[worker] LLM handoff acknowledgement failed:", exc, flush=True)
+    # No dispatch until the caller hands off to the existing LLM lock.
+    return True
 
 
 def _resident_before_job(kind):
@@ -4283,7 +4406,7 @@ def _flash_http(base, route, data=None, timeout=10, filename=None):
             b = f.read()
     except HTTPError as e:
         raise RuntimeError(str(e) + " " + e.read(1024).decode(errors="replace")) from e
-    if route.split("?")[0].split("/")[-1] in ("pcm", "flac", "wav", "mp3"):
+    if route.split("?")[0].split("/")[-1] in ("pcm", "flac", "wav", "mp3", "ogg"):
         return b
     return json.loads(b or b"{}")
 
@@ -4318,14 +4441,16 @@ def _flash_launch(c, env):
         return ROOT / v
 
     flags = ["--models", str(path(c["models"])), "--out", str(ROOT / "data" / "ace-flash")]
-    for key in ("target", "dit", "decoder", "drafter", "lora"):
+    for key in ("target", "dit", "decoder", "drafter", "lora", "dit_lora"):
         if c.get(key):
             p = path(c[key])
             if not p.exists():
                 raise ValueError("Missing " + str(p))
-            flags.extend(["--" + key, str(p)])
+            flags.extend(["--" + key.replace("_", "-"), str(p)])
     if c.get("lora"):
         flags.extend(["--lora-scale", str(c["scale"])])
+    if c.get("dit_lora"):
+        flags.extend(["--dit-lora-scale", str(c.get("dit_lora_scale", 1.0))])
     if not c.get("target") and c.get("precision"):
         flags.extend(["--precision", c["precision"]])
     if c.get("depth"):
@@ -4342,6 +4467,15 @@ class _FlashCancelled(Exception):
     pass
 
 
+class _FlashEditRejected(Exception):
+    """An explicitly rejected edit, not a crash of the resident service."""
+
+
+class _FlashEarlyEnding(Exception):
+    """ACE reported a terminal, recoverable language-model section failure."""
+    pass
+
+
 def _flash_export_prefix(out, seed, genre=""):
     """Human-readable ACE filenames, with a suffix only for a collision."""
     genre = re.sub(r'[<>:"/\\|?*.\x00-\x1f]', " ", str(genre or ""))
@@ -4354,7 +4488,7 @@ def _flash_export_prefix(out, seed, genre=""):
     prefix = out / stem
     i = 2
     while any(prefix.with_suffix(ext).exists() for ext in
-              (".flac", ".wav", ".mp3", ".abc", ".json")):
+              (".flac", ".wav", ".mp3", ".ogg", ".abc", ".json")):
         prefix = out / f"{stem} - {i}"
         i += 1
     return prefix
@@ -4379,7 +4513,7 @@ def _flash_register_export(files, session, genre):
             tmp.unlink()
 
 
-def _flash_session(a, env, out, token, update, cli):
+def _flash_session(a, env, out, token, update, cli, diagnostic=None):
     """Run a single queue item inside the existing Flash service lifetime."""
     from urllib.parse import quote
     import mmap
@@ -4390,6 +4524,7 @@ def _flash_session(a, env, out, token, update, cli):
     state = {}
     batch = []
     call = _flash_http
+    diagnostic = diagnostic or (lambda message: None)
 
     def path(value):
         return _flash_root() / value
@@ -4428,6 +4563,8 @@ def _flash_session(a, env, out, token, update, cli):
                 raise RuntimeError("ACE returned no profile report")
             report("Benchmark saved", 100, file=str(p), finished=True)
             return [str(p)]
+        if opts.get("hissyfilter", 0) > 0 and info.get("hissyfilter") is not True:
+            raise RuntimeError("Hissyfilter unavailable. Install Audio encoder & Hissyfilter in ACE Settings.")
         if mode == "cover":
             src = path(a["reference"])
             if src.suffix.lower() == ".abc":
@@ -4446,7 +4583,17 @@ def _flash_session(a, env, out, token, update, cli):
                 opts.update(score=score["abc"], abc=True, duration=score["seconds"])
                 opts.pop("max_duration", None)
         check()
-        if mode == "retake":
+        if mode == "edit":
+            try:
+                from helpers.ace_flash_edit import start_edit, RetakeRejected
+            except ModuleNotFoundError:
+                from ace_flash_edit import start_edit, RetakeRejected
+            try:
+                song, source_id = start_edit(a, base, info, call, report, check, _flash_root(), diagnostic=diagnostic)
+            except RetakeRejected as exc:
+                raise _FlashEditRejected(str(exc)) from exc
+            a = dict(a, source=source_id, cut=a["edit"].get("start"))
+        elif mode == "retake":
             song = call(
                 base,
                 "sessions/" + quote(a["source"], safe="") + "/retake",
@@ -4546,12 +4693,19 @@ def _flash_session(a, env, out, token, update, cli):
                         frames = e["end"]
                         state.update(frames=frames, seconds=frames / 48000)
                         stage = "Rendering"
+                    elif kind == "status" and mode == "edit" and e.get("samples"):
+                        frames = max(frames, int(e["samples"]))
+                        state.update(frames=frames, seconds=frames / 48000)
                     elif kind == "error":
                         err = e.get("message", "")
                 if len(page["events"]) >= 256:
                     continue
                 if status == "failed":
-                    raise RuntimeError(err or "Song failed")
+                    message = err or "Song failed"
+                    diagnostic(f"Session {sid} failed: {message}")
+                    if "the language model keeps ending the song inside this section" in message.casefold():
+                        raise _FlashEarlyEnding(message)
+                    raise RuntimeError(message)
                 if status in ("complete", "stopped"):
                     break
                 if time.monotonic() - last > 0.65:
@@ -4569,18 +4723,32 @@ def _flash_session(a, env, out, token, update, cli):
                     )
                 time.sleep(0.3)
             check()
+            if mode == "edit" and a["edit"].get("operation") == "extend":
+                source_seconds = float(a["edit"]["duration"])
+                actual_seconds = frames / 48000
+                added = actual_seconds - source_seconds
+                diagnostic(f"Extension result: {actual_seconds:.3f}s total, {added:.3f}s added (relative to source file)")
+                if added < 0.08:
+                    diagnostic("Warning: ACE ended without a meaningful extension; the resulting take is retained separately.")
             genre = a.get("output_genre", "")
             prefix = _flash_export_prefix(out, resolved["seed"] if resolved.get("seed") is not None else opts["seed"], genre)
             files = []
             if frames:
                 fmt = a["audio_format"]
-                if fmt not in ("flac", "wav", "mp3"):
+                if fmt not in ("flac", "wav", "mp3", "ogg"):
                     raise ValueError("Unknown format")
                 p = prefix.with_suffix("." + fmt)
-                data = call(base, route + "/" + fmt, timeout=180)
+                data = call(base, route + "/" + fmt, timeout=1800 if mode == "edit" else 180)
                 if not data:
                     raise RuntimeError("Empty export")
-                p.write_bytes(data)
+                check()
+                if mode == "edit":
+                    # Never overwrite any existing export, including an unlikely
+                    # collision with a file created outside the queue.
+                    with p.open("xb") as target:
+                        target.write(data)
+                else:
+                    p.write_bytes(data)
                 files.append(str(p))
                 state["file"] = str(p)
             if abc:
@@ -4603,6 +4771,9 @@ def _flash_session(a, env, out, token, update, cli):
                 cut=a.get("cut"),
                 output_genre=genre,
             )
+            if mode == "edit":
+                details["edit"] = a["edit"]
+                details["reference"] = a["reference"]
             j = prefix.with_suffix(".json")
             # Plans are requested outputs. Full song metadata remains optional.
             if mode == "plan" or a.get("save_metadata"):
@@ -4633,8 +4804,11 @@ def _flash_session(a, env, out, token, update, cli):
             timings=timings,
         )
         return results
-    except Exception:
+    except Exception as exc:
+        failed_sid = sid if isinstance(exc, _FlashEarlyEnding) else None
         for sid in batch:
+            if sid == failed_sid:
+                continue
             try:
                 call(base, "sessions/" + quote(sid, safe="") + "/stop", {}, 5)
             except Exception:
@@ -4655,7 +4829,7 @@ def ace_music_flash_generate(job, cfg, mani):
     library = root / "data" / "ace-flash"
     requests = library / "requests"
     out = root / "output" / "audio" / "ace_music"
-    logs = root / "logs" / "ace_music"
+    logs = _flash_log_dir()
     config = root / "presets" / "setsave" / "ace_music_config"
     studio = isinstance(args.get("options"), dict) and isinstance(args.get("config"), dict) and bool(args.get("action"))
     launch = args["config"] if studio else {}
@@ -4667,13 +4841,28 @@ def ace_music_flash_generate(job, cfg, mani):
     logs.mkdir(parents=True, exist_ok=True)
     token = uuid.uuid4().hex
     stamp = time.strftime("%Y%m%d_%H%M%S")
-    log_path = logs / f"queue_{stamp}_{token[:8]}.log"
-    log_path.write_text(f"Flash job {job.get('id', '?')}\n", encoding="utf-8")
+    log_path = logs / f"ace_music_{stamp}_{token[:8]}.log"
+    collector = _FlashJobLogs()
+    # Record timing/seed and edit parameters without duplicating full lyrics,
+    # score text or large payloads in the diagnostic log.
+    edit = args.get("edit") or {}
+    options = args.get("options") or {}
+    request = {"action": args.get("action", "song"),
+               "seed": options.get("seed", args.get("seed")),
+               "duration": options.get("duration", args.get("duration")),
+               "reference": args.get("reference"), "source": args.get("source"),
+               "edit": {k: edit.get(k) for k in ("operation", "duration", "start", "end", "length", "extend_mode", "target_duration") if k in edit},
+               "keep_warm": args.get("keep_warm", True)}
+    log_path.write_text(f"Flash job {job.get('id', '?')}\nRequest: {json.dumps(request, ensure_ascii=False)}\n",
+                        encoding="utf-8")
+    job["ace_log_path"] = str(log_path)
+    _patch_running_json({"ace_log_path": str(log_path)})
+
     def fail(message):
         with log_path.open("a", encoding="utf-8") as diag:
             diag.write(str(message) + "\n")
+            collector.poll(diag, final=True)
         print("[ACE FLASH] ERROR:", message, flush=True)
-        _flash_sync_logs()
         _mark_error(job, message)
         _patch_running_json({"error": message})
         return 2
@@ -4685,13 +4874,21 @@ def ace_music_flash_generate(job, cfg, mani):
         duration, seed = int(args["duration"]), int(args["seed"])
         fmt = str(args["audio_format"]).lower()
         if studio:
-            if args["action"] not in ("song","score","both","plan","load","benchmark","cover","abc","retake"):
+            if args["action"] not in ("song","score","both","plan","load","benchmark","cover","abc","retake","edit","setup_encoder"):
                 raise ValueError("Unknown ACE Flash action")
             launch_args = _flash_launch(launch,env)
         else:
             launch_args = ["--models", str(models), "--out", str(library)]
-        if (not studio and (not prompt or not 15 <= duration <= 600)) or not 0 <= seed <= 2147483647 or fmt not in ("flac", "wav", "mp3"):
+        if (not studio and (not prompt or not 15 <= duration <= 600)) or not 0 <= seed <= 2147483647 or fmt not in (("flac", "wav", "mp3", "ogg") if studio else ("flac", "wav", "mp3")):
             raise ValueError("Invalid Flash job settings")
+        if studio and (args["action"] in ("edit", "setup_encoder") or launch.get("dit_lora")
+                       or args["options"].get("hissyfilter", 0) > 0 or fmt == "ogg"):
+            version_result = subprocess.run([str(binary), "--version"], env=env, cwd=root,
+                                            capture_output=True, timeout=10, creationflags=flags)
+            version_match = re.search(rb"\b(\d+)\.(\d+)\.(\d+)\b", version_result.stdout)
+            if (version_result.returncode or not version_match
+                    or tuple(int(x) for x in version_match.groups()) < (0, 4, 1)):
+                raise ValueError("This job needs ACE Music 0.4.1 or later.")
         for folder in (library, requests, out, logs):
             folder.mkdir(parents=True, exist_ok=True)
     except Exception as exc:
@@ -4703,6 +4900,8 @@ def ace_music_flash_generate(job, cfg, mani):
     keep_warm = args.get("keep_warm", True) is True
     error = None
     cleanup_error = None
+    recoverable_failure = False
+    service_ready = False
     outputs = []
     marker = _flash_marker()
     owner = {"worker_pid": os.getpid(), "ready": False, "config": launch}
@@ -4739,7 +4938,7 @@ def ace_music_flash_generate(job, cfg, mani):
         try:
             while True:
                 if time.monotonic() >= next_sync:
-                    _flash_sync_logs(emit=True)
+                    collector.poll(log)
                     next_sync = time.monotonic() + 2
                 if allow_cancel and _cancel_requested():
                     cancelled = True
@@ -4768,15 +4967,33 @@ def ace_music_flash_generate(job, cfg, mani):
                 except subprocess.TimeoutExpired: proc.kill()
             _patch_running_json({"active_pid": 0, "active_cmd": ""})
     with log_path.open("a", encoding="utf-8") as log:
+        def diagnostic(message):
+            log.write(str(message) + "\n")
+            collector.poll(log)
+        def session_progress(msg, pct=1, **fields):
+            collector.poll(log)
+            publish(msg, pct, **fields)
         try:
             if _cancel_requested():
                 cancelled = True
+            elif studio and args["action"] == "setup_encoder":
+                # Run through the normal queue so no GPU generation competes
+                # with installation. Release only this ACE service first.
+                if marker.exists():
+                    _flash_stop_resident(log, collector)
+                elif _flash_active_processes():
+                    raise RuntimeError("An external ACE service is running. Stop it and retry.")
+                service_attempted = False
+                code = run_cli(["setup", "--audio-encoder", "--models", str(models)],
+                               5, "Installing optional audio encoder and Hissyfilter", log, timeout=14400)
+                if code and not cancelled:
+                    error = f"Audio encoder setup failed (exit {code})"
             else:
                 was_warm = marker.exists()
                 if was_warm:
                     previous = json.loads(marker.read_text(encoding="utf-8"))
                     if previous.get("config", {}) != launch:
-                        _flash_stop_resident()
+                        _flash_stop_resident(log, collector)
                         was_warm = False
                 service_attempted = True
                 marker.parent.mkdir(parents=True, exist_ok=True)
@@ -4794,7 +5011,8 @@ def ace_music_flash_generate(job, cfg, mani):
                 if code != 0:
                     error = f"Flash service startup failed (exit {code})"
                 elif studio and not cancelled:
-                    outputs = _flash_session(args, env, out, token, publish, profile)
+                    service_ready = True
+                    outputs = _flash_session(args, env, out, token, session_progress, profile, diagnostic)
                 elif not cancelled:
                     command = ["run", prompt, "--duration", str(duration), "--seed", str(seed), "-o", str(destination), "--json"]
                     if lyrics.strip():
@@ -4809,8 +5027,18 @@ def ace_music_flash_generate(job, cfg, mani):
                         error = "Flash returned without the requested audio file"
         except _FlashCancelled:
             cancelled = True
+        except _FlashEditRejected as exc:
+            error = str(exc)
+            recoverable_failure = service_ready
+            diagnostic("Recoverable edit rejection: " + error)
+        except _FlashEarlyEnding as exc:
+            error = str(exc)
+            recoverable_failure = service_ready
+            diagnostic("Recoverable section failure: " + error)
         except Exception as exc:
+            import traceback
             error = str(exc) or type(exc).__name__
+            diagnostic(traceback.format_exc())
         finally:
             if service_attempted:
                 try:
@@ -4820,17 +5048,22 @@ def ace_music_flash_generate(job, cfg, mani):
                         except OSError:
                             pass
                     succeeded = (bool(outputs) or args.get("action") == "load") if studio else (destination.is_file() and destination.stat().st_size)
-                    if keep_warm and not error and not cancelled and not _cancel_requested() and succeeded:
+                    retain_after_failure = (keep_warm and recoverable_failure and not cancelled
+                                            and not _cancel_requested() and _flash_service_idle(env))
+                    if keep_warm and not cancelled and not _cancel_requested() and (
+                            (not error and succeeded) or retain_after_failure):
                         owner["ready"] = True
+                        owner["idle_since"] = time.time()
                         marker.write_text(json.dumps(owner), encoding="utf-8")
-                        log.write("Models kept warm for next Flash job.\n")
+                        log.write("Healthy models kept warm after recoverable song failure.\n" if retain_after_failure
+                                  else "Models kept warm for next Flash job.\n")
                         print("[ACE FLASH] Models kept warm in VRAM", flush=True)
                     else:
                         _progress_set(95, "Unloading ACE Music Flash")
-                        _flash_stop_resident()
+                        _flash_stop_resident(log, collector)
                 except Exception as exc:
                     cleanup_error = f"Flash service cleanup failed: {exc}"
-            _flash_sync_logs(emit=True)
+            collector.poll(log, final=True)
             if not studio:
                 try: lyric_file.unlink(missing_ok=True)
                 except OSError: pass
@@ -8236,7 +8469,7 @@ def minimax_h3_generate(job, cfg, mani):
     return code
 
 # Phase 3: fixed-size worker-session totals, no history reads or new polling.
-_QUEUE_SESSION = {"started_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+_QUEUE_SESSION = {"started_at": time.strftime("%Y-%m-%d %H:%M:%S"), "worker_pid": os.getpid(),
                   "completed": 0, "failed": 0, "cancelled": 0,
                   "render_seconds": 0, "video_frames": 0, "video_seconds": 0.0,
                   "images": 0, "video_jobs": 0, "video_frames_known": 0, "video_duration_known": 0,
@@ -8568,6 +8801,10 @@ def main():
             cleanup_stale_running_jobs(quiet=True)
         except Exception:
             pass
+        if _llm_startup_handoff_tick():
+            time.sleep(0.25)
+            continue
+        _flash_idle_tick()
         if (BASE / "presets" / "setsave" / "queue_processing_paused.flag").is_file():
             time.sleep(1.0)
             continue
@@ -8592,6 +8829,8 @@ def main():
             cfg = {}
         if not _can_start_job_under_llm_safety(items[0], cfg):
             time.sleep(2.0)
+            continue
+        if _gpu_handoff.active_request(BASE):
             continue
         handle_job(items[0])
 

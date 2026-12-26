@@ -1,6 +1,7 @@
 """FrameVision-owned Magnitude CLI lifecycle and local model inventory.
 
-No browser, no model downloads, no additional Python dependencies.
+No browser, no full model downloads, no additional Python dependencies.
+Optional drafter changes are only initiated by the explicit settings action.
 Only models advertised by the inference API and mapped to an existing GGUF
 in the user's chat folder are eligible. Unknown/ambiguous mappings fail closed.
 """
@@ -18,6 +19,11 @@ import time
 import urllib.request
 import urllib.parse
 from pathlib import Path
+from contextlib import nullcontext
+try:
+    from helpers import fv_gpu_handoff as _gpu_handoff
+except ImportError:
+    import fv_gpu_handoff as _gpu_handoff
 
 PORT = 10100
 BASE = f"http://127.0.0.1:{PORT}/inference"
@@ -252,6 +258,199 @@ def match_models(paths, api, inventory, details=None):
     return {p: next(iter(matches[key])) for key, group in groups.items()
             if len(matches[key]) == 1 for p in group}
 
+
+DRAFTER_LABELS = {"auto": "Auto (Magnitude chooses)", "mtp": "MTP (built-in)",
+                  "dflash2": "DFlash 2", "none": "Disabled"}
+
+def _drafter_obj(value):
+    return value if isinstance(value, dict) else {}
+
+def _drafter_tag(value):
+    return str(_drafter_obj(value).get("_tag", "")).lower().replace("-", "").replace("_", "")
+
+def _drafter_candidate(item):
+    item = _drafter_obj(item)
+    verdict = _drafter_obj(item.get("verdict"))
+    if _drafter_tag(verdict) != "bound":
+        return None
+    mode = _drafter_tag(verdict.get("method") or item.get("method"))
+    ref = _drafter_obj(item.get("reference"))
+    if mode == "mtp" and _drafter_tag(ref) == "embedded":
+        argument = "built-in"
+    elif mode == "dflash2" and _drafter_tag(ref) == "huggingface":
+        repo, path = ref.get("repository"), ref.get("path")
+        if not isinstance(repo, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
+            return None
+        if not isinstance(path, str) or not path.lower().endswith(".gguf") or not re.fullmatch(r"[A-Za-z0-9_./-]+", path) or any(p in ("", ".", "..") for p in path.split("/")):
+            return None
+        argument = repo + "/" + path
+    else:
+        return None
+    size = item.get("sizeBytes")
+    return {"mode": mode, "argument": argument,
+            "present": mode == "mtp" or item.get("onThisComputer") is True or _drafter_tag(item.get("availability")) == "present",
+            "size": size if type(size) is int and size >= 0 else None}
+
+def drafter_options(payload, ident):
+    # Native show --json observed in FrameVision's Magnitude 0.3.44 log.
+    row = _drafter_obj(_drafter_obj(payload).get("model"))
+    if row.get("modelId") != ident:
+        raise RuntimeError("Magnitude did not return this exact model. Run Scan compatibility again.")
+    if not any(k in row for k in ("drafter", "drafterChoice", "recommendedDrafter")):
+        raise RuntimeError("Magnitude did not report drafter options for this model.")
+    options = {}
+    active = _drafter_candidate(row.get("drafter"))
+    recommended = _drafter_candidate(row.get("recommendedDrafter"))
+    entries = _drafter_obj(payload).get("drafterCandidates")
+    for item in [*(entries if isinstance(entries, list) else []), row.get("recommendedDrafter"), row.get("drafter")]:
+        candidate = _drafter_candidate(item)
+        if candidate:
+            old = options.get(candidate["mode"])
+            if old is None or (candidate["present"] and not old["present"]):
+                options[candidate["mode"]] = candidate
+    # Prefer the currently active known option, otherwise the native recommendation.
+    for candidate in (recommended, active):
+        if candidate:
+            options[candidate["mode"]] = candidate
+    choice = _drafter_obj(row.get("drafterChoice"))
+    choice_tag = _drafter_tag(choice)
+    configured = "unknown"
+    if choice_tag == "auto":
+        configured = "auto"
+    elif choice_tag in ("none", "disabled", "off"):
+        configured = "none"
+    elif choice_tag in ("reference", "explicit"):
+        ref = _drafter_obj(choice.get("reference"))
+        if _drafter_tag(ref) == "embedded":
+            configured = "mtp"
+        elif _drafter_tag(ref) == "huggingface":
+            arg = str(ref.get("repository", "")) + "/" + str(ref.get("path", ""))
+            if options.get("dflash2", {}).get("argument") == arg:
+                configured = "dflash2"
+    availability = _drafter_obj(_drafter_obj(row.get("drafter")).get("availability"))
+    progress = (_drafter_obj(availability.get("progress"))
+                if _drafter_tag(availability) == "downloading" else {})
+    serving_method = _drafter_tag(_drafter_obj(row.get("servingState")).get("speculativeMethod"))
+    return {"options": options, "configured": configured, "recommended": recommended,
+            "active": active, "pending": row.get("drafterPending") is True,
+            "withheld": row.get("drafterWithheld") is True,
+            "serving_method": serving_method, "download_progress": progress}
+
+def drafter_argument(info, mode):
+    if mode == "auto":
+        return "auto"
+    if mode == "none":
+        return "none"
+    if mode not in ("mtp", "dflash2"):
+        raise RuntimeError("Unknown draft method.")
+    candidate = info["options"].get(mode)
+    if not candidate:
+        raise RuntimeError("This drafter is not available for the selected GGUF.")
+    return candidate["argument"]
+
+def _drafter_confirmed(info, mode, argument):
+    if info["pending"]:
+        return False
+    if mode == "auto":
+        # Auto is a policy, not a guarantee of any specific drafter.
+        return info["configured"] == "auto"
+    if info["withheld"]:
+        return False
+    active = info.get("active")
+    if mode == "none":
+        return info["configured"] == "none" and active is None
+    if not (active and active["mode"] == mode and active["present"]
+            and active["argument"] == argument):
+        return False
+    method = info.get("serving_method", "")
+    if mode == "dflash2" and method == "dflash2":
+        # 0.3.53 can select the exact installed DFlash reference and assess
+        # DFlash2 serving while drafterChoice remains Auto. Confirm the
+        # selection, not an explicit policy that the native CLI didn't set.
+        return info["configured"] in ("auto", "dflash2")
+    return info["configured"] == mode and (not method or method == mode)
+
+
+def _drafter_confirmation_label(info, mode):
+    label = DRAFTER_LABELS[mode]
+    if mode != "auto" and info["configured"] == "auto":
+        label += " (native policy: Auto)"
+    return label
+
+
+def _drafter_progress_status(info, mode, argument, phase):
+    progress = info.get("download_progress", {})
+    if progress:
+        completed, total, rate = (progress.get(k) for k in
+                                 ("completedBytes", "totalBytes", "bytesPerSecond"))
+        if type(completed) is int and type(total) is int and 0 <= completed <= total and total > 0:
+            status = f"Native download: {completed / 1e6:.1f}/{total / 1e6:.1f} MB ({100 * completed / total:.1f}%)"
+            if type(rate) in (int, float) and 0 < rate < float("inf"):
+                status += f" · {rate / 1e6:.1f} MB/s"
+            return status
+        return "Native download in progress"
+    active = info.get("active")
+    if mode == "dflash2" and active and active["mode"] == mode and active["argument"] == argument and active["present"]:
+        return "DFlash 2 downloaded; waiting for native serving selection"
+    return phase
+
+
+def configure_drafter(runtime, ident, mode=None, approved_argument=None):
+    """Only invoked by the explicit settings action. Never loads a GGUF.
+
+    Consent covers the native CLI repository/path (not a revision: the CLI
+    resolves its own revision). It is not stored for future automatic downloads.
+    """
+    info = drafter_options(runtime.cli_json(["models", "show", ident], timeout=20), ident)
+    if mode is None:
+        # The chooser marks a setting as current only when actually confirmed.
+        # Otherwise it must allow the user to retry an interrupted acquisition.
+        configured = info["configured"]
+        if configured in DRAFTER_LABELS:
+            try:
+                current_arg = drafter_argument(info, configured)
+                if not _drafter_confirmed(info, configured, current_arg):
+                    info["configured"] = "unknown"
+            except RuntimeError:
+                info["configured"] = "unknown"
+        return info
+    argument = drafter_argument(info, mode)
+    if argument != approved_argument:
+        raise RuntimeError("Drafter details changed. Open Choose drafter again to review.")
+    if _drafter_confirmed(info, mode, argument):
+        return {"message": "Already confirmed: " + _drafter_confirmation_label(info, mode) + ". No change made."}
+    candidate = info.get("recommended") if mode == "auto" else info["options"].get(mode)
+    size = candidate.get("size") if candidate else None
+    missing = bool(candidate and not candidate["present"])
+    phase = ("Downloading/setting " if missing else "Applying ") + DRAFTER_LABELS[mode]
+    if missing and size:
+        phase += f" (~{size / 1e6:.0f} MB)"
+    runtime.status(phase + " in Magnitude…")
+    began = time.monotonic()
+    runtime.run([runtime.cli, "models", "drafter", ident, argument], timeout=180)
+    # Magnitude 0.3.53 returns "Downloading the drafter" before the choice
+    # is committed. Stopping our temporary service at that point cancels it.
+    # This bounded, cancellable wait runs ONLY after a manual selection.
+    # Keep ordinary discovery and model loading entirely unchanged.
+    deadline = time.monotonic() + 300
+    while True:
+        runtime.check()
+        if not runtime.alive():
+            raise RuntimeError("Magnitude service stopped during drafter configuration.")
+        info = drafter_options(runtime.cli_json(["models", "show", ident], timeout=20), ident)
+        if _drafter_confirmed(info, mode, argument):
+            label = _drafter_confirmation_label(info, mode)
+            runtime.log("Manual drafter configuration confirmed: " + label)
+            return {"message": "Confirmed: " + label + ". Load the model normally."}
+        if info["withheld"] and not info["pending"] and mode != "auto":
+            raise RuntimeError("Magnitude withheld the selected drafter. Try Auto or MTP.")
+        if time.monotonic() >= deadline:
+            raise TimeoutError("Magnitude did not confirm the drafter within 5 minutes. The download or setting may be incomplete; open Choose drafter to retry.")
+        status = _drafter_progress_status(info, mode, argument, phase)
+        runtime.status(f"{status} — waiting for native confirmation ({time.monotonic()-began:.0f}s)…")
+        runtime.cancelled.wait(3)
+
+
 def kill_owned(proc):
     if proc is None or proc.poll() is not None:
         return
@@ -277,6 +476,7 @@ class Runtime:
     def __init__(self, root, status, lock=None, unlock=None):
         self.root = Path(root)
         self.status = status
+        self._coordinated = lock is not None and unlock is not None
         self.lock = lock or (lambda *args: None)
         self.unlock = unlock or (lambda: None)
         self.cancelled = threading.Event()
@@ -372,13 +572,21 @@ class Runtime:
         if config.get("network", {}).get("enabled"):
             raise RuntimeError("Magnitude has network access enabled in its own settings. Disable it before letting FrameVision start the local server.")
         self.status("Starting Magnitude (first run may take a while)…")
-        with self.log_path.open("ab") as out:
-            self.server = subprocess.Popen([self.cli, "serve"], cwd=str(self.root),
-                                           stdout=out, stderr=subprocess.STDOUT,
-                                           env=self.env, creationflags=NO_WINDOW,
-                                           start_new_session=os.name != "nt")
-        self.lock(self.server.pid, model, self.cli)
-        self._owns_lock = True
+        self.status("Checking ACE / GPU availability…")
+        with (_gpu_handoff.startup_handoff(self.root, self.check) if self._coordinated else nullcontext()):
+            with self.log_path.open("ab") as out:
+                self.server = subprocess.Popen([self.cli, "serve"], cwd=str(self.root),
+                                               stdout=out, stderr=subprocess.STDOUT,
+                                               env=self.env, creationflags=NO_WINDOW,
+                                               start_new_session=os.name != "nt")
+            try:
+                self.lock(self.server.pid, model, self.cli)
+                self._owns_lock = True
+                if self._coordinated:
+                    _gpu_handoff.ensure_llm_lock(self.root, self.server.pid)
+            except Exception:
+                self.stop()
+                raise
         deadline = time.monotonic() + 180
         while time.monotonic() < deadline:
             self.check()

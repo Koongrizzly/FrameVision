@@ -18,7 +18,7 @@ import struct
 from dataclasses import dataclass, asdict
 from typing import Optional, Tuple
 
-from PySide6.QtCore import Qt, QUrl, Signal, Slot
+from PySide6.QtCore import Qt, QUrl, Signal, Slot, QTimer
 from PySide6.QtWidgets import (
     QWidget,
     QVBoxLayout,
@@ -660,6 +660,13 @@ class MusicEditWidget(QWidget):
         # Media player for preview
         self._audio_output: Optional[QAudioOutput] = None
         self._player: Optional[QMediaPlayer] = None
+        self._pending_player_path: Optional[str] = None
+        self._reload_timer = QTimer(self)
+        self._reload_timer.setSingleShot(True)
+        self._reload_timer.timeout.connect(self._finish_player_load)
+        self._waveform_timer = QTimer(self)
+        self._waveform_timer.setSingleShot(True)
+        self._waveform_timer.timeout.connect(self._refresh_loaded_waveform)
         self._setup_player()
 
         self._build_ui()
@@ -677,8 +684,10 @@ class MusicEditWidget(QWidget):
     # ----- Player lifecycle -----
     def _setup_player(self):
         """Create a fresh player + audio output and wire signals."""
-        self._audio_output = QAudioOutput(self)
         self._player = QMediaPlayer(self)
+        # The audio output lives as long as its player, not as a separately
+        # scheduled deletion that could race with the multimedia backend.
+        self._audio_output = QAudioOutput(self._player)
         self._player.setAudioOutput(self._audio_output)
         self._audio_output.setVolume(1.0)
 
@@ -687,33 +696,70 @@ class MusicEditWidget(QWidget):
         self._player.playbackStateChanged.connect(self._on_state_changed)
 
     def _teardown_player(self):
-        """Stop, disconnect, and delete the player stack safely."""
+        """Disconnect before touching the backend; recreate after destruction."""
         p = self._player
-        a = self._audio_output
-        if p is not None:
-            try:
-                p.stop()
-                p.setSource(QUrl())
-            except Exception:
-                pass
-            try:
-                p.durationChanged.disconnect(self._on_duration_changed)
-                p.positionChanged.disconnect(self._on_position_changed)
-                p.playbackStateChanged.disconnect(self._on_state_changed)
-            except Exception:
-                pass
-            try:
-                p.deleteLater()
-            except Exception:
-                pass
-        if a is not None:
-            try:
-                a.deleteLater()
-            except Exception:
-                pass
         self._player = None
-        self._play_selection_end_ms = 0
         self._audio_output = None
+        self._play_selection_end_ms = 0
+        self._play_selection_start_ms = 0
+        self._waveform_timer.stop()
+        if p is None:
+            self._reload_timer.start(0)
+            return
+        # stop()/setSource() can emit signals synchronously. No old-player
+        # callback should change the duration, waveform or new player state.
+        p.blockSignals(True)
+        for signal, callback in (
+                (p.durationChanged, self._on_duration_changed),
+                (p.positionChanged, self._on_position_changed),
+                (p.playbackStateChanged, self._on_state_changed)):
+            try:
+                signal.disconnect(callback)
+            except (RuntimeError, TypeError):
+                pass
+        try:
+            p.stop()
+            p.setSource(QUrl())
+            p.setAudioOutput(None)
+        except Exception as exc:
+            print("MusicEdit player shutdown:", exc)
+        # QObject.destroyed is emitted even when signals are blocked. Its
+        # callback only arms a timer; constructing a new player is deferred
+        # until the old QObject and its child audio output are gone.
+        p.destroyed.connect(self._schedule_player_reload)
+        p.deleteLater()
+
+    @Slot()
+    def _schedule_player_reload(self):
+        if self._pending_player_path is not None:
+            self._reload_timer.start(0)
+
+    @Slot()
+    def _finish_player_load(self):
+        path = self._pending_player_path
+        self._pending_player_path = None
+        if not path:
+            self._is_loading = False
+            return
+        try:
+            self._setup_player()
+            self._player.setSource(QUrl.fromLocalFile(path))
+        except Exception as exc:
+            QMessageBox.warning(self, "Audio preview failed", str(exc))
+        finally:
+            self._is_loading = False
+
+    @Slot()
+    def _refresh_loaded_waveform(self):
+        if not self._waveform_needs_update or not self._current_file or self._duration_ms <= 0:
+            return
+        # Mark consumed before decoding; any duration notifications emitted
+        # during the update must not start another waveform decode.
+        self._waveform_needs_update = False
+        try:
+            self._generate_waveform_preview()
+        except Exception as exc:
+            print("MusicEdit waveform update:", exc)
 
     # ----- Settings paths -----
     def _compute_settings_path(self) -> str:
@@ -1231,10 +1277,10 @@ class MusicEditWidget(QWidget):
                 QMessageBox.warning(self, "File not found", f"File not found:\n{path}")
                 return
 
-            # Hard reset player stack to avoid backend crashes
+            # Detach the previous player before assigning new file state.
+            # The replacement is created asynchronously after old-player destruction.
+            self._pending_player_path = path
             self._teardown_player()
-            self._setup_player()
-
             self._current_file = path
             self.lbl_file.setText(path)
             self._duration_ms = 0
@@ -1253,11 +1299,15 @@ class MusicEditWidget(QWidget):
             self.lbl_bpm_detect.setText("Detected BPM: –")
             self.edit_bpm.clear()
 
-            # Load into media player
-            if self._player is not None:
-                self._player.setSource(QUrl.fromLocalFile(path))
-        finally:
+            self.btn_play_pause.setText("Play")
+        except Exception as exc:
+            self._pending_player_path = None
             self._is_loading = False
+            QMessageBox.warning(self, "Audio load failed", str(exc))
+        finally:
+            # Successful reload remains guarded until _finish_player_load.
+            if self._pending_player_path is None:
+                self._is_loading = False
 
     @Slot()
     def _on_play_pause_clicked(self):
@@ -1311,19 +1361,23 @@ class MusicEditWidget(QWidget):
 
     @Slot(int)
     def _on_duration_changed(self, duration: int):
+        if self._player is None or self.sender() is not self._player:
+            return
         self._duration_ms = max(int(duration), 0)
         self.position_slider.setRange(0, self._duration_ms)
         if self._player is not None:
             self._update_time_label(self._player.position())
         self._update_split_preview()
 
-        # Update waveform once duration is known
-        if self._waveform_needs_update and self._current_file:
-            self._generate_waveform_preview()
-            self._waveform_needs_update = False
+        # Duration 0 is an intermediate backend notification, not a loaded song.
+        # Decode the waveform outside the native multimedia signal callback.
+        if self._waveform_needs_update and self._current_file and self._duration_ms > 0:
+            self._waveform_timer.start(0)
 
     @Slot(int)
     def _on_position_changed(self, position: int):
+        if self._player is None or self.sender() is not self._player:
+            return
         if self._duration_ms <= 0:
             return
         if self._play_selection_end_ms > 0 and position >= self._play_selection_end_ms:
@@ -1351,7 +1405,7 @@ class MusicEditWidget(QWidget):
 
     @Slot()
     def _on_state_changed(self, *args):
-        if self._player is None:
+        if self._player is None or self.sender() is not self._player:
             return
         if self._player.playbackState() == QMediaPlayer.PlayingState:
             self.btn_play_pause.setText("Pause")
@@ -1391,9 +1445,9 @@ class MusicEditWidget(QWidget):
         All MusicEdit intermediate files (cut/copy/paste) are stored in
         the app-level temp directory: <root>/temp/musicedit/.
         """
+        # Do not keep appending the previous intermediate filename on each edit.
+        # mkstemp already provides a unique name and preserves every prior file.
         base_name = "edit"
-        if self._current_file:
-            base_name = os.path.splitext(os.path.basename(self._current_file))[0] or "edit"
 
         ext = ".wav"
         if self._current_file:
@@ -1749,7 +1803,7 @@ class MusicEditWidget(QWidget):
 
 
     def _on_undo(self):
-        if len(self._undo_stack) <= 0:
+        if self._is_loading or len(self._undo_stack) <= 0:
             return
         snap = self._snapshot_current_to_undo("redo")
         if snap:
@@ -1762,7 +1816,7 @@ class MusicEditWidget(QWidget):
 
 
     def _on_redo(self):
-        if len(self._redo_stack) <= 0:
+        if self._is_loading or len(self._redo_stack) <= 0:
             return
         snap = self._snapshot_current_to_undo("undo")
         if snap:

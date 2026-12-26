@@ -938,6 +938,11 @@ from PySide6.QtWidgets import (
 from concurrent.futures import ThreadPoolExecutor
 import uuid, time, subprocess, shutil
 
+try:
+    from helpers.ace_flash_edit import source_stamp, edit_body
+except ModuleNotFoundError:
+    from ace_flash_edit import source_stamp, edit_body
+
 MARKER = BIN.parent / "queue_resident.json"
 
 
@@ -1009,6 +1014,78 @@ class Wave(QWidget):
             p.drawLine(x, 15 - h, x, 15 + h)
 
 
+class EditWave(QWidget):
+    """Compact selectable source waveform, independent of the live preview."""
+    selection = QtCore.Signal(float, float)
+
+    def __init__(self):
+        super().__init__()
+        self.setMinimumHeight(100)
+        self.duration = 0
+        self.peaks = []
+        self.start = self.end = 0
+        self.anchor = None
+
+    def set_data(self, peaks, duration):
+        self.peaks = peaks
+        self.duration = duration
+        self.update()
+
+    def set_selection(self, start, end):
+        self.start, self.end = start, end
+        self.update()
+
+    def _time(self, event):
+        return max(0, min(self.duration, event.position().x() / max(1, self.width()) * self.duration))
+
+    def mousePressEvent(self, event):
+        if self.duration and event.button() == Qt.MouseButton.LeftButton:
+            self.anchor = self._time(event)
+            event.accept()
+
+    def mouseMoveEvent(self, event):
+        if self.anchor is not None:
+            self.set_selection(*sorted((self.anchor, self._time(event))))
+
+    def mouseReleaseEvent(self, event):
+        if self.anchor is not None:
+            start, end = sorted((self.anchor, self._time(event)))
+            self.anchor = None
+            self.selection.emit(start, end)
+
+    def paintEvent(self, event):
+        p = QtGui.QPainter(self)
+        w, h = self.width(), self.height()
+        p.fillRect(self.rect(), self.palette().base())
+        center = (h-18)/2
+        if not self.duration or not self.peaks:
+            p.setPen(self.palette().text().color())
+            p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "No source waveform loaded")
+            return
+        scale = w / self.duration
+        a, b = [max(0, min(w-1, x*scale)) for x in sorted((self.start, self.end))]
+        color = self.palette().highlight().color()
+        shade = QtGui.QColor(color)
+        shade.setAlpha(70)
+        p.fillRect(QtCore.QRectF(a, 0, max(2, b-a), h-18), shade)
+        p.setPen(self.palette().text().color())
+        for x in range(0, w, 2):
+            lo = int(x/w*len(self.peaks))
+            hi = max(lo+1, int((x+2)/w*len(self.peaks)))
+            peak = max(self.peaks[lo:hi], default=0.0)
+            height = max(1, min(center, peak*center))
+            p.drawLine(QtCore.QPointF(x, center-height), QtCore.QPointF(x, center+height))
+        p.setPen(QtGui.QPen(color, 2))
+        for x in (a, b):
+            p.drawLine(QtCore.QPointF(x, 0), QtCore.QPointF(x, h-18))
+        p.setPen(self.palette().text().color())
+        for i in range(5):
+            x = i*w/4
+            label = stamp(self.duration*i/4)
+            x = min(max(2, x-12), w-34)
+            p.drawText(QtCore.QPointF(x, h-3), label)
+
+
 def row(*items):
     w = QWidget()
     l = QHBoxLayout(w)
@@ -1077,7 +1154,7 @@ _FIELD_HELP = {
     "takes": "How many versions to make with these inputs. Each additional take uses the next seed. Parallel takes controls how many run together.",
     "seed": "Starting number for a repeatable variation. Turn Random off to use it. Matching results also depend on the models and render settings.",
     "random_seed": "Choose a fresh starting seed when you queue a song. Turn off to reuse the number on the left.",
-    "format": "FLAC is lossless and compressed. WAV is convenient for editing. MP3 uses less space but discards some audio detail.",
+    "format": "FLAC is lossless and compressed. WAV is convenient for editing. MP3 and OGG use less space but discard some audio detail.",
     "keyscale": "Set the musical key, for example F# minor. Leave blank for Flash to choose.",
     "timesignature": "Set how many beats are in each bar. Use 4 for a typical four-beat dance rhythm. Auto lets Flash choose.",
     "language": "Enter a vocal language code, such as en for English or nl for Dutch. This guides the voice and does not translate lyrics.",
@@ -1098,7 +1175,8 @@ _FIELD_HELP = {
     "score_batch": "Flash writes the score in groups of 4 or 8 bars. Choose 4 for more frequent score updates. This does not set the song length.",
     "output": "Where FrameVision saves new audio, scores and reports. Changing this does not move earlier exports.",
     "models": "Main folder holding the Flash language model, DiT and decoder. Use Checkpoints to override individual components.",
-    "keep_warm": "After a successful song, keep Flash in GPU memory so the next Flash job starts faster. The worker releases it when another engine needs the GPU. Turn off to free memory after each job.",
+    "keep_warm": "Keep Flash in GPU memory after a successful song or a verified recoverable early-ending error. The worker releases it when another engine needs the GPU or the idle timeout expires. Turn off to free memory after each job.",
+    "keep_warm_idle_minutes": "Unload idle ACE after this many minutes. 0 disables the timer; LLM and queued GPU handoffs still unload it when needed.",
     "save_metadata": "Write an extra JSON file beside each song with inputs, seed, plan and session ID. Useful for recreating a take. With this off, FrameVision stores only the session link and genre in its central ACE export index.",
     "autoplay": "Start listening as soon as preview audio arrives. Leave off to start playback yourself. This does not change rendering speed.",
     "target": "Override the language model that writes the plan and music tokens. A selected checkpoint takes precedence over LM precision.",
@@ -1113,6 +1191,24 @@ _FIELD_HELP = {
     "low_vram": "Ask Flash to use memory-saving settings. Try On if the model runs out of GPU memory. Generation may take longer.",
     "split_vocab": "Process the language model’s vocabulary in smaller portions to reduce peak GPU memory use. May slow generation.",
     "staged": "Finish writing the music tokens before loading the audio models. This reduces peak VRAM use but delays playback. Set Parallel takes to 1.",
+    "edit_reference": "Source audio to edit. Load its waveform before queueing.",
+    "edit_operation": "Choose whether to append, replace, insert, remove, retake or re-render.",
+    "edit_start": "Start position in seconds. ACE rounds cuts to 80 ms.",
+    "edit_end": "End position in seconds for replacement or removal.",
+    "edit_length": "Amount of extra music to insert at the selected point, in seconds.",
+    "edit_target_duration": "Requested final song length for native audio Continue, including the original recording. The language model may finish before this target.",
+    "edit_strength": "Lower values preserve more of the original audio latent. 1 uses a fresh rendering.",
+    "edit_next_line": "Line after the changed part: -1 auto, 0 disabled, or 1-based line number.",
+    "edit_filter_override": "Use Advanced Hissyfilter strength instead of the original setting.",
+    "edit_caption": "Optional description for new music. Leave blank to keep the original.",
+    "edit_change_lyrics": "Replace the full lyrics for the new version. Off preserves source lyrics.",
+    "edit_lyrics": "Whole song's revised lyrics. Empty with Change lyrics enabled requests instrumental.",
+    "edit_import": "Ignore any existing session and upload/encode this file as new source audio.",
+    "edit_source_caption": "Description of the imported original, not the desired new music.",
+    "edit_source_lyrics": "Original recording's lyrics, if known. Helps the audio tokenizer.",
+    "hissyfilter": "Post-decoder hiss reduction. 0 disables it. Requires optional Hissyfilter weights.",
+    "dit_lora": "Select compatible ACE Flash DiT LoRA weights. Empty disables the adapter.",
+    "dit_lora_scale": "Strength of the DiT adapter, independent of LM LoRA strength.",
     "abc2midi": "Choose the abc2midi executable used to convert notation to MIDI. Only needed for MIDI export.",
     "abc2xml": "Choose the abc2xml executable used to convert notation to MusicXML. Only needed for MusicXML export.",
 }
@@ -1382,6 +1478,7 @@ class AceMusicWindow(QMainWindow):
         self.marker_data = {}
         self.notice = 0
         self.data = read_json(SETTINGS)
+        self._ace_version = None
         self.recent = self.data.get("recent", {})
         self._output_genre = str(self.data.get("output_genre") or "")
         self._genre_prompt = str(self.data.get("genre_prompt") or "")
@@ -1398,6 +1495,7 @@ class AceMusicWindow(QMainWindow):
         self.create_page()
         self.plan_ui()
         self.remix()
+        self.edit_ui()
         self.advanced()
         self.settings_ui()
         self.player(layout)
@@ -1437,9 +1535,10 @@ class AceMusicWindow(QMainWindow):
         )
         self.go = button(
             "Add to Queue",
-            lambda: self.submit(self.mode.currentData()),
-            "Use the selected Create mode and the current musical settings.",
+            self.submit_current,
+            "Queue the current Create mode, or the selected operation on Edit & Extend.",
         )
+        self.go.setToolTip("Queue Create settings, or the selected edit on Edit & Extend. Queued settings are fixed.")
         self.go.setMinimumHeight(36)
         self.status.setTextFormat(Qt.PlainText)
         layout.addWidget(
@@ -1697,7 +1796,7 @@ class AceMusicWindow(QMainWindow):
                 ),
                 self.check("random_seed", True, "Random", "Draw a new seed per take."),
                 None,
-                self.field("format", "flac", "Export format", ["flac", "wav", "mp3"]),
+                self.field("format", "flac", "Export format", ["flac", "wav", "mp3", "ogg"]),
             )
         )
         self.seed.setDisabled(self.random_seed.isChecked())
@@ -1874,6 +1973,321 @@ class AceMusicWindow(QMainWindow):
             )
         )
 
+    def edit_ui(self):
+        v = self.page("Edit & Extend")
+        self.edit_tab = self.tabs.widget(self.tabs.count() - 1)
+        self._edit_snapshot = None
+        self._edit_request = 0
+        self.edit_summary = QLabel("Choose a completed recording, then load its waveform.")
+        self.edit_summary.setTextFormat(Qt.PlainText)
+        self.edit_summary.setWordWrap(True)
+        v.addWidget(row("Source", self.picker("edit_reference", "", "Choose the original audio file.",
+            "Audio (*.wav *.flac *.mp3 *.ogg *.m4a *.opus *.aac)")))
+        self.edit_listen_button = button("Listen to source", self.edit_listen)
+        v.addWidget(row(button("Latest ACE song", self.edit_latest),
+                        button("Load waveform", self.edit_load),
+                        self.edit_listen_button, None))
+        v.addWidget(self.edit_summary)
+        self.edit_wave = EditWave()
+        self.edit_wave.setToolTip("Drag across the waveform to select the edit region. Click to set the start.")
+        v.addWidget(self.edit_wave)
+        f = QFormLayout()
+        self.edit_form = f
+        v.addLayout(f)
+        f.addRow("Operation", self.field("edit_operation", "extend", "", [
+            ("Extend at end", "extend"), ("Regenerate section / change lyrics", "replace"),
+            ("Insert music", "insert"), ("Remove section", "remove"),
+            ("Retake from position", "retake"), ("Re-render whole song", "rerender")]))
+        self.edit_selection_row = row(
+            "Start", self.field("edit_start", 10.0, "", limits=(0, 600, 0.08)),
+            "End", self.field("edit_end", 20.0, "", limits=(0, 600, 0.08)))
+        f.addRow("Selection (seconds)", self.edit_selection_row)
+        f.addRow("Target total (seconds)", self.field("edit_target_duration", 240.0, "", limits=(0.08, 600, 1)))
+        self.edit_added = QLabel("Load a source to calculate the extension.")
+        self.edit_added.setWordWrap(True)
+        f.addRow(self.edit_added)
+        f.addRow("Extra seconds", self.field("edit_length", 30.0, "", limits=(0.08, 600, 1)))
+        f.addRow("Variation strength", self.field("edit_strength", 0.35, "", limits=(0.01, 1.0, 0.05)))
+        f.addRow("Next lyric line", self.field("edit_next_line", -1, "", limits=(-1, 10000)))
+        self.edit_next_line.setSpecialValueText("Auto")
+        self.edit_filter_override = self.check("edit_filter_override", False, "Override Hissyfilter",
+            "Use the strength from Advanced. Otherwise retain the source's filter setting.")
+        v.addWidget(self.edit_filter_override)
+        v.addWidget(self.field("edit_caption", "", "", multi=True))
+        self.edit_caption.setPlaceholderText("Optional new description for the regenerated music; blank keeps the original.")
+        v.addWidget(row(self.check("edit_change_lyrics", False, "Change lyrics", ""),
+                        None, button("Load source lyrics", self.edit_saved_lyrics),
+                        button("Copy Create lyrics", self.edit_copy_lyrics)))
+        v.addWidget(self.field("edit_lyrics", "", "", multi=True))
+        self.edit_lyrics.setPlaceholderText("Enter the WHOLE song's revised lyrics, not only the replacement line.")
+        self.edit_import = self.check("edit_import", False, "Import as audio (requires optional encoder)",
+            "Use for non-ACE recordings or when an older ACE session is missing.")
+        v.addWidget(self.edit_import)
+        self.edit_original_group = QGroupBox("Original recording — required for imported audio")
+        group = QVBoxLayout(self.edit_original_group)
+        group.addWidget(self.field("edit_source_caption", "", "", multi=True))
+        self.edit_source_caption.setPlaceholderText("Describe the original recording: style, instruments, vocals…")
+        group.addWidget(self.field("edit_source_lyrics", "", "", multi=True))
+        self.edit_source_lyrics.setPlaceholderText("Original full lyrics, if known (leave empty for instrumental).")
+        group.addWidget(button("Copy Create text as original", self.edit_copy_source))
+        v.addWidget(self.edit_original_group)
+        v.addWidget(button("Install audio encoder & Hissyfilter", self.install_encoder))
+        self.edit_hint = QLabel()
+        self.edit_hint.setWordWrap(True)
+        v.addWidget(self.edit_hint)
+        v.addStretch(1)
+        self.edit_reference.textChanged.connect(self.edit_invalidate)
+        for w in (self.edit_start, self.edit_end, self.edit_length, self.edit_strength, self.edit_target_duration):
+            w.valueChanged.connect(self.edit_refresh)
+        self.edit_next_line.valueChanged.connect(self.edit_refresh)
+        self.edit_operation.currentIndexChanged.connect(self.edit_refresh)
+        self.edit_import.toggled.connect(self.edit_refresh)
+        self.edit_change_lyrics.toggled.connect(self.edit_refresh)
+        self.edit_wave.selection.connect(self.edit_select)
+        self.edit_refresh()
+
+    def edit_copy_lyrics(self):
+        self.put("edit_lyrics", self.val("lyrics"))
+        self.put("edit_change_lyrics", True)
+
+    def edit_saved_lyrics(self):
+        snapshot = self._edit_snapshot
+        if not snapshot:
+            self.state("Load the source waveform first.")
+            return
+        d = read_json(Path(snapshot["path"]).with_suffix(".json"))
+        if not isinstance(d.get("resolved"), dict):
+            d["resolved"] = d.get("options") or {}
+        # Prefer actual source session data rather than the Create field,
+        # particularly for an edited take whose original inputs may differ.
+        if snapshot.get("session") and not self.val("edit_import"):
+            ticket = self._edit_request
+            def load():
+                from urllib.parse import quote
+                base = service_url()
+                obj = preview_get(base, "sessions/" + quote(str(snapshot["session"]), safe=""))
+                opts = obj.get("options") or {}
+                if "lyrics" not in opts:
+                    raise ValueError("Source session has no lyrics.")
+                return opts["lyrics"]
+            def done(lyrics):
+                if ticket == self._edit_request:
+                    self.put("edit_lyrics", lyrics or "")
+                    self.put("edit_change_lyrics", True)
+            def failed(exc):
+                if ticket != self._edit_request:
+                    return
+                if "lyrics" in d["resolved"] and not d.get("edit"):
+                    done(d["resolved"]["lyrics"])
+                else:
+                    self.state("Load ACE models first, or enter the original lyrics manually.", 10)
+            self.async_call(load, done, failed)
+        elif self.val("edit_source_lyrics").strip():
+            self.put("edit_lyrics", self.val("edit_source_lyrics"))
+            self.put("edit_change_lyrics", True)
+        elif "lyrics" in d["resolved"] and not d.get("edit"):
+            self.put("edit_lyrics", d["resolved"]["lyrics"] or "")
+            self.put("edit_change_lyrics", True)
+        else:
+            self.state("No saved source lyrics; enter them manually.", 10)
+
+    def edit_copy_source(self):
+        self.put("edit_source_caption", self.val("prompt"))
+        self.put("edit_source_lyrics", "" if self.val("instrumental") else self.val("lyrics"))
+
+    def edit_latest(self):
+        source = self.recent.get("song", {}).get("file")
+        if not source:
+            self.state("No recent ACE song. Browse to an audio file.")
+            return
+        self.put("edit_reference", source)
+        self.edit_load()
+
+    def edit_invalidate(self, *_):
+        self._edit_request += 1
+        self._edit_snapshot = None
+        self.edit_wave.set_data([], 0)
+        self.edit_summary.setText("Load the waveform to check this source.")
+        self.edit_refresh()
+
+    def edit_select(self, start, end):
+        if self.val("edit_operation") in ("extend", "rerender"):
+            self.edit_refresh()
+            return
+        self.put("edit_start", start)
+        if end - start >= 0.08:
+            self.put("edit_end", end)
+        self.edit_refresh()
+
+    def edit_row_visible(self, widget, visible):
+        # setRowVisible is available on recent Qt 6. Keep the older fallback.
+        if hasattr(self.edit_form, "setRowVisible"):
+            self.edit_form.setRowVisible(widget, visible)
+        else:
+            widget.setVisible(visible)
+            label = self.edit_form.labelForField(widget)
+            if label is not None:
+                label.setVisible(visible)
+
+    def edit_refresh(self, *_):
+        op = self.val("edit_operation")
+        snapshot = self._edit_snapshot or {}
+        uses_selection = op in ("replace", "insert", "remove", "retake")
+        self.edit_start.setEnabled(uses_selection)
+        self.edit_end.setEnabled(op in ("replace", "remove"))
+        self.edit_listen_button.setText("Listen from selection" if uses_selection else "Listen to source")
+        for widget, visible in (
+                (self.edit_selection_row, uses_selection),
+                (self.edit_target_duration, op == "extend"),
+                (self.edit_added, op == "extend"),
+                (self.edit_length, op == "insert"),
+                (self.edit_strength, op == "rerender"),
+                (self.edit_next_line, op in ("replace", "insert"))):
+            self.edit_row_visible(widget, visible)
+        can_text = op not in ("remove", "rerender")
+        self.edit_caption.setEnabled(can_text)
+        self.edit_change_lyrics.setEnabled(can_text)
+        self.edit_lyrics.setEnabled(can_text and self.val("edit_change_lyrics"))
+        self.edit_original_group.setVisible(self.val("edit_import") or not snapshot.get("session"))
+        start, end = self.val("edit_start"), self.val("edit_end")
+        sec = snapshot.get("duration", 0)
+        if op == "extend":
+            start = end = sec
+        elif op == "insert":
+            end = start
+        elif op == "retake":
+            end = sec
+        elif op == "rerender":
+            start, end = 0, sec
+        self.edit_wave.set_selection(start, end)
+        hints = {
+            "extend": "Append music to the end of the original. Total song limit: 600 seconds.",
+            "replace": "Regenerate the selected region at its original length. Use complete revised lyrics for a lyric change.",
+            "insert": "Insert extra music at Start, retaining the rest. Total limit: 600 seconds.",
+            "remove": "Cut the selected region and join the remaining parts.",
+            "retake": "Keep the prefix and let Flash regenerate the rest; resulting length can vary.",
+            "rerender": "Render the music tokens again. Smaller strength stays closer to the original.",
+        }
+        if op == "extend":
+            target = self.val("edit_target_duration")
+            def fmt(seconds):
+                return f"{seconds:.2f}".rstrip("0").rstrip(".")
+            if not sec:
+                self.edit_added.setText("Load a source to calculate the extension.")
+            elif target < sec + 0.08:
+                self.edit_added.setText(f"Original: {fmt(sec)} seconds — target must be longer.")
+            else:
+                self.edit_added.setText(f"Original: {fmt(sec)} seconds  +  {fmt(target-sec)} seconds added")
+            hints[op] = "ACE continues toward the target total duration and may finish earlier."
+        self.edit_hint.setText(hints[op] + " A new output file is always created. Source files are not overwritten.")
+
+    def edit_load(self):
+        self.edit_invalidate()
+        ticket = self._edit_request
+        try:
+            p = project_path(self.val("edit_reference")).resolve()
+            original_stamp = source_stamp(p)
+        except Exception as exc:
+            self.state(str(exc), 10)
+            return
+        self.edit_summary.setText("Reading source waveform…")
+        def load():
+            ffmpeg = next((str(x) for x in (ROOT / "presets/bin/ffmpeg.exe",
+                ROOT / "presets/bin/ffmpeg", ROOT / "bin/ffmpeg.exe") if x.is_file()), None) or shutil.which("ffmpeg")
+            if not ffmpeg:
+                raise RuntimeError("FFmpeg not found.")
+            r = subprocess.run([ffmpeg, "-nostdin", "-v", "error", "-i", str(p),
+                "-map", "0:a:0", "-vn", "-ac", "1", "-ar", "4000", "-t", "601",
+                "-f", "s16le", "pipe:1"], capture_output=True, timeout=120,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            if r.returncode or not r.stdout:
+                raise RuntimeError("Cannot decode source: " + r.stderr.decode(errors="replace")[-350:])
+            samples = memoryview(r.stdout[:len(r.stdout)//2*2]).cast("h")
+            duration = len(samples) / 4000
+            if not 0.08 <= duration <= 600.001:
+                raise ValueError("ACE edits require audio between 0.08 and 600 seconds.")
+            if source_stamp(p) != original_stamp:
+                raise ValueError("Source changed during reading.")
+            step = max(1, (len(samples) + 999)//1000)
+            peaks = [max(abs(n) for n in samples[i:i+step])/32768
+                     for i in range(0, len(samples), step)]
+            # Exact path or explicit metadata; never guess from an ordinary basename.
+            records = read_json(SAVE_DIR / "ace_music_exports.json")
+            entry = records.get(os.path.normcase(os.path.abspath(p))) or {}
+            sidecar = read_json(p.with_suffix(".json"))
+            if not isinstance(entry, dict):
+                entry = {}
+            sid = entry.get("session") or sidecar.get("session")
+            if not sid:
+                # Legacy FrameVision exports explicitly store the ACE session ID
+                # in their filename. Only accept the actual 32-hex ID format.
+                match = re.search(r"_sid-([0-9a-f]{32})$", p.stem, re.IGNORECASE)
+                if match:
+                    sid = match.group(1).lower()
+            genre = entry.get("output_genre") or sidecar.get("output_genre") or ""
+            return dict(path=str(p), stamp=original_stamp, duration=duration,
+                        peaks=peaks, session=sid, genre=genre)
+        def done(snapshot):
+            if ticket != self._edit_request:
+                return
+            self._edit_snapshot = snapshot
+            self.edit_wave.set_data(snapshot["peaks"], snapshot["duration"])
+            limit = min(600, snapshot["duration"])
+            self.edit_start.setMaximum(limit)
+            self.edit_end.setMaximum(limit)
+            self.edit_summary.setText(f"{Path(snapshot['path']).name} · {snapshot['duration']:.2f} s · "
+                + ("ACE session linked" if snapshot["session"] else "Needs audio encoder"))
+            self.edit_refresh()
+        def failed(exc):
+            if ticket == self._edit_request:
+                self.edit_summary.setText(str(exc))
+        self.async_call(load, done, failed)
+
+    def edit_listen(self):
+        if self.live and not self.live.get("finished"):
+            self.state("Wait for the current ACE preview to finish before auditioning a source.")
+            return
+        snapshot = self._edit_snapshot
+        if not snapshot:
+            self.state("Load the source waveform first.")
+            return
+        start = 0 if self.val("edit_operation") in ("extend", "rerender") else self.val("edit_start")
+        self.final_audio(snapshot["path"], min(snapshot["duration"], start), True)
+
+    def install_encoder(self):
+        if QMessageBox.question(self, "Optional ACE models",
+            "Download the audio encoder, tokenizer and Hissyfilter into your ACE model folder? "
+            "These weights are for research, learning and personal use only. Setup may download several GB, "
+            "including the BF16 language model if missing. The queue will install them safely after earlier jobs.",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        self.submit("setup_encoder")
+
+    def submit_current(self):
+        self.submit("edit" if self.tabs.currentWidget() is self.edit_tab else self.mode.currentData())
+
+    def edit_args(self, v, seed):
+        snapshot = self._edit_snapshot
+        if not snapshot or source_stamp(snapshot["path"]) != snapshot["stamp"]:
+            raise ValueError("Load the current source waveform before queueing.")
+        if str(project_path(v["edit_reference"]).resolve()) != snapshot["path"]:
+            raise ValueError("Source selection changed. Reload the waveform.")
+        sid = None if v["edit_import"] else snapshot.get("session")
+        if not sid and not v["edit_source_caption"].strip():
+            raise ValueError("Enter the original recording description in the import section.")
+        edit = dict(operation=v["edit_operation"], start=v["edit_start"], end=v["edit_end"],
+                    length=v["edit_length"], strength=v["edit_strength"], next_line=v["edit_next_line"],
+                    caption=v["edit_caption"], change_lyrics=v["edit_change_lyrics"],
+                    lyrics=v["edit_lyrics"], source_caption=v["edit_source_caption"],
+                    source_lyrics=v["edit_source_lyrics"], filter_override=v["edit_filter_override"],
+                    hissyfilter=v["hissyfilter"], duration=snapshot["duration"],
+                    stamp=snapshot["stamp"])
+        if edit["operation"] == "extend":
+            edit.update(extend_mode="target", target_duration=v["edit_target_duration"])
+        edit_body(edit, seed, snapshot["duration"])
+        return dict(edit=edit, source=sid, reference=snapshot["path"],
+                    output_genre=snapshot["genre"], keep_warm=v["keep_warm"])
+
     def advanced(self):
         v = self.page("Advanced")
         f = QFormLayout()
@@ -1906,6 +2320,8 @@ class AceMusicWindow(QMainWindow):
                  ("Euler", "euler"), ("Euler16", "euler16"), ("Euler50", "euler50")],
             ),
         )
+        f.addRow("Hissyfilter", self.field("hissyfilter", 0.0, "", limits=(0.0, 1.0, 0.05)))
+        self.hissyfilter.setSpecialValueText("Off")
         f.addRow("Steps", self.field("steps", 0, "", limits=(0, 100), flash=16))
         steps_label = f.labelForField(self.steps)
 
@@ -1940,6 +2356,7 @@ class AceMusicWindow(QMainWindow):
             "cfg_scale",
             "redo",
             "score_batch",
+            "hissyfilter",
         ]
         t = QTabWidget()
         v.addWidget(t)
@@ -2007,6 +2424,8 @@ class AceMusicWindow(QMainWindow):
                 "Release when the next engine needs VRAM.",
             )
         )
+        f.addRow("Idle unload (minutes)", self.field("keep_warm_idle_minutes", 5, "", limits=(0, 1440)))
+        self.keep_warm_idle_minutes.setSpecialValueText("Disabled")
         v.addWidget(
             self.check(
                 "save_metadata",
@@ -2038,7 +2457,7 @@ class AceMusicWindow(QMainWindow):
             row(
                 button("ACE library ↗", self.web),
                 button("Service details", self.details),
-                button("Open logs", lambda: self.open_dir(LOG_DIR / "ace_music")),
+                button("Open logs", lambda: self.open_dir(LOG_DIR)),
             )
         )
         v.addStretch()
@@ -2053,6 +2472,8 @@ class AceMusicWindow(QMainWindow):
             "drafter",
             "lora",
             "scale",
+            "dit_lora",
+            "dit_lora_scale",
             "precision",
             "depth",
             "staged",
@@ -2088,8 +2509,11 @@ class AceMusicWindow(QMainWindow):
             "LoRA strength",
             self.field("scale", 1.0, "Adapter weight", limits=(0, 3, 0.05)),
         )
+        f.addRow("Flash DiT LoRA", self.picker("dit_lora", "",
+                 "Select compatible Flash DiT LoRA weights.", "LoRA (*.safetensors)"))
+        f.addRow("DiT LoRA strength", self.field("dit_lora_scale", 1.0, "", limits=(0, 3, 0.05)))
         v.addWidget(
-            button("Reset checkpoints", lambda: self.reset(self.enginekeys[1:7]))
+            button("Reset checkpoints", lambda: self.reset(self.enginekeys[1:9]))
         )
         v.addStretch()
         v = self.page("Performance", t)
@@ -2136,10 +2560,11 @@ class AceMusicWindow(QMainWindow):
             )
         )
         v.addWidget(
-            button("Reset performance", lambda: self.reset(self.enginekeys[7:]))
+            button("Reset performance", lambda: self.reset(self.enginekeys[9:]))
         )
         v.addStretch()
         v = self.page("Extras", t)
+        v.addWidget(button("Install audio encoder & Hissyfilter", self.install_encoder))
         v.addWidget(
             button(
                 "Install SheetSage2",
@@ -2288,6 +2713,10 @@ class AceMusicWindow(QMainWindow):
 
         def done(result):
             installed, status, error = result
+            try:
+                self._ace_version = ace_version_tuple(installed)
+            except ValueError:
+                self._ace_version = None
             self.version.setText(f"Installed: {installed}")
             self.version.setToolTip(error if not online and error else "Installed ACE command-line version.")
             if online:
@@ -2441,6 +2870,8 @@ class AceMusicWindow(QMainWindow):
         ):
             if v[k]:
                 o[k] = v[k]
+        if v["hissyfilter"] > 0:
+            o["hissyfilter"] = v["hissyfilter"]
         for k in ("cfg_scale", "redo", "score_batch"):
             if v[k] >= 0:
                 o[k] = v[k]
@@ -2657,9 +3088,12 @@ class AceMusicWindow(QMainWindow):
             self.save_settings()
             v = self.values()
             o = self.options()
-            if mode not in ("load", "benchmark", "retake") and not o["caption"]:
+            if (mode in ("edit", "setup_encoder") or v["dit_lora"] or v["hissyfilter"] > 0 or v["format"] == "ogg") and (
+                self._ace_version is not None and self._ace_version < (0, 4, 1)):
+                raise ValueError("Update ACE Music to 0.4.1 or later first.")
+            if mode not in ("load", "benchmark", "retake", "edit", "setup_encoder") and not o["caption"]:
                 raise ValueError("Enter a song description.")
-            if o.get("plan_caption_prompt") and not o.get("plan_caption"):
+            if mode not in ("edit", "setup_encoder", "load", "benchmark") and o.get("plan_caption_prompt") and not o.get("plan_caption"):
                 raise ValueError("Enter a plan description or disable its override.")
             if not v["output"] or not v["models"]:
                 raise ValueError("Select models and output folders.")
@@ -2678,6 +3112,18 @@ class AceMusicWindow(QMainWindow):
                 queue_family="ace_music_flash",
                 engine_name="ace_music_flash",
             )
+            # Keep unchanged configurations compatible with earlier versions
+            # and with already queued jobs; only emit a DiT LoRA when selected.
+            if not v["dit_lora"]:
+                a["config"].pop("dit_lora", None)
+                a["config"].pop("dit_lora_scale", None)
+            if mode == "setup_encoder":
+                a.update(keep_warm=False, config={"models": v["models"]})
+                o = dict(seed=o["seed"], caption="Install audio encoder & Hissyfilter", lyrics="", abc=False)
+            elif mode == "edit":
+                a.update(self.edit_args(v, o["seed"]))
+                o = dict(seed=o["seed"], caption=v["edit_caption"].strip() or Path(a["reference"]).stem,
+                         lyrics="", abc=False)
             if mode in ("retake", "cover"):
                 p, d = self.ref()
                 if not p.is_file():
@@ -2714,7 +3160,7 @@ class AceMusicWindow(QMainWindow):
                     score=o.get("abc"),
                     request_id=uuid.uuid4().hex,
                     label="Flash • "
-                    + mode
+                    + (v["edit_operation"] if mode == "edit" else "Install audio encoder" if mode == "setup_encoder" else mode)
                     + " • "
                     + o["caption"][:64].replace("\n", " "),
                 )
@@ -2733,7 +3179,7 @@ class AceMusicWindow(QMainWindow):
                     args,
                     priority=620,
                 )
-            self.state(f"Queued {count} • " + mode)
+            self.state(f"Queued {count} • " + (v["edit_operation"] if mode == "edit" else mode))
         except Exception as e:
             QMessageBox.warning(self, "ACE Flash", str(e))
 
