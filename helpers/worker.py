@@ -8784,7 +8784,7 @@ def handle_job(jpath: Path):
         return 1
 
 def main():
-    print("FrameVision Worker V2.6.2 Waiting for jobs in", JOBS["pending"])
+    print("FrameVision Worker V2.6.3 Waiting for jobs in", JOBS["pending"])
     _queue_session_write()
     try:
         n = cleanup_stale_running_jobs(quiet=False)
