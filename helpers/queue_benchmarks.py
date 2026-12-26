@@ -1,5 +1,5 @@
 """Shared queue metrics. Importing this module never starts the worker."""
-import os, json, shutil, subprocess, sqlite3, hashlib, time
+import re, os, json, shutil, subprocess, sqlite3, hashlib, time
 from pathlib import Path
 from contextlib import closing
 from statistics import median
@@ -123,6 +123,138 @@ def _queue_image_pixel_metadata(job):
         print('[worker] image pixel metadata skipped:', exc)
 
 
+_VIDEO_FIELDS = ('video_frames','video_frames_known','video_seconds','video_duration_known',
+                 'output_videos','output_frames','estimated_output_frames','output_frames_known',
+                 'output_frames_estimated','output_seconds','output_duration_known')
+
+
+def _video_family(job):
+    a = job.get('args') or {}
+    kind = str(job.get('type') or '').strip().lower()
+    engine = str(a.get('engine') or '').strip().lower()
+    if a.get('music_assembly'): return 'Music Clip assembly'
+    if a.get('minimax_taomate'): return 'MiniMax H3'
+    for key in (kind, engine):
+        if key in ('minimax_h3_generate','minimax_h3'): return 'MiniMax H3'
+        if key.startswith('ltx23'): return 'LTX 2.3'
+        if key.startswith('ltx25'): return 'LTX 2.5'
+        if key.startswith('wan22'): return 'Wan 2.2 Turbo' if 'turbo' in key else 'Wan 2.2'
+        if key in ('wan21_hiar','hiar','hiar_generate'): return 'Wan 2.1 HiAR'
+    model = a.get('model_label') or a.get('model') or job.get('model')
+    # Avoid classifying a job by a source filename or words in a prompt.
+    tags = [kind,engine,model,job.get('label'),a.get('label')]
+    cmd = a.get('cmd') or a.get('ffmpeg_cmd') or job.get('cmd')
+    if isinstance(cmd,(list,tuple)):
+        tags.extend(x for x in cmd if str(x).lower().endswith(('.py','.exe','.safetensors')))
+    for tag in tags:
+        key = str(tag or '').lower().replace('_','').replace('-','').replace(' ','')
+        for token, name in (('seedvr2','SeedVR2'),('relayvsr','RelayVSR'),('taomate','TaoMate RefVSR'),
+                            ('hypir','HYPIR'),('rife','RIFE')):
+            if token in key: return name
+    if isinstance(model,str) and model.strip():
+        return model.strip().replace(chr(92),'/').split('/')[-1] or 'Video processing'
+    return (engine or kind or 'video processing').replace('_',' ').capitalize()
+
+
+def _video_profile(job, family):
+    """Use generation settings only. Never infer precision from encoders or VAEs."""
+    a = job.get('args') or {}
+    cmd = a.get('cmd') or a.get('ffmpeg_cmd') or []
+    cmd = list(map(str,cmd)) if isinstance(cmd,(tuple,list)) else []
+    tao = bool(a.get('minimax_taomate'))
+    shot = '--queue-tela-shot' in cmd
+    if tao or shot:
+        # These wrappers keep the original Tela command in a small JSON spec.
+        try:
+            path = Path(cmd[cmd.index('--queue-tela-shot')+1] if shot else cmd[-1])
+            if not path.is_absolute(): path = Path(a.get('cwd') or BASE)/path
+            if path.suffix.lower()=='.json' and path.is_file() and path.stat().st_size <= 2097152:
+                native = json.loads(path.read_text(encoding='utf-8-sig')).get('command')
+                if isinstance(native,list): cmd = list(map(str,native))
+        except (IndexError, ValueError, OSError, AttributeError):
+            pass
+    flags = {}
+    dit = ''
+    for i,token in enumerate(cmd):
+        if not token.startswith('--'): continue
+        key,sep,value = token.partition('=')
+        if not sep: value = cmd[i+1] if i+1<len(cmd) else ''
+        if key=='--quant' and value.lower().startswith('dit='):
+            dit = value[4:]
+        flags[key] = value
+
+    backend = str(a.get('music_generation_backend') or a.get('backend') or a.get('seedvr2_backend') or '').lower()
+    exe = cmd[0].replace(chr(92),'/').split('/')[-1].lower() if cmd else ''
+    if tao or shot or a.get('native_tela') or backend=='tela' or exe in ('tela','tela.exe'):
+        backend = 'Tela'
+    elif backend in ('comfy','comfyui') or (family=='MiniMax H3' and
+            (a.get('native_tela') is False or any(t.endswith(('generate_ref.py','generate.py')) for t in cmd[:4]))):
+        backend = 'ComfyUI'
+    elif backend=='community':
+        backend = 'Community'
+    else:
+        backend = ''
+
+    def precision(raw):
+        name = str(raw or '').replace(chr(92),'/').split('/')[-1].upper()
+        m = re.search(r'(?<![A-Z0-9])(W[48]A[48]|INT[48]|BF16|FP16|FP8|NVFP4)(?![A-Z0-9])',name)
+        if not m: return ''
+        q = m[1]
+        return f'INT{q[1]} ({q})' if q.startswith('W') else q
+
+    ref = a.get('music_clip_job') or str(a.get('mode'))=='2' or 'RefMod' in str(a.get('mode_name'))
+    checkpoint = flags.get('--ref2va-checkpoint' if ref else '--fl2va-checkpoint')
+    quant = next((q for q in map(precision, (dit, a.get('dit_quant'), flags.get('--checkpoint'),
+                  checkpoint, a.get('checkpoint'), a.get('model_label'), a.get('model'), a.get('quant'))) if q),'')
+    parts = [backend or 'Backend unknown', quant or 'Quant unknown']
+    if backend=='Tela' and family=='MiniMax H3':
+        spark = str(flags.get('--spark',a.get('tela_spark',a.get('spark','')))).lower()
+        parts.append('Spark ' + ('ON' if spark in ('1','on','true') else 'OFF' if spark in ('0','off','false') else '?'))
+    if tao:
+        scale = re.search(r'_taomate_([234])x[.]',str(a.get('outfile','')),re.I)
+        parts.append('TaoMate' + (' ×'+scale[1] if scale else ''))
+    if family!='MiniMax H3' and not backend and not quant:
+        return None
+    def number(v):
+        return int(v) if re.fullmatch(r'[0-9]{1,6}',str(v)) else 0
+    size = re.search(r'(\d{2,5})\s*[x×X,]\s*(\d{2,5})',str(a.get('resolution','')))
+    w,h = (map(int,size.groups()) if size else (number(a.get('width')),number(a.get('height'))))
+    steps = number(a.get('steps') or flags.get('--steps'))
+    res = f'{w}×{h}' if w and h else 'Resolution unknown'
+    if tao:
+        if scale and w and h:
+            factor = int(scale[1])
+            res = f'{w//factor}×{h//factor} → {res}'
+        else: res += ' output'
+    count = f'{steps-2}+2' if tao and steps>2 else str(steps)
+    return ' · '.join(parts), res + (' · '+count+' steps' if steps else ' · Steps unknown')
+
+
+def _video_children(stats):
+    # Only leaf buckets are persisted. Build subtotals on expansion.
+    profiles = stats.get('profiles',{})
+    if not profiles: return stats.get('sizes',{})
+    rows = {}
+    remaining = {k:v for k,v in stats.items() if isinstance(v,(int,float))}
+    for name,sizes in profiles.items():
+        total = {}
+        for values in sizes.values():
+            merge(total,values)
+            for k,v in values.items(): remaining[k] = remaining.get(k,0)-v
+        rows[name] = dict(total,sizes=sizes)
+    if remaining['jobs']>0:
+        rows['Older jobs (settings unknown)'] = remaining
+    return rows
+
+
+def _unclassified(data):
+    remaining = dict(jobs=data.get('video_jobs',0), **{k:data.get(k,0) for k in _VIDEO_FIELDS})
+    for stats in data.get('video_models',{}).values():
+        for k in remaining:
+            remaining[k] -= stats.get(k,0)
+    return remaining if remaining['jobs'] > 0 else {}
+
+
 def measure(job, code=0):
     _QUEUE_SESSION = {"started_at": time.strftime("%Y-%m-%d %H:%M:%S"),
                   "completed": 0, "failed": 0, "cancelled": 0,
@@ -206,6 +338,20 @@ def measure(job, code=0):
                 if meta.get('duration'):
                     _QUEUE_SESSION['output_seconds'] += meta['duration']
                     _QUEUE_SESSION['output_duration_known'] += 1
+            stats = {k:_QUEUE_SESSION[k] for k in _VIDEO_FIELDS}
+            elapsed = max(0.0,float(job.get('duration_sec') or 0))
+            stats.update(jobs=1, processing_seconds=elapsed, timed_jobs=int(elapsed>0))
+            if elapsed and stats['output_videos'] and stats['output_duration_known']==stats['output_videos']:
+                stats.update(covered_jobs=1, full_time=elapsed, full_video=stats['output_seconds'])
+            family = _video_family(job)
+            _QUEUE_SESSION['video_models'] = {family:stats}
+            try:
+                profile = _video_profile(job,family)
+                if profile:
+                    group, size = profile
+                    stats['profiles'] = {group:{size:stats.copy()}}
+            except Exception as exc:
+                print('[worker] video settings unavailable:',exc)
     return key, _QUEUE_SESSION
 
 def merge(total, delta):
@@ -230,6 +376,7 @@ def connect(base):
     db = sqlite3.connect(path,timeout=5)
     db.executescript("""
     CREATE TABLE IF NOT EXISTS seen(id TEXT PRIMARY KEY);
+    CREATE TABLE IF NOT EXISTS video_grouped(id TEXT PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS summary(id INTEGER PRIMARY KEY, data TEXT);
     CREATE TABLE IF NOT EXISTS samples(k TEXT PRIMARY KEY, data TEXT, revision INTEGER);
     CREATE INDEX IF NOT EXISTS updated ON samples(revision);
@@ -270,6 +417,8 @@ def record(base,job,delta,db=None):
         state = json.loads(row[0]) if row else dict(revision=0,totals={},epoch=0)
         state['revision'] += 1
         merge(state['totals'],delta)
+        if delta.get('video_models'):
+            db.execute('INSERT OR IGNORE INTO video_grouped VALUES (?)',(identity(job),))
         for group,item in entries:
             k = digest(group)
             prev = db.execute('SELECT data FROM samples WHERE k=?',(k,)).fetchone()
@@ -297,12 +446,36 @@ def _historical_code(job, failed_folder):
     return 1 if failed_folder or status in ('failed','error') else 0
 
 
+def _restore_video_groups(db, candidates):
+    # The old seen table has no reset epoch. Never reassign excluded jobs.
+    if not candidates: return 0
+    with db:
+        db.execute('BEGIN IMMEDIATE')
+        state = json.loads(db.execute('SELECT data FROM summary WHERE id=1').fetchone()[0])
+        pending = _unclassified(state['totals'])
+        if state['epoch'] or not pending or len(candidates)!=pending['jobs']: return 0
+        combined = {}
+        for models in candidates.values():
+            for stats in models.values(): merge(combined,stats)
+        if any(abs(combined.get(k,0)-v)>1e-5 for k,v in pending.items()): return 0
+        for ident,models in candidates.items():
+            db.execute('INSERT INTO video_grouped VALUES (?)',(ident,))
+            merge(state['totals'].setdefault('video_models',{}),models)
+        state['revision'] += 1
+        db.execute('UPDATE summary SET data=? WHERE id=1',(json.dumps(state,allow_nan=False),))
+    return len(candidates)
+
+
 def recover(base,done,failed=None):
     added = duplicate = skipped = 0
     outcomes = {'completed':0, 'failed':0, 'cancelled':0}
     done = Path(done)
     failed = Path(failed) if failed is not None else done.parent/'failed'
     with closing(connect(base)) as db:
+        saved = db.execute('SELECT data FROM summary WHERE id=1').fetchone()
+        state = json.loads(saved[0]) if saved else {}
+        rebuild = not state.get('epoch') and bool(_unclassified(state.get('totals',{})))
+        candidates = {}
         for root, is_failed in ((done, False), (failed, True)):
             for folder in (root, root/'old_jobs'):
                 for path in folder.glob('*.json'):
@@ -314,10 +487,17 @@ def recover(base,done,failed=None):
                             continue
                         # Preserve the existing identity scheme, including times, to
                         # avoid counting already imported jobs or reset records again.
-                        if db.execute('SELECT 1 FROM seen WHERE id=?',(identity(job),)).fetchone():
-                            duplicate += 1
-                            continue
+                        ident = identity(job)
+                        known = db.execute('SELECT 1 FROM seen WHERE id=?',(ident,)).fetchone()
                         code = _historical_code(job, is_failed)
+                        if known:
+                            duplicate += 1
+                            if not rebuild or code or ident in candidates or db.execute(
+                                    'SELECT 1 FROM video_grouped WHERE id=?',(ident,)).fetchone():
+                                continue
+                            manifest = str(job).lower()
+                            if not any(ext in manifest for ext in VIDEO_EXTS) and job['type']!='minimax_h3_generate':
+                                continue
                         try:
                             elapsed = float(job.get('duration_sec') or job.get('elapsed_sec') or 0)
                             if not elapsed:
@@ -331,6 +511,10 @@ def recover(base,done,failed=None):
                                 continue
                             elapsed = 0   # A failed/cancelled outcome still counts.
                         job['duration_sec'] = elapsed
+                        if known:
+                            models = measure(job,code)[1].get('video_models')
+                            if models: candidates[ident] = models
+                            continue
                         if code == 0 and not (job.get('image_pixel_stats') or {}).get('complete'):
                             previous = job.get('image_pixel_stats')
                             _queue_image_pixel_metadata(job)
@@ -344,8 +528,9 @@ def recover(base,done,failed=None):
                         else: duplicate += 1
                     except sqlite3.Error: raise
                     except Exception: skipped += 1
+        restored = _restore_video_groups(db,candidates)
     return (f"{added} imported ({outcomes['completed']} done, {outcomes['failed']} failed, "
-            f"{outcomes['cancelled']} cancelled) · {duplicate} already recorded · {skipped} skipped")
+            f"{outcomes['cancelled']} cancelled) · {duplicate} already recorded · {skipped} skipped · {restored} older video jobs grouped")
 
 
 class History:
@@ -445,25 +630,36 @@ def _music_report(stats):
     return [f'{jobs:,}',f'{tracks:,}',_duration(actual) if known else '—',_duration(elapsed),speed],detail
 
 
+def _video_rows(data):
+    models = dict(data.get('video_models') or {})
+    old = _unclassified(data)
+    if old: models['Older jobs (model unknown)'] = old
+    return models
+
+
 def _video_report(d):
-    if not d.get('video_jobs'):
-        return ['No recorded video jobs.']
-    lines = [f"Completed video jobs: {d.get('video_jobs',0):,}",
-             f"Requested frames: {d.get('video_frames',0):,} ({d.get('video_frames_known',0):,} jobs with frame counts)"]
-    if d.get('output_duration_known'):
-        lines.append(f"Actual output duration: {_duration(d.get('output_seconds'))} ({d['output_duration_known']:,}/{d.get('output_videos',0):,} files measured)")
-    elif d.get('video_duration_known'):
-        lines.append(f"Requested video duration: {_duration(d.get('video_seconds'))} (actual unavailable)")
-    else:
-        lines.append('Video duration unavailable')
-    if d.get('output_frames_known') or d.get('output_frames_estimated'):
-        lines.append(f"Output frames: {d.get('output_frames',0):,} confirmed + {d.get('estimated_output_frames',0):,} estimated")
-    else:
-        lines.append('Output frames unavailable')
-    if d.get('output_duration_known') and d.get('render_seconds'):
-        lines.append(f"Output seconds per minute of all queue processing: {60*d['output_seconds']/d['render_seconds']:.2f}")
-    lines.append('Video totals include generation and media processing; saved history has no per-model video breakdown.')
-    return lines
+    jobs, files = d['jobs'], d['output_videos']
+    confirmed, estimated = d['output_frames'], d['estimated_output_frames']
+    frames = f'{confirmed+estimated:,}' if confirmed or estimated else '—'
+    if estimated: frames = '≈' + frames
+    length = _duration(d['output_seconds']) if d['output_duration_known'] else '—'
+    elapsed = d.get('processing_seconds',0)
+    processing = _duration(elapsed) if elapsed else '—'
+    speed = '—'
+    lines = [f"Requested frames: {d['video_frames']:,} ({d['video_frames_known']:,}/{jobs:,} jobs)" if d['video_frames_known'] else 'Requested frames unavailable',
+             f"Output frames: {confirmed:,} confirmed + {estimated:,} estimated" if confirmed or estimated else 'Output frame count unavailable',
+             f"Measured length: {length} ({d['output_duration_known']:,}/{files:,} detected files)"]
+    if d['video_duration_known']:
+        lines.append(f"Requested length: {_duration(d['video_seconds'])} ({d['video_duration_known']:,}/{jobs:,} jobs)")
+    if d.get('timed_jobs'):
+        lines.append(f"Average processing: {_duration(elapsed/d['timed_jobs'])} per job ({d['timed_jobs']:,}/{jobs:,} timed)")
+    if d.get('full_time'):
+        rate = 60*d['full_video']/d['full_time']
+        speed = f'{rate:.2f} s/min'
+        lines.append(f"Output per processing minute: {rate:.2f} seconds ({d['covered_jobs']:,}/{jobs:,} jobs measured)")
+    if 'processing_seconds' not in d:
+        lines.append('Older totals have no model or processing time. Recover history can match intact records.')
+    return [f'{jobs:,}',frames,length,processing,speed], lines
 
 
 def _overview(d):
@@ -497,7 +693,7 @@ def install(owner,box):
     mode.addItems(['Current session','Lifetime benchmarks'])
     line.addWidget(mode)
     restore = QPushButton('Recover history')
-    restore.setToolTip('Import finished, failed, cancelled and archived jobs once. Reads successful output headers when available. Repeat imports skip known jobs.')
+    restore.setToolTip('Import finished, failed, cancelled and archived jobs once. Reads successful output headers when available. Older video jobs are grouped only if their measurements match the saved totals.')
     clear = QPushButton('Reset benchmarks…')
     line.addWidget(restore)
     line.addWidget(clear)
@@ -567,15 +763,9 @@ def install(owner,box):
 
     images = tree(['Model','Jobs','Images','Processing','Pixel speed'])
     songs = tree(['Model','Jobs','Tracks','Audio length','Processing','Speed'])
-    video_page = QWidget()
-    video_layout = QVBoxLayout(video_page)
-    video_label = QLabel()
-    video_label.setTextFormat(Qt.TextFormat.PlainText)
-    video_label.setWordWrap(True)
-    video_layout.addWidget(video_label)
-    video_layout.addStretch(1)
+    videos = tree(['Model','Jobs','Frames','Video length','Processing','Speed'])
     tabs.addTab(images,'Images')
-    tabs.addTab(video_page,'Video')
+    tabs.addTab(videos,'Video')
     tabs.addTab(songs,'Music')
 
     def fill(widget,models,formatter):
@@ -589,7 +779,7 @@ def install(owner,box):
                 columns, detail = formatter(stats)
                 row = QTreeWidgetItem([str(name)] + columns)
                 row.setFlags(row.flags() & ~Qt.ItemFlag.ItemIsEditable)
-                row.setToolTip(0,"Expand to view measurements")
+                row.setToolTip(0,f"{name} · Expand to view measurements")
                 widget.addTopLevelItem(row)
                 for text in detail:
                     child = QTreeWidgetItem(row,[text])
@@ -602,6 +792,52 @@ def install(owner,box):
             widget.verticalScrollBar().setValue(scroll)
         finally:
             widget.setUpdatesEnabled(True)
+
+    # Keep only visible video branches in Qt. Reuse unchanged views on unrelated jobs.
+    video_state = {'models':None}
+    opened = set()
+    def video_item(parent,path,stats):
+        columns,_ = _video_report(stats)
+        item = QTreeWidgetItem(parent,[path[-1]]+columns)
+        item.setToolTip(0,path[-1]+' · Expand to view measurements')
+        item.setChildIndicatorPolicy(QTreeWidgetItem.ChildIndicatorPolicy.ShowIndicator)
+        item.video_path = path
+        item.video_stats = stats
+        if path in opened: item.setExpanded(True)
+
+    def expand_video(item):
+        if not hasattr(item,'video_path'): return
+        opened.add(item.video_path)
+        if item.childCount(): return
+        stats = item.video_stats
+        for name,sub in sorted(_video_children(stats).items(),key=lambda x:x[0].casefold()):
+            video_item(item,item.video_path+(name,),sub)
+        for text in _video_report(stats)[1]:
+            child = QTreeWidgetItem(item,[text])
+            child.setFirstColumnSpanned(True)
+            child.setToolTip(0,text)
+
+    def collapse_video(item):
+        if hasattr(item,'video_path'):
+            opened.discard(item.video_path)
+            item.takeChildren()
+
+    videos.itemExpanded.connect(expand_video)
+    videos.itemCollapsed.connect(collapse_video)
+
+    def fill_videos(models):
+        if models == video_state['models']: return
+        scroll = videos.verticalScrollBar().value()
+        videos.setUpdatesEnabled(False)
+        try:
+            videos.clear()
+            for name,stats in sorted(models.items(),key=lambda x:x[0].casefold()):
+                video_item(videos,(name,),stats)
+            if not models: videos.addTopLevelItem(QTreeWidgetItem(['No recorded video jobs']))
+            videos.verticalScrollBar().setValue(scroll)
+            video_state['models'] = models
+        finally:
+            videos.setUpdatesEnabled(True)
 
     watcher = QFileSystemWatcher(owner)
 
@@ -640,7 +876,7 @@ def install(owner,box):
             music_models = data.get('music') or {}
             fill(images,image_models,_image_report)
             fill(songs,music_models,_music_report)
-            video_label.setText('\n'.join(_video_report(data)))
+            fill_videos(_video_rows(data))
             # Keep the host label meaningful for compatibility with callers,
             # while the original long text is no longer visible.
             owner._session_label.setText(outcomes)

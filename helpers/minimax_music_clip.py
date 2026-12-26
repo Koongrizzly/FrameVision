@@ -869,7 +869,7 @@ class MusicProject:
     help_avoid_duplicates: bool = False
     single_character_reference_per_clip: bool = False
     unlimited_random_references: bool = False
-    use_framevision_queue: bool = False
+    use_framevision_queue: bool = True
     use_tela: bool = False
     tela_settings_snapshot: Dict[str, Any] = field(default_factory=dict)
     sampler: str = "Default"
@@ -3627,6 +3627,8 @@ class MiniMaxMusicClipWidget(QWidget):
         # remains only as a fallback for installs that do not have a session save yet.
         if not self._load_autosave():
             self._load_settings()
+        # Do not silently restore direct generation from an older autosave.
+        self.project.use_framevision_queue = True
         self._sync_ui_from_project()
         self._start_autosave()
         # The parent FrameVision window may run its generic restore only after this
@@ -3863,6 +3865,7 @@ class MiniMaxMusicClipWidget(QWidget):
             pass
 
     def _finish_startup_restore(self):
+        self.project.use_framevision_queue = True
         self._startup_reassert_project_state()
         self._autosave_ready = True
         self._write_autosave(force=True)
@@ -4049,13 +4052,6 @@ class MiniMaxMusicClipWidget(QWidget):
             self.btn_open_output,
         ):
             bar.addWidget(button)
-        self.check_framevision_queue = QCheckBox("Use FrameVision queue", self)
-        self.check_framevision_queue.setToolTip(
-            "When enabled, MiniMax Music Clip shots and final assembly are submitted to FrameVision's shared queue/worker. "
-            "When disabled, this helper generates clips directly as before. Failed queued shots retry once with a new random seed before being marked failed."
-        )
-        self.check_framevision_queue.toggled.connect(self._framevision_queue_toggled)
-        bar.addWidget(self.check_framevision_queue)
         bar.addStretch(1)
         outer.addLayout(bar)
 
@@ -4623,7 +4619,27 @@ class MiniMaxMusicClipWidget(QWidget):
             "Timing rule: the song timeline is authoritative. MiniMax valid frame counts determine how much source footage is generated, "
             "then FFmpeg trims each source clip to its exact edit slot. Small timing mismatches are repaired during assembly instead of aborting.",
             body,
-        ); explanation.setWordWrap(True); lay.addWidget(explanation); lay.addStretch(1)
+        ); explanation.setWordWrap(True); lay.addWidget(explanation)
+
+        queue_box = QGroupBox("Generation queue", body)
+        queue_layout = QVBoxLayout(queue_box)
+        self.check_framevision_queue = QCheckBox("Use FrameVision queue", queue_box)
+        self.check_framevision_queue.setChecked(True)
+        self.check_framevision_queue.setToolTip(
+            "Send MiniMax Music Clip shots and final assembly to the shared FrameVision queue. "
+            "The queue is enabled by default when Music Clip Creator opens."
+        )
+        queue_layout.addWidget(self.check_framevision_queue)
+        warning = QLabel(
+            "If you turn off the queue, generation will start immediately, even when VRAM is full. Use with caution.",
+            queue_box,
+        )
+        warning.setWordWrap(True)
+        warning.setStyleSheet("color: #ffad42; font-weight: 600;")
+        queue_layout.addWidget(warning)
+        self.check_framevision_queue.toggled.connect(self._framevision_queue_toggled)
+        lay.addWidget(queue_box)
+        lay.addStretch(1)
         self.slider_frames.valueChanged.connect(self._update_frame_label)
         self._update_frame_label()
         self.check_tela.toggled.connect(self._sync_music_engine_controls)
@@ -4773,7 +4789,7 @@ class MiniMaxMusicClipWidget(QWidget):
         self._update_unlimited_random_ref_controls()
         if getattr(self, "check_remove_ref_backgrounds", None) is not None:
             self.check_remove_ref_backgrounds.setChecked(bool(getattr(p, "remove_reference_backgrounds", True)))
-        self.check_framevision_queue.setChecked(bool(getattr(p, "use_framevision_queue", False)))
+        self.check_framevision_queue.setChecked(bool(getattr(p, "use_framevision_queue", True)))
         if getattr(self, "check_lanczos_x2_upsampling", None) is not None:
             self.check_lanczos_x2_upsampling.setChecked(bool(getattr(p, "use_lanczos_x2_upsampling", False)))
         self._populate_refs(); self._populate_analysis(); self._populate_shots(); self._populate_review(); self._update_frame_label()
@@ -4971,6 +4987,7 @@ class MiniMaxMusicClipWidget(QWidget):
         try:
             project, manifest = _load_project_manifest(Path(folder))
             self.project = project
+            self.project.use_framevision_queue = True
             self.project_path = str(manifest)
             self._sync_ui_from_project()
             self.status.setText(f"Loaded project {self.project.project_id[:8]}: {manifest.parent.name}")
@@ -5173,11 +5190,6 @@ class MiniMaxMusicClipWidget(QWidget):
         if bool(getattr(self, "_assistant_run", False)) and getattr(self, "check_framevision_queue", None) is not None:
             if not self.check_framevision_queue.isChecked():
                 self.check_framevision_queue.setChecked(True)
-            if not self._queue_mode_active():
-                self._emit_music_clip_event(
-                    "progress",
-                    message="FrameVision shared queue is unavailable. Running directly; I will still assemble automatically when all clips finish."
-                )
         if self.project.use_hybrid_model:
             hybrid = Path(str(self.project.hybrid_model_path or "").strip())
             if not hybrid.is_file():
@@ -5298,6 +5310,10 @@ class MiniMaxMusicClipWidget(QWidget):
         ]
 
         if self._queue_mode_active():
+            if not self._queue_ready():
+                self._one_click_active = False
+                self._set_ready("FrameVision queue unavailable. Generation stopped.")
+                return
             if missing:
                 self._queue_shots(missing)
             out_dir = Path(self.project.output_dir or OUTPUT_ROOT / _safe_stem(self.project.audio_path)).resolve()
@@ -5744,10 +5760,7 @@ class MiniMaxMusicClipWidget(QWidget):
                 self._ensure_framevision_queue_adapter()
                 self.status.setText("FrameVision queue enabled. New Music Clip jobs will be added to the shared queue.")
             except Exception as exc:
-                self.check_framevision_queue.blockSignals(True)
-                self.check_framevision_queue.setChecked(False)
-                self.check_framevision_queue.blockSignals(False)
-                self.project.use_framevision_queue = False
+                self.status.setText("FrameVision queue unavailable. Direct generation is disabled.")
                 QMessageBox.warning(self, "FrameVision queue unavailable", str(exc))
         else:
             self.status.setText("Direct generation enabled. Music Clip jobs will run immediately in this helper.")
@@ -5783,12 +5796,16 @@ class MiniMaxMusicClipWidget(QWidget):
         return self.queue_adapter
 
     def _queue_mode_active(self) -> bool:
-        if not bool(getattr(self, "check_framevision_queue", None) and self.check_framevision_queue.isChecked()):
-            return False
+        return self.check_framevision_queue.isChecked()
+
+    def _queue_ready(self) -> bool:
+        # Adapter failures must never silently select direct generation.
         try:
             self._ensure_framevision_queue_adapter()
             return True
-        except Exception:
+        except Exception as exc:
+            self.status.setText("FrameVision queue unavailable. Generation stopped.")
+            QMessageBox.warning(self, "FrameVision queue unavailable", str(exc))
             return False
 
     def _prepare_shot_queue_job(self, shot: MusicShot) -> Dict[str, Any]:
@@ -5942,7 +5959,7 @@ class MiniMaxMusicClipWidget(QWidget):
         }
 
     def _queue_shots(self, indices: Sequence[int]) -> None:
-        if not self._queue_mode_active():
+        if not self._queue_mode_active() or not self._queue_ready():
             return
         self._pull_ui()
         if self.project.use_tela:
@@ -5969,7 +5986,7 @@ class MiniMaxMusicClipWidget(QWidget):
             QMessageBox.critical(self, "Could not queue Music Clip shot", str(exc))
 
     def _queue_assembly(self) -> None:
-        if not self._queue_mode_active():
+        if not self._queue_mode_active() or not self._queue_ready():
             return
         self._pull_ui()
         self._sync_existing_generated_outputs()
@@ -6344,7 +6361,7 @@ class MiniMaxMusicClipWidget(QWidget):
                 self.project.randomize_reference_characters = bool(data.get("randomize_reference_characters", self.project.randomize_reference_characters))
                 self.project.auto_fill_locations = bool(data.get("auto_fill_locations", getattr(self.project, "auto_fill_locations", False)))
                 self.project.auto_fill_camera = bool(data.get("auto_fill_camera", getattr(self.project, "auto_fill_camera", False)))
-                self.project.use_framevision_queue = bool(data.get("use_framevision_queue", getattr(self.project, "use_framevision_queue", False)))
+                self.project.use_framevision_queue = bool(data.get("use_framevision_queue", getattr(self.project, "use_framevision_queue", True)))
                 self.project.use_lanczos_x2_upsampling = bool(data.get("use_lanczos_x2_upsampling", getattr(self.project, "use_lanczos_x2_upsampling", False)))
         except Exception:
             pass
@@ -6396,7 +6413,7 @@ class MiniMaxMusicClipWidget(QWidget):
                 "randomize_reference_characters": self.project.randomize_reference_characters,
                 "auto_fill_locations": bool(getattr(self.project, "auto_fill_locations", False)),
                 "auto_fill_camera": bool(getattr(self.project, "auto_fill_camera", False)),
-                "use_framevision_queue": bool(getattr(self.project, "use_framevision_queue", False)),
+                "use_framevision_queue": bool(getattr(self.project, "use_framevision_queue", True)),
                 "use_lanczos_x2_upsampling": bool(getattr(self.project, "use_lanczos_x2_upsampling", False)),
             }
             SETTINGS_PATH.write_text(json.dumps(data, indent=2), encoding="utf-8")

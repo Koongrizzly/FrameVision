@@ -3986,19 +3986,19 @@ _MINIMAX_H3_PRESETS = {
     # MiniMax H3 has its own quality ladder; do not reuse the three-tier LTX mapping.
     "low": {"model":"minimax_h3", "engine":"framevision_minimax_h3", "quality":"low",
             "res":"832x480", "res_landscape":"832x480", "res_portrait":"480x832", "res_square":"480x480",
-            "fps":24, "steps":15, "min_sec":5.0, "max_sec":60.0, "max_frames":1433, "label":"480p"},
+            "fps":24, "min_sec":5.0, "max_sec":60.0, "max_frames":1433, "label":"480p"},
     "default": {"model":"minimax_h3", "engine":"framevision_minimax_h3", "quality":"default",
             "res":"960x544", "res_landscape":"960x544", "res_portrait":"544x960", "res_square":"544x544",
-            "fps":24, "steps":15, "min_sec":5.0, "max_sec":60.0, "max_frames":1433, "label":"Default 960x544"},
+            "fps":24, "min_sec":5.0, "max_sec":60.0, "max_frames":1433, "label":"Default 960x544"},
     "medium": {"model":"minimax_h3", "engine":"framevision_minimax_h3", "quality":"medium",
             "res":"1280x704", "res_landscape":"1280x704", "res_portrait":"704x1280", "res_square":"704x704",
-            "fps":24, "steps":15, "min_sec":5.0, "max_sec":60.0, "max_frames":1433, "label":"704p"},
+            "fps":24, "min_sec":5.0, "max_sec":60.0, "max_frames":1433, "label":"704p"},
     "high": {"model":"minimax_h3", "engine":"framevision_minimax_h3", "quality":"high",
             "res":"1344x768", "res_landscape":"1344x768", "res_portrait":"768x1344", "res_square":"768x768",
-            "fps":24, "steps":15, "min_sec":5.0, "max_sec":60.0, "max_frames":1433, "label":"High 1344x768"},
+            "fps":24, "min_sec":5.0, "max_sec":60.0, "max_frames":1433, "label":"High 1344x768"},
     "ultra": {"model":"minimax_h3", "engine":"framevision_minimax_h3", "quality":"ultra",
             "res":"1920x1088", "res_landscape":"1920x1088", "res_portrait":"1088x1920", "res_square":"1088x1088",
-            "fps":24, "steps":15, "min_sec":5.0, "max_sec":60.0, "max_frames":1433, "label":"Ultra 1088p"},
+            "fps":24, "min_sec":5.0, "max_sec":60.0, "max_frames":1433, "label":"Ultra 1088p"},
 }
 
 def _planner_native_h3_frames(frames: int, max_frames: int = 1433) -> int:
@@ -8748,6 +8748,11 @@ def _resolve_generation_profile(video_model_label: str, gen_quality_label: str, 
             gk = "default"
         prof = dict(_MINIMAX_H3_PRESETS[gk])
         try:
+            gui_path = _root() / "presets" / "setsave" / "minimax_h3_gui_last.json"
+            prof["steps"] = int(json.loads(gui_path.read_text(encoding="utf-8-sig"))["steps"])
+        except (OSError, ValueError, TypeError, KeyError):
+            pass  # The launcher provides a detailed settings error at render time.
+        try:
             src = planner_upscale_settings if isinstance(planner_upscale_settings, dict) else {}
             override = src.get("minimax_h3_clip_length_sec", None)
             if override is not None:
@@ -8950,108 +8955,43 @@ def _planner_ltx23_append_extra_lora_args(args: List[str], extra_loras: Optional
             continue
         args += ["--extra-lora-file", path, "--extra-lora-multiplier", str(max(0.5, min(1.5, mult)))]
 
-def _planner_minimax_h3_extra_loras_from_encoding(enc: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    src = enc or {}
-    out: List[Dict[str, Any]] = []
-    seen = set()
-    for slot in (1, 2):
-        try:
-            enabled = bool(src.get(f"minimax_h3_extra_lora{slot}_enabled", False))
-            path = str(src.get(f"minimax_h3_extra_lora{slot}_path") or "").strip()
-            strength = float(src.get(f"minimax_h3_extra_lora{slot}_strength", 1.0) or 0.0)
-        except Exception:
-            continue
-        if not enabled or not path or strength == 0.0:
-            continue
-        try:
-            rp = str(Path(path).resolve())
-        except Exception:
-            rp = path
-        key = os.path.normcase(rp)
-        if key in seen:
-            continue
-        seen.add(key)
-        out.append({"slot": slot, "path": rp, "strength": max(-10.0, min(10.0, strength))})
-    return out[:2]
+def _planner_h3_settings():
+    import importlib.util
+    path = _root() / "helpers" / "planner_minimax_h3_cli.py"
+    spec = importlib.util.spec_from_file_location("planner_minimax_h3_cli", path)
+    launcher = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(launcher)
+    return launcher, launcher.read_settings()
 
-def _planner_minimax_h3_append_extra_lora_args(args: List[str], enc: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    selected = _planner_minimax_h3_extra_loras_from_encoding(enc)
-    for item in selected:
-        path = str(item.get("path") or "")
-        if not os.path.isfile(path):
-            raise RuntimeError(f"Selected MiniMax H3 extra LoRA was not found: {path}")
-        args += ["--lora", path, "--lora-strength", str(float(item.get("strength") or 0.0))]
-    return selected
 
-def _planner_minimax_h3_custom_model_args(args: List[str], enc: Optional[Dict[str, Any]]) -> str:
-    """Apply the Planner's optional one-file MiniMax model override.
+def _planner_h3_render(launcher, settings, log, prompt, output, width, height, frames, seed,
+                       refs, previous="", use_last_ref=False):
+    from types import SimpleNamespace
+    first = ""
+    mode = "none"
+    refs = list(refs[:3])
+    if previous:
+        if use_last_ref or settings["inference_engine"] == 1:
+            folder = Path(output).parent / "minimax_chain_frames"
+            folder.mkdir(parents=True, exist_ok=True)
+            image = str(folder / (Path(output).stem + "_from_prev.png"))
+            if not _planner_extract_last_frame_to_image(previous, image):
+                raise RuntimeError(f"Could not extract final frame from {previous}")
+            previous = ""
+            if use_last_ref:
+                refs = [image] + refs[:2]
+                mode = "last_frame_ref"
+            else:
+                first, refs, mode = image, [], "first_frame"
+                log("[minimax-h3] Tela continuity uses the previous final frame as the first frame.")
+        else:
+            refs, mode = [], "native_video"
+    shot = SimpleNamespace(prompt=str(prompt), output=str(output), width=int(width), height=int(height),
+                           frames=int(frames), seed=int(seed), ref_image=refs, first_frame=first,
+                           continue_video=previous)
+    launcher.render(settings, shot, log)
+    return shot.frames, mode
 
-    Hybrid/experimental checkpoints are intentionally sent to both FL2VA and Ref2VA.
-    The MiniMax backend performs the authoritative compatibility test for the active mode.
-    """
-    src = enc if isinstance(enc, dict) else {}
-    if not bool(src.get("minimax_h3_use_own_model_variant", False)):
-        return ""
-    path = str(src.get("minimax_h3_own_model_variant_path") or "").strip()
-    if not path:
-        raise RuntimeError("MiniMax H3 'Use own model variant' is enabled but no model file is selected.")
-    try:
-        path = str(Path(path).resolve())
-    except Exception:
-        pass
-    if not os.path.isfile(path):
-        raise RuntimeError(f"Selected MiniMax H3 model variant was not found: {path}")
-    args += ["--fl2va-checkpoint", path, "--ref2va-checkpoint", path]
-    return path
-
-def _planner_minimax_h3_is_4step_ema_lora_name(path_or_name: str) -> bool:
-    try:
-        name = Path(str(path_or_name or "")).name.lower()
-    except Exception:
-        name = str(path_or_name or "").lower()
-    if not name or "ema" not in name:
-        return False
-    # Covers 4step / 4-step / 4_step / v4_step600 style names used by H3 speed LoRAs.
-    return bool(re.search(r"(?:^|[^0-9])4[ _-]*steps?(?:[^0-9]|$)", name) or re.search(r"v4[ _-]*step", name) or "4step" in name)
-
-def _planner_minimax_h3_find_4step_ema_lora() -> str:
-    """Find the automatic H3 EMA four-step speed LoRA, if installed."""
-    roots = [
-        _root() / "models" / "minimax_h3" / "loras",
-        _root() / "models" / "loras" / "minimax_h3",
-    ]
-    found: List[Path] = []
-    for base in roots:
-        try:
-            if not base.exists():
-                continue
-            for cand in base.rglob("*.safetensors"):
-                if cand.is_file() and _planner_minimax_h3_is_4step_ema_lora_name(cand.name):
-                    found.append(cand)
-        except Exception:
-            continue
-    if not found:
-        return ""
-    # Prefer explicitly turbo-named files, then newest file.
-    try:
-        found.sort(key=lambda q: (("turbo" in q.name.lower()), q.stat().st_mtime), reverse=True)
-    except Exception:
-        found.sort(key=lambda q: q.name.lower())
-    return str(found[0].resolve())
-
-def _planner_minimax_h3_append_ema_speed_defaults(args: List[str], enc: Optional[Dict[str, Any]]) -> str:
-    """Use the new Planner defaults when the automatic 4-step EMA LoRA is available.
-
-    The speed LoRA itself remains selected/loaded by the existing MiniMax CLI. Planner only
-    locks the matching generation defaults here: 10 steps, SLA + Spectrum ON, Sage/Sol OFF.
-    """
-    ema_lora = _planner_minimax_h3_find_4step_ema_lora()
-    if not ema_lora:
-        return ""
-    # argparse store_true flags have no explicit OFF counterpart for Sage/Sol, so simply do
-    # not pass those flags. These explicit values override older CLI defaults where applicable.
-    args += ["--steps", "10", "--scheduler", "beta", "--spectrum", "--sla-attention"]
-    return ema_lora
 
 from PySide6.QtCore import Qt, QObject, Signal, Slot, QThread, QSize, QTimer, qInstallMessageHandler, QtMsgType
 from PySide6.QtGui import QFont, QAction, QPixmap, QIcon, QStandardItemModel, QStandardItem, QColor, QPainter, QBrush
@@ -10964,9 +10904,7 @@ class PipelineWorker(QThread):
                     subprocess.run(args, cwd=str(_root()), stdout=lf, stderr=lf, check=True)
         elif mk == "minimax_h3":
             # MiniMax H3 direct-video recreate: no Planner start image is required.
-            cli = (_root() / "helpers" / "planner_minimax_h3_cli.py").resolve()
-            if not cli.is_file():
-                raise RuntimeError(f"Missing MiniMax H3 planner CLI: {cli}")
+            _h3, _saved_h3 = _planner_h3_settings()
 
             try:
                 _mm_quality = str((self.job.encoding or {}).get("gen_quality_preset") or (manifest.get("settings") or {}).get("gen_quality_preset") or prof.get("quality") or "default")
@@ -10989,9 +10927,11 @@ class PipelineWorker(QThread):
                 frames = _planner_native_h3_frames(int((clip_entry or {}).get("frames") or frames or 192), int(_mm_prof.get("max_frames") or 1433))
             except Exception:
                 frames = _planner_native_h3_frames(int(frames or 192), 1433)
-            steps = 4
+            steps = int(_saved_h3["steps"])
             if seed is None:
-                seed = _planner_direct_video_seed(sid, rec)
+                seed = rec.get("clip_seed")
+                if seed is None:
+                    seed = _planner_seed_int_for_job(sid, (self.job.encoding or {}).get("planner_job_variation_seed"), sid=sid, purpose="video")
 
             _mm_pool = []
             try:
@@ -11061,7 +11001,7 @@ class PipelineWorker(QThread):
 
             _continue_video = ""
             _cont_mode = str((clip_entry or {}).get("continuation_mode") or rec.get("continuation_mode") or "").strip().lower()
-            if _cont_mode == "native_video" and shots_path:
+            if _cont_mode in ("native_video", "first_frame", "last_frame_ref") and shots_path:
                 try:
                     _all_shots = _load_shots_list(shots_path) or []
                     _pos = next((i for i, _sh in enumerate(_all_shots) if isinstance(_sh, dict) and str(_sh.get("id") or "").strip() == sid), -1)
@@ -11100,24 +11040,14 @@ class PipelineWorker(QThread):
                     pass
                 out_file = _cand
 
-            args = [sys.executable, str(cli), "--prompt", str(prompt or ""), "--output", str(out_file),
-                    "--width", str(int(_mm_w)), "--height", str(int(_mm_h)),
-                    "--frames", str(int(frames)), "--seed", str(int(seed if seed is not None else -1))]
-            _mm_recreate_custom_model = _planner_minimax_h3_custom_model_args(args, self.job.encoding or {})
-            _mm_recreate_ema_lora = _planner_minimax_h3_append_ema_speed_defaults(args, self.job.encoding or {})
-            _mm_recreate_extra_loras = _planner_minimax_h3_append_extra_lora_args(args, self.job.encoding or {})
-            if _continue_video:
-                args += ["--continue-video", _continue_video]
-            else:
-                for _rp in _mm_refs[:3]:
-                    args += ["--ref-image", str(_rp)]
-
-            _ref_names = ", ".join(Path(x).name for x in _mm_refs) if _mm_refs else "none"
-            _regen_lora_note = ", ".join(f"{Path(str(x.get('path') or '')).name}@{float(x.get('strength') or 0):.2f}" for x in (_mm_recreate_extra_loras or [])) or "none"
-            _regen_model_note = Path(_mm_recreate_custom_model).name if _mm_recreate_custom_model else "automatic hybrid preference"
-            _regen_speed_note = (f"EMA 4-step defaults steps=10 SLA=ON Spectrum=ON Sage=OFF Sol=OFF ({Path(_mm_recreate_ema_lora).name})" if _mm_recreate_ema_lora else "standard MiniMax defaults")
-            self.signals.log.emit(f"[minimax-h3] recreate {sid}: {_mm_w}x{_mm_h}, {frames} frames @ 24fps, refs={len(_mm_refs)} [{_ref_names}], continuation={bool(_continue_video)}, model={_regen_model_note}, {_regen_speed_note}, extra_loras=[{_regen_lora_note}]")
-            subprocess.run(args, cwd=str(_root()), check=True)
+            frames, _actual_mode = _planner_h3_render(
+                _h3, _saved_h3, self.signals.log.emit, prompt, out_file, _mm_w, _mm_h, frames, seed,
+                _mm_refs, _continue_video, _cont_mode == "last_frame_ref")
+            rec["continuation_mode"] = _actual_mode
+            if clip_entry is not None:
+                clip_entry["continuation_mode"] = _actual_mode
+                clip_entry["backend"] = "Tela" if _saved_h3["inference_engine"] else "Comfy / Python"
+                clip_entry["duration_sec"] = round(frames / 24.0, 2)
             rec["reference_images"] = list(_mm_refs)
             rec["video_model"] = "minimax_h3"
             rec["model_key"] = "minimax_h3"
@@ -19939,8 +19869,9 @@ class PipelineWorker(QThread):
                 prof=_resolve_generation_profile(self.job.encoding.get("video_model") or "",self.job.encoding.get("gen_quality_preset") or "",self.job.encoding.get("planner_upscale"))
                 w,h=_planner_profile_wh(prof); fps=24; max_frames=int(prof.get("max_frames") or 1433)
                 shot_map=manifest.get("shots") if isinstance(manifest.get("shots"),dict) else {}; clips_out=[]
-                cli=(_root()/"helpers"/"planner_minimax_h3_cli.py").resolve()
-                if not cli.is_file(): raise RuntimeError(f"Missing MiniMax H3 planner CLI: {cli}")
+                _h3, _saved_h3 = _planner_h3_settings()
+                prof["steps"] = int(_saved_h3["steps"])
+                prof["backend"] = "Tela" if _saved_h3["inference_engine"] else "Comfy / Python"
                 # Resolve the physical MiniMax reference list defensively.  The project-copied
                 # files are preferred, but Own Prompts/resumed jobs can still have valid refs only
                 # in the original job attachments or encoding.  Never silently drop those refs.
@@ -19969,10 +19900,6 @@ class PipelineWorker(QThread):
                 except Exception:
                     pass
                 chain_on=bool(_planner_last_frame_chain_enabled(self.job.encoding))
-                chain_dir=os.path.join(self.out_dir,"minimax_chain_frames")
-                try: os.makedirs(chain_dir,exist_ok=True)
-                except Exception: pass
-
                 # MiniMax resume support: unlike the other video backends, the old H3
                 # loop always started rendering at S01 again.  Build a live per-shot
                 # clip index from the project manifest so Resume can keep completed
@@ -20015,11 +19942,6 @@ class PipelineWorker(QThread):
                     dsec=max(float(prof.get("min_sec") or 5.0),min(float(prof.get("max_sec") or 60.0),dsec))
                     frames=_planner_native_h3_frames(int(round(dsec*fps)),max_frames); seed=_planner_direct_video_seed(sid,rec)
                     out_file=os.path.join(clips_dir,f"{self.job.job_id}_{sid}.mp4")
-                    args=[sys.executable,str(cli),"--prompt",prompt,"--output",out_file,"--width",str(w),"--height",str(h),"--frames",str(frames),"--seed",str(seed)]
-                    _mm_enc = self.job.encoding if isinstance(getattr(self.job, "encoding", None), dict) else {}
-                    _mm_custom_model = _planner_minimax_h3_custom_model_args(args, _mm_enc)
-                    _mm_ema_lora = _planner_minimax_h3_append_ema_speed_defaults(args, _mm_enc)
-                    _mm_extra_loras = _planner_minimax_h3_append_extra_lora_args(args, _mm_enc)
 
                     # Map <Subject N> to the Nth loaded MiniMax reference. This keeps
                     # each Ref2VA shot at 1-2 refs in normal use and never above 3.
@@ -20202,40 +20124,14 @@ class PipelineWorker(QThread):
                         # no longer match after cancel/recreate.
                         _mm_resume_chain_broken = True
 
-                    # In chain mode the hybrid checkpoint can switch per shot:
-                    # - no newly introduced subjects => native FL2VA continue-video
-                    # - refs needed/new subject => Ref2VA with the previous last frame
-                    #   as continuity context + up to two character refs (max 3 refs).
-                    new_subjects={n for n in used_subjects if n not in seen_subjects}
-                    continuity_frame=""
-                    native_continue=bool(chain_on and prev_clip and not new_subjects)
-                    if native_continue:
-                        args += ["--continue-video",prev_clip]
-                    else:
-                        if chain_on and prev_clip:
-                            continuity_frame=os.path.join(chain_dir,f"{sid}_from_prev.png")
-                            if _planner_extract_last_frame_to_image(prev_clip,continuity_frame):
-                                args += ["--ref-image",continuity_frame]
-                            else:
-                                continuity_frame=""
-                        # Previous-frame continuity consumes one of H3's three reference slots.
-                        # Otherwise allow the converter's hard maximum of three character refs.
-                        _char_ref_cap = 2 if continuity_frame else 3
-                        for rp in shot_refs[:_char_ref_cap]:
-                            args += ["--ref-image",rp]
-
+                    new_subjects = set(used_subjects) - seen_subjects
                     self.signals.stage.emit(f"Clips (MiniMax H3) — {sid} ({i}/{len(shots)})")
-                    _mode_note="FL2VA native continuation" if native_continue else ("Ref2VA + previous last frame" if continuity_frame else "Ref2VA")
-                    _ref_names=", ".join(Path(x).name for x in shot_refs) if shot_refs else "none"
-                    _lora_note = ", ".join(f"{Path(str(x.get('path') or '')).name}@{float(x.get('strength') or 0):.2f}" for x in (_mm_extra_loras or [])) or "none"
-                    _model_note = Path(_mm_custom_model).name if _mm_custom_model else "automatic hybrid preference"
-                    _speed_note = (f"EMA 4-step defaults: steps=10 SLA=ON Spectrum=ON Sage=OFF Sol=OFF ({Path(_mm_ema_lora).name})" if _mm_ema_lora else "standard MiniMax defaults")
-                    self.signals.log.emit(f"[minimax-h3] {sid}: {w}x{h}, {frames} frames @ 24fps, refs={len(shot_refs)} [{_ref_names}]; {_mode_note}; model={_model_note}; {_speed_note}; extra_loras=[{_lora_note}]")
-                    subprocess.run(args,cwd=str(_root()),check=True)
-                    if not os.path.isfile(out_file) or os.path.getsize(out_file)<1024: raise RuntimeError(f"MiniMax H3 output missing/too small: {out_file}")
+                    frames, _actual_mode = _planner_h3_render(
+                        _h3, _saved_h3, self.signals.log.emit, prompt, out_file, w, h, frames, seed,
+                        shot_refs, prev_clip if chain_on else "", bool(new_subjects))
                     seen_subjects.update(used_subjects)
                     prev_clip=out_file
-                    item={"id":sid,"file":out_file,"frames":frames,"fps":24,"duration_sec":round(frames/24.0,2),"seed":seed,"resolution":f"{w}x{h}","model_key":"minimax_h3","video_model":"minimax_h3","reference_images":list(shot_refs),"continued_from_previous":bool(chain_on and i>1),"continuation_mode":("native_video" if native_continue else ("last_frame_ref" if continuity_frame else "none"))}
+                    item={"id":sid,"file":out_file,"frames":frames,"fps":24,"duration_sec":round(frames/24.0,2),"seed":seed,"resolution":f"{w}x{h}","model_key":"minimax_h3","video_model":"minimax_h3","reference_images":list(shot_refs),"continued_from_previous":bool(chain_on and i>1),"continuation_mode":_actual_mode,"steps":prof["steps"],"backend":prof["backend"]}
                     clips_out.append(item); rec.update({"clip_file":out_file,"clip_seed":seed,"video_model":"minimax_h3","model_key":"minimax_h3","reference_images":list(shot_refs),"continued_from_previous":bool(chain_on and i>1),"continuation_mode":item["continuation_mode"]}); shot_map[sid]=rec
                     manifest.setdefault("paths",{})["clips"]=clips_out; manifest["paths"]["clips_dir"]=clips_dir; manifest["shots"]=shot_map
                     manifest.setdefault("settings",{})["video_engine"]="minimax_h3"; manifest["settings"]["video_model"]="minimax_h3"; manifest["settings"]["video_profile"]=prof; _safe_write_json(manifest_path,manifest)
@@ -29246,106 +29142,12 @@ These prompts override the normal reused Own Storymode prompts for the video sta
         grid.addWidget(self.minimax_h3_clip_length_row, 4, 1)
 
 
-        def _make_minimax_extra_lora_row(slot: int):
-            lbl = QLabel(f"MiniMax extra LoRA {slot}")
-            row = QWidget()
-            lay = QHBoxLayout(row)
-            lay.setContentsMargins(0, 0, 0, 0)
-            lay.setSpacing(6)
-            chk = QCheckBox("On")
-            edit = QLineEdit()
-            edit.setPlaceholderText("No LoRA selected")
-            edit.setReadOnly(True)
-            btn = QPushButton("Browse")
-            strength = _PlannerNoWheelDoubleSpinBox()
-            strength.setRange(-10.0, 10.0)
-            strength.setDecimals(2)
-            strength.setSingleStep(0.05)
-            strength.setValue(1.0)
-            strength.setMinimumWidth(86)
-            strength.setToolTip("MiniMax H3 LoRA strength. 1.0 = trained strength; 0 disables this slot; negative values are allowed for compatible LoRAs.")
-            tip = (
-                "MiniMax H3 only. Optional diffusion-model LoRA. The automatic 4-step Turbo LoRA remains enabled separately, "
-                "so these two slots fill LoRA positions 2 and 3. Maximum backend total: 3 LoRAs."
-            )
-            for _w in (lbl, row, chk, edit, btn):
-                try: _w.setToolTip(tip)
-                except Exception: pass
-            lay.addWidget(chk, 0)
-            lay.addWidget(edit, 1)
-            lay.addWidget(btn, 0)
-            lay.addWidget(QLabel("Strength"), 0)
-            lay.addWidget(strength, 0)
-            try:
-                saved = _load_planner_settings() or {}
-            except Exception:
-                saved = {}
-            path = str(saved.get(f"minimax_h3_extra_lora{slot}_path", "") or "").strip()
-            chk.setChecked(bool(saved.get(f"minimax_h3_extra_lora{slot}_enabled", False)))
-            if path:
-                edit.setText(path)
-                edit.setToolTip(path)
-            try:
-                strength.setValue(float(saved.get(f"minimax_h3_extra_lora{slot}_strength", 1.0) or 1.0))
-            except Exception:
-                strength.setValue(1.0)
-            chk.toggled.connect(lambda checked, slot=slot: self._on_minimax_h3_extra_lora_changed(slot))
-            btn.clicked.connect(lambda _=False, slot=slot: self._browse_minimax_h3_extra_lora(slot))
-            strength.valueChanged.connect(lambda value, slot=slot: self._on_minimax_h3_extra_lora_changed(slot))
-            return lbl, row, chk, edit, btn, strength
-
-        (self.lbl_minimax_h3_extra_lora1, self.row_minimax_h3_extra_lora1, self.chk_minimax_h3_extra_lora1,
-         self.edit_minimax_h3_extra_lora1, self.btn_minimax_h3_extra_lora1, self.spin_minimax_h3_extra_lora1_strength) = _make_minimax_extra_lora_row(1)
-        (self.lbl_minimax_h3_extra_lora2, self.row_minimax_h3_extra_lora2, self.chk_minimax_h3_extra_lora2,
-         self.edit_minimax_h3_extra_lora2, self.btn_minimax_h3_extra_lora2, self.spin_minimax_h3_extra_lora2_strength) = _make_minimax_extra_lora_row(2)
-        # Rows 5/6 are shared with the LTX-only extra-LoRA controls; the visibility
-        # handlers guarantee that only the currently selected backend's rows are shown.
-        grid.addWidget(self.lbl_minimax_h3_extra_lora1, 5, 0)
-        grid.addWidget(self.row_minimax_h3_extra_lora1, 5, 1)
-        grid.addWidget(self.lbl_minimax_h3_extra_lora2, 6, 0)
-        grid.addWidget(self.row_minimax_h3_extra_lora2, 6, 1)
-
-        # MiniMax-only model override. Row 7 is shared with the LTX clip-length row,
-        # which is hidden whenever MiniMax is selected.
-        self.lbl_minimax_h3_own_model_variant = QLabel("Use own model variant")
-        self.minimax_h3_own_model_variant_row = QWidget()
-        _mm_model_row = QHBoxLayout(self.minimax_h3_own_model_variant_row)
-        _mm_model_row.setContentsMargins(0, 0, 0, 0)
-        _mm_model_row.setSpacing(6)
-        self.chk_minimax_h3_use_own_model_variant = QCheckBox("Enabled")
-        self.edit_minimax_h3_own_model_variant = QLineEdit()
-        self.edit_minimax_h3_own_model_variant.setReadOnly(True)
-        self.edit_minimax_h3_own_model_variant.setPlaceholderText("Select MiniMax H3 / hybrid checkpoint (.safetensors)")
-        self.btn_minimax_h3_own_model_variant = QPushButton("Browse…")
-        self.btn_minimax_h3_own_model_variant_clear = QPushButton("Clear")
-        _mm_model_tip = (
-            "MiniMax H3 only. Overrides automatic diffusion-model selection with one custom checkpoint, "
-            "usually a hybrid model. The same file is offered to both FL2VA and Ref2VA and is remembered after restart."
-        )
-        for _w in (self.lbl_minimax_h3_own_model_variant, self.minimax_h3_own_model_variant_row,
-                   self.chk_minimax_h3_use_own_model_variant, self.edit_minimax_h3_own_model_variant,
-                   self.btn_minimax_h3_own_model_variant, self.btn_minimax_h3_own_model_variant_clear):
-            try: _w.setToolTip(_mm_model_tip)
-            except Exception: pass
-        try:
-            _mm_saved = _load_planner_settings() or {}
-        except Exception:
-            _mm_saved = {}
-        _mm_saved_path = str(_mm_saved.get("minimax_h3_own_model_variant_path") or "").strip()
-        self.chk_minimax_h3_use_own_model_variant.setChecked(bool(_mm_saved.get("minimax_h3_use_own_model_variant", False)))
-        if _mm_saved_path:
-            self.edit_minimax_h3_own_model_variant.setText(_mm_saved_path)
-            self.edit_minimax_h3_own_model_variant.setToolTip(_mm_saved_path)
-        self.chk_minimax_h3_use_own_model_variant.toggled.connect(self._on_minimax_h3_own_model_variant_changed)
-        self.btn_minimax_h3_own_model_variant.clicked.connect(self._browse_minimax_h3_own_model_variant)
-        self.btn_minimax_h3_own_model_variant_clear.clicked.connect(self._clear_minimax_h3_own_model_variant)
-        _mm_model_row.addWidget(self.chk_minimax_h3_use_own_model_variant, 0)
-        _mm_model_row.addWidget(self.edit_minimax_h3_own_model_variant, 1)
-        _mm_model_row.addWidget(self.btn_minimax_h3_own_model_variant, 0)
-        _mm_model_row.addWidget(self.btn_minimax_h3_own_model_variant_clear, 0)
-        grid.addWidget(self.lbl_minimax_h3_own_model_variant, 7, 0)
-        grid.addWidget(self.minimax_h3_own_model_variant_row, 7, 1)
-        self._sync_minimax_h3_own_model_variant_enabled()
+        self.lbl_h3_gui_settings = QLabel("MiniMax H3 settings")
+        self.h3_gui_settings_note = QLabel("Uses the last saved MiniMax H3 backend, checkpoints, LoRAs and sampling settings. Planner controls resolution and clip length.")
+        self.h3_gui_settings_note.setWordWrap(True)
+        self.h3_gui_settings_note.setToolTip("Tela supports up to 719 frames per clip and chains clips using the previous final frame.")
+        grid.addWidget(self.lbl_h3_gui_settings, 5, 0)
+        grid.addWidget(self.h3_gui_settings_note, 5, 1)
 
         try:
             self._refresh_minimax_h3_clip_length_slider()
@@ -33983,9 +33785,7 @@ These prompts override the normal reused Own Storymode prompts for the video sta
         for _name in (
             "chk_create_ref_sheets",
             "lbl_minimax_h3_clip_length", "minimax_h3_clip_length_row",
-            "lbl_minimax_h3_extra_lora1", "row_minimax_h3_extra_lora1",
-            "lbl_minimax_h3_extra_lora2", "row_minimax_h3_extra_lora2",
-            "lbl_minimax_h3_own_model_variant", "minimax_h3_own_model_variant_row",
+            "lbl_h3_gui_settings", "h3_gui_settings_note",
         ):
             try:
                 _w = getattr(self, _name, None)
@@ -35215,134 +35015,6 @@ These prompts override the normal reused Own Storymode prompts for the video sta
                 out[f"ltx23_extra_lora{slot}_multiplier"] = 1.0
         return out
 
-    def _sync_minimax_h3_own_model_variant_enabled(self) -> None:
-        try:
-            enabled = bool(self.chk_minimax_h3_use_own_model_variant.isChecked())
-        except Exception:
-            enabled = False
-        for _name in ("edit_minimax_h3_own_model_variant", "btn_minimax_h3_own_model_variant", "btn_minimax_h3_own_model_variant_clear"):
-            try:
-                _w = getattr(self, _name, None)
-                if _w is not None:
-                    _w.setEnabled(bool(enabled))
-            except Exception:
-                pass
-
-    def _save_minimax_h3_own_model_variant(self) -> None:
-        try:
-            s = _load_planner_settings() or {}
-            s["minimax_h3_use_own_model_variant"] = bool(self.chk_minimax_h3_use_own_model_variant.isChecked())
-            s["minimax_h3_own_model_variant_path"] = str(self.edit_minimax_h3_own_model_variant.text() or "").strip()
-            _save_planner_settings(s)
-        except Exception:
-            pass
-
-    def _on_minimax_h3_own_model_variant_changed(self, _checked: bool) -> None:
-        self._sync_minimax_h3_own_model_variant_enabled()
-        self._save_minimax_h3_own_model_variant()
-
-    def _browse_minimax_h3_own_model_variant(self) -> None:
-        try:
-            current = str(self.edit_minimax_h3_own_model_variant.text() or "").strip()
-            if current and os.path.isfile(current):
-                start = str(Path(current).parent)
-            else:
-                start = str((_root() / "models" / "minimax_h3" / "diffusion_models").resolve())
-                if not os.path.isdir(start):
-                    start = str((_root() / "models" / "minimax_h3").resolve())
-            fn, _ = QFileDialog.getOpenFileName(self, "Select MiniMax H3 model variant", start, "MiniMax checkpoints (*.safetensors);;All files (*.*)")
-        except Exception:
-            fn = ""
-        if not fn:
-            return
-        try:
-            self.edit_minimax_h3_own_model_variant.setText(str(fn))
-            self.edit_minimax_h3_own_model_variant.setToolTip(str(fn))
-            self.chk_minimax_h3_use_own_model_variant.setChecked(True)
-        except Exception:
-            pass
-        self._save_minimax_h3_own_model_variant()
-
-    def _clear_minimax_h3_own_model_variant(self) -> None:
-        try:
-            self.edit_minimax_h3_own_model_variant.clear()
-            self.edit_minimax_h3_own_model_variant.setToolTip(
-                "MiniMax H3 only. Overrides automatic diffusion-model selection with one custom checkpoint, usually a hybrid model."
-            )
-            self.chk_minimax_h3_use_own_model_variant.setChecked(False)
-        except Exception:
-            pass
-        self._save_minimax_h3_own_model_variant()
-
-    def _collect_minimax_h3_model_variant_settings(self) -> Dict[str, Any]:
-        try:
-            return {
-                "minimax_h3_use_own_model_variant": bool(self.chk_minimax_h3_use_own_model_variant.isChecked()),
-                "minimax_h3_own_model_variant_path": str(self.edit_minimax_h3_own_model_variant.text() or "").strip(),
-            }
-        except Exception:
-            return {"minimax_h3_use_own_model_variant": False, "minimax_h3_own_model_variant_path": ""}
-
-    def _minimax_h3_extra_lora_widgets(self, slot: int):
-        return (
-            getattr(self, f"chk_minimax_h3_extra_lora{slot}", None),
-            getattr(self, f"edit_minimax_h3_extra_lora{slot}", None),
-            getattr(self, f"spin_minimax_h3_extra_lora{slot}_strength", None),
-        )
-
-    def _save_minimax_h3_extra_lora_slot(self, slot: int) -> None:
-        try:
-            chk, edit, strength = self._minimax_h3_extra_lora_widgets(slot)
-            path = str(edit.text() if edit is not None else "").strip()
-            value = float(strength.value() if strength is not None else 1.0)
-            _save_planner_settings({
-                f"minimax_h3_extra_lora{slot}_enabled": bool(chk.isChecked()) if chk is not None else False,
-                f"minimax_h3_extra_lora{slot}_path": path,
-                f"minimax_h3_extra_lora{slot}_strength": max(-10.0, min(10.0, value)),
-            })
-        except Exception:
-            pass
-
-    def _on_minimax_h3_extra_lora_changed(self, slot: int) -> None:
-        self._save_minimax_h3_extra_lora_slot(slot)
-
-    def _browse_minimax_h3_extra_lora(self, slot: int) -> None:
-        try:
-            start = str((_root() / "models" / "minimax_h3" / "loras").resolve())
-            if not os.path.isdir(start):
-                start = ""
-            fn, _ = QFileDialog.getOpenFileName(self, f"Select MiniMax H3 Extra LoRA {slot}", start, "LoRA files (*.safetensors);;All files (*.*)")
-        except Exception:
-            fn = ""
-        if not fn:
-            return
-        try:
-            chk, edit, _strength = self._minimax_h3_extra_lora_widgets(slot)
-            if edit is not None:
-                edit.setText(str(fn))
-                edit.setToolTip(str(fn))
-            if chk is not None:
-                chk.setChecked(True)
-        except Exception:
-            pass
-        self._save_minimax_h3_extra_lora_slot(slot)
-
-    def _collect_minimax_h3_extra_lora_settings(self) -> Dict[str, Any]:
-        out: Dict[str, Any] = {}
-        for slot in (1, 2):
-            try:
-                chk, edit, strength = self._minimax_h3_extra_lora_widgets(slot)
-                path = str(edit.text() if edit is not None else "").strip()
-                value = float(strength.value() if strength is not None else 1.0)
-                out[f"minimax_h3_extra_lora{slot}_enabled"] = bool(chk.isChecked()) if chk is not None else False
-                out[f"minimax_h3_extra_lora{slot}_path"] = path
-                out[f"minimax_h3_extra_lora{slot}_strength"] = max(-10.0, min(10.0, value))
-            except Exception:
-                out[f"minimax_h3_extra_lora{slot}_enabled"] = False
-                out[f"minimax_h3_extra_lora{slot}_path"] = ""
-                out[f"minimax_h3_extra_lora{slot}_strength"] = 1.0
-        return out
-
     def _collect_attachments(self) -> Dict[str, List[str]]:
         # Chunk 4: reference images are stored separately, but keep backward-compat with older "images" key.
         out = {"json": [], "ref_images": [], "minimax_video_refs": [], "images": [], "end_images": [], "videos": [], "music": [], "music_new": [], "text": [], "transcripts": []}
@@ -35642,20 +35314,6 @@ These prompts override the normal reused Own Storymode prompts for the video sta
                     enc[f"ltx23_extra_lora{_slot}_enabled"] = False
                     enc[f"ltx23_extra_lora{_slot}_path"] = ""
                     enc[f"ltx23_extra_lora{_slot}_multiplier"] = 1.0
-        except Exception:
-            pass
-
-        try:
-            if self._is_minimax_h3_video_model_selected():
-                enc.update(self._collect_minimax_h3_extra_lora_settings())
-                enc.update(self._collect_minimax_h3_model_variant_settings())
-            else:
-                for _slot in (1, 2):
-                    enc[f"minimax_h3_extra_lora{_slot}_enabled"] = False
-                    enc[f"minimax_h3_extra_lora{_slot}_path"] = ""
-                    enc[f"minimax_h3_extra_lora{_slot}_strength"] = 1.0
-                enc["minimax_h3_use_own_model_variant"] = False
-                enc["minimax_h3_own_model_variant_path"] = ""
         except Exception:
             pass
 

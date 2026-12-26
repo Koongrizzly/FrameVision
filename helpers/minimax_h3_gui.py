@@ -1459,6 +1459,8 @@ class MainWindow(QMainWindow):
         self._connect_acceleration_persistence()
         self._load_lora_state()
         self._connect_lora_persistence()
+        if not (PRESET_DIR / "minimax_h3_gui_last.json").exists():
+            self.save_last()
         self._set_framevision_queue_mode(self._framevision_queue_mode())
         self._load_queue_state()
         self._sync_resolution()
@@ -3946,9 +3948,18 @@ class MainWindow(QMainWindow):
             if strict: raise
         self._sync_resolution(); self._sync_mode()
 
+    @staticmethod
+    def _write_h3_json(path, data):
+        tmp = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
+        try:
+            tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
     def save_last(self):
         if getattr(self, "_batch_submitting", False): return
-        PRESET_DIR.mkdir(parents=True, exist_ok=True); (PRESET_DIR / "minimax_h3_gui_last.json").write_text(json.dumps(self.settings_dict(), indent=2), encoding="utf-8")
+        PRESET_DIR.mkdir(parents=True, exist_ok=True); self._write_h3_json(PRESET_DIR / "minimax_h3_gui_last.json", self.settings_dict())
 
     def _connect_acceleration_persistence(self):
         # FrameVision can recreate the embedded MiniMax helper without the standalone
@@ -3962,6 +3973,23 @@ class MainWindow(QMainWindow):
         self.inference_engine.currentIndexChanged.connect(self.save_last)
         self.tela_spark.toggled.connect(self.save_last)
         self.taomate_scale.currentIndexChanged.connect(self.save_last)
+
+        # Planner reads the last saved options even if no GUI render was queued.
+        for widget in (self.steps, self.cfg, self.shift, self.audio_shift, self.vram_runtime_free,
+                       self.vram_text_headroom, self.vram_diffusion_headroom, self.vram_offload_chunk,
+                       self.vram_max_weights, self.vram_residency_target_free, self.vram_residency_warmup,
+                       self.vram_residency_refill_interval, self.vram_block_interval, self.vram_async_streams,
+                       self.vram_video_vae_reserve, self.vram_audio_vae_reserve,
+                       self.vram_video_vae_tile_size, self.vram_video_vae_tile_overlap):
+            widget.valueChanged.connect(self.save_last)
+        for widget in (self.sampler, self.scheduler, self.ref_size, self.continue_context, self.vram_residency_engine):
+            widget.currentIndexChanged.connect(self.save_last)
+        for widget in (self.use_hybrid_model, self.spectrum_enabled, self.vram_manager_enabled,
+                       self.vram_manager_auto_bypass, self.vram_residency_fill, self.continue_audio_memory):
+            widget.toggled.connect(self.save_last)
+        for row in (self.hybrid_model, self.fl2va_model, self.ref2va_model, self.text_encoder_model,
+                    self.video_vae_model, self.audio_vae_model):
+            row.edit.textChanged.connect(self.save_last)
 
     def load_last(self):
         p = PRESET_DIR / "minimax_h3_gui_last.json"
@@ -3992,7 +4020,7 @@ class MainWindow(QMainWindow):
         if getattr(self, "_batch_submitting", False): return
         try:
             PRESET_DIR.mkdir(parents=True, exist_ok=True)
-            LORA_STATE_FILE.write_text(json.dumps(self._lora_state_dict(), indent=2), encoding="utf-8")
+            self._write_h3_json(LORA_STATE_FILE, self._lora_state_dict())
         except Exception as exc:
             if hasattr(self, "log"):
                 self.append_log(f"LoRA settings save warning: {exc}\n")
