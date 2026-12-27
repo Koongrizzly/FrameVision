@@ -162,11 +162,12 @@ class QueuePane(QWidget):
         # Compact two-row toolbar; legacy actions remain callable.
         self.btn_refresh = QPushButton("Refresh", self)
         self.btn_reset_running = QPushButton("Move to Pending", self)
+        self.btn_reset_running.setToolTip("For a running Planner job, stop generation and pause the queue before requeuing.")
         self.btn_delete_sel = QPushButton("Delete Selected", self)
         for button in (self.btn_refresh, self.btn_reset_running, self.btn_delete_sel):
             button.hide()
-        self.btn_pause_queue = QPushButton("Pause queue")
-        self.btn_pause_queue.setToolTip("Finish the current job, then wait. Persists across restarts.")
+        from helpers.queue_widgets import QueuePauseButton
+        self.btn_pause_queue = QueuePauseButton()
         self.btn_mark_running_failed = QPushButton("Cancel running")
         self.btn_clear_pending = QPushButton("Clear pending")
         self.btn_retry_failed = QPushButton("Retry failed")
@@ -1276,6 +1277,11 @@ class QueuePane(QWidget):
         if bucket != "running" or not p:
             return
         try:
+            from helpers.queue_system import request_planner_stop
+            if request_planner_stop(p, "pending"):
+                self._sync_pause_button()
+                self.refresh()
+                return
             dest = self.JOBS_DIRS["pending"] / p.name
             try:
                 d = json.loads(p.read_text(encoding="utf-8") or "{}")
@@ -1344,6 +1350,13 @@ class QueuePane(QWidget):
             except Exception:
                 pass
 
+            # The worker owns Planner JSON. Its marker is enough, even during progress writes.
+            try:
+                if json.loads(p.read_text(encoding="utf-8")).get("type") in ("planner_generate", "planner", "planner_pipeline"):
+                    continue
+            except (OSError, ValueError):
+                continue
+
             # JSON flag: cancel_requested = True
             try:
                 d = {}
@@ -1387,10 +1400,7 @@ class QueuePane(QWidget):
         self.refresh()
 
     def _sync_pause_button(self):
-        paused = self.qs.is_paused()
-        self.btn_pause_queue.setText("Resume queue" if paused else "Pause queue")
-        self.btn_pause_queue.setToolTip("Queue paused: no new jobs will start. Click to resume." if paused else
-                                       "Finish the current job, then wait. Persists across restarts.")
+        self.btn_pause_queue.set_paused(self.qs.is_paused())
 
     def _toggle_queue_pause(self):
         try:

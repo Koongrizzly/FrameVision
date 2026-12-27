@@ -418,7 +418,8 @@ def self_test(verbose=True):
 # --------- Pygame presentation layer ---------
 # Imported only when the GUI is started. The simulation never depends on art.
 pg=None
-BG=(16,23,35); PANEL=(25,32,45); LINE=(61,77,97); TEXT=(235,240,246); MUTED=(160,178,196); GOLD=(247,198,98); GREEN=(134,222,128)
+BG=(7,12,32); PANEL=(16,23,51); LINE=(61,77,126); TEXT=(240,247,255); MUTED=(173,192,223); GOLD=(255,205,109); GREEN=(129,242,160)
+CYAN=(87,242,228); VIOLET=(174,130,255)
 
 def load_progress():
     try:
@@ -486,8 +487,8 @@ def sprite(mode,frame):
     def rect(c,x,y,w,h): pg.draw.rect(s,c,(x,y,w,h))
     def line(c,p,q,w=1): pg.draw.line(s,c,p,q,w)
     ink=(19,30,44); skin=(244,192,128); shade=(186,114,76); lit=(255,226,169)
-    hair=(79,179,73); hair_hi=(157,231,96); hair_lo=(36,103,54)
-    coat=(67,113,196); coat_hi=(106,157,238); coat_lo=(37,65,123); shoe=(42,43,60)
+    hair=(35,194,194); hair_hi=(127,255,234); hair_lo=(16,101,133)
+    coat=(120,80,219); coat_hi=(192,155,255); coat_lo=(68,46,137); shoe=(42,43,60)
     walking=mode in ('walk','climb','build','bash','mine','dig'); k=(frame//2)%4; phase=frame%8
     bob=1 if mode in ('walk','build') and phase in (2,3,6,7) else 0
     # Hair silhouette, face and body are deliberately asymmetrical and layered.
@@ -574,7 +575,7 @@ class Art:
             return [pg.transform.smoothscale(s.subsurface((i*w//n,0,(i+1)*w//n-i*w//n,h)),(min(128,w//n),min(160,h))) for i in range(n)]
         return [pg.transform.smoothscale(s,(min(128,w),min(160,h)))]
     def tile(self,mat):
-        colors={EARTH:((97,62,38),(137,91,49),(67,43,34)),ROCK:((83,92,105),(120,132,142),(53,62,75)),STEEL:((76,105,126),(150,181,190),(39,59,76)),BRICK:((137,68,51),(192,109,75),(75,43,43)),STEP:((157,103,50),(225,170,82),(94,60,37))}
+        colors={EARTH:((97,62,38),(137,91,49),(67,43,34)),ROCK:((77,73,118),(132,121,176),(45,43,82)),STEEL:((52,101,140),(133,207,230),(26,48,84)),BRICK:((137,68,51),(192,109,75),(75,43,43)),STEP:((157,103,50),(225,170,82),(94,60,37))}
         colors[RIGHT]=colors[LEFT]=((75,111,113),(139,207,181),(40,75,82))
         mid,light,dark=colors[mat]; s=pg.Surface((16,16)); s.fill(mid); rng=random.Random(mat*71)
         if mat in (EARTH,ROCK):
@@ -776,9 +777,9 @@ class Game:
         s.blit(im,rect); return rect
     def button(self,label,rect,action,active=False,enabled=True,font=None):
         r=pg.Rect(rect); hover=r.collidepoint(self.pos()) and enabled
-        c=(57,81,104) if active else ((47,63,82) if hover else (30,43,58))
+        c=(24,72,88) if active else ((62,45,113) if hover else (24,34,69))
         if not enabled: c=(25,31,40)
-        pg.draw.rect(self.canvas,c,r,border_radius=3); pg.draw.rect(self.canvas,GOLD if active else (LINE if enabled else (41,49,60)),r,1,border_radius=3)
+        pg.draw.rect(self.canvas,c,r,border_radius=3); pg.draw.rect(self.canvas,CYAN if active else (VIOLET if hover else LINE if enabled else (41,49,60)),r,1,border_radius=3)
         self.text(label,*r.center,font or self.small, TEXT if enabled else (96,107,121),True)
         if enabled: self.buttons.append((r,action))
     def panel(self,rect): pg.draw.rect(self.canvas,PANEL,rect,border_radius=4); pg.draw.rect(self.canvas,LINE,rect,1,border_radius=4)
@@ -873,7 +874,7 @@ class Game:
                 if a:
                     ok,msg=self.sim.assign(a,self.sel); self.toast(msg)
                     if ok: self.consume_events()
-                else: self.toast('Click a little walker to assign '+self.sel)
+                else: self.toast('Pick a crew member for '+self.sel)
         elif e.button==3 and self.state=='play':
             self.sel=SKILLS[(SKILLS.index(self.sel)+1)%len(SKILLS)]
     def pick(self,x,y):
@@ -886,7 +887,7 @@ class Game:
     def consume_events(self):
         s=self.sim
         for name,x,y in s.events:
-            if name=='build_warn': self.toast('Builder has three bricks left!'); self.play_sound('click')
+            if name=='build_warn': self.toast('Builder down to three bricks!'); self.play_sound('click')
             if name in ('save','boom','fall','water','lava','crusher','build_done','assign'):
                 self.play_sound(name if name in self.sounds else ('fall' if name in ('water','lava','crusher') else 'click'))
                 if name in ('fall','water','lava','crusher','save'): self.effects.append((name,x,y,self.visual_time))
@@ -922,11 +923,15 @@ class Game:
             pg.draw.polygon(s,GOLD,[(x-3,y-8),(x+3,y-8),(x,y-3)])
         else:
             pg.draw.polygon(s,(42,35,51),[(x-13,y+1),(x-13,y-17),(x,y-29),(x+13,y-17),(x+13,y+1)])
-            pg.draw.lines(s,(196,160,103),False,[(x-13,y),(x-13,y-17),(x,y-29),(x+13,y-17),(x+13,y)],3)
+            pg.draw.lines(s,VIOLET,False,[(x-13,y),(x-13,y-17),(x,y-29),(x+13,y-17),(x+13,y)],3)
             pg.draw.rect(s,(7,21,28),(x-7,y-15,14,16),border_top_left_radius=5,border_top_right_radius=5)
-            glow=round(174+42*math.sin(self.visual_time*4)); pg.draw.line(s,(95,glow,135),(x-7,y-1),(x+7,y-1),2)
+            glow=round(174+42*math.sin(self.visual_time*4)); pg.draw.line(s,(76,glow,242),(x-7,y-1),(x+7,y-1),2)
+            # The exit beacon uses the same cyan as the rescue meter.
+            for j in range(5):
+                h=2+round(1.5+1.5*math.sin(5*self.visual_time+j))
+                pg.draw.rect(s,CYAN,(x-4+j*2,y-16-h,1,h))
             for dx in (-9,9):
-                pg.draw.rect(s,(231,167,73),(x+dx-1,y-14,3,4)); pg.draw.rect(s,(255,230,131),(x+dx,y-14,1,2))
+                pg.draw.rect(s,CYAN,(x+dx-1,y-14,3,4)); pg.draw.rect(s,TEXT,(x+dx,y-14,1,2))
     def draw_world(self):
         s=self.sim; cam=self.camera; v=self.world; v.blit(self.bg,(0,0)); v.blit(self.terrain_art.s,(0,0),(cam,0,W,WORLD_H))
         for x,y,w,h,kind in s.level.hazards:
@@ -995,8 +1000,11 @@ class Game:
             r=pg.Rect(470 if self.tutorial is not None else 246,TOP+8,148,22); pg.draw.rect(self.canvas,(20,29,44),r,border_radius=4); self.text('PAUSED • Assign skills',*r.center,self.small,GOLD,True)
     def draw_play(self):
         s=self.sim; self.draw_world(); self.canvas.fill(PANEL,(0,0,W,TOP)); pg.draw.line(self.canvas,LINE,(0,31),(W,31))
-        self.text(f'{"C" if self.index<20 else "V"}{self.index%20+1:02}  {s.level.name}' if self.tutorial is None else f'ACADEMY {self.tutorial+1}/{len(TUTORIALS)}',7,3,self.font); self.text(f'{s.level.category}  |  In {s.spawned}/{s.level.total}  Lost {s.lost}',7,17,self.small,MUTED)
-        self.text(f'SAVED {s.saved}/{s.level.required}',260,5,self.medium,GREEN if s.saved>=s.level.required else TEXT)
+        self.text(f'{"C" if self.index<20 else "V"}{self.index%20+1:02}  {s.level.name}' if self.tutorial is None else f'ACADEMY {self.tutorial+1}/{len(TUTORIALS)}',7,3,self.font); self.text(f'{s.level.category}  |  Out {s.spawned}/{s.level.total}  Lost {s.lost}',7,17,self.small,MUTED)
+        self.text(f'SAFE {s.saved}/{s.level.required}',260,3,self.medium,GREEN if s.saved>=s.level.required else CYAN)
+        pg.draw.rect(self.canvas,LINE,(260,24,104,3))
+        pg.draw.rect(self.canvas,GREEN if s.saved>=s.level.required else CYAN,
+                     (260,24,min(104,104*s.saved//max(1,s.level.required)),3))
         self.text(f'{s.remaining//60:02}:{s.remaining%60:02}',382,5,self.medium,GOLD if s.remaining<30 else TEXT)
         self.button('Pause' if not self.paused else 'Play',(435,3,45,24),lambda:setattr(self,'paused',not self.paused),self.paused)
         self.button(f'{self.speed}x',(484,3,33,24),lambda:setattr(self,'speed',{1:2,2:4,4:1}[self.speed]))
@@ -1008,12 +1016,12 @@ class Game:
         modes=('climb','float','walk','block','build','bash','mine','dig')
         for i,(skill,mode) in enumerate(zip(SKILLS,modes)):
             x=4+i*58; r=pg.Rect(x,299,55,42); enabled=s.stock[skill]>0
-            pg.draw.rect(self.canvas,(59,79,98) if self.sel==skill else ((34,49,65) if enabled else (25,31,41)),r,border_radius=3)
-            pg.draw.rect(self.canvas,GOLD if self.sel==skill else LINE,r,1,border_radius=3)
+            pg.draw.rect(self.canvas,(22,70,89) if self.sel==skill else ((35,46,87) if enabled else (25,31,41)),r,border_radius=3)
+            pg.draw.rect(self.canvas,CYAN if self.sel==skill else LINE,r,1,border_radius=3)
             seq=self.art.frames[mode]; im=seq[(int(self.visual_time*6))%len(seq)]; self.canvas.blit(pg.transform.scale(im,(16,20)),(x+3,301)); self.text(str(s.stock[skill]),x+25,302,self.medium,TEXT if enabled else MUTED)
             self.text(f'{i+1} {SHORT[i]}',x+27,332,self.tiny,TEXT if enabled else MUTED,True)
             self.buttons.append((r,lambda skill=skill:setattr(self,'sel',skill)))
-        self.text('RELEASE',484,299,self.tiny,MUTED)
+        self.text('RATE',484,299,self.tiny,MUTED)
         self.button('-',(532,298,19,15),lambda:s.set_rate(s.rate+8),font=self.tiny)
         self.text(str(105-s.rate),567,305,self.small,center=True)
         self.button('+',(582,298,19,15),lambda:s.set_rate(s.rate-8),font=self.tiny)
@@ -1037,26 +1045,41 @@ class Game:
     def finish_now(self):
         if self.sim.saved>=self.sim.level.required: self.sim.finish(); self.end_level()
     def draw_menu(self):
-        self.canvas.fill(BG); self.canvas.blit(self.bg,(0,45));
-        cover=pg.Surface((W,H),pg.SRCALPHA); cover.fill((10,16,27,135)); self.canvas.blit(cover,(0,0));
-        self.text('FRAMELEMMINGS',320,43,self.big,GOLD,True); self.text('A FrameVision Easter Egg',320,68,self.medium,MUTED,True)
-        # A little marching crew; full sprites, not placeholder dots.
-        for i in range(12):
-            seq=self.art.frames['walk']; im=seq[(int(self.visual_time*7)+i)%len(seq)]; self.canvas.blit(pg.transform.scale(im,(32,40)),(111+i*33,83))
-        self.panel((123,125,394,209)); self.text(f'{len(self.highscores)} / 40 levels completed',320,140,self.small,MUTED,True)
-        self.button('Classic Campaign • 20 levels',(145,153,350,28),lambda:self.select_campaign(0),font=self.medium)
-        self.button('Veteran Campaign • 20 levels',(145,185,350,28),lambda:self.select_campaign(1),font=self.medium)
-        self.button('Tutorial / Academy',(145,217,350,25),self.start_tutorial,font=self.font)
-        self.button('How to Play',(145,246,170,22),self.show_help,font=self.font)
-        self.button('Settings',(325,246,170,22),self.open_settings,font=self.font)
-        self.button('High Scores',(145,274,170,28),self.open_scores,font=self.font)
-        self.button('Exit',(325,274,170,28),lambda:setattr(self,'running',False),font=self.font)
-        self.text('40 puzzles • 2 campaigns • 9 Academy lessons',320,344,self.small,MUTED,True)
+        self.canvas.fill(BG)
+        self.canvas.blit(self.bg,(0,48))
+        self.panel((171,8,298,343))
+        self.text('F R A M E V I S I O N    /    A R C A D E',191,20,self.small,CYAN)
+        title=self.big.render('FRAME',True,TEXT)
+        subtitle=self.big.render('LEMMINGS',True,CYAN)
+        wordmark=pg.Surface((title.get_width()+subtitle.get_width(),title.get_height()),pg.SRCALPHA)
+        wordmark.blit(title,(0,0)); wordmark.blit(subtitle,(title.get_width(),0))
+        self.canvas.blit(pg.transform.smoothscale(wordmark,(261,39)),(189,36))
+        for i in range(40):
+            color=CYAN if str(i) in self.highscores else (57,69,105) if i<20 else (83,59,122)
+            pg.draw.rect(self.canvas,color,(191+i*6+(10 if i>=20 else 0),85,5,4))
+        self.text(f'{len(self.highscores)} / 40 levels complete',191,94,self.small,MUTED)
+        for i,label in enumerate(('Classic Campaign','Veteran Campaign')):
+            y=117+i*37
+            self.button('',(190,y,260,32),lambda i=i:self.select_campaign(i),active=i==0)
+            self.text(label,201,y+7,self.medium)
+            count=sum(str(j) in self.highscores for j in range(i*20,i*20+20))
+            self.text(f'{count:02}/20',419,y+16,self.small,CYAN if not i else VIOLET,True)
+        self.button('Academy  /  9 lessons',(190,191,260,28),self.start_tutorial,font=self.font)
+        self.button('How to Play',(190,225,127,25),self.show_help,font=self.font)
+        self.button('Settings',(323,225,127,25),self.open_settings,font=self.font)
+        self.button('High Scores',(190,256,127,25),self.open_scores,font=self.font)
+        self.button('Exit',(323,256,127,25),lambda:setattr(self,'running',False),font=self.font)
+        crew=self.art.frames['walk']
+        for i in range(9):
+            frame=crew[(int(self.visual_time*7)+i)%len(crew)]
+            self.canvas.blit(pg.transform.scale(frame,(24,30)),(193+i*28,299))
+        pg.draw.line(self.canvas,CYAN,(190,328),(316,328),2)
+        pg.draw.line(self.canvas,VIOLET,(322,328),(450,328),2)
     def toggle_hints(self): self.hints_on=not self.hints_on; self.persist()
     def toggle_sound(self): self.sound_on=not self.sound_on; self.persist(); self.play_sound('click')
     def draw_select(self):
         self.canvas.fill(BG); name=('CLASSIC','VETERAN')[self.campaign]; base=self.campaign*20
-        self.text(name+' CAMPAIGN',12,9,self.big,GOLD); self.button('Back',(565,9,65,24),lambda:self.change_state('menu'))
+        self.text(name+' CAMPAIGN',12,9,self.big,VIOLET if self.campaign else CYAN); self.button('Back',(565,9,65,24),lambda:self.change_state('menu'))
         unlocked=self.unlocked if not self.campaign else self.veteran_unlocked
         self.button(f'Continue {unlocked%20+1:02}',(445,9,112,24),lambda:self.start(unlocked))
         for j in range(20):
@@ -1068,9 +1091,9 @@ class Game:
             if enabled:
                 self.buttons.append((pg.Rect(r),lambda i=i:self.start(i)))
                 if pg.Rect(r).collidepoint(self.pos()): pg.draw.rect(self.canvas,GOLD,r,1,border_radius=4)
-        self.text('Complete each puzzle to unlock the next. Replay completed levels anytime.',320,343,self.small,MUTED,True)
+        self.text('DJ Grizzly: Get going fast! Rescue enough crew to unlock the next puzzle.',320,343,self.small,MUTED,True)
     def draw_scores(self):
-        self.canvas.fill(BG); self.text('HIGH SCORES',12,9,self.big,GOLD)
+        self.canvas.fill(BG); self.text('RESCUE RECORDS',12,9,self.big,CYAN)
         self.button('Back',(565,9,65,24),lambda:self.change_state(self.score_return))
         self.button('Classic',(320,9,110,24),lambda:setattr(self,'score_campaign',0),active=self.score_campaign==0)
         self.button('Veteran',(437,9,110,24),lambda:setattr(self,'score_campaign',1),active=self.score_campaign==1)
@@ -1106,9 +1129,16 @@ class Game:
                 if 0<t<1.6:
                     radius=round(8+38*t)
                     for i in range(16):
-                        ang=i*math.tau/16; color=(GOLD,GREEN,(124,173,241))[i%3]
+                        ang=i*math.tau/16; color=(CYAN,VIOLET,GOLD)[i%3]
                         pg.draw.circle(self.canvas,color,(round(cx+math.cos(ang)*radius),round(cy+math.sin(ang)*radius+8*t*t)),max(1,round(3-t)))
-        self.panel((117,58,406,243)); self.text('LEVEL COMPLETE!' if s.result=='won' else 'TRY AGAIN',320,85,self.big,GREEN if s.result=='won' else (243,127,126),True)
+        self.panel((117,37,406,264))
+        if s.result=='won':
+            line=('Every last one made it. Drop the beat!' if s.saved==s.level.total else
+                  ('Queue cleared. Next crew on deck!', 'Rescue complete. Roll the credits!', 'Saved and exported. Nice work!')[self.index%3])
+        else:
+            line=('Out of time. Let’s rewind.' if s.remaining<=0 else 'That take needs a little editing.')
+        self.text('DJ Grizzly: '+line,320,53,self.small,VIOLET,True)
+        self.text('CREW RESCUED!' if s.result=='won' else 'TRY AGAIN',320,85,self.big,CYAN if s.result=='won' else (255,148,150),True)
         self.text(s.level.name,320,112,self.medium,center=True); self.text(f'Rescued {s.saved}/{s.level.total}   Required {s.level.required}',320,139,self.font,center=True)
         self.text(f'Lost {s.lost}   Time {s.tick//TICK}s',320,157,self.small,MUTED,True)
         if self.tutorial is not None:
@@ -1129,10 +1159,11 @@ class Game:
     def overlay(self,title):
         if self.sim is not None and (self.state!='settings' or self.settings_return!='menu'): self.draw_world()
         else: self.canvas.blit(self.bg,(0,TOP))
-        shade=pg.Surface((W,H),pg.SRCALPHA); shade.fill((5,9,16,185)); self.canvas.blit(shade,(0,0)); self.panel((155,15,330,330)); self.text(title,320,36,self.big,GOLD,True)
+        shade=pg.Surface((W,H),pg.SRCALPHA); shade.fill((5,9,16,185)); self.canvas.blit(shade,(0,0)); self.panel((155,15,330,330)); self.text(title,320,36,self.big,CYAN,True)
     def draw_pause(self):
-        self.overlay('GAME PAUSED'); self.text(self.sim.level.name,320,61,self.medium,center=True)
+        self.overlay('CREW ON BREAK'); self.text(self.sim.level.name,320,61,self.medium,center=True)
         items=[('Resume',lambda:self.change_state('play')),('Restart level',lambda:self.confirm('Restart this level?',self.restart)),('Settings',self.open_settings),('Controls & help',self.show_help),('High scores',self.open_scores),('Main menu',lambda:self.confirm('Abandon this level?',lambda:self.change_state('menu'))),('Exit game',lambda:self.confirm('Exit and abandon this level?',lambda:setattr(self,'running',False)))]
+        self.text('DJ Grizzly: Even the worker needs a break.',320,327,self.small,VIOLET,True)
         for i,(label,action) in enumerate(items): self.button(label,(190,80+i*35,260,29),action,font=self.medium)
     def draw_confirm(self):
         self.overlay('CONFIRM'); self.text(self.confirm_label,320,125,self.medium,center=True)
@@ -1142,7 +1173,7 @@ class Game:
         opts=(0,15,40,60,100); self.bg_opacity=opts[(opts.index(self.bg_opacity)+1)%len(opts)]
         self.bg=self.make_background(self.index if self.tutorial is None else self.tutorial); self.persist()
     def draw_settings(self):
-        self.overlay('SETTINGS')
+        self.overlay('FRAMEVISION SETUP')
         self.button('Sound: '+('On' if self.sound_on else 'Off'),(190,90,260,32),self.toggle_sound,font=self.medium)
         self.button('Hints: '+('On' if self.hints_on else 'Off'),(190,130,260,32),self.toggle_hints,font=self.medium)
         self.button('Toggle fullscreen',(190,170,260,32),self.toggle_fullscreen,font=self.medium)

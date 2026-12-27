@@ -450,6 +450,27 @@ def _make_pacman_icon(size: int = 18) -> QtGui.QIcon:
     return QtGui.QIcon(pm)
 
 
+def _make_framelemmings_icon(size: int = 18) -> QtGui.QIcon:
+    """A tiny rescue crew member in an amber hard hat."""
+    pm = QtGui.QPixmap(size, size)
+    pm.fill(Qt.transparent)
+    painter = QtGui.QPainter(pm)
+    try:
+        painter.setWindow(0, 0, 18, 18)
+        for color, blocks in (
+            ("#54efde", [(3,6,12,6),(1,8,2,3),(15,8,2,3)]),
+            ("#102440", [(5,7,2,3),(11,7,2,3),(8,10,2,1)]),
+            ("#ffae43", [(5,1,8,2),(3,3,12,2),(1,5,16,2)]),
+            ("#fff8c2", [(8,2,2,3)]),
+            ("#a58bff", [(4,12,10,4),(2,15,5,2),(11,15,5,2)]),
+        ):
+            for block in blocks:
+                painter.fillRect(*block, QtGui.QColor(color))
+    finally:
+        painter.end()
+    return QtGui.QIcon(pm)
+
+
 def _make_rebellion_icon(size: int = 18) -> QtGui.QIcon:
     """Gold Vanguard tank in the game's pixel art style."""
     pm = QtGui.QPixmap(size, size)
@@ -887,6 +908,14 @@ EASTER_EGGS: List[Dict] = [
         "script": r"helpers\\frameshooters.py",
         "unlock_seconds": 60 * 60 * 12,  # 12 hours
         "message": "Another easter egg unlocked,\nNow you are never bored again while waiting for that movie to finish upscaling",
+    },
+    {
+        "id": "framelemmings",
+        "label": "FrameLemmings",
+        "icon_fn": _make_framelemmings_icon,
+        "script": "helpers/framelemmings.py",
+        "unlock_seconds": 50 * 60 * 60,
+        "message": "FrameLemmings unlocked! Guide the rescue crew through 40 puzzles in Settings > Easter Eggs.",
     },
     {
         # The zero-hour test build used "silicon_rebellion" as its persistent ID.

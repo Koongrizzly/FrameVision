@@ -13,13 +13,73 @@ from PySide6.QtCore import QUrl, Qt, QTimer, Signal, QEvent, QFileSystemWatcher
 from helpers.queue_system import measure, record, install_probe
 from PySide6.QtGui import QAction, QColor, QDesktopServices, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
-    QWidget, QLabel, QToolButton, QProgressBar,
+    QWidget, QPushButton, QLabel, QToolButton, QProgressBar,
     QHBoxLayout, QVBoxLayout, QSizePolicy, QMenu, QStyle, QFrame
 )
 
 
 
 
+
+
+class QueuePauseButton(QPushButton):
+    """Show an unobtrusive one-second reminder only while visibly paused."""
+    def __init__(self):
+        super().__init__("Pause queue")
+        self._paused = False
+        self._normal_style = None
+        self._pulse = QTimer(self)
+        self._pulse.setInterval(1000)
+        self._pulse.timeout.connect(self._alternate)
+
+    def set_paused(self, paused):
+        self._paused = bool(paused)
+        self.setText("Resume queue" if paused else "Pause queue")
+        self.setToolTip("Queue paused. Click to resume." if paused else
+                        "Finish the current job, then wait. Persists across restarts.")
+        self._sync_pulse()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._sync_pulse()
+
+    def hideEvent(self, event):
+        self._stop_pulse()
+        super().hideEvent(event)
+
+    def _sync_pulse(self):
+        if not self._paused or not self.isVisible():
+            self._stop_pulse()
+        elif not self._pulse.isActive():
+            self._pulse.start()
+            self._alternate()
+
+    def _stop_pulse(self):
+        self._pulse.stop()
+        self._restore_style()
+
+    def _restore_style(self):
+        if self._normal_style is not None:
+            original, self._normal_style = self._normal_style, None
+            self.setStyleSheet(original)
+
+    def _alternate(self):
+        if self._normal_style is not None or not self._pulse.isActive():
+            self._restore_style()
+            return
+        palette = self.palette()
+        accent = palette.highlight().color()
+        # Premium themes use dark selection fills and a brighter matching link.
+        if accent.lightness() < 90 and palette.link().color().lightness() > 100:
+            accent = palette.link().color()
+        def linear(c):
+            return c / 12.92 if c <= .04045 else ((c + .055) / 1.055) ** 2.4
+        luminance = sum(weight * linear(c) for weight, c in
+                        zip((.2126, .7152, .0722), accent.getRgbF()[:3]))
+        ink = "#000000" if luminance > .179 else "#ffffff"
+        self._normal_style = self.styleSheet()
+        self.setStyleSheet(self._normal_style +
+            f"\nQPushButton {{ background: {accent.name()}; color: {ink}; border-color: {accent.name()}; }}")
 
 
 # ---- Thumbnail helpers (video preview, rounded pixmaps, cache) --------------
@@ -1362,6 +1422,10 @@ class JobRowWidget(QWidget):
             src = Path(self.job_path)
             if not src.exists():
                 return
+            if target_status == "pending":
+                from helpers.queue_system import request_planner_stop
+                if request_planner_stop(src, "pending"):
+                    return
             dst = dst_dir / src.name
             try:
                 if dst.exists():
@@ -1411,6 +1475,8 @@ class JobRowWidget(QWidget):
             try:
                 txt = jp.read_text(encoding="utf-8")
                 data = json.loads(txt) if txt else {}
+                if data.get("type") in ("planner_generate", "planner", "planner_pipeline"):
+                    return
                 data["cancel_requested"] = True
                 jp.write_text(json.dumps(data, indent=2), encoding="utf-8")
             except Exception:

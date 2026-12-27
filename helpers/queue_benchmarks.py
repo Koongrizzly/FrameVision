@@ -255,6 +255,46 @@ def _unclassified(data):
     return remaining if remaining['jobs'] > 0 else {}
 
 
+def other_tool(job):
+    """Classify the queue request before looking at any generated files."""
+    args = job.get("args")
+    args = args if isinstance(args, dict) else {}
+    kind = str(job.get("type") or job.get("tool") or "").strip().lower()
+    engine = str(args.get("engine") or job.get("engine") or job.get("backend") or "").lower()
+    if kind in ("planner_generate", "planner_pipeline", "planner"):
+        return "Planner"
+    if args.get("music_assembly") or job.get("music_assembly"):
+        return "Music Clip assembly"
+    if any(x in (kind + " " + engine) for x in ("assembly", "assemble")):
+        return "Assembly"
+    if kind in ("planner_lock",) or (kind == "tools_ffmpeg" and args.get("done_flag")):
+        return "Queue lock"
+    if qs.queue_image_request(job)[0] or qs.queue_music_request(job)[0]:
+        return ""
+    # Preserve the existing model benchmarks for generation and video enhancement.
+    if kind.startswith(("minimax_h3", "ltx", "wan2", "hiar", "hunyuan", "seedvr",
+                        "upscale_video", "rife", "relayvsr", "interp", "happywan")):
+        return ""
+    if kind == "tools_ffmpeg":
+        family = _video_family(job)
+        if family in ("MiniMax H3","LTX 2.3","LTX 2.5","Wan 2.2","Wan 2.2 Turbo",
+                      "Wan 2.1 HiAR","SeedVR2","RelayVSR","TaoMate RefVSR","HYPIR","RIFE"):
+            return ""
+        if not engine or engine in ("ffmpeg", "tools_ffmpeg"):
+            return "FFmpeg"
+        kind = engine
+    return (kind or "Other").replace("_", " ").strip().capitalize()[:80]
+
+
+def _other_counts(outcome, seconds):
+    return dict(jobs=1, processing_seconds=seconds, **{outcome:1})
+
+
+def _other_report(stats):
+    return [f"{stats.get(k, 0):,}" for k in ("jobs", "completed", "failed", "cancelled")] + [
+        _duration(stats.get("processing_seconds",0))], []
+
+
 def measure(job, code=0):
     _QUEUE_SESSION = {"started_at": time.strftime("%Y-%m-%d %H:%M:%S"),
                   "completed": 0, "failed": 0, "cancelled": 0,
@@ -269,6 +309,10 @@ def measure(job, code=0):
     key = 'cancelled' if cancelled else ('completed' if int(code) == 0 else 'failed')
     _QUEUE_SESSION[key] += 1
     _QUEUE_SESSION['render_seconds'] += max(0, int(job.get('duration_sec') or 0))
+    tool = other_tool(job)
+    if tool:
+        _QUEUE_SESSION['other_tools'] = {tool:_other_counts(key, _QUEUE_SESSION['render_seconds'])}
+        return key, _QUEUE_SESSION
     if key == 'completed':
         outputs = _queue_reported_outputs(job)
         extensions = {Path(str(x)).suffix.lower() for x in outputs if x}
@@ -376,6 +420,7 @@ def connect(base):
     db = sqlite3.connect(path,timeout=5)
     db.executescript("""
     CREATE TABLE IF NOT EXISTS seen(id TEXT PRIMARY KEY);
+    CREATE TABLE IF NOT EXISTS other_grouped(id TEXT PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS video_grouped(id TEXT PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS summary(id INTEGER PRIMARY KEY, data TEXT);
     CREATE TABLE IF NOT EXISTS samples(k TEXT PRIMARY KEY, data TEXT, revision INTEGER);
@@ -384,7 +429,7 @@ def connect(base):
     return db
 
 def groups(job,delta):
-    if not delta.get('completed'): return
+    if not delta.get('completed') or delta.get('other_tools'): return
     key,n,_,seconds = qs.benchmark_details((None,job))
     stamp = str(job.get('finished_at') or job.get('started_at') or '')
     a = job.get('args') or {}
@@ -417,6 +462,8 @@ def record(base,job,delta,db=None):
         state = json.loads(row[0]) if row else dict(revision=0,totals={},epoch=0)
         state['revision'] += 1
         merge(state['totals'],delta)
+        if delta.get('other_tools'):
+            db.execute('INSERT OR IGNORE INTO other_grouped VALUES (?)',(identity(job),))
         if delta.get('video_models'):
             db.execute('INSERT OR IGNORE INTO video_grouped VALUES (?)',(identity(job),))
         for group,item in entries:
@@ -476,6 +523,7 @@ def recover(base,done,failed=None):
         state = json.loads(saved[0]) if saved else {}
         rebuild = not state.get('epoch') and bool(_unclassified(state.get('totals',{})))
         candidates = {}
+        other = {}
         for root, is_failed in ((done, False), (failed, True)):
             for folder in (root, root/'old_jobs'):
                 for path in folder.glob('*.json'):
@@ -490,8 +538,22 @@ def recover(base,done,failed=None):
                         ident = identity(job)
                         known = db.execute('SELECT 1 FROM seen WHERE id=?',(ident,)).fetchone()
                         code = _historical_code(job, is_failed)
+                        tool = other_tool(job)
                         if known:
                             duplicate += 1
+                            if tool and (state.get("epoch") or db.execute(
+                                    "SELECT 1 FROM other_grouped WHERE id=?", (ident,)).fetchone()):
+                                continue
+                            if tool:
+                                # Backfill the breakdown only. This execution already contributed
+                                # to the overall elapsed time and completion counts.
+                                try:
+                                    seconds = max(0, int(float(job.get("duration_sec") or job.get("elapsed_sec") or 0)))
+                                except (TypeError, ValueError, OverflowError):
+                                    seconds = 0
+                                outcome = "cancelled" if code == 130 else "failed" if code else "completed"
+                                other[ident] = {tool:_other_counts(outcome, seconds)}
+                                continue
                             if not rebuild or code or ident in candidates or db.execute(
                                     'SELECT 1 FROM video_grouped WHERE id=?',(ident,)).fetchone():
                                 continue
@@ -506,7 +568,7 @@ def recover(base,done,failed=None):
                         except (KeyError,ValueError,TypeError,OverflowError):
                             elapsed = 0
                         if not 0 < elapsed < 1e9:
-                            if code == 0:
+                            if code == 0 and not tool:
                                 skipped += 1
                                 continue
                             elapsed = 0   # A failed/cancelled outcome still counts.
@@ -529,8 +591,20 @@ def recover(base,done,failed=None):
                     except sqlite3.Error: raise
                     except Exception: skipped += 1
         restored = _restore_video_groups(db,candidates)
+        grouped = 0
+        if other:
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                state = json.loads(db.execute("SELECT data FROM summary WHERE id=1").fetchone()[0])
+                if not state.get("epoch"):
+                    for ident, tools in other.items():
+                        if db.execute("INSERT OR IGNORE INTO other_grouped VALUES (?)",(ident,)).rowcount:
+                            merge(state["totals"].setdefault("other_tools",{}),tools)
+                            grouped += 1
+                    state["revision"] += int(bool(grouped))
+                    db.execute("UPDATE summary SET data=? WHERE id=1",(json.dumps(state,allow_nan=False),))
     return (f"{added} imported ({outcomes['completed']} done, {outcomes['failed']} failed, "
-            f"{outcomes['cancelled']} cancelled) · {duplicate} already recorded · {skipped} skipped · {restored} older video jobs grouped")
+            f"{outcomes['cancelled']} cancelled) · {duplicate} already recorded · {skipped} skipped · {restored} older video jobs grouped · {grouped} other jobs grouped")
 
 
 class History:
@@ -721,7 +795,7 @@ def install(owner,box):
 
     cards = QHBoxLayout()
     totals = []
-    for name in ('Images','Video','Music'):
+    for name in ('Images','Video','Music','Other'):
         group = QGroupBox(name)
         column = QVBoxLayout(group)
         label = QLabel('—')
@@ -730,8 +804,9 @@ def install(owner,box):
         column.addWidget(label)
         group.setToolTip({
             'Images':'Detected image outputs. Missing files reduce the recorded count.',
-            'Video':'Completed video jobs, including media processing, and measured output duration.',
+            'Video':'Completed video jobs and measured output duration. Older totals may include processing jobs.',
             'Music':'Recognized music jobs and actual measured audio duration.',
+            'Other':'Planner, assembly and utility runs, including failures and cancellations.',
         }[name])
         cards.addWidget(group,1)
         totals.append(label)
@@ -767,6 +842,10 @@ def install(owner,box):
     tabs.addTab(images,'Images')
     tabs.addTab(videos,'Video')
     tabs.addTab(songs,'Music')
+    other = tree(['Tool','Jobs','Done','Failed','Cancelled','Processing'])
+    other.setRootIsDecorated(False)
+    other.setToolTip("Each finished queue run counts once. See Production statistics for individual runs.")
+    tabs.addTab(other,'Other')
 
     def fill(widget,models,formatter):
         expanded = {widget.topLevelItem(i).text(0) for i in range(widget.topLevelItemCount())
@@ -779,7 +858,7 @@ def install(owner,box):
                 columns, detail = formatter(stats)
                 row = QTreeWidgetItem([str(name)] + columns)
                 row.setFlags(row.flags() & ~Qt.ItemFlag.ItemIsEditable)
-                row.setToolTip(0,f"{name} · Expand to view measurements")
+                row.setToolTip(0,f"{name} · Expand to view measurements" if detail else str(name))
                 widget.addTopLevelItem(row)
                 for text in detail:
                     child = QTreeWidgetItem(row,[text])
@@ -788,7 +867,7 @@ def install(owner,box):
                     child.setFlags(child.flags() & ~Qt.ItemFlag.ItemIsEditable)
                 row.setExpanded(name in expanded)
             if not models:
-                widget.addTopLevelItem(QTreeWidgetItem(['No recorded models']))
+                widget.addTopLevelItem(QTreeWidgetItem(['No recorded jobs' if widget is other else 'No recorded models']))
             widget.verticalScrollBar().setValue(scroll)
         finally:
             widget.setUpdatesEnabled(True)
@@ -870,7 +949,12 @@ def install(owner,box):
             else:
                 prefix = "Lifetime benchmarks" if lifetime else f"Worker session since {data.get('started_at','?')}"
                 scope.setText(f"{prefix}  ·  Processing: {processing}")
-            for label, message in zip(totals,(image_text,video_text,music_text)):
+            tools = data.get("other_tools") or {}
+            runs = sum(v["jobs"] for v in tools.values())
+            seconds = sum(v.get("processing_seconds",0) for v in tools.values())
+            other_text = f"{runs:,} job{'s' if runs!=1 else ''} · {_duration(seconds)}"
+            fill(other,tools,_other_report)
+            for label, message in zip(totals,(image_text,video_text,music_text,other_text)):
                 label.setText(message)
             image_models = data.get('image_models') or {}
             music_models = data.get('music') or {}

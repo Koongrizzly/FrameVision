@@ -966,6 +966,12 @@ def sprite(k,team=0,body=14,aim=14,step=0,loaded=False):
                 for j in range(5):box(-20,j*4-7,32,10,2,2,K)
                 cable((-12,-14,34),(-12,-14,79),K,3)
                 polygon(a,F,[pt(-12,-14,78),pt(10,-14,83),pt(8,-14,70),pt(-12,-14,65)])
+                if k=='hq' and not team:
+                    px,py=pt(4,-8,56)
+                    ellipse(a,INK,(px-16,py-9,32,18))
+                    ellipse(a,CYAN,(px-7,py,14,7))
+                    for dx,dy in [(-10,-2),(-4,-5),(4,-5),(10,-2)]:
+                        ellipse(a,CYAN,(px+dx-2,py+dy-2,5,4))
                 if k=='safe':
                     box(4,-8,55,18,5,1,ICE)
                     box(4,-8,55,5,18,1,ICE)
@@ -1195,12 +1201,13 @@ def feature(k,seed,snow):
             polygon(a,(74,66,57),[(x-13,y),(x-10,y-h),(x+9,y-h+5),(x+15,y),(x+2,y+7)])
             polygon(a,(209,220,224) if snow else (158,137,108),[(x-13,y),(x-10,y-h),(x+9,y-h+5),(x,y-3)])
     return a
-def terrain(b):
+def terrain(b,progress=None):
     r=Random(b.seed)
     w=SIZE*64+128
     a=pg.Surface((w,SIZE*34+128)).convert()
     a.fill(INK)
     for i in range(SIZE):
+        if progress and i%6==0:progress(i/SIZE)
         for j in range(SIZE):
             p=i,j
             x,y=iso(p)
@@ -1303,6 +1310,7 @@ class Game:
                 self.music=True
                 if not self.cfg.get('music',True):pg.mixer.music.pause()
             except pg.error:pass
+        self.instruments()
         self.running=True
         self.state='menu'
         self.b=None
@@ -1356,8 +1364,8 @@ class Game:
     def button(self,r,title,fn,active=False,n=16,enabled=True):
         r=Rect(r)
         hover=r.collidepoint(self.mouse) and enabled
-        self.panel(r,GOLD if active else (47,74,79) if hover else (19,36,45),GOLD if hover or active else BORDER)
-        self.text(title,r.centerx,r.centery-n//2-2,n,INK if active else GOLD if hover else WHITE if enabled else (102,133,138),'center')
+        self.panel(r,CYAN if active else (58,42,110) if hover else (19,28,59),CYAN if hover or active else (70,79,130))
+        self.text(title,r.centerx,r.centery-n//2-2,n,INK if active else CYAN if hover else WHITE if enabled else (102,133,138),'center')
         if enabled:self.buttons.append((r,fn))
     def switch(self,state):
         self.state=state
@@ -1387,9 +1395,8 @@ class Game:
         self.marker=None
         self.center(tuple(h+.07*(e-h) for h,e in zip(b.home,b.enemy)))
         self.switch('play')
-        self.text('DEPLOYING...',W//2,715,21,GOLD,'center')
-        self.present()
-        self.ground=terrain(b)
+        self.ground=terrain(b,lambda f:self.deployment(b,f))
+        self.deployment(b,1)
         self.layer=pg.Surface(VIEW.size).convert()
         self.fog=alpha((68,38))
         polygon(self.fog,(5,18,28,219),diamond(34,19,34,18))
@@ -1421,32 +1428,145 @@ class Game:
             self.full=False
             self.window=pg.display.set_mode(self.windowed,pg.RESIZABLE)
         self.fit()
+    def backdrop(self,sheet,index):
+        # Only keep the current scaled scene. Each sheet contains four 16:9 scenes.
+        if self.scene_key!=(sheet,index):
+            if self.sheet_name!=sheet:
+                try:self.sheet=pg.image.load(str(ASSETS/(sheet+'.png'))).convert()
+                except (OSError,pg.error):self.sheet=None
+                self.sheet_name=sheet
+            if self.sheet:
+                w,h=[v//2 for v in self.sheet.get_size()]
+                tile=self.sheet.subsurface((index%2*w+5,index//2*h+5,w-10,h-10))
+                self.scene=smoothscale(tile,(W,H))
+            else:self.scene=self.cover.copy()
+            shade=alpha((W,H))
+            for x in range(925):
+                line(shade,(3,8,27,int(239*min(1,(925-x)/470))),(x,0),(x,H))
+            self.scene.blit(shade,(0,0))
+            self.scene_key=sheet,index
+        self.screen.blit(self.scene,(0,0))
+        rect(self.screen,CYAN,(68,66,34,4))
+        rect(self.screen,(149,101,255),(106,66,93,4))
+    def deployment(self,b,progress):
+        self.backdrop('grizzly',2+b.i%2 if b.i<20 else 2+b.seed%2)
+        self.text('FRAMEVISION   /   DEPLOYMENT',68,91,18,CYAN)
+        self.text(MISSIONS[b.i][0].upper(),66,293,39)
+        self.text(b.theatre.upper()+'   /   '+BIOMES[b.biome].upper(),68,363,18,CYAN)
+        self.text('GET GOING FAST',68,648,16)
+        self.text('%d%%'%round(progress*100),602,648,16,CYAN,'right')
+        rect(self.screen,(53,54,102),(68,686,534,5))
+        rect(self.screen,CYAN,(68,686,round(534*progress),5))
+        pg.event.pump()
+        self.present()
+    def briefing(self):
+        i=20 if self.state=='skirmish' else self.mission
+        name,k,goal,story=MISSIONS[i]
+        biome=self.biome if i==20 else THEATRES[i][1]
+        self.backdrop('theatres',biome)
+        self.text('JESSICA   /   SECURE CHANNEL',68,91,16,CYAN)
+        self.text('SKIRMISH' if i==20 else 'OP %02d   /   '%(i+1)+THEATRES[i][0].upper(),68,141,17,PALE)
+        self.text(name.upper(),66,175,36)
+        self.paragraph(story,68,244,563,18)
+        self.text('OBJECTIVE',68,369,15,CYAN)
+        self.paragraph(goal,68,397,570,20)
+        if i==20:
+            for j,label in enumerate(BIOMES):
+                self.button((68+j*143,475,137,45),label,lambda j=j:setattr(self,'biome',j),j==biome,14)
+        else:
+            self.text('NEW THIS OPERATION',68,466,15,CYAN)
+            self.paragraph('  /  '.join(D[k].name.upper() for k in RELEASE[i]),68,492,575,17,GOLD)
+            hint={0:'Press F, then A and click the gold diamond on the minimap.',1:'Medics heal nearby infantry. Clear the ring, then defend it.',2:'Build > Refinery near crystals. Train extra trucks under Vehicles.',3:'The Defense tab holds your new sentry. Cover each bridge approach.',4:'Marksmen outrange riflemen. Use them to cover both rescue teams.',5:'Scorchers burn grouped targets. Leave a reserve at home.'}.get(i,'Earlier blueprints remain available. Check the highlighted cards.')
+            self.paragraph(hint,68,544,570,14,PALE)
+        self.panel((W-290,664,230,48),(10,15,41),CYAN)
+        self.text(BIOMES[biome].upper(),W-175,677,17,ICE,'center')
+        self.text('DIFFICULTY',68,612,15,PALE)
+        self.button((204,601,186,42),LEVELS[self.diff]+'   >',self.cycle)
+        self.button((68,665,179,47),'BACK','menu' if i==20 else 'campaign')
+        self.button((260,665,372,47),'DEPLOY  >>',lambda:self.start(Battle(i,self.diff,self.biome,random.randrange(200000)) if i==20 else Battle(i,self.diff)),True)
+    def report(self):
+        b=self.b
+        win=b.result=='Victory'
+        self.backdrop('grizzly',0 if win else 1)
+        self.text('FRAMEVISION   /   AFTER ACTION',68,91,16,CYAN)
+        self.text(b.result.upper(),63,168,65,CYAN if win else (211,164,255))
+        self.text(MISSIONS[b.i][0].upper(),68,269,23)
+        story=('The network is quiet. Grizzly starts FrameVision. "A new update is available." Jessica whispers, "Remind me later."' if b.i==19 else 'Sector secure, Commander. The machines just lost another round.') if win else 'We lost the operation. Regroup, rebuild, and try again.'
+        self.paragraph(story,68,329,528,20)
+        for j,(label,n) in enumerate([('Time',stamp(b.elapsed)),('Destroyed',b.kills),('Lost',b.loss),('Crystals',b.mined)]):
+            x=68+j*147
+            self.text(label.upper(),x,490,15,PALE)
+            self.text(n,x,523,24,CYAN)
+        self.button((68,655,139,49),'MENU','menu')
+        self.button((218,655,139,49),'RETRY',self.restart)
+        if win and b.i<19:self.button((368,655,260,49),'NEXT MISSION  >>',lambda:self.brief(b.i+1),True)
+    def instruments(self):
+        self.scene_key=self.sheet_name=None
+        self.console=pg.Surface((306,717)).convert()
+        a=self.console
+        for y in range(717):
+            f=(1+cos(y*.019))/2
+            line(a,(int(11+14*f),18+y%4,int(40+19*f)),(0,y),(305,y))
+        for x in (3,300):
+            rect(a,(61,62,107),(x,0,3,717))
+            for y in (16,172,297,376,613,693):
+                rect(a,CYAN,(x,y,3,12))
+        for x in range(13,291,10):
+            line(a,(93,71,159),(x,620),(x+5,615),2)
+        self.spectrum=b''
+        if self.music:
+            try:
+                import hashlib
+                # 16 FFT bands per frame, measured at 30 Hz from the bundled loop.
+                if hashlib.sha256((ASSETS/'loop.mp3').read_bytes()).hexdigest()=='ccec1938a939a5f4b6b3e15079f69c4ad8b70cdd03344ffa32bfd59cee0eaaa9':
+                    data=(ASSETS/'spectrum.bin').read_bytes()
+                    if len(data)==64*30*16:self.spectrum=data
+            except OSError:pass
+    def equalizer(self):
+        pos=pg.mixer.music.get_pos() if self.spectrum and self.cfg.get('music',True) and pg.mixer.get_init() else -1
+        offset=(pos*30//1000%1920)*16
+        for j in range(16):
+            n=self.spectrum[offset+j]*9//256 if pos>=0 else 0
+            x=1192+j*6
+            for k in range(n+1):
+                rect(self.screen,(76+15*k,233-16*k,255) if n else BORDER,(x,752-k*3,4,2))
+    def hologram(self,a,x,y,t):
+        plate=alpha((116,54))
+        top=4+round(3*sin(t*2.7))
+        polygon(plate,(45,198,255,52),[(58,53),(4,top+21),(112,top+21)])
+        rect(plate,(8,20,61,206),(4,top,108,22))
+        line(plate,CYAN,(4,top),(112,top))
+        blit(plate,letters('FRAMEVISION',14,CYAN),58,top+11)
+        line(plate,(184,247,255,154),(4,top+int(t*21)%22),(112,top+int(t*21)%22))
+        a.blit(plate,(x-46,y-151))
     def menu(self):
+        if self.state in ('brief','skirmish'):return self.briefing()
+        if self.state=='result':return self.report()
         self.screen.blit(self.cover,(0,0))
         for j in range(64):
             t=pg.time.get_ticks()*.001
             x=int((j*193+t*13)%W)
             y=int(768-(j*41+t*(20+j%17))%420)
-            if x>615:rect(self.screen,(234,123+j%90,48),(x,y,3,2))
+            if x>615:rect(self.screen,(98,143+j%90,250),(x,y,3,2))
         if self.state=='menu':
             self.text('F R A M E V I S I O N    /    2 0 4 2',75,78,17,CYAN)
-            for i,(word,c) in enumerate([('THE SILICON',ICE),('REBELLION',GOLD)]):
+            for i,(word,c) in enumerate([('THE SILICON',ICE),('REBELLION',CYAN)]):
                 title=font(78).render(word,True,c)
                 title=smoothscale(title,(535,98))
                 self.screen.blit(title,(69,115+i*86))
-            line(self.screen,GOLD,(75,310),(544,310),3)
+            line(self.screen,(154,107,255),(75,310),(544,310),3)
             items=[('CAMPAIGN','campaign'),('SKIRMISH','skirmish'),('FIELD MANUAL',self.how),('OPTIONS',self.settings),('EXIT','quit')]
             if (SAVES/'rebellion_battle.json').is_file():items.insert(0,('CONTINUE',self.load))
             for j,(name,fn) in enumerate(items):
                 self.button((76,345+j*54,339,45),name,fn,j==0,18)
-            self.text('DJGRIZZLY   /   NATIVE EDITION     0.2',76,717,14,PALE)
+            self.text('DJGRIZZLY   /   NATIVE EDITION     0.3.1',76,717,14,PALE)
             if self.msg:self.text(self.msg,76,682,14,RED)
             return
         self.screen.blit(self.dim,(0,0))
         self.panel((236,60,894,648),(12,26,35))
         rect(self.screen,GOLD,(236,60,894,4))
         s=self.state
-        title={'campaign':'CAMPAIGN','brief':'MISSION BRIEFING','skirmish':'SKIRMISH','manual':'FIELD MANUAL','options':'OPTIONS','pause':'PAUSED','exit':'LEAVE BATTLE?','result':self.b.result.upper() if self.b else ''}[s]
+        title={'campaign':'CAMPAIGN','brief':'MISSION BRIEFING','skirmish':'SKIRMISH','manual':'FIELD MANUAL','options':'OPTIONS','pause':'PAUSED','restart':'RESTART MISSION?','exit':'LEAVE BATTLE?','result':self.b.result.upper() if self.b else ''}[s]
         self.text('FRAMEVISION     /     COMMAND NETWORK',277,91,14,CYAN)
         self.text(title,276,115,35)
         self.text(self.msg,1090,131,15,GOLD,'right')
@@ -1460,25 +1580,6 @@ class Game:
                 if str(j) in self.best:self.text(stamp(self.best[str(j)]),x+385,y+7,14,CYAN,'right')
             self.button((276,629,170,45),'BACK','menu')
             self.difficulty()
-        elif s in ('brief','skirmish'):
-            i=20 if s=='skirmish' else self.mission
-            name,k,goal,story=MISSIONS[i]
-            self.text('JESSICA  /  SECURE CHANNEL',277,192,17,CYAN)
-            if i<20:self.text(THEATRES[i][0].upper()+'   /   '+BIOMES[THEATRES[i][1]].upper(),1090,192,16,PALE,'right')
-            self.text(('%02d   '%(i+1) if i<20 else '')+name.upper(),277,228,27,GOLD)
-            self.paragraph(story,277,282,794,20)
-            self.text('OBJECTIVE',277,402,15,PALE)
-            self.text(goal,277,430,21)
-            if i==20:
-                for j,name in enumerate(BIOMES):self.button((277+j*202,489,192,46),name,lambda j=j:setattr(self,'biome',j),j==self.biome,15)
-            else:
-                self.text('NEW THIS OPERATION',277,485,14,CYAN)
-                self.text('   /   '.join(D[k].name.upper() for k in RELEASE[i]),277,509,18,GOLD)
-                hint={0:'Press F, then A and click the gold diamond on the minimap.',1:'Medics heal nearby infantry. Clear the ring, then defend it.',2:'Build > Refinery near crystals. Train extra trucks under Vehicles.',3:'The Defense tab holds your new sentry. Cover each bridge approach.',4:'Marksmen outrange riflemen. Use them to cover both rescue teams.',5:'Scorchers burn grouped targets. Leave a reserve at home.'}.get(i,'Earlier blueprints remain available. Check the highlighted cards.')
-            self.text(hint,277,539,14,PALE)
-            self.difficulty(570)
-            self.button((277,630,175,44),'BACK','menu' if i==20 else 'campaign')
-            self.button((794,630,293,44),'DEPLOY  >>',lambda:self.start(Battle(i,self.diff,self.biome,random.randrange(200000)) if i==20 else Battle(i,self.diff)),True)
         elif s=='options':
             for j,(label,key,values) in enumerate([('Music','music',[True,False]),('Sound effects','fx',[True,False]),('Frame limit','fps',[60,30]),('Edge scrolling','edge',[100,150,200,0,50])]):
                 y=205+j*73
@@ -1504,24 +1605,20 @@ class Game:
             self.button((277,640,180,44),'BACK',self.previous)
         elif s=='pause':
             self.text(self.b.goal(),277,185,19,GOLD)
-            for j,(name,fn) in enumerate([('RESUME','play'),('SAVE GAME',self.save),('LOAD SAVE',self.load),('FIELD MANUAL',self.how),('OPTIONS',self.settings),('EXIT TO MENU','exit')]):
-                self.button((277,245+66*j,440,52),name,fn,j==0)
+            for j,(name,fn) in enumerate([('RESUME','play'),('RESTART MISSION','restart'),('SAVE GAME',self.save),('LOAD SAVE',self.load),('FIELD MANUAL',self.how),('OPTIONS',self.settings),('EXIT TO MENU','exit')]):
+                self.button((277,245+60*j,440,49),name,fn,j==0)
             self.text('Mission time  '+stamp(self.b.elapsed),1090,250,17,CYAN,'right')
-        elif s=='exit':
+        elif s in ('exit','restart'):
             self.text('Unsaved progress in this battle will be lost.',277,252,21)
             self.button((277,600,231,53),'BACK','pause')
-            self.button((831,600,258,53),'LEAVE','menu',True)
-        elif s=='result':
-            b=self.b
-            win=b.result=='Victory'
-            self.text(MISSIONS[b.i][0].upper(),277,205,23,GOLD)
-            self.paragraph(('The network is quiet. Grizzly starts FrameVision. "A new update is available." Jessica whispers, "Remind me later."' if b.i==19 else 'Sector secure, Commander. The machines just lost another round.') if win else 'We lost the operation. Regroup, rebuild, and try again.',277,264,772,21)
-            for j,(name,n) in enumerate([('Time',stamp(b.elapsed)),('Destroyed',b.kills),('Lost',b.loss),('Crystals',b.mined)]):
-                self.text(name,278+j*200,421,17,PALE)
-                self.text(n,278+j*200,452,25,CYAN)
-            self.button((277,616,200,49),'MENU','menu')
-            self.button((490,616,200,49),'RETRY',lambda:self.start(Battle(b.i,b.diff,b.biome,b.seed)))
-            if win and b.i<19:self.button((796,616,290,49),'NEXT MISSION  >>',lambda:self.brief(b.i+1),True)
+            if s=='restart':
+                self.text('Same map and difficulty. Your saved game stays intact.',277,297,17,CYAN)
+                self.button((831,600,258,53),'RESTART',self.restart,True)
+            else:self.button((831,600,258,53),'LEAVE','menu',True)
+    def restart(self):
+        b=self.b
+        self.start(Battle(b.i,b.diff,b.biome,b.seed))
+
     def option(self,key,value):
         self.cfg[key]=value
         if key=='music' and self.music:
@@ -1613,6 +1710,8 @@ class Game:
                 im=im.copy()
                 im.set_alpha(145)
             blit(a,im,x,y)
+            if u.k=='radar' and not u.t and not u.build and b.radar[0] and u.stun<=t:
+                self.hologram(a,x,y,t)
             if u.k=='heli':
                 for i in range(2):
                     dx,dy=round(cos(t*18+i*pi/2)*45),round(sin(t*18+i*pi/2)*22)
@@ -1734,7 +1833,7 @@ class Game:
     def hud(self):
         b=self.b
         s=self.screen
-        self.panel((0,0,W,51),(14,30,39))
+        self.panel((0,0,W,51),(10,16,39))
         self.text(b.theatre.upper(),18,14,18,GOLD)
         self.text('CR  %d'%b.credits[0],266,15,17,GOLD)
         self.text('PWR  %d / %d'%(b.use[0],b.power[0]),440,15,17,CYAN if b.online[0] else RED)
@@ -1743,7 +1842,8 @@ class Game:
         self.button((980,8,66,34),str(self.rate)+'x',lambda:setattr(self,'rate',{1:2,2:.5,.5:1}[self.rate]))
         self.button((1074,8,127,34),'MANUAL',self.how)
         self.button((1210,8,142,34),'II   MENU','pause')
-        self.panel((1060,51,306,717),(13,28,37))
+        s.blit(self.console,(1060,51))
+        self.equalizer()
         self.minimap()
         self.text(('OP %02d   '%(b.i+1) if b.i<20 else '')+MISSIONS[b.i][0].upper(),1076,238,15,GOLD)
         self.paragraph(b.goal(),1076,261,274,15)
@@ -1972,7 +2072,7 @@ class Game:
         elif k==pg.K_ESCAPE:
             if self.mode:self.mode=''
             elif self.state in ('manual','options'):self.switch(self.previous)
-            elif self.state!='menu':self.switch({'pause':'play','play':'pause','exit':'pause','brief':'campaign'}.get(self.state,'menu'))
+            elif self.state!='menu':self.switch({'pause':'play','play':'pause','restart':'pause','exit':'pause','brief':'campaign'}.get(self.state,'menu'))
         elif k==pg.K_p and self.state in ('pause','play'):self.switch('play' if self.state=='pause' else 'pause')
         elif self.state=='play':
             if k==pg.K_f:self.all_army()

@@ -4,6 +4,10 @@ from datetime import datetime, timedelta
 from collections import Counter, defaultdict
 import json, sqlite3, threading, math, re, logging
 from PySide6 import QtCore, QtGui, QtWidgets as W
+if __package__:
+    from .queue_benchmarks import other_tool, _historical_code
+else:
+    from queue_benchmarks import other_tool, _historical_code
 ROOT = Path(__file__).resolve().parents[1]
 DB = ROOT / 'presets' / 'setsave' / 'production_stats.sqlite3'
 LOG = logging.getLogger(__name__)
@@ -40,8 +44,8 @@ def extract(job, folder, fallback):
                 if d.get(k) is not None and d.get(k)!='': return d[k]
     jid=clean(job.get('id'))
     if not jid: return None
-    status=clean(job.get('status')).lower()
-    status='cancelled' if status in ('cancelled','canceled','aborted') else ('failed' if folder=='failed' or status in ('failed','error') else 'done')
+    code=_historical_code(job, folder=='failed')
+    status='cancelled' if code==130 else 'failed' if code else 'done'
     finish=dt(job.get('finished_at')) or dt(job.get('completed_at')) or fallback
     start=dt(job.get('started_at'))
     elapsed=number(get('duration_sec','elapsed_sec'))
@@ -52,11 +56,17 @@ def extract(job, folder, fallback):
     # Windows path basename, also works when reading on Linux.
     checkpoint=re.split(r'[/\\]',checkpoint)[-1]
     identity=(typ+' '+engine).lower()
-    if any(x in identity for x in PROCESS): category='Media processing'
+    tool=other_tool(job)
+    if tool in ('Planner','Assembly','Music Clip assembly'):
+        category='Other / unclassified'
+        typ=tool
+    elif any(x in identity for x in PROCESS): category='Media processing'
     elif any(x in identity for x in IMAGE): category='AI image'
     elif any(x in identity for x in MUSIC): category='AI music'
     elif any(x in identity for x in VIDEO): category='AI video'
     else: category='Other / unclassified'
+    if category in ('Other / unclassified','Media processing') and tool:
+        typ=tool
     files=job.get('files') or []
     if isinstance(files,str): files=[files]
     if not isinstance(files,(list,tuple)): files=[]
@@ -79,12 +89,15 @@ def connect():
     c.execute(SCHEMA)
     return c
 
-def collect(folders):
+def collect(folders, include_archive=False):
     rows=[]
     for key in ('done','failed','cancelled','canceled'):
         folder=folders.get(key)
         if not folder: continue
-        for path in Path(folder).glob('*.json'):
+        from itertools import chain
+        live=Path(folder).glob('*.json')
+        archived=(Path(folder)/'old_jobs').glob('*.json') if include_archive else ()
+        for path in chain(live,archived):
             if path.name.startswith('_') or path.name.endswith(('.progress.json','.meta.json')): continue
             try:
                 job=json.loads(path.read_text(encoding='utf-8-sig'))
@@ -95,7 +108,10 @@ def collect(folders):
             except (OSError,ValueError,TypeError): continue
     with connect() as c:
         # One record per queue job ID; the archive survives removal of queue manifests.
-        c.executemany('INSERT OR IGNORE INTO jobs VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',rows)
+        c.executemany("INSERT OR IGNORE INTO jobs VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",rows)
+        # Reclassify retained assembly manifests that used MiniMax's queue type.
+        c.executemany("UPDATE jobs SET tool=?, category=?, frames=NULL, video_seconds=NULL WHERE id=? AND tool<>?",
+                      [(r[4],r[3],r[0],r[4]) for r in rows if r[4] in ("Planner","Assembly","Music Clip assembly")])
         c.commit()
 
 def report(period):
@@ -104,6 +120,12 @@ def report(period):
     with connect() as c:
         c.row_factory=sqlite3.Row
         rows=[dict(r) for r in c.execute('SELECT * FROM jobs WHERE finished >= ? ORDER BY finished', (start.isoformat() if start else '',))]
+    for row in rows:
+        kind=row["tool"].lower()
+        if kind in ("planner","planner_generate","planner_pipeline"):
+            row.update(tool="Planner", category="Other / unclassified")
+        elif "assembl" in kind:
+            row.update(tool="Music Clip assembly" if "music" in kind else "Assembly",category="Other / unclassified")
     return rows
 
 def duration(sec):
@@ -115,6 +137,7 @@ class Collector(QtCore.QObject):
     ready=QtCore.Signal(str)
     def __init__(self,root):
         super().__init__(root); self.root=root; self.busy=False; self.again=False; self.error=''
+        self.archive_checked=False
         self.folders={k:ROOT/'jobs'/k for k in ('done','failed','cancelled','canceled')}
         self.watcher=QtCore.QFileSystemWatcher(self)
         self.watcher.directoryChanged.connect(self.schedule)
@@ -131,7 +154,9 @@ class Collector(QtCore.QObject):
             if path.is_dir() and str(path) not in self.watcher.directories(): self.watcher.addPath(str(path))
         def task():
             error=''
-            try: collect(self.folders)
+            try:
+                collect(self.folders, include_archive=not self.archive_checked)
+                self.archive_checked=True
             except Exception as exc: error=str(exc); LOG.exception('Production statistics collection failed')
             try: self.ready.emit(error)
             except RuntimeError: pass
@@ -177,12 +202,17 @@ class Dashboard(W.QDialog):
         content=W.QWidget(); scroll.setWidget(content); body=W.QVBoxLayout(content)
         self.note=W.QLabel(); self.note.setWordWrap(True); body.addWidget(self.note)
         self.cards={}; grid=W.QGridLayout(); body.addLayout(grid)
-        for i,name in enumerate(('Successful jobs','Failed jobs','Cancelled jobs','Processing time','AI image jobs','Reported images','AI video jobs','Requested AI frames','Requested AI video length','AI music jobs','Reported music tracks','Media processing jobs')):
+        for i,name in enumerate(('Successful jobs','Failed jobs','Cancelled jobs','Processing time','AI image jobs','Reported images','AI video jobs','Requested AI frames','Requested AI video length','AI music jobs','Reported music tracks','Media processing jobs','Planner jobs','Assembly jobs','Other tools')):
             box=W.QGroupBox(name); v=W.QVBoxLayout(box); label=W.QLabel('—'); f=label.font(); f.setPointSize(max(16,f.pointSize()+7)); f.setBold(True); label.setFont(f); v.addWidget(label); grid.addWidget(box,i//3,i%3); self.cards[name]=label
+        self.other=W.QTableWidget(0,5)
+        self.other.setHorizontalHeaderLabels(['Finished','Tool','Status','Processing time','Job ID'])
+        self.other.setMinimumHeight(220)
+        body.addWidget(W.QLabel('Other and media processing jobs · newest first'))
+        body.addWidget(self.other)
         self.chart=ActivityChart(); body.addWidget(W.QLabel('Daily activity — last 30 recorded days')); body.addWidget(self.chart); body.addWidget(W.QLabel('Blue: AI image   Green: AI video   Purple: AI music   Gold: other / processing'))
         self.activity=W.QTableWidget(0,5); self.activity.setHorizontalHeaderLabels(['Date','AI images','AI video','AI music','Other / processing']); self.activity.setMinimumHeight(220); body.addWidget(W.QLabel('Production activity (successful jobs)')); body.addWidget(self.activity)
         self.models=W.QTableWidget(0,5); self.models.setHorizontalHeaderLabels(['Tool','Backend','Checkpoint','Jobs','Processing time']); self.models.setMinimumHeight(240); body.addWidget(W.QLabel('Model and backend usage (successful jobs)')); body.addWidget(self.models)
-        for t in (self.activity,self.models):
+        for t in (self.other,self.activity,self.models):
             t.setEditTriggers(W.QAbstractItemView.EditTrigger.NoEditTriggers); t.horizontalHeader().setSectionResizeMode(W.QHeaderView.ResizeMode.Stretch); t.setAlternatingRowColors(True)
         close=W.QPushButton('Close'); close.clicked.connect(self.accept); layout.addWidget(close)
         self.period.currentTextChanged.connect(self.refresh); collector.ready.connect(self.refresh); self.refresh(); collector.schedule()
@@ -200,8 +230,15 @@ class Dashboard(W.QDialog):
             known=[r[key] for r in done if r[key] is not None]; return sum(known) if known else None
         elapsed=[r['elapsed'] for r in rows if r['elapsed'] is not None]
         vals=(len(done),sum(r['status']=='failed' for r in rows),sum(r['status']=='cancelled' for r in rows),duration(sum(elapsed) if elapsed else None),counts['AI image'],total('images') or 0,counts['AI video'],total('frames'),duration(total('video_seconds')),counts['AI music'],total('tracks') or 0,counts['Media processing'])
+        planner=sum(r['tool']=='Planner' for r in done)
+        assembly=sum(r['tool'] in ('Assembly','Music Clip assembly') for r in done)
+        vals += (planner,assembly,counts['Other / unclassified']-planner-assembly)
+        self.fill(self.other,[(r['finished'].replace('T',' '),r['tool'],r['status'].capitalize(),
+                               duration(r['elapsed']),r['id'].split('@')[0]) for r in reversed(rows)
+                              if r['category'] in ('Other / unclassified','Media processing')])
+        self.other.sortItems(0,QtCore.Qt.SortOrder.DescendingOrder)
         for (name,label),value in zip(self.cards.items(),vals): label.setText('Not reported' if value is None else f'{int(value):,}' if isinstance(value,(int,float)) else str(value))
-        self.note.setText('Local queue records retained since collection began, plus existing terminal history. Counts are reported outputs; video frames and length are requested, not measured. Processing time is elapsed job time, not measured GPU utilization. Unrecognized jobs are not counted as AI generation.'+ ('\nCollection error: '+self.collector.error if self.collector.error else ''))
+        self.note.setText('Tool totals count successful runs. The job log includes failures and cancellations. Counts are reported outputs; video frames and length are requested, not measured. Processing time is elapsed job time, not measured GPU utilization. Unrecognized jobs are not counted as AI generation.'+ ('\nCollection error: '+self.collector.error if self.collector.error else ''))
         days=defaultdict(Counter); models=defaultdict(list)
         for r in done:
             days[r['finished'][:10]][r['category']]+=1; models[(r['tool'],r['engine'],r['checkpoint'])].append(r)

@@ -393,7 +393,7 @@ def _planner_llama_settings(snapshot: Optional[Dict[str, Any]] = None) -> Dict[s
         'model_path': str(src.get('own_llama_model_path') or '').strip(),
         'template_kind': str(src.get('own_llama_template_kind') or 'smart').strip() or 'smart',
         'template_value': str(src.get('own_llama_template_value') or '').strip(),
-        'ctx_size': int(auto_ctx),
+        'ctx_size': max(int(auto_ctx), int(src.get('_q4_context') or 0)),
         'top_p': float(src.get('own_llama_top_p', 0.9) or 0.9),
     }
 
@@ -594,7 +594,7 @@ def _planner_clean_generated_prompt_line(text: str) -> str:
     return s
 
 
-def _planner_run_llama_text(*, system_prompt: str, user_prompt: str, temperature: float = 0.3, max_new_tokens: int = 1024, planner_llama_settings: Optional[Dict[str, Any]] = None, json_mode: bool = False) -> str:
+def _planner_run_llama_text(*, system_prompt: str, user_prompt: str, temperature: float = 0.3, max_new_tokens: int = 1024, planner_llama_settings: Optional[Dict[str, Any]] = None, json_mode: bool = False, session=None) -> Any:
     cfg = _planner_llama_settings(planner_llama_settings)
     if not bool(cfg.get('enabled')):
         raise RuntimeError('Own llama is not enabled.')
@@ -604,6 +604,8 @@ def _planner_run_llama_text(*, system_prompt: str, user_prompt: str, temperature
     cfg['ctx_size'] = _planner_llama_auto_context_size(
         system_prompt, user_prompt, int(max_new_tokens), int(cfg.get('ctx_size') or 8192)
     )
+    if session is not None and (planner_llama_settings or {}).get('_q4_context'):
+        cfg['ctx_size'] = int(planner_llama_settings['_q4_context'])
     runner = _planner_resolve_llama_server_executable(str(cfg.get('runner_path') or ''))
     model = os.path.abspath(str(cfg.get('model_path') or '').strip())
     if not runner or not os.path.isfile(runner):
@@ -624,6 +626,8 @@ def _planner_run_llama_text(*, system_prompt: str, user_prompt: str, temperature
     def _arg_attempts(port_value: int) -> List[Tuple[str, List[str]]]:
         template_kind, template_value = _planner_llama_effective_template(model, str(cfg.get('template_kind') or 'smart'), str(cfg.get('template_value') or ''))
         base = ['-m', model, '--host', '127.0.0.1', '--port', str(port_value), '-c', str(int(cfg.get('ctx_size') or 8192))]
+        if session is not None:
+            base.extend(['--parallel', '1'])
         # Planner own-llama integration is text-only for now.
         # Do not auto-attach mmproj or any multimodal projector here,
         # even if one is found next to the model, because that makes
@@ -733,50 +737,61 @@ def _planner_run_llama_text(*, system_prompt: str, user_prompt: str, temperature
                 hint = ' The selected GGUF is being treated like a multimodal model during startup. Planner own-llama text mode should not use mmproj; update planner.py to the latest patch.'
             raise RuntimeError(f'Local llama-server exited before becoming ready (exit code {last_exit if last_exit is not None else 1}). Check runner/model/template settings or open logs/planner_own_llama_server.log.{hint}{extra}')
 
-        _sys = str(system_prompt or '')
-        _usr = str(user_prompt or '')
-        if json_mode:
-            _sys = (
-                'DIRECT STRUCTURED OUTPUT MODE. Do not reveal reasoning or analysis. '
-                'Do not emit <think> tags. Start the response with { and return only the requested JSON object. '
-                + _sys
-            )
-            # Qwen3-family templates understand /no_think; other models simply treat it as a direct-output instruction.
-            _usr = _usr.rstrip() + '\n\n/no_think'
-        payload = {
-            'model': 'local-model',
-            'messages': [
-                {'role': 'system', 'content': _sys},
-                {'role': 'user', 'content': _usr},
-            ],
-            'stream': False,
-            'max_tokens': int(max_new_tokens),
-            'temperature': float(temperature),
-            'top_p': float(cfg.get('top_p') or 0.9),
-            'reasoning_format': 'none',
-        }
-        if json_mode:
-            payload['chat_template_kwargs'] = {'enable_thinking': False}
-            payload['response_format'] = {'type': 'json_object'}
-        # Large structured outputs (notably long-story continuity bibles) can take
-        # several minutes on local GGUFs. Scale timeout with the requested output.
-        _story_http_timeout = float(max(360.0, min(1800.0, 180.0 + (int(max_new_tokens) * 0.08))))
-        code, data = _planner_http_post_json(f'{base_url}/v1/chat/completions', payload, timeout=_story_http_timeout)
-        if code >= 400 and json_mode:
-            # Older llama.cpp builds may not understand the optional structured-output fields.
-            # Keep /no_think + direct-output system instruction, but retry without those API extensions.
-            payload.pop('chat_template_kwargs', None)
-            payload.pop('response_format', None)
+        def ask(system_prompt, user_prompt, temperature, max_new_tokens, json_mode, history=None):
+            _sys = str(system_prompt or '')
+            _usr = str(user_prompt or '')
+            if json_mode:
+                _sys = (
+                    'DIRECT STRUCTURED OUTPUT MODE. Do not reveal reasoning or analysis. '
+                    'Do not emit <think> tags. Start the response with { and return only the requested JSON object. '
+                    + _sys
+                )
+                # Qwen3-family templates understand /no_think; other models simply treat it as a direct-output instruction.
+                _usr = _usr.rstrip() + '\n\n/no_think'
+            payload = {
+                'model': 'local-model',
+                'messages': [
+                    {'role': 'system', 'content': _sys},
+                    {'role': 'user', 'content': _usr},
+                ],
+                'stream': False,
+                'max_tokens': int(max_new_tokens),
+                'temperature': float(temperature),
+                'top_p': float(cfg.get('top_p') or 0.9),
+                'reasoning_format': 'none',
+            }
+            if history is not None:
+                payload['messages'].extend(history)
+                payload['chat_template_kwargs'] = {'enable_thinking': False}
+            if json_mode:
+                payload['chat_template_kwargs'] = {'enable_thinking': False}
+                payload['response_format'] = {'type': 'json_object'}
+            # Large structured outputs (notably long-story continuity bibles) can take
+            # several minutes on local GGUFs. Scale timeout with the requested output.
+            _story_http_timeout = float(max(360.0, min(1800.0, 180.0 + (int(max_new_tokens) * 0.08))))
+            if history is not None:
+                _story_http_timeout = max(_story_http_timeout, 180 + int(max_new_tokens) / 10)
             code, data = _planner_http_post_json(f'{base_url}/v1/chat/completions', payload, timeout=_story_http_timeout)
-        if code >= 400:
-            msg = ((data or {}).get('error') or {}).get('message') or f'HTTP {code}'
-            raise RuntimeError(str(msg))
-        choices = (data or {}).get('choices') or []
-        if not choices:
-            raise RuntimeError('No choices returned by the local llama server.')
-        message = choices[0].get('message') or {}
-        content = _planner_strip_llm_protocol_artifacts(_planner_extract_message_text(message))
-        return str(content or '').strip()
+            if code >= 400 and json_mode:
+                # Older llama.cpp builds may not understand the optional structured-output fields.
+                # Keep /no_think + direct-output system instruction, but retry without those API extensions.
+                payload.pop('chat_template_kwargs', None)
+                payload.pop('response_format', None)
+                code, data = _planner_http_post_json(f'{base_url}/v1/chat/completions', payload, timeout=_story_http_timeout)
+            if code >= 400:
+                msg = ((data or {}).get('error') or {}).get('message') or f'HTTP {code}'
+                raise RuntimeError(str(msg))
+            choices = (data or {}).get('choices') or []
+            if not choices:
+                raise RuntimeError('No choices returned by the local llama server.')
+            message = choices[0].get('message') or {}
+            content = _planner_strip_llm_protocol_artifacts(_planner_extract_message_text(message))
+            if history is not None and choices[0].get('finish_reason') == 'length':
+                raise _Q4Length(content)
+            return str(content or '').strip()
+        if session is not None:
+            return session(ask)
+        return ask(system_prompt, user_prompt, temperature, max_new_tokens, json_mode)
     finally:
         if proc is not None:
             try:
@@ -2684,6 +2699,42 @@ def _planner_chain_frame_path(base_dir: str, sid: str) -> str:
     if not base or not shot_id:
         return ""
     return os.path.join(base, "chain_frames", f"{shot_id}.png")
+
+
+def _planner_track_seconds(path):
+    result = subprocess.run([_planner_find_media_tool("ffprobe"), "-v", "error", "-select_streams", "a:0",
+        "-show_entries", "stream=index:format=duration", "-of", "json", str(path)],
+        capture_output=True, text=True, timeout=15, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    try:
+        info = json.loads(result.stdout)
+        seconds = float(info["format"]["duration"])
+        if info["streams"] and math.isfinite(seconds) and seconds > 0:
+            return seconds
+    except (ValueError, KeyError, TypeError):
+        pass
+    raise ValueError(f"Cannot measure the music track {path}. {result.stderr.strip()[:300]}")
+
+
+def _planner_track_input(path, audio_dir, requested):
+    """Keep the original intact. Whisper, Creator and the muxer share the same excerpt."""
+    full = _planner_track_seconds(path)
+    if not requested or float(requested) >= full:
+        return str(path), full, full
+    seconds = float(requested)
+    if seconds <= 0:
+        raise ValueError("Choose a positive duration for the music excerpt.")
+    import tempfile
+    dest = Path(audio_dir) / "music_opening.wav"
+    with tempfile.TemporaryDirectory(dir=audio_dir) as folder:
+        tmp = Path(folder) / "opening.wav"
+        result = subprocess.run([_planner_find_media_tool("ffmpeg"), "-nostdin", "-v", "error",
+            "-i", str(path), "-map", "0:a:0", "-t", str(seconds), "-c:a", "pcm_s24le", str(tmp)],
+            capture_output=True, text=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if result.returncode:
+            raise RuntimeError(f"Cannot prepare the music excerpt. {result.stderr[-500:]}")
+        seconds = _planner_track_seconds(tmp)
+        os.replace(tmp, dest)
+    return str(dest), full, seconds
 
 
 def _planner_sid_aliases(sid: Any) -> List[str]:
@@ -8976,6 +9027,480 @@ def _planner_ltx23_append_extra_lora_args(args: List[str], extra_loras: Optional
             continue
         args += ["--extra-lora-file", path, "--extra-lora-multiplier", str(max(0.5, min(1.5, mult)))]
 
+def _planner_q4_chat_settings():
+    data = _safe_read_json(str(_root() / "presets" / "setsave" / "llama_chat_ui.json"))
+    return data if isinstance(data, dict) else {}
+
+
+def _planner_q4_model(enc):
+    chat = _planner_q4_chat_settings()
+    def usable(p):
+        if (p.suffix.lower() != ".gguf" or not re.search(r"qwen[ ._-]*4(?!\d)", p.name + " " + p.parent.name, re.I)
+                or re.search(r"mmproj|projector|draft|(?:^|[-_.])mtp(?:[-_.]|$)|-(?!00001)\d{5}-of-", p.name, re.I)):
+            return False
+        try:
+            with p.open("rb") as f:
+                if f.read(4) != b"GGUF":
+                    return False
+            shard = re.search(r"-00001-of-(\d{5})\.gguf$", p.name, re.I)
+            if shard:
+                total = int(shard[1])
+                return 0 < total <= 99999 and all(
+                    p.with_name(p.name.replace("-00001-of-", f"-{i:05d}-of-")).is_file()
+                    for i in range(2, total+1))
+            return True
+        except OSError:
+            return False
+
+    # An explicit Planner selection wins. Otherwise honor the active chat model.
+    for raw in (enc.get("own_llama_model_path") if enc.get("own_llama_enabled") else None,
+                chat.get("model_path")):
+        if raw:
+            path = Path(_abspath_from_root(str(raw)))
+            if usable(path):
+                return str(path)
+    folder = str(chat.get("model_root") or "").strip()
+    roots = [Path(_abspath_from_root(folder))] if folder else [
+        _root() / "models" / name for name in ("llama", "llm_gguf", "qwen35_gguf")]
+    choices = {p.resolve() for base in roots if base.is_dir()
+               for p in base.rglob("*.gguf") if usable(p)}
+    if not choices:
+        raise ValueError("Qwen4 wasn’t found. Download a Qwen4 GGUF and select it in LLM Chat → Settings, "
+                         "or choose the file under Load own llama.")
+    if len(choices) > 1:
+        raise ValueError("Several Qwen4 models were found. Select one in LLM Chat or under Load own llama.")
+    return str(choices.pop())
+
+
+def _planner_q4_mag():
+    try:
+        from helpers import magnitude_backend
+    except ImportError:
+        try:
+            import magnitude_backend
+        except ImportError:
+            return None
+    return magnitude_backend
+
+
+def _planner_q4_runner(enc):
+    chat = _planner_q4_chat_settings()
+    for raw in (enc.get("own_llama_runner_path"), chat.get("runner_path"),
+                "presets/bin/llama/llama-server.exe"):
+        if raw:
+            exe = _planner_resolve_llama_server_executable(_abspath_from_root(str(raw)))
+            if Path(exe).is_file() and "server" in Path(exe).name.lower():
+                return exe
+    return _planner_default_llama_runner()
+
+
+class _Q4Length(RuntimeError):
+    def __init__(self, partial):
+        super().__init__("The backend stopped at a token limit.")
+        self.partial = partial
+
+
+def _q4_limits(count, system, user, followup):
+    chat = _planner_q4_chat_settings()
+    def setting(key):
+        try:
+            return max(0, int(chat.get(key) or 0))
+        except (ValueError, TypeError):
+            return 0
+    # Reserve room for the original conversation and the review. Small chat
+    # defaults must not silently truncate long Planner requests.
+    prompt = math.ceil((len(system) + len(user) + len(followup)) / 3) + 2048
+    # Scale with shots. Review normally returns only replacements and can
+    # use all the space left by the actual draft.
+    reply = max(4096, count * 1024, min(65536, setting("max_tokens")))
+    reserve = min(reply, max(16384, reply // 5))
+    required = max(min(131072, setting("ctx_size")), prompt + reply + reserve)
+    sizes = (8,12,16,24,32,48,64,96,128,192,256,384,512,768)
+    ctx = next((k * 1024 for k in sizes if k * 1024 >= required), None)
+    if ctx is None:
+        raise ValueError(f"{count} prompts exceed the 768K Planner budget. Use longer clips or split this project.")
+    if ctx - prompt < 2048:
+        raise ValueError("The supplied text and skills fill the Planner context. Shorten the input.")
+    return ctx, min(reply, ctx - prompt), prompt
+
+
+def _planner_q4_session(worker, cfg, context, run):
+    model = cfg["own_llama_model_path"]
+    log, stage = worker.signals.log.emit, worker.signals.stage.emit
+    if not Path(model).is_file():
+        raise ValueError(f"Qwen4 is missing. Restore {model} or select a model in LLM Chat and start a new job.")
+    mag = _planner_q4_mag()
+    runtime = None
+    def check():
+        if worker._stop_requested or worker._external_cancel_requested():
+            raise InterruptedError("Cancelled by user.")
+
+    def ask(system, user, temperature, tokens, json_mode, history=None):
+        check()
+        payload = dict(model=ident, stream=True, max_tokens=tokens, temperature=temperature,
+                       top_p=float(cfg.get("own_llama_top_p") or .9), reasoning_effort="none",
+                       messages=[dict(role="system", content=system),
+                                 dict(role="user", content=user)] + list(history or []))
+        request = urllib.request.Request(mag.BASE + "/v1/chat/completions",
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Accept": "text/event-stream"})
+        parts = []
+        truncated = False
+        with urllib.request.urlopen(request, timeout=900) as response:
+            for line in response:
+                check()
+                text = line.decode("utf-8", errors="replace").strip()
+                if not text.startswith("data:"):
+                    continue
+                text = text[5:].strip()
+                if text == "[DONE]":
+                    break
+                event = json.loads(text)
+                if event.get("error"):
+                    raise RuntimeError(str(event["error"]))
+                for choice in event.get("choices") or []:
+                    if choice.get("finish_reason") == "length":
+                        truncated = True
+                    delta = choice.get("delta") or choice.get("message") or {}
+                    content = delta.get("content")
+                    parts.append(content if isinstance(content, str) else _planner_extract_message_text(delta))
+        answer = _planner_strip_llm_protocol_artifacts("".join(parts))
+        if truncated:
+            raise _Q4Length(answer)
+        if not answer:
+            raise RuntimeError("Magnitude returned no prompt text.")
+        return re.sub(r"^\x60{3}(?:json)?\s*|\s*\x60{3}$", "", answer, flags=re.I)
+
+    check()
+    reason = "Magnitude is not installed"
+    if mag and mag.find_cli():
+        if mag.port_open():
+            raise RuntimeError("Magnitude is already running. Unload the model in LLM Chat or close the standalone server, then resume.")
+        try:
+            runtime = mag.Runtime(_root(), lambda msg: stage("Qwen4 · " + msg))
+            runtime.ensure_installed(False)
+            check()
+            runtime.start(model, scan_only=False)
+            check()
+            folder = Path(model).parent
+            paths = [str(p) for p in folder.glob("*.gguf") if p.is_file()]
+            mapping = runtime.scan([str(folder)], paths)
+            ident = next((v for k, v in mapping.items() if Path(k) == Path(model)), None)
+            if not ident:
+                raise RuntimeError("Magnitude could not match this GGUF")
+            check()
+            log(f"[Qwen4] Magnitude context {context // 1024}k")
+            runtime.load(ident, context)
+            log(f"[Qwen4] Magnitude · {ident} · {model}")
+        except InterruptedError:
+            raise
+        except Exception as exc:
+            check()
+            reason = str(exc)
+        else:
+            # Fallback is for startup failures only. Never repeat an entire
+            # conversation on another backend because a reply failed validation.
+            return run(ask)
+        finally:
+            if runtime is not None:
+                runtime.stop()
+                if runtime.alive():
+                    raise RuntimeError("Magnitude did not stop. Close it before resuming the job.")
+    check()
+    runner = _planner_q4_runner(cfg)
+    if not runner:
+        raise RuntimeError(f"{reason}. Select llama-server in LLM Chat or install Magnitude.")
+    log(f"[Qwen4] {reason}. Using llama.cpp · {model}")
+    stage("Qwen4 · Loading with llama.cpp")
+    _planner_run_llama_text(system_prompt="", user_prompt="", max_new_tokens=1024,
+                            planner_llama_settings=dict(cfg, own_llama_runner_path=runner, _q4_context=context), session=run)
+
+
+def _planner_q4_skill(mode):
+    """Load only the shared MiniMax skill shipped for this mode."""
+    names = {
+        "T2VA": "T2VA_Text_only.md",
+        "I2VA": "I2VA_First_frame.md",
+        "FL2VA": "FL2VA_First_and_last_frames.md",
+        "L2VA": "L2VA_Last_frame.md",
+        "Ref2VA": "Ref2VA_References.md",
+    }
+    path = _root() / "assets" / "skills" / names[mode]
+    try:
+        template = path.read_text(encoding="utf-8-sig").strip()
+    except (OSError, UnicodeError) as exc:
+        raise RuntimeError(f"Cannot read MiniMax {mode} skill at {path}. {exc}") from exc
+    if not template:
+        raise RuntimeError(f"Empty MiniMax {mode} skill at {path}.")
+    return path.name, template
+
+
+def _planner_q4_plan(job, profile, manifest, manifest_path, out_dir, refs):
+    enc = job.encoding
+    target = float(job.approx_duration_sec)
+    # Choose the shot count around the middle of the selected native range.
+    # Work in 17-frame increments so per-shot rounding cannot accumulate.
+    low = _H3_MIN_FRAMES
+    limit = min(int(profile["max_frames"]), int(float(profile["max_sec"]) * 24))
+    steps = max(0, (limit - low) // 17)
+    high = low + 17 * steps
+    total = max(1, math.ceil(target * 24 - 1e-6))
+    count = max(1, math.ceil(total / high), round(2 * total / (low + high)))
+    needed = max(0, math.ceil((total - count * low) / 17))
+    rng = random.Random(_planner_seed_int_for_job(str(job.job_id),
+                        enc.get("planner_job_variation_seed"), purpose="q4_clip_lengths"))
+    # Spread the lengths across the ladder, balance the sum and shuffle per job.
+    lengths = [round(i * steps / max(count - 1, 1)) for i in range(count)]
+    delta = needed - sum(lengths)
+    while delta:
+        direction = 1 if delta > 0 else -1
+        candidates = [i for i, n in enumerate(lengths) if 0 <= n + direction <= steps]
+        for i in rng.sample(candidates, min(len(candidates), abs(delta))):
+            lengths[i] += direction
+            delta -= direction
+    rng.shuffle(lengths)
+    timing = []
+    excess = low * count + needed * 17 - target * 24
+    trim = 0 if _planner_last_frame_chain_enabled(enc) else excess / count
+    for i, n in enumerate(lengths):
+        frames = low + 17 * n
+        # Spread any fractional hard-cut trim across shots, never shave chain boundaries.
+        timing.append(dict(id=f"S{i+1:02d}", duration_sec=(frames - trim) / 24,
+                           minimax_native_frames=frames, variable_timing=True))
+    first = str(enc.get("chain_start_image_path") or "") if enc.get("chain_use_start_image") else ""
+    if first and os.path.isfile(first):
+        dest = Path(out_dir) / ("qwen4_start" + Path(first).suffix.lower())
+        if not dest.is_file():
+            shutil.copy2(first, dest)
+        first = str(dest)
+    elif first:
+        first = str(Path(out_dir) / ("qwen4_start" + Path(first).suffix.lower()))
+    if enc.get("chain_use_start_image") and not os.path.isfile(first):
+        raise ValueError("Choose an existing start image or disable the start image option.")
+    ends = {}
+    if enc.get("use_end_images_as_last_frames"):
+        files = (job.attachments or {}).get("end_images") or []
+        if not files or len(files) > count:
+            raise ValueError(f"Choose between 1 and {count} end images for this duration.")
+        ends = _planner_prepare_end_image_assignments(shots=timing, manifest=manifest,
+            manifest_path=manifest_path, out_dir=out_dir, attachments=job.attachments, enabled=True)
+        if len(ends) != len(files) or any(not os.path.isfile(v) for v in ends.values()):
+            raise ValueError("Check the selected end images. A file is missing.")
+    if refs and (first or ends):
+        raise ValueError("Select either MiniMax references or explicit start/end frames for this job.")
+    if len(refs) > 3:
+        raise ValueError("Select at most three MiniMax references for Qwen4 story mode.")
+    for i, row in enumerate(timing):
+        start = first if not i else ""
+        chain = bool(i and _planner_last_frame_chain_enabled(enc))
+        end = ends.get(row["id"], "")
+        mode = ("FL2VA" if end else "I2VA") if start or chain else (
+            "L2VA" if end else "Ref2VA" if refs else "T2VA")
+        row.update(mode=mode, start=start, end=end, chain=chain)
+    return timing
+
+
+def _planner_q4_validate(prompt, mode, nrefs):
+    if not isinstance(prompt, str) or len(prompt.strip()) < 50:
+        raise ValueError("Empty or incomplete prompt")
+    for field in ("overall_soundscape", "non_diegetic_music"):
+        if not re.search(r"(?im)^\s*" + field + r"\s*:\s*\S", prompt):
+            raise ValueError("Missing " + field)
+    if not re.search(r"(integrated_multimodal_description|detailed_description|scene description)\s*\]?:?", prompt, re.I):
+        raise ValueError("Missing visual description")
+    pics = list(dict.fromkeys(int(n) for n in re.findall(r"<\s*picture\s+(\d+)\s*>", prompt, re.I)))
+    if mode == "Ref2VA" and pics != list(range(1, nrefs+1)):
+        raise ValueError(f"Map all {nrefs} references using <Picture N> in numerical order")
+    if mode == "T2VA" and re.search(r"<\s*(picture|subject)\s+\d+", prompt, re.I):
+        raise ValueError("Text-only shots cannot use picture or subject IDs")
+    if mode in ("I2VA", "L2VA", "FL2VA"):
+        expected = {1, 2} if mode == "FL2VA" else {1}
+        if set(map(int, re.findall(r"\bpicture\s+(\d+)", prompt, re.I))) != expected:
+            raise ValueError("Include the correct frame alignment line for " + mode)
+
+
+_Q4_NUMBER = re.compile(r"(?im)^[ \t#*]*(?:prompt[ \t]+|S)?(\d+)(?:[.):]|[ \t]*[-–—]|(?=[* \t]*$))[* \t]*")
+
+def _planner_q4_numbered(text, plan, nrefs, review=False):
+    """Read plain numbered prompts without scoring or editing their content."""
+    if review and text.strip().rstrip(".").upper() == "NONE":
+        return {}
+    headings = list(_Q4_NUMBER.finditer(text))
+    found = {}
+    if not headings and len(plan) == 1:
+        return _planner_q4_numbered("1. " + text, plan, nrefs, review)
+    for i, match in enumerate(headings):
+        number = int(match[1])
+        if not 1 <= number <= len(plan):
+            raise ValueError(f"Unknown prompt number {number}.")
+        row = plan[number-1]
+        key = row["id"]
+        if key in found:
+            raise ValueError(f"Repeated prompt number {number}.")
+        end = headings[i+1].start() if i+1 < len(headings) else len(text)
+        prompt = re.sub(r"(?m)^(?:-{3,}|~~~(?:text)?|`{3}(?:text)?)\s*$", "", text[match.end():end]).strip()
+        try:
+            _planner_q4_validate(prompt, row["mode"], nrefs)
+        except ValueError as exc:
+            raise ValueError(f"{key} — {exc}") from exc
+        found[key] = dict(id=key, prompt=prompt)
+    if not found or (not review and len(found) != len(plan)):
+        raise ValueError(f"Got {len(found)} numbered prompts for {len(plan)} shots. Check qwen4_story.json.")
+    return found
+
+
+def _planner_q4_story(worker, profile, manifest, manifest_path, story_dir, transcript, guidance, refs):
+    job = worker.job
+    enc = job.encoding
+    stage, log = worker.signals.stage.emit, worker.signals.log.emit
+    plan = _planner_q4_plan(job, profile, manifest, manifest_path, worker.out_dir, refs)
+    count = len(plan)
+    model = enc["q4_model"]
+    brief = dict(idea=job.prompt, details=job.extra_info, seconds=job.approx_duration_sec,
+                 style=enc.get("minimax_story_genre_guidance") or "", silent=job.silent,
+                 music=job.music_preset, lyrics=job.ace15_lyrics_text if job.ace15_lyrics_enabled else "",
+                 transcript=transcript, references=[Path(x).name for x in refs],
+                 reference_descriptions=guidance if refs else "", avoid=job.negatives,
+                 characters=_planner_get_own_character_entries(enc) if enc.get("own_character_bible_enabled") else [])
+    key = _sha1_text(json.dumps([job.job_id, model, brief, plan], sort_keys=True, ensure_ascii=False))
+    path = Path(story_dir) / "qwen4_story.json"
+    cache = _safe_read_json(str(path)) or {}
+    # Keep approved work (including pre-update uniform timing) when resuming.
+    if enc.get("planner_resume_run") and isinstance(cache, dict) and cache.get("plan"):
+        saved = cache["plan"]
+        saved_key = _sha1_text(json.dumps([job.job_id, model, brief, saved], sort_keys=True, ensure_ascii=False))
+        if cache.get("key") == saved_key:
+            plan, count, key = saved, len(saved), saved_key
+    if not isinstance(cache, dict) or cache.get("key") != key:
+        cache = dict(key=key, model=model, plan=plan, draft={}, reviewed={})
+    draft, reviewed = cache["draft"], cache["reviewed"]
+    ids = [row["id"] for row in plan]
+    def save():
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(cache, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, path)
+    log(f"[Qwen4] {model} | {count} shots | {job.approx_duration_sec}s")
+    from collections import Counter
+    counts = Counter(row["minimax_native_frames"] for row in plan)
+    log("[Qwen4] Clip lengths (frames × shots) " + ", ".join(f"{n} × {counts[n]}" for n in sorted(counts)))
+    if not all(s in reviewed for s in ids):
+        stage("Qwen4 · Loading " + Path(model).name)
+        skills = {m: _planner_q4_skill(m) for m in {r["mode"] for r in plan}}
+        cache["skills"] = {m: name for m, (name, _) in skills.items()}
+        for m, (name, _) in skills.items():
+            log(f"[Qwen4] {m} skill: {name}")
+        # The skill supplies the format. Only pass user material and required media inputs.
+        system = "\n\n".join(template for _, template in skills.values())
+        system += "\n\nApply the single-prompt format separately to each numbered prompt."
+        parts = [job.prompt, job.extra_info, brief["lyrics"] or transcript]
+        if refs:
+            parts.extend(["References: " + ", ".join(brief["references"]), guidance])
+        if brief["characters"]:
+            parts.append(json.dumps(brief["characters"], ensure_ascii=False))
+        if len(skills) > 1 or "T2VA" not in skills:
+            for n, row in enumerate(plan, 1):
+                start = "previous final frame" if row["chain"] else Path(row["start"]).name
+                end = Path(row["end"]).name
+                parts.append(f"{n}. {row['mode']} {row['minimax_native_frames']/24:.2f}s {start} {end}".strip())
+        parts.append(f"Create {count} video prompts using the skill. Number them 1. through {count}. Return only the numbered prompts.")
+        user = "\n\n".join(str(v).strip() for v in parts if v and str(v).strip())
+        followup = ("Good job! Now check if any prompts are too similar to earlier ones and replace those "
+                    "with something different. Return only the complete replacement prompts with their "
+                    "original numbers. If you wouldn't change any, reply NONE.")
+        context, tokens, prompt_cost = _q4_limits(count, system, user, followup)
+        log(f"[Qwen4] Context {context:,} tokens · draft limit {tokens:,} tokens")
+        def run(ask):
+            def request(phase, history, prior=""):
+                limit = min(tokens, context - prompt_cost - math.ceil(len(prior)/3))
+                if limit < 128:
+                    raise RuntimeError(f"No context left for {phase}. Draft saved in {path}.")
+                log(f"[Qwen4] {phase} reply limit {limit:,} tokens")
+                try:
+                    return ask(cache["system"], cache["request"], .85, limit, False, history=history)
+                except _Q4Length as exc:
+                    partial = (prior + "\n\n" if phase == "Draft" and prior else "") + exc.partial
+                    cache[phase.lower() + "_partial"] = partial
+                    save()
+                    msg = (f"Qwen4 {phase} reached a length limit ({limit:,} requested, "
+                           f"{context:,} context). Saved {len(partial):,} characters in {path}.")
+                    log("[Qwen4] " + msg)
+                    if phase == "Draft":
+                        raise
+                    raise RuntimeError(msg + " Resume to retry review.") from exc
+
+            raw = cache.get("draft_reply", "")
+            if not raw or len(draft) != count:
+                cache.update(system=system, request=user)
+                partial = cache.get("draft_partial", "")
+                previous = -1
+                while True:
+                    if worker._stop_requested or worker._external_cancel_requested():
+                        raise InterruptedError("Cancelled by user.")
+                    # A following heading closes the previous prompt. Always
+                    # regenerate the unfinished tail, never guess missing IDs.
+                    headings = list(_Q4_NUMBER.finditer(partial))
+                    prefix, n, history = "", 0, []
+                    if 1 < len(headings) <= count and all(
+                            int(m[1]) == i for i,m in enumerate(headings,1)):
+                        candidate = partial[:headings[-1].start()].strip()
+                        try:
+                            _planner_q4_numbered(candidate, plan[:len(headings)-1], len(refs))
+                        except ValueError:
+                            pass
+                        else:
+                            prefix, n = candidate, len(headings)-1
+                            history = [dict(role="assistant",content=prefix),
+                                       dict(role="user",content=f"Continue with prompts {n+1} through {count}. Keep the original numbering.")]
+                    if n <= previous:
+                        raise RuntimeError(f"Qwen4 hit a length limit without adding complete numbered prompts. Check {path} before resuming.")
+                    previous = n
+                    if prefix:
+                        stage(f"Qwen4 · Continuing at prompt {n+1} of {count}")
+                    else:
+                        stage(f"Qwen4 · Writing all {count} prompts")
+                    try:
+                        raw = request("Draft", history, prefix)
+                    except _Q4Length:
+                        partial = cache["draft_partial"]
+                        continue
+                    if prefix:
+                        raw = prefix + "\n\n" + raw
+                    break
+                cache.update(draft_reply=raw)
+                cache.pop("draft_partial", None)
+                draft.clear()
+                reviewed.clear()
+                save()
+                draft.update(_planner_q4_numbered(raw, plan, len(refs)))
+                save()
+            if worker._stop_requested or worker._external_cancel_requested():
+                raise InterruptedError("Cancelled by user.")
+            stage(f"Qwen4 · Checking all {count} prompts for similar scenes")
+            history = [dict(role="assistant", content=raw), dict(role="user", content=followup)]
+            reply = request("Review", history, raw)
+            cache.pop("review_partial", None)
+            cache.update(followup=followup, review_reply=reply)
+            save()
+            replacements = _planner_q4_numbered(reply, plan, len(refs), review=True)
+            reviewed.update(draft)
+            reviewed.update(replacements)
+            changed = [k for k in ids if reviewed[k]["prompt"] != draft[k]["prompt"]]
+            cache["changed"] = changed
+            save()
+            log(f"[Qwen4] Review changed {len(changed)} of {count} prompts" +
+                (" — " + ", ".join(changed) if changed else "."))
+        cfg = dict(enc, own_llama_enabled=True, own_llama_model_path=model,
+                   own_llama_template_kind="jinja", own_llama_template_value="")
+        _planner_q4_session(worker, cfg, context, run)
+    else:
+        log("[Qwen4] Reusing reviewed prompts.")
+    manifest.setdefault("paths", {})["qwen4_story"] = str(path)
+    manifest.setdefault("settings", {})["q4_model"] = model
+    return [dict(text=reviewed[r["id"]]["prompt"], duration_sec=r["duration_sec"],
+                 q4_mode=r["mode"], q4_start=r["start"], q4_end=r["end"],
+                 **({"q4_frames": r["minimax_native_frames"]} if r.get("variable_timing") else {})) for r in plan]
+
+
 def _planner_h3_settings():
     import importlib.util
     path = _root() / "helpers" / "planner_minimax_h3_cli.py"
@@ -8985,31 +9510,148 @@ def _planner_h3_settings():
     return launcher, launcher.read_settings()
 
 
+def _planner_h3_final_frame(video_path, image_path, *, first=False):
+    """Publish a fresh boundary frame, decoding through EOF for the last frame."""
+    import tempfile
+    src = Path(video_path)
+    dst = Path(image_path)
+    if not src.is_file():
+        raise FileNotFoundError(f"Missing MiniMax clip: {src}")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    ffmpeg = _planner_find_media_tool("ffmpeg")
+    with tempfile.TemporaryDirectory(dir=str(dst.parent), prefix="h3_") as folder:
+        temp = Path(folder) / "last.png"
+        # Seek into the tail, then keep the last decoded frame. A long audio
+        # tail or unseekable input can yield zero frames even with exit code 0.
+        timing = ["-fps_mode", "passthrough"]
+        for seek in ([[]] if first else [["-sseof", "-1"], []]):
+            temp.unlink(missing_ok=True)
+            cmd = [ffmpeg, "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
+                   *seek, "-i", str(src), "-map", "0:v:0", "-an", *timing,
+                   *(["-frames:v", "1"] if first else []),
+                   "-compression_level", "1", "-update", "1", str(temp)]
+            result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+            if result.returncode and timing and "fps_mode" in result.stderr:
+                # Older FFmpeg builds can use the default timing for H3's fixed-rate clips.
+                index = cmd.index("-fps_mode")
+                del cmd[index:index+2]
+                timing = []
+                temp.unlink(missing_ok=True)
+                result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+            if result.returncode == 0 and temp.is_file() and temp.stat().st_size >= 64:
+                os.replace(temp, dst)
+                return
+        raise RuntimeError(f"No fresh {'first' if first else 'final'} frame from {src.name}. {result.stderr.strip()[-500:]}")
+
+
+def _planner_recreate_model(clip_entry, rec, manifest, encoding):
+    _mk_candidates_pre = [
+        str((clip_entry or {}).get("model_key") or '').strip(),
+        str((clip_entry or {}).get("video_model") or '').strip(),
+        str((clip_entry or {}).get("video_engine") or '').strip(),
+        str(rec.get("video_model") or '').strip(),
+        str(rec.get("model_key") or '').strip(),
+        str(rec.get("video_engine") or '').strip(),
+        str((manifest.get("settings") or {}).get("video_model") or '').strip(),
+        str((manifest.get("settings") or {}).get("video_engine") or '').strip(),
+        str((encoding or {}).get("video_model") or '').strip(),
+    ]
+    mk_pre = ""
+    for _cand in _mk_candidates_pre:
+        _k = _video_model_key(_cand)
+        if _k != "hunyuan" or ("hunyuan" in str(_cand).lower()):
+            mk_pre = _k
+            if _cand:
+                break
+
+    return mk_pre
+
+
+def _planner_h3_bridge_inputs(sid, manifest, shots_path, clips_dir, output, log):
+    """Use current takes in storyboard order. Never cross a gap or reuse a cached frame."""
+    shots = _load_shots_list(shots_path) if shots_path else []
+    ids = [str(sh.get("id") or "").strip() for sh in shots]
+    if sid not in ids or not all(ids) or len(set(ids)) != len(ids):
+        raise ValueError(f"Cannot determine the shot order for {sid}. Check shots.json.")
+    pos = ids.index(sid)
+    files = {str(c["id"]).strip(): c.get("file") for c in manifest["paths"].get("clips", [])
+             if isinstance(c, dict) and c.get("id")}
+    def current(key):
+        rec = (manifest.get("shots") or {}).get(key) or {}
+        name = files.get(key) or rec.get("clip_file")
+        if not name:
+            return None
+        path = Path(name)
+        if not path.is_file():
+            path = Path(clips_dir) / path.name
+        if not path.is_file() or (Path(output).exists() and path.samefile(output)):
+            raise FileNotFoundError(f"Cannot use the current clip for {key}. Check {name}.")
+        return path
+
+    prev = current(ids[pos-1]) if pos else None
+    following = current(ids[pos+1]) if pos+1 < len(ids) else None
+    if pos and not prev:
+        raise ValueError(f"Missing preceding clip {ids[pos-1]}.")
+    if not following and any(current(key) for key in ids[pos+2:]):
+        raise ValueError(f"Missing next clip {ids[pos+1]}. Cannot bridge across a gap.")
+    if not prev and not following:
+        return None
+    folder = Path(clips_dir) / "minimax_chain_frames"
+    def edge(path, suffix, first):
+        target = folder / (Path(output).stem + suffix + ".png")
+        _planner_h3_final_frame(path, target, first=first)
+        return str(target)
+
+    start = edge(prev, "_from_prev", False) if prev else shots[pos].get("q4_start") or ""
+    end = edge(following, "_from_next", True) if following else shots[pos].get("q4_end") or ""
+    mode = "FL2VA" if start and end else "I2VA" if start else "L2VA"
+    log(f"[minimax-h3] Recreate only {sid} ({mode}). Start {start or 'free'}, end {end or 'free'}.")
+    return dict(q4_mode=mode, q4_start=start, q4_end=end)
+
+
 def _planner_h3_render(launcher, settings, log, prompt, output, width, height, frames, seed,
-                       refs, previous="", use_last_ref=False):
+                       refs, previous="", use_last_ref=False, q4_shot=None, stop_check=None):
     from types import SimpleNamespace
-    first = ""
+    q4_shot = q4_shot or {}
+    first = q4_shot.get("q4_start") or ""
+    last = q4_shot.get("q4_end") or ""
+    for image_path in (first, last):
+        if image_path and not Path(image_path).is_file():
+            raise FileNotFoundError(image_path)
     mode = "none"
     refs = list(refs[:3])
+    if q4_shot.get("q4_mode") and q4_shot["q4_mode"] != "Ref2VA":
+        refs = []
+        use_last_ref = False
     if previous:
-        if use_last_ref or settings["inference_engine"] == 1:
+        use_last_ref = bool(use_last_ref and refs)
+        if use_last_ref or settings["inference_engine"] == 1 or q4_shot.get("q4_mode"):
             folder = Path(output).parent / "minimax_chain_frames"
             folder.mkdir(parents=True, exist_ok=True)
             image = str(folder / (Path(output).stem + "_from_prev.png"))
-            if not _planner_extract_last_frame_to_image(previous, image):
-                raise RuntimeError(f"Could not extract final frame from {previous}")
+            _planner_h3_final_frame(previous, image)
+            log(f"[minimax-h3] Final frame of {Path(previous).name} saved to {image}")
             previous = ""
             if use_last_ref:
                 refs = [image] + refs[:2]
                 mode = "last_frame_ref"
+                log("[minimax-h3] Ref2VA uses the previous frame as a reference. The first frame is not locked.")
             else:
                 first, refs, mode = image, [], "first_frame"
                 log("[minimax-h3] Tela continuity uses the previous final frame as the first frame.")
         else:
             refs, mode = [], "native_video"
+            log(f"[minimax-h3] Comfy / Python native video continuation from {previous}")
     shot = SimpleNamespace(prompt=str(prompt), output=str(output), width=int(width), height=int(height),
                            frames=int(frames), seed=int(seed), ref_image=refs, first_frame=first,
-                           continue_video=previous)
+                           continue_video=previous, last_frame=last)
+    if q4_shot.get("q4_mode"):
+        actual = ("FL2VA" if last else "I2VA") if first else ("L2VA" if last else "Ref2VA" if refs else "T2VA")
+        if actual != q4_shot["q4_mode"]:
+            raise RuntimeError(f"Missing MiniMax input for {q4_shot['q4_mode']} shot. Check references and preceding clip.")
+    shot.stop_check = stop_check
+    if stop_check and stop_check():
+        raise InterruptedError("Cancelled by user.")
     launcher.render(settings, shot, log)
     return shot.frames, mode
 
@@ -9346,7 +9988,7 @@ class PlannerJob:
     # Final polish
     bake_subtitles: bool  # hard-burn subtitles into finished video (requires narration and/or lyrics)
 
-    approx_duration_sec: int  # 5 .. 480
+    approx_duration_sec: float  # Preserve subsecond track lengths.
     resolution_preset: str    # Format label (e.g. "Landscape (16:9)")
     quality_preset: str       # Legacy: kept for job.json compatibility (always "1×" now)
     extra_info: str
@@ -9576,8 +10218,18 @@ def _safe_read_text(path: str) -> str:
 
 def _safe_write_json(path: str, obj: Any) -> None:
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(obj, f, indent=2, ensure_ascii=False)
+    # Never leave half a manifest if a queued job is interrupted.
+    import tempfile
+    temp = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=os.path.dirname(path),
+                                         suffix=".tmp", delete=False) as f:
+            temp = f.name
+            json.dump(obj, f, indent=2, ensure_ascii=False)
+        os.replace(temp, path)
+    finally:
+        if temp:
+            Path(temp).unlink(missing_ok=True)
 
 
 def _safe_read_json(path: str) -> Optional[dict]:
@@ -9892,6 +10544,10 @@ class PipelineWorker(QThread):
     def request_stop(self) -> None:
         self._stop_requested = True
 
+    def _stop_now(self):
+        check = getattr(self, "_queue_cancel_check", None)
+        return self._stop_requested or bool(check and check())
+
     def _external_cancel_requested(self) -> bool:
         """Consume a Telegram/queue cancellation request at a safe Planner checkpoint.
 
@@ -10106,7 +10762,34 @@ class PipelineWorker(QThread):
         manifest.setdefault("review", {})["ts_clips_reviewed"] = time.time()
         _safe_write_json(manifest_path, manifest)
 
-    def _regen_one_clip(self, *, sid: str, new_prompt: Optional[str] = None, seed_override: Optional[int] = None, manifest_path: str, clips_dir: str, shots_path: str, images_dir: str) -> str:
+    def _planner_profile_wh(self, prof: Dict[str, Any]) -> Tuple[int, int]:
+        aspect_mode = str((self.job.encoding or {}).get("aspect_mode") or "landscape")
+        if aspect_mode == "portrait": key = "res_portrait"
+        elif aspect_mode == "square": key = "res_square"
+        else: key = "res_landscape"
+        raw = str(prof.get(key) or prof.get("res") or "832x480").lower().replace("*", "x").replace(" ", "")
+        try:
+            w, h = raw.split("x", 1); return int(w), int(h)
+        except Exception:
+            return (832, 480)
+
+    def _regen_one_clip(self, **kwargs):
+        # Both history and live review must leave the chain intact on failure.
+        self._pending_clip_backup = None
+        try:
+            return self._render_replacement_clip(**kwargs)
+        except Exception as exc:
+            if self._pending_clip_backup:
+                take, original = self._pending_clip_backup
+                try:
+                    os.replace(take, original)
+                except OSError:
+                    raise RuntimeError(f"{exc}\nOriginal take saved at {take}") from exc
+            raise
+        finally:
+            self._pending_clip_backup = None
+
+    def _render_replacement_clip(self, *, sid: str, new_prompt: Optional[str] = None, seed_override: Optional[int] = None, manifest_path: str, clips_dir: str, shots_path: str, images_dir: str) -> str:
         """Regenerate a single shot clip in the worker thread, using the currently selected/approved image."""
         sid = str(sid or '').strip()
         if not sid:
@@ -10196,24 +10879,10 @@ class PipelineWorker(QThread):
             rec = {}
 
         # Decide the recreate backend early so LTX-only file-lock retry logic can be applied
-        _mk_candidates_pre = [
-            str((clip_entry or {}).get("model_key") or '').strip(),
-            str((clip_entry or {}).get("video_model") or '').strip(),
-            str((clip_entry or {}).get("video_engine") or '').strip(),
-            str(rec.get("video_model") or '').strip(),
-            str(rec.get("model_key") or '').strip(),
-            str(rec.get("video_engine") or '').strip(),
-            str((manifest.get("settings") or {}).get("video_model") or '').strip(),
-            str((manifest.get("settings") or {}).get("video_engine") or '').strip(),
-            str((self.job.encoding or {}).get("video_model") or '').strip(),
-        ]
-        mk_pre = ""
-        for _cand in _mk_candidates_pre:
-            _k = _video_model_key(_cand)
-            if _k != "hunyuan" or ("hunyuan" in str(_cand).lower()):
-                mk_pre = _k
-                if _cand:
-                    break
+        mk_pre = _planner_recreate_model(clip_entry, rec, manifest, self.job.encoding)
+        bridge = None
+        if mk_pre == "minimax_h3" and _planner_last_frame_chain_enabled(self.job.encoding):
+            bridge = _planner_h3_bridge_inputs(sid, manifest, shots_path, clips_dir, out_file, self.signals.log.emit)
 
         # Backup current clip as a "take" (Option A)
         take_path = ""
@@ -10238,6 +10907,7 @@ class PipelineWorker(QThread):
                     except Exception:
                         shutil.copy2(out_file, take_path)
                         os.remove(out_file)
+                    self._pending_clip_backup = (take_path, out_file)
 
                 if mk_pre == "ltx23":
                     _last_err = None
@@ -10408,24 +11078,7 @@ class PipelineWorker(QThread):
         # Decide the recreate backend from the clip itself first.
         # Hidden/easter-egg models like LTX can leave stale manifest/UI video_model labels,
         # which caused recreate to route through the Hunyuan CLI with --model ltx23.
-        _mk_candidates = [
-            str((clip_entry or {}).get("model_key") or '').strip(),
-            str((clip_entry or {}).get("video_model") or '').strip(),
-            str((clip_entry or {}).get("video_engine") or '').strip(),
-            str(rec.get("video_model") or '').strip(),
-            str(rec.get("model_key") or '').strip(),
-            str(rec.get("video_engine") or '').strip(),
-            str((manifest.get("settings") or {}).get("video_model") or '').strip(),
-            str((manifest.get("settings") or {}).get("video_engine") or '').strip(),
-            str((self.job.encoding or {}).get("video_model") or '').strip(),
-        ]
-        mk = ""
-        for _cand in _mk_candidates:
-            _k = _video_model_key(_cand)
-            if _k != "hunyuan" or ("hunyuan" in str(_cand).lower()):
-                mk = _k
-                if _cand:
-                    break
+        mk = mk_pre
         try:
             _ltx_log = os.path.join(clips_dir, f"{sid}.ltx23.log.txt")
             _wan_log = os.path.join(clips_dir, f"{sid}.wan22.log.txt")
@@ -10933,7 +11586,7 @@ class PipelineWorker(QThread):
             except Exception:
                 _mm_prof = prof if isinstance(prof, dict) else {}
             try:
-                _mm_w, _mm_h = _planner_profile_wh(_mm_prof)
+                _mm_w, _mm_h = self._planner_profile_wh(_mm_prof)
             except Exception:
                 _mm_w, _mm_h = 960, 544
             try:
@@ -11022,7 +11675,7 @@ class PipelineWorker(QThread):
 
             _continue_video = ""
             _cont_mode = str((clip_entry or {}).get("continuation_mode") or rec.get("continuation_mode") or "").strip().lower()
-            if _cont_mode in ("native_video", "first_frame", "last_frame_ref") and shots_path:
+            if not bridge and _cont_mode in ("native_video", "first_frame", "last_frame_ref") and shots_path:
                 try:
                     _all_shots = _load_shots_list(shots_path) or []
                     _pos = next((i for i, _sh in enumerate(_all_shots) if isinstance(_sh, dict) and str(_sh.get("id") or "").strip() == sid), -1)
@@ -11061,9 +11714,32 @@ class PipelineWorker(QThread):
                     pass
                 out_file = _cand
 
+            inputs = bridge or {}
+            if bridge:
+                if _mm_refs:
+                    self.signals.log.emit("[minimax-h3] Using boundary frames in place of Ref2VA references.")
+                _mm_refs = []
+                # Update only the stock Qwen first-frame header for this render.
+                # Preserve the editable scene text and the original storyboard.
+                if inputs["q4_mode"] == "FL2VA":
+                    final_shot = max([1] + [int(n) for n in re.findall(r"\[Shot (\d+)\]", prompt)])
+                    prompt = re.sub(
+                        r"^For the target video, at 0\.0+ seconds into the target video, <Picture 1> "
+                        r"\(from \[Shot 1\]\) is fully referenced\.(?=\s*$|[ \t]*\r?\n)",
+                        "How the reference pictures align with the target video — Picture 1 (from Shot 1) "
+                        f"aligns with the 0.00-second mark of the target video; Picture 2 (from Shot {final_shot}) "
+                        f"aligns with the {(frames - 1) / 24:.2f}-second mark of the target video.",
+                        prompt, count=1)
+            elif shots_path and self.job.encoding.get("q4_story"):
+                inputs = next((v for v in _load_shots_list(shots_path) if v.get("id") == sid), {})
             frames, _actual_mode = _planner_h3_render(
                 _h3, _saved_h3, self.signals.log.emit, prompt, out_file, _mm_w, _mm_h, frames, seed,
-                _mm_refs, _continue_video, _cont_mode == "last_frame_ref")
+                _mm_refs, _continue_video, _cont_mode == "last_frame_ref", inputs, self._stop_now)
+            if bridge:
+                _actual_mode = {"FL2VA": "first_last_frame", "I2VA": "first_frame", "L2VA": "last_frame"}[inputs["q4_mode"]]
+                for record in (rec, clip_entry):
+                    if record is not None:
+                        record.update(first_frame=inputs["q4_start"], last_frame=inputs["q4_end"])
             rec["continuation_mode"] = _actual_mode
             if clip_entry is not None:
                 clip_entry["continuation_mode"] = _actual_mode
@@ -11090,7 +11766,7 @@ class PipelineWorker(QThread):
             rec["clip_file"] = str(out_file)
             rec["ts_clip_done"] = time.time()
             rec["clip_regen_count"] = int(rec.get("clip_regen_count") or 0) + 1
-            if end_image_path:
+            if mk == "ltx23" and end_image_path:
                 rec["end_image_file"] = str(end_image_path)
             if take_path:
                 takes = rec.get("clip_takes")
@@ -11162,10 +11838,12 @@ class PipelineWorker(QThread):
                 if _regen_ltx_backend:
                     manifest["settings"]["ltx23_backend"] = str(_regen_ltx_backend)
             _safe_write_json(manifest_path, manifest)
-        except Exception:
-            pass
+        except Exception as exc:
+            raise RuntimeError(f"Recreated {sid} but could not update the manifest: {exc}") from exc
+        self._pending_clip_backup = None
 
-        if _planner_last_frame_chain_enabled(getattr(self.job, "encoding", {})) and shots_path:
+        # MiniMax extracts its own continuation input at render time.
+        if mk != "minimax_h3" and _planner_last_frame_chain_enabled(getattr(self.job, "encoding", {})) and shots_path:
             _shots_all = _load_shots_list(shots_path) or []
             _next_sid = ""
             for _idx, _sh in enumerate(_shots_all):
@@ -12457,6 +13135,7 @@ class PipelineWorker(QThread):
             self.signals.stage.emit("Starting")
             self.signals.log.emit(f"Job: {self.job.job_id}")
 
+            _q4 = bool((self.job.encoding or {}).get("q4_story"))
             # Alternative storymode (direct Qwen prompt list for txt2img)
             try:
                 _alt_storymode = bool((self.job.encoding or {}).get("alternative_storymode"))
@@ -12742,7 +13421,7 @@ class PipelineWorker(QThread):
             music_files = []
             music_new = []
             try:
-                music_files = at.get("music") or []
+                music_files = (at.get("music") or []) if self.job.music_mode != "ace15" else []
             except Exception:
                 music_files = []
             try:
@@ -12761,7 +13440,9 @@ class PipelineWorker(QThread):
                     import shutil as _shutil
                     _shutil.copy2(src_music, dst_music)
                 except Exception as e:
-                    manifest.setdefault("errors", []).append({"stage": "music_copy", "error": str(e), "src": src_music})
+                    if not os.path.isfile(dst_music):
+                        raise RuntimeError(f"Could not load music file {src_music}. {e}") from e
+                    self.signals.log.emit(f"[music] Using saved project copy {dst_music}")
                 manifest.setdefault("project", {}).setdefault("audio", {})
                 manifest["project"]["audio"].update({
                     "source": "ready_made_file",
@@ -12788,7 +13469,7 @@ class PipelineWorker(QThread):
                     pass
 
             elif bool(getattr(self.job, "music_background", False)) and str(getattr(self.job, "music_mode", "") or '') in ("ace", "ace15"):
-                # Ace-Step background music (legacy "ace" or new "ace15"): reserve slot; generation runs after assembly (duration locked).
+                # Ace-Step background music (legacy "ace" or new "ace15"): reserve slot; ACE 1.5 runs before story planning.
                 mm = str(getattr(self.job, "music_mode", "") or '')
                 manifest.setdefault("project", {}).setdefault("audio", {})
                 manifest["project"]["audio"].update({
@@ -12803,7 +13484,7 @@ class PipelineWorker(QThread):
                 if not _file_ok(notes_path, 2):
                     _safe_write_text(
                         notes_path,
-                        "PENDING: Auto music background (Ace-Step) will be generated after visuals are assembled.\n"
+                        "PENDING: Auto music background (Ace-Step).\n"
                     )
                 manifest.setdefault("paths", {})["music_pending_txt"] = notes_path
                 try:
@@ -12947,6 +13628,8 @@ class PipelineWorker(QThread):
                 _set_step(name, "running")
                 try:
                     fn()
+                    if self._stop_now() or self._external_cancel_requested():
+                        raise InterruptedError("Cancelled by user.")
                     # Don't overwrite a step that marked itself as failed/stale.
                     cur = manifest["steps"].get(name) or {}
                     if cur.get("status") == "running":
@@ -12975,6 +13658,552 @@ class PipelineWorker(QThread):
                             _vram_release("after images step finally")
                     except Exception:
                         pass
+
+            def _ace15_detect_env_python() -> Path:
+                root = _root()
+                cand = [
+                    # Preferred (new pack)
+                    root / "environments" / ".ace_15",
+                    # Legacy optional installs locations
+                    root / "presets" / "extra_env" / ".ace_env",
+                    root / ".ace_env",
+                ]
+                for d in cand:
+                    try:
+                        if d.exists():
+                            if os.name == "nt":
+                                py = d / "Scripts" / "python.exe"
+                            else:
+                                py = d / "bin" / "python"
+                            if py.exists():
+                                return py
+                    except Exception:
+                        pass
+                # Fall back to the first candidate even if missing (used for error message)
+                d0 = cand[0]
+                return (d0 / ("Scripts/python.exe" if os.name == "nt" else "bin/python"))
+
+            def _ace15_detect_project_root() -> Path:
+                root = _root()
+                cand = [
+                    # Preferred (new pack)
+                    root / "models" / "ace_step_15" / "repo" / "ACE-Step-1.5",
+                    # Some installs keep repo at root/.ace_env/
+                    root / ".ace_env" / "ACE-Step-1.5",
+                    root / "models" / "ace_step_15" / "ACE-Step-1.5",
+                ]
+                for p in cand:
+                    try:
+                        if p.exists():
+                            return p
+                    except Exception:
+                        pass
+                return cand[0]
+
+            def _ace15_cli_py(project_root: Path) -> Path:
+                return project_root / "cli.py"
+
+            def _ace15_load_preset_payload(preset_id: str) -> dict:
+                """Resolve 'Genre::Subgenre' into the preset payload dict (from presetmanager.json)."""
+                root = _root()
+                p = root / "presets" / "setsave" / "ace15presets" / "presetmanager.json"
+                obj = {}
+                try:
+                    obj = json.loads(_safe_read_text(str(p)) or "{}") if p.exists() else {}
+                except Exception:
+                    obj = {}
+                if not isinstance(obj, dict):
+                    return {}
+                genres = obj.get("genres") or {}
+                if not isinstance(genres, dict) or not genres:
+                    return {}
+
+                # Pick default if missing/unknown
+                pid = (preset_id or '').strip()
+                if "::" in pid:
+                    gk, sk = pid.split("::", 1)
+                elif " / " in pid:
+                    gk, sk = pid.split(" / ", 1)
+                else:
+                    gk, sk = "", ""
+
+                def _first_payload() -> dict:
+                    for g in sorted(genres.keys(), key=lambda s: str(s).lower()):
+                        gd = genres.get(g) or {}
+                        subs = (gd.get("subgenres") or {}) if isinstance(gd, dict) else {}
+                        if not isinstance(subs, dict) or not subs:
+                            continue
+                        for s in sorted(subs.keys(), key=lambda x: str(x).lower()):
+                            pd = subs.get(s) or {}
+                            if isinstance(pd, dict) and pd:
+                                return pd
+                    return {}
+
+                if gk and sk:
+                    gd = genres.get(gk) or {}
+                    subs = (gd.get("subgenres") or {}) if isinstance(gd, dict) else {}
+                    pd = subs.get(sk) or {}
+                    if isinstance(pd, dict) and pd:
+                        return pd
+
+                return _first_payload()
+
+            def _ace15_toml_escape_str(s: str) -> str:
+                s = (s or '').replace("\r\n", "\n").replace("\r", "\n")
+                s = s.replace("\\", "\\\\").replace('"', '\\"')
+                s = s.replace("\n", "\\n")
+                return s
+
+            def _ace15_toml_dumps_flat(d: dict) -> str:
+                lines = []
+                for k, v in d.items():
+                    if v is None:
+                        continue
+                    if isinstance(v, bool):
+                        val = "true" if v else "false"
+                    elif isinstance(v, int):
+                        val = str(v)
+                    elif isinstance(v, float):
+                        val = ("%.6f" % v).rstrip("0").rstrip(".")
+                        if val == "":
+                            val = "0"
+                    else:
+                        val = f'"{_ace15_toml_escape_str(str(v))}"'
+                    lines.append(f"{k} = {val}")
+                return "\n".join(lines) + "\n"
+
+            def _compute_ace15_fingerprint(preset_key: str, preset_payload: dict, lyrics: str, seed: int, duration_s: float, cli_py: Path) -> str:
+                try:
+                    cli_mtime = int(cli_py.stat().st_mtime) if cli_py.exists() else 0
+                except Exception:
+                    cli_mtime = 0
+                # Keep it stable (preset dict can be large)
+                try:
+                    pd_hash = _sha1_text(json.dumps(preset_payload or {}, sort_keys=True))
+                except Exception:
+                    pd_hash = ""
+                return _sha1_text(json.dumps({
+                    "mode": "ace15",
+                    "preset_key": str(preset_key),
+                    "preset_hash": str(pd_hash),
+                    "lyrics": str(lyrics),
+                    "seed": int(seed),
+                    "duration_sec": round(float(duration_s), 3),
+                    "cli_mtime": int(cli_mtime),
+                }, sort_keys=True))
+
+            def step_music_ace15_7a() -> None:
+                nonlocal music_file
+                # Only run if background music is enabled AND the user selected Ace Step 1.5.
+                if (not bool(getattr(self.job, "music_background", False))) or (str(getattr(self.job, "music_mode", "") or '') != "ace15"):
+                    raise RuntimeError("internal: step called but music mode is not ace15")
+
+                dur_s = float(self.job.encoding.setdefault("ace_requested_seconds", self.job.approx_duration_sec))
+                # Final safety clamp (ACE expects a sensible positive duration in seconds)
+                if dur_s <= 0.1:
+                    dur_s = 15.0
+                dur_s = float(max(5.0, min(1800.0, dur_s)))
+
+                preset_key = str(getattr(self.job, "ace15_preset_id", "") or '').strip()
+                payload = _ace15_load_preset_payload(preset_key)
+                if not payload:
+                    raise RuntimeError("Ace Step 1.5: presetmanager.json missing or empty. Create presets first in the Ace Step 1.5 tool.")
+
+                envpy = _ace15_detect_env_python()
+                proj = _ace15_detect_project_root()
+                clipy = _ace15_cli_py(proj)
+                if not envpy.exists():
+                    raise RuntimeError(
+                        f"Ace Step 1.5 env python not found at: {envpy}\n"
+                        "Install it first via Optional Installs → Ace Step 1.5 Music."
+                    )
+                if not clipy.exists():
+                    raise RuntimeError(
+                        f"Ace Step 1.5 cli.py not found at: {clipy}\n"
+                        "Make sure ACE-Step-1.5 repo is installed correctly."
+                    )
+
+                out_tmp = os.path.join(audio_dir, "ace15_out")
+                Path(out_tmp).mkdir(parents=True, exist_ok=True)
+
+                ace_fmt = str(getattr(self.job, "ace15_audio_format", "wav") or "wav").lower().strip()
+                if ace_fmt not in ("mp3","wav"):
+                    ace_fmt = "wav"
+
+                audio_out = os.path.join(audio_dir, f"music_ace15.{ace_fmt}")
+                music_file = str(audio_out)
+                ace_log = os.path.join(audio_dir, "ace15_log.txt")
+                ace_meta = os.path.join(audio_dir, "ace15_meta.json")
+
+                # Lyrics wiring
+                lyrics_enabled = bool(getattr(self.job, "ace15_lyrics_enabled", False))
+                lyrics_text = str(getattr(self.job, "ace15_lyrics_text", "") or '').strip()
+
+                # Seed handling (resume friendly)
+                manifest.setdefault("music", {})
+                ace_state = {}
+                try:
+                    ace_state = (manifest.get("music") or {}).get("ace15") or {}
+                except Exception:
+                    ace_state = {}
+
+                seed = None
+                try:
+                    seed = int(ace_state.get("seed")) if str(ace_state.get("seed", "")).strip() != "" else None
+                except Exception:
+                    seed = None
+                if seed is None:
+                    seed = random.randint(0, 2**31 - 1)
+
+                fingerprint = _compute_ace15_fingerprint(preset_key, payload, lyrics_text if lyrics_enabled else "", int(seed), dur_s, clipy)
+
+                # Idempotent skip
+                if _file_ok(audio_out, 1024) and _file_ok(ace_meta, 10):
+                    try:
+                        prev = json.loads(_safe_read_text(ace_meta) or "{}")
+                        if str(prev.get("fingerprint") or '') == fingerprint:
+                            manifest.setdefault("paths", {})["music_file"] = audio_out
+                            manifest.setdefault("music", {})
+                            manifest["music"].setdefault("ace15", {})
+                            manifest["music"]["ace15"].update({
+                                "mode": "ace15",
+                                "preset_key": preset_key,
+                                "seed": int(seed),
+                                "duration_sec": round(float(dur_s), 3),
+                                "fingerprint": fingerprint,
+                                "output_file": audio_out,
+                            })
+                            _safe_write_json(manifest_path, manifest)
+                            return
+                    except Exception:
+                        pass
+
+                # Build config.toml for ACE-Step-1.5 cli.py
+                cfg = {}
+
+                # Required / core
+                cfg["task_type"] = "text2music"
+                cfg["save_dir"] = str(out_tmp)
+                cfg["output_dir"] = str(out_tmp)
+                cfg["audio_format"] = str(getattr(self.job, "ace15_audio_format", "wav") or "wav").lower()
+                cfg["duration"] = float(dur_s)
+                cfg["batch_size"] = 1
+                cfg["seed"] = int(seed)
+
+                # Preset payload mapping (best-effort, keys vary by build)
+                # Caption / prompt
+                caption = str(payload.get("caption") or '').strip()
+                if caption:
+                    cfg["caption"] = caption
+
+                # Musical controls
+                try:
+                    bpm = int(payload.get("bpm") or 0)
+                except Exception:
+                    bpm = 0
+                if bpm > 0:
+                    cfg["bpm"] = bpm
+                # timesignature/keyscale (allow auto)
+                ts = str(payload.get("timesignature") or payload.get("time_sig") or "auto").strip() or "auto"
+                ks = str(payload.get("keyscale") or payload.get("key_scale") or "auto").strip() or "auto"
+                if ts and ts.lower() != "auto":
+                    cfg["timesignature"] = ts
+                if ks and ks.lower() != "auto":
+                    cfg["keyscale"] = ks
+
+                # Backend and LM toggles
+                backend = str(payload.get("backend") or '').strip()
+                if backend:
+                    cfg["backend"] = backend
+
+                thinking = bool(payload.get("thinking", False))
+                cfg["thinking"] = bool(thinking)
+
+                # Negative prompt for LM guidance
+                neg = str(payload.get("lm_negative_prompt") or payload.get("negatives") or '').strip()
+                if neg:
+                    cfg["lm_negative_prompt"] = neg
+
+                # COT toggles
+                for k in ("use_cot_caption", "use_cot_language", "use_cot_metas"):
+                    if k in payload:
+                        cfg[k] = bool(payload.get(k))
+
+                # Model selections
+                main_sel = str(payload.get("main_model_path") or payload.get("main_model") or payload.get("dit_model") or '').strip()
+                if main_sel:
+                    cfg["main_model_path"] = main_sel
+                    # Important: some ACE builds route DiT selection through config_path (SFT fix)
+                    cfg["config_path"] = main_sel
+                    # Compatibility
+                    cfg["main_model"] = main_sel
+                    cfg["dit_model"] = main_sel
+
+                lm_sel = str(payload.get("lm_model_path") or payload.get("lm_model") or '').strip()
+                if lm_sel:
+                    cfg["lm_model_path"] = lm_sel
+                    cfg["lm_model"] = lm_sel
+
+                # Optional generation controls
+                try:
+                    gs = float(payload.get("guidance_scale") or payload.get("guidance") or 0.0)
+                except Exception:
+                    gs = 0.0
+                if gs and gs > 0.0:
+                    cfg["guidance_scale"] = float(gs)
+
+                im = str(payload.get("infer_method") or payload.get("infer_method") or '').strip()
+                if im and im.lower() != "auto":
+                    cfg["infer_method"] = im
+
+                try:
+                    steps = int(payload.get("inference_steps") or payload.get("steps") or 0)
+                except Exception:
+                    steps = 0
+                if steps and steps > 0:
+                    cfg["inference_steps"] = int(steps)
+
+                # Lyrics / instrumental
+                if not lyrics_enabled:
+                    cfg["instrumental"] = True
+                    cfg["lyrics"] = "[Instrumental]"
+                    cfg["use_cot_lyrics"] = False
+                else:
+                    cfg["instrumental"] = False
+                    # If user left lyrics empty, let ACE try auto-lyrics (requires thinking in many builds).
+                    if lyrics_text:
+                        cfg["lyrics"] = lyrics_text
+                        cfg["use_cot_lyrics"] = False
+                    else:
+                        cfg["lyrics"] = None
+                        cfg["use_cot_lyrics"] = True if bool(thinking) else False
+
+                # Write config file into temp out dir (so it gets preserved with outputs)
+                cfg_path = os.path.join(out_tmp, f"planner_ace15_{int(time.time())}.toml")
+                _safe_write_text(cfg_path, _ace15_toml_dumps_flat(cfg))
+
+                env_run = os.environ.copy()
+                env_run["PYTHONIOENCODING"] = "utf-8"
+                env_run["PYTHONUTF8"] = "1"
+                # Force UTF-8 mode to avoid Windows UnicodeEncodeError in ACE-Step console output
+                cmd = [str(envpy), "-X", "utf8", str(clipy), "-c", str(cfg_path)]
+                _ace_t0 = time.time()
+
+                # Run ACE-Step 1.5 with stdin so we can auto-continue when it waits for Enter.
+                out_lines = []
+                rc = 0
+                try:
+                    proc = subprocess.Popen(
+                        cmd,
+                        cwd=str(proj),
+                        env=env_run,
+                        stdout=subprocess.PIPE,
+                        stdin=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        bufsize=1,
+                    )
+                    assert proc.stdout is not None
+                    assert proc.stdin is not None
+                    for line in proc.stdout:
+                        if self._external_cancel_requested() or self._stop_requested:
+                            try:
+                                proc.terminate()
+                            except Exception:
+                                pass
+                            try:
+                                proc.kill()
+                            except Exception:
+                                pass
+                            raise RuntimeError("Cancelled by user.")
+                        out_lines.append((line or '').rstrip("\n"))
+
+                        # Auto-continue for ACE-Step interactive draft prompt (it writes instruction.txt and waits for Enter).
+                        if "Press Enter when ready to continue." in line:
+                            try:
+                                proc.stdin.write("\n")
+                                proc.stdin.flush()
+                                out_lines.append("NOTE: Auto-pressed Enter to continue.")
+                            except Exception:
+                                pass
+                    rc = proc.wait()
+                finally:
+                    # Move repo instruction.txt into the temp output folder so it doesn't block future runs.
+                    try:
+                        instr = Path(proj) / "instruction.txt"
+                        if instr.exists() and instr.is_file():
+                            stamp = time.strftime("%Y%m%d_%H%M%S", time.localtime())
+                            dst = Path(out_tmp) / f"instruction_used_{stamp}.txt"
+                            try:
+                                shutil.move(str(instr), str(dst))
+                            except Exception:
+                                pass
+                    except Exception:
+                        pass
+
+                # Write log (always overwrite)
+                try:
+                    log_txt = []
+                    log_txt.append("CMD: " + " ".join(cmd))
+                    log_txt.append(f"CWD: {proj}")
+                    log_txt.append("")
+                    log_txt.append("--- OUTPUT ---")
+                    log_txt.extend(out_lines)
+                    _safe_write_text(ace_log, "\n".join(log_txt).strip() + "\n")
+                except Exception:
+                    pass
+
+                if rc != 0:
+                    tail = ("\n".join(out_lines))[-2000:] if out_lines else "Unknown error"
+                    raise RuntimeError(f"Ace Step 1.5 failed (code {rc}):\n{tail}")
+
+                # Pick newest audio file from out_tmp and normalize name for the pipeline
+                newest = ""
+                try:
+                    auds = sorted((p for p in Path(out_tmp).rglob("*") if p.is_file()
+                                   and p.suffix.lower() in (".wav", ".mp3") and p.stat().st_mtime >= _ace_t0 - 5),
+                                  key=lambda p: p.stat().st_mtime, reverse=True)
+                    if auds:
+                        # Prefer the requested output format if present
+                        try:
+                            want_ext = f".{ace_fmt}"
+                        except Exception:
+                            want_ext = ".wav"
+                        best = None
+                        for p in auds:
+                            try:
+                                if str(p).lower().endswith(want_ext):
+                                    best = p
+                                    break
+                            except Exception:
+                                continue
+                        newest = str(best or auds[0])
+                    else:
+                        newest = ""
+                except Exception:
+                    newest = ""
+
+                # Fallback: ACE-Step sometimes ignores output_dir and saves into its default outputs folder.
+                if not newest or not os.path.isfile(newest):
+                    try:
+                        want_exts = {".wav", ".mp3"}
+                        want_ext = f".{ace_fmt}".lower().strip()
+                        if want_ext not in want_exts:
+                            want_ext = ".wav"
+                        roots = [
+                            Path(out_tmp),
+                            Path(proj) / "outputs",
+                            Path(proj) / "output",
+                            Path(proj),
+                        ]
+                        cand = []
+                        for r in roots:
+                            try:
+                                if not r.exists():
+                                    continue
+                                for p in r.rglob("*"):
+                                    try:
+                                        if not p.is_file():
+                                            continue
+                                        ext = p.suffix.lower()
+                                        if ext not in want_exts:
+                                            continue
+                                        # only consider files created/modified after the run started
+                                        if p.stat().st_mtime < (_ace_t0 - 5.0):
+                                            continue
+                                        cand.append(p)
+                                    except Exception:
+                                        continue
+                            except Exception:
+                                continue
+                        # prefer requested format, then newest mtime
+                        if cand:
+                            cand.sort(key=lambda p: (0 if p.suffix.lower() == want_ext else 1, -p.stat().st_mtime))
+                            newest = str(cand[0])
+                    except Exception:
+                        pass
+
+                if not newest or not os.path.isfile(newest):
+                    raise RuntimeError(f"Ace Step 1.5 produced no audio in: {out_tmp}")
+
+                try:
+                    shutil.copy2(newest, audio_out)
+                except Exception:
+                    # fallback: move/rename
+                    try:
+                        shutil.move(newest, audio_out)
+                    except Exception:
+                        pass
+
+                if not _file_ok(audio_out, 256):
+                    raise RuntimeError(f"Ace Step 1.5 output missing/too small: {audio_out}")
+
+                meta_obj = {
+                    "mode": "ace15",
+                    "preset_key": preset_key,
+                    "seed": int(seed),
+                    "duration_sec": round(float(dur_s), 3),
+                    "lyrics_enabled": bool(lyrics_enabled),
+                    "fingerprint": fingerprint,
+                    "output_file": audio_out,
+                    "ts": time.time(),
+                }
+                _safe_write_json(ace_meta, meta_obj)
+
+                # Wire into manifest for Chunk 6B mixer
+                manifest.setdefault("paths", {})["music_file"] = audio_out
+                manifest.setdefault("music", {})
+                manifest["music"].setdefault("ace15", {})
+                manifest["music"]["ace15"].update({
+                    "mode": "ace15",
+                    "preset_key": preset_key,
+                    "seed": int(seed),
+                    "duration_sec": round(float(dur_s), 3),
+                    "fingerprint": fingerprint,
+                    "output_file": audio_out,
+                })
+                _safe_write_json(manifest_path, manifest)
+
+            # Produce the track before story planning so the measured audio clock
+            # determines the prompt count. Keep the requested ACE length for resume.
+            music_file = ""
+            _track_target = None
+            _track_mode = self.job.music_mode
+            _speech_clock = self.job.lipsync_enabled and self.job.lipsync_source == "uploaded"
+            # Older projects may already have approved shots based on rounded
+            # durations. Resume those with the same plan and original music.
+            legacy_timing = bool(self.job.encoding.get("planner_resume_run")
+                                 and "overrule_track_duration" not in self.job.encoding
+                                 and (manifest.get("shots") or _file_ok(os.path.join(story_dir, "qwen4_story.json"))))
+            if _track_mode == "ace15" and self.job.music_background and not legacy_timing:
+                _run("Music (Ace Step 1.5)", step_music_ace15_7a, 4)
+            if (_track_mode in ("file", "ace15") and not legacy_timing and not _speech_clock
+                    and (_track_mode == "file" or self.job.music_background)):
+                original = manifest["paths"].get("music_file")
+                if not original and (_track_mode == "ace15" or (self.job.attachments or {}).get("music")):
+                    raise RuntimeError("The selected music track is missing.")
+                if original:
+                    manual = self.job.encoding.get("overrule_track_duration", False)
+                    limit = self.job.approx_duration_sec if manual else None
+                    music_file, full, _track_target = _planner_track_input(original, audio_dir, limit)
+                    self.job.approx_duration_sec = _track_target
+                    self.job.encoding["overrule_track_duration"] = bool(manual)
+                    manifest["paths"]["music_file"] = music_file
+                    manifest["settings"]["duration_sec"] = _track_target
+                    manifest["track_timing"] = dict(source=_track_mode, original=original,
+                        full_seconds=full, seconds=_track_target, override=bool(manual))
+                    manifest["project"]["audio"]["status"] = "ready"
+                    if _track_mode == "ace15":
+                        manifest["paths"].pop("music_pending_txt", None)
+                        Path(audio_dir, "music_pending.txt").unlink(missing_ok=True)
+                    _safe_write_json(manifest_path, manifest)
+                    job_cfg = _safe_read_json(job_cfg_path) or asdict(self.job)
+                    job_cfg.update(approx_duration_sec=_track_target, encoding=self.job.encoding)
+                    _safe_write_json(job_cfg_path, job_cfg)
+                    self.signals.log.emit(f"[music] Using first {_track_target:.3f}s of {full:.3f}s" if manual
+                                          else f"[music] Full track duration {_track_target:.3f}s")
 
             # Step 0: Whisper auto transcript (Chunk 3)
             # Tail progress helper: default to 99 until tail targets are computed later.
@@ -13432,6 +14661,20 @@ class PipelineWorker(QThread):
             )
             self.job.encoding["generation_profile"] = gen_profile
 
+            if _q4:
+                if gen_profile.get("model") != "minimax_h3":
+                    raise RuntimeError("Qwen4 prompt mode requires MiniMax H3.")
+                def _make_q4_prompts():
+                    nonlocal _own_storyline_prompts
+                    if (self.job.attachments or {}).get("minimax_video_refs") and len(_copied_refs) != len(self.job.attachments["minimax_video_refs"]):
+                        raise RuntimeError("Check missing MiniMax reference images.")
+                    _own_storyline_prompts = _planner_q4_story(self, gen_profile, manifest, manifest_path,
+                        story_dir, _transcript_text_full, _refs_guidance_excerpt, _copied_refs)
+                _run("Qwen4 story", _make_q4_prompts, 10)
+                _own_storyline_enabled = True
+                _own_storyline_digest = _sha1_text(json.dumps(_own_storyline_prompts, sort_keys=True, ensure_ascii=False))
+                self.job.encoding.update(own_storyline_enabled=True, own_storyline_prompts=_own_storyline_prompts,
+                                         own_storyline_split_i2v_enabled=False)
             plan_fingerprint = _sha1_text(json.dumps({
                 "prompt": self.job.prompt,
                 "extra_info": self.job.extra_info,
@@ -14477,7 +15720,7 @@ class PipelineWorker(QThread):
 
                     prompts_used = list(clean_prompts)
                     prompts_used_items = list(clean_prompt_items)
-                    if _needs_time_fit:
+                    if _needs_time_fit and not _q4:
                         try:
                             too_many = (float(n_total) * float(_min_s)) > float(eff_target) + 1e-6
                         except Exception:
@@ -14630,6 +15873,14 @@ class PipelineWorker(QThread):
                                   else sum(sh["duration_sec"] for sh in out_shots))
                     _planner_plan_h3_frames(out_shots, gen_profile, self.job.encoding, _h3_target)
 
+                    if _q4:
+                        if len(out_shots) != len(_own_storyline_prompts):
+                            raise RuntimeError("Qwen4 shot count changed during scheduling.")
+                        for sh, item in zip(out_shots, _own_storyline_prompts):
+                            sh.update({k:v for k,v in item.items() if k.startswith("q4_")})
+                            sh["duration_sec"] = item["duration_sec"]
+                            sh["minimax_native_frames"] = item.get("q4_frames") or _planner_native_h3_frames(
+                                round(item["duration_sec"] * 24), gen_profile["max_frames"])
                     # Debug raw file: keep a copy of the user prompts (for resume/repair)
                     try:
                         raw_lines = []
@@ -15629,21 +16880,25 @@ class PipelineWorker(QThread):
                             # Do not silently generate empty prompts — fail loudly so user can fix inputs.
                             raise RuntimeError(f"Own storyline: missing prompt text for {sid}")
 
-                        # Apply optional prefix (prompt/extra/own character bible) without adding any new words.
-                        pr_final = pr
-                        if own_prefix:
-                            pr_final = (own_prefix + "\n" + pr).strip()
-                        try:
-                            if bool((self.job.encoding or {}).get("own_character_bible_enabled")):
-                                pr_final = _apply_own_character_codeword_replacements(pr_final, self.job.encoding)
-                        except Exception:
-                            pass
-                        try:
-                            pr_final = _cleanup_own_character_prompt_before_t2i(pr_final, self.job.encoding)
-                        except Exception:
-                            pass
-                        if bool(_ref_strategy == "fireedit" and bool(_ref_files)):
-                            pr_final = _apply_firered_prompt_addons(pr_final, add_environment=True)
+                        # The Qwen4 brief already includes the idea, lyrics and style.
+                        if _q4:
+                            pr_final = pr
+                        else:
+                            # Apply optional prefix (prompt/extra/own character bible) without adding any new words.
+                            pr_final = pr
+                            if own_prefix:
+                                pr_final = (own_prefix + "\n" + pr).strip()
+                            try:
+                                if bool((self.job.encoding or {}).get("own_character_bible_enabled")):
+                                    pr_final = _apply_own_character_codeword_replacements(pr_final, self.job.encoding)
+                            except Exception:
+                                pass
+                            try:
+                                pr_final = _cleanup_own_character_prompt_before_t2i(pr_final, self.job.encoding)
+                            except Exception:
+                                pass
+                            if bool(_ref_strategy == "fireedit" and bool(_ref_files)):
+                                pr_final = _apply_firered_prompt_addons(pr_final, add_environment=True)
 
                         try:
                             _LOGGER.log_probe(f"t2i_prompt_compiled {sid}: {pr}")
@@ -19546,17 +20801,6 @@ class PipelineWorker(QThread):
                 # Run
                 subprocess.run(args, cwd=str(_root()), check=True)
 
-            def _planner_profile_wh(prof: Dict[str, Any]) -> Tuple[int, int]:
-                aspect_mode = str((self.job.encoding or {}).get("aspect_mode") or "landscape")
-                if aspect_mode == "portrait": key = "res_portrait"
-                elif aspect_mode == "square": key = "res_square"
-                else: key = "res_landscape"
-                raw = str(prof.get(key) or prof.get("res") or "832x480").lower().replace("*", "x").replace(" ", "")
-                try:
-                    w, h = raw.split("x", 1); return int(w), int(h)
-                except Exception:
-                    return (832, 480)
-
             def _planner_direct_video_seed(sid: str, rec: Dict[str, Any]) -> int:
                 try:
                     if rec.get("clip_seed") is not None:
@@ -19570,7 +20814,7 @@ class PipelineWorker(QThread):
                 if not shots: raise RuntimeError("shots.json is empty; cannot generate LTX 2.5 clips")
                 _vram_release("before ltx25")
                 prof = _resolve_generation_profile(self.job.encoding.get("video_model") or "", self.job.encoding.get("gen_quality_preset") or "", self.job.encoding.get("planner_upscale"))
-                w, h = _planner_profile_wh(prof)
+                w, h = self._planner_profile_wh(prof)
                 _requested_w, _requested_h = int(w), int(h)
                 w, h = _planner_ltx25_valid_resolution(_requested_w, _requested_h)
                 if (w, h) != (_requested_w, _requested_h):
@@ -19881,7 +21125,7 @@ class PipelineWorker(QThread):
                 if not shots: raise RuntimeError("shots.json is empty; cannot generate MiniMax H3 clips")
                 _vram_release("before minimax h3")
                 prof=_resolve_generation_profile(self.job.encoding.get("video_model") or "",self.job.encoding.get("gen_quality_preset") or "",self.job.encoding.get("planner_upscale"))
-                w,h=_planner_profile_wh(prof); fps=24; max_frames=int(prof.get("max_frames") or 1433)
+                w,h=self._planner_profile_wh(prof); fps=24; max_frames=int(prof.get("max_frames") or 1433)
                 shot_map=manifest.get("shots") if isinstance(manifest.get("shots"),dict) else {}; clips_out=[]
                 _h3, _saved_h3 = _planner_h3_settings()
                 prof["steps"] = int(_saved_h3["steps"])
@@ -19944,10 +21188,12 @@ class PipelineWorker(QThread):
                     pass
 
                 prev_clip=""
-                seen_subjects=set()
+                seen_refs=set()
                 _mm_resume_chain_broken = False
                 _subject_re=re.compile(r"<\s*Subject\s+(\d+)\s*>",re.I)
                 for i,sh in enumerate(shots,start=1):
+                    if self._stop_now() or self._external_cancel_requested():
+                        raise InterruptedError("Cancelled by user.")
                     sid=str((sh or {}).get("id") or f"S{i:02d}"); rec=shot_map.get(sid) if isinstance(shot_map.get(sid),dict) else {}
                     prompt=str(rec.get("i2v_prompt") or rec.get("prompt") or (sh or {}).get("prompt") or '').strip()
                     if not prompt: prompt=str((sh or {}).get("description") or (sh or {}).get("visual_description") or self.job.prompt or '').strip()
@@ -19955,7 +21201,11 @@ class PipelineWorker(QThread):
                     except Exception:dsec=5.2
                     dsec=max(float(prof.get("min_sec") or 3.0),min(float(prof.get("max_sec") or 60.0),dsec))
                     # Re-evaluate after edits or resume, so stale frame metadata cannot override a new duration.
-                    frames = _planner_native_h3_frames(round(dsec * fps), max_frames)
+                    planned = sh.get("q4_frames") if _q4 else None
+                    if planned and 0 <= planned - round(dsec * fps) < 17:
+                        frames = _planner_native_h3_frames(planned, max_frames)
+                    else:
+                        frames = _planner_native_h3_frames(round(dsec * fps), max_frames)
                     seed = _planner_direct_video_seed(sid, rec)
                     out_file=os.path.join(clips_dir,f"{self.job.job_id}_{sid}.mp4")
 
@@ -20061,6 +21311,8 @@ class PipelineWorker(QThread):
                     # Literal <picture N> wins over every heuristic.  If the user explicitly
                     # requested a picture that cannot be resolved, stop instead of silently
                     # producing a text-to-video character replacement.
+                    if sh.get("q4_mode") and sh["q4_mode"] != "Ref2VA":
+                        _picture_indices, shot_refs, used_subjects = [], [], []
                     if _picture_indices:
                         _hard_refs=[]
                         _hard_subjects=[]
@@ -20128,7 +21380,7 @@ class PipelineWorker(QThread):
                         manifest["paths"]["clips_dir"] = clips_dir
                         manifest["shots"] = shot_map
                         _safe_write_json(manifest_path, manifest)
-                        seen_subjects.update(used_subjects)
+                        seen_refs.update(os.path.normcase(os.path.abspath(p)) for p in shot_refs)
                         prev_clip = _mm_existing_file
                         self.signals.stage.emit(f"Clips (MiniMax H3) — {sid} (skip {i}/{len(shots)})")
                         self.signals.log.emit(f"[minimax-h3] {sid}: resume found valid completed clip; skipping regeneration")
@@ -20140,12 +21392,12 @@ class PipelineWorker(QThread):
                         # no longer match after cancel/recreate.
                         _mm_resume_chain_broken = True
 
-                    new_subjects = set(used_subjects) - seen_subjects
+                    new_refs = {os.path.normcase(os.path.abspath(p)) for p in shot_refs} - seen_refs
                     self.signals.stage.emit(f"Clips (MiniMax H3) — {sid} ({i}/{len(shots)})")
                     frames, _actual_mode = _planner_h3_render(
                         _h3, _saved_h3, self.signals.log.emit, prompt, out_file, w, h, frames, seed,
-                        shot_refs, prev_clip if chain_on else "", bool(new_subjects))
-                    seen_subjects.update(used_subjects)
+                        shot_refs, prev_clip if chain_on else "", bool(new_refs), sh, self._stop_now)
+                    seen_refs.update(os.path.normcase(os.path.abspath(p)) for p in shot_refs)
                     prev_clip=out_file
                     item={"id":sid,"file":out_file,"frames":frames,"fps":24,"duration_sec":round(frames/24.0,2),"seed":seed,"resolution":f"{w}x{h}","model_key":"minimax_h3","video_model":"minimax_h3","reference_images":list(shot_refs),"continued_from_previous":bool(chain_on and i>1),"continuation_mode":_actual_mode,"steps":prof["steps"],"backend":prof["backend"]}
                     clips_out.append(item); rec.update({"clip_file":out_file,"clip_seed":seed,"video_model":"minimax_h3","model_key":"minimax_h3","reference_images":list(shot_refs),"continued_from_previous":bool(chain_on and i>1),"continuation_mode":item["continuation_mode"]}); shot_map[sid]=rec
@@ -22216,6 +23468,7 @@ class PipelineWorker(QThread):
             _assembly_fingerprint = _sha1_text(json.dumps({
                 "clips_fingerprint": _clip_fingerprint,
                 "clips_stats": _clips_stats,
+                "music_clock": _track_target,
                 "shots_sha1": _sha1_file(shots_path) if os.path.exists(shots_path) else "",
                 "encode": {
                     "mode": self.job.encoding.get("mode"),
@@ -22273,11 +23526,11 @@ class PipelineWorker(QThread):
                 ffmpeg = _tool("ffmpeg")
 
                 # MiniMax H3 generates useful diegetic/dialogue audio inside each source clip.
-                # Preserve that embedded audio through the visual assembly unless the user
+                # A music-driven cut gets its audio from the track. Otherwise preserve it unless the user
                 # explicitly selected Silent.  Later Planner music/narration steps can still
                 # replace/mix this assembled audio when those features are enabled.
                 _assembly_model_key = _video_model_key((self.job.encoding or {}).get("video_model") or "")
-                _preserve_embedded_audio = bool(_assembly_model_key == "minimax_h3" and not bool(getattr(self.job, "silent", False)))
+                _preserve_embedded_audio = bool(not _track_target and _assembly_model_key == "minimax_h3" and not bool(getattr(self.job, "silent", False)))
                 _minimax_continuous_chain = bool(
                     _assembly_model_key == "minimax_h3"
                     and _planner_last_frame_chain_enabled(getattr(self.job, "encoding", {}))
@@ -22498,7 +23751,7 @@ class PipelineWorker(QThread):
                     if not os.path.isfile(out_norm) or os.path.getsize(out_norm) < 1024:
                         raise RuntimeError(f"Normalized clip missing/too small for {sid}: {out_norm}")
 
-                    if _minimax_continuous_chain:
+                    if _minimax_continuous_chain or _track_target:
                         # Use the normalized file's real media clock in timeline.json;
                         # do not carry the earlier arbitrary story-duration float forward.
                         _actual_norm_duration = float(_media_duration(out_norm) or 0.0)
@@ -22537,6 +23790,15 @@ class PipelineWorker(QThread):
                         mapped = p0 + int(round(((idx - 1) / max(1, (nclips - 1))) * span))
                     self.signals.progress.emit(int(max(p0, min(p1, mapped))))
 
+                # Fit complete normalized shots to the audio clock, including H3 frame rounding.
+                if _track_target:
+                    if cur_t <= 0:
+                        raise ValueError("No video duration available for the music track.")
+                    scale = _track_target / cur_t
+                    for entry in timeline:
+                        for field in ("start_sec", "end_sec", "duration_sec"):
+                            entry[field] = round(entry[field] * scale, 3)
+                    cur_t = _track_target
                 # Write timeline + concat list
                 _safe_write_json(timeline_json, {
                     "target": {"width": int(tw), "height": int(th), "fps": int(target_fps)},
@@ -22567,6 +23829,9 @@ class PipelineWorker(QThread):
                     args += ["-c:v", "libx264"]
                     if _preserve_embedded_audio:
                         args += ["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"]
+                    if _track_target:
+                        args += ["-vf", f"setpts=(PTS-STARTPTS)*{scale:.10f},fps={target_fps},tpad=stop_mode=clone:stop=-1",
+                                 "-t", f"{_track_target:.6f}"]
                     args += [str(final_video)]
                     _run_cmd(args)
                 except subprocess.CalledProcessError as e:
@@ -22751,7 +24016,7 @@ class PipelineWorker(QThread):
                     # If the real video is longer than the stored duration, follow the real video.
                     duration_sec = dur_probe
 
-            duration_sec = max(0.0, float(duration_sec))
+            duration_sec = _track_target or max(0.0, float(duration_sec))
 
             # Chunk 7A: Background music (Ace-Step) automation
             _ace_step_name = "Music (Ace background) "
@@ -23025,538 +24290,14 @@ class PipelineWorker(QThread):
 
             
             # --- Ace Step 1.5 (new) wiring (Chunk 7A) ---
-            def _ace15_detect_env_python() -> Path:
-                root = _root()
-                cand = [
-                    # Preferred (new pack)
-                    root / "environments" / ".ace_15",
-                    # Legacy optional installs locations
-                    root / "presets" / "extra_env" / ".ace_env",
-                    root / ".ace_env",
-                ]
-                for d in cand:
-                    try:
-                        if d.exists():
-                            if os.name == "nt":
-                                py = d / "Scripts" / "python.exe"
-                            else:
-                                py = d / "bin" / "python"
-                            if py.exists():
-                                return py
-                    except Exception:
-                        pass
-                # Fall back to the first candidate even if missing (used for error message)
-                d0 = cand[0]
-                return (d0 / ("Scripts/python.exe" if os.name == "nt" else "bin/python"))
-
-            def _ace15_detect_project_root() -> Path:
-                root = _root()
-                cand = [
-                    # Preferred (new pack)
-                    root / "models" / "ace_step_15" / "repo" / "ACE-Step-1.5",
-                    # Some installs keep repo at root/.ace_env/
-                    root / ".ace_env" / "ACE-Step-1.5",
-                    root / "models" / "ace_step_15" / "ACE-Step-1.5",
-                ]
-                for p in cand:
-                    try:
-                        if p.exists():
-                            return p
-                    except Exception:
-                        pass
-                return cand[0]
-
-            def _ace15_cli_py(project_root: Path) -> Path:
-                return project_root / "cli.py"
-
-            def _ace15_load_preset_payload(preset_id: str) -> dict:
-                """Resolve 'Genre::Subgenre' into the preset payload dict (from presetmanager.json)."""
-                root = _root()
-                p = root / "presets" / "setsave" / "ace15presets" / "presetmanager.json"
-                obj = {}
-                try:
-                    obj = json.loads(_safe_read_text(str(p)) or "{}") if p.exists() else {}
-                except Exception:
-                    obj = {}
-                if not isinstance(obj, dict):
-                    return {}
-                genres = obj.get("genres") or {}
-                if not isinstance(genres, dict) or not genres:
-                    return {}
-
-                # Pick default if missing/unknown
-                pid = (preset_id or '').strip()
-                if "::" in pid:
-                    gk, sk = pid.split("::", 1)
-                elif " / " in pid:
-                    gk, sk = pid.split(" / ", 1)
-                else:
-                    gk, sk = "", ""
-
-                def _first_payload() -> dict:
-                    for g in sorted(genres.keys(), key=lambda s: str(s).lower()):
-                        gd = genres.get(g) or {}
-                        subs = (gd.get("subgenres") or {}) if isinstance(gd, dict) else {}
-                        if not isinstance(subs, dict) or not subs:
-                            continue
-                        for s in sorted(subs.keys(), key=lambda x: str(x).lower()):
-                            pd = subs.get(s) or {}
-                            if isinstance(pd, dict) and pd:
-                                return pd
-                    return {}
-
-                if gk and sk:
-                    gd = genres.get(gk) or {}
-                    subs = (gd.get("subgenres") or {}) if isinstance(gd, dict) else {}
-                    pd = subs.get(sk) or {}
-                    if isinstance(pd, dict) and pd:
-                        return pd
-
-                return _first_payload()
-
-            def _ace15_toml_escape_str(s: str) -> str:
-                s = (s or '').replace("\r\n", "\n").replace("\r", "\n")
-                s = s.replace("\\", "\\\\").replace('"', '\\"')
-                s = s.replace("\n", "\\n")
-                return s
-
-            def _ace15_toml_dumps_flat(d: dict) -> str:
-                lines = []
-                for k, v in d.items():
-                    if v is None:
-                        continue
-                    if isinstance(v, bool):
-                        val = "true" if v else "false"
-                    elif isinstance(v, int):
-                        val = str(v)
-                    elif isinstance(v, float):
-                        val = ("%.6f" % v).rstrip("0").rstrip(".")
-                        if val == "":
-                            val = "0"
-                    else:
-                        val = f'"{_ace15_toml_escape_str(str(v))}"'
-                    lines.append(f"{k} = {val}")
-                return "\n".join(lines) + "\n"
-
-            def _compute_ace15_fingerprint(preset_key: str, preset_payload: dict, lyrics: str, seed: int, duration_s: float, cli_py: Path) -> str:
-                try:
-                    cli_mtime = int(cli_py.stat().st_mtime) if cli_py.exists() else 0
-                except Exception:
-                    cli_mtime = 0
-                # Keep it stable (preset dict can be large)
-                try:
-                    pd_hash = _sha1_text(json.dumps(preset_payload or {}, sort_keys=True))
-                except Exception:
-                    pd_hash = ""
-                return _sha1_text(json.dumps({
-                    "mode": "ace15",
-                    "preset_key": str(preset_key),
-                    "preset_hash": str(pd_hash),
-                    "lyrics": str(lyrics),
-                    "seed": int(seed),
-                    "duration_sec": round(float(duration_s), 3),
-                    "cli_mtime": int(cli_mtime),
-                }, sort_keys=True))
-
-            def step_music_ace15_7a() -> None:
-                nonlocal music_file
-                # Only run if background music is enabled AND the user selected Ace Step 1.5.
-                if (not bool(getattr(self.job, "music_background", False))) or (str(getattr(self.job, "music_mode", "") or '') != "ace15"):
-                    raise RuntimeError("internal: step called but music mode is not ace15")
-
-                # Duration: prefer the computed pipeline duration if available; otherwise fall back to the user’s requested approx duration.
-                try:
-                    dur_s = float(duration_sec) if duration_sec is not None else 0.0
-                except Exception:
-                    dur_s = 0.0
-                if dur_s <= 0.1:
-                    try:
-                        dur_s = float(getattr(self.job, "approx_duration_sec", 0) or 0.0)
-                    except Exception:
-                        dur_s = 0.0
-                # When Videoclip Creator is selected, the user already chose the final duration at job start.
-                try:
-                    _vp = str((self.job.encoding or {}).get("videoclip_preset") or "Storyline Preset (Hardcuts)")
-                    _use_vp = bool(_vp) and (not str(_vp).lower().startswith("storyline preset"))
-                except Exception:
-                    _use_vp = False
-                if _use_vp:
-                    try:
-                        dur_s = float(getattr(self.job, "approx_duration_sec", dur_s) or dur_s)
-                    except Exception:
-                        pass
-                # Final safety clamp (ACE expects a sensible positive duration in seconds)
-                if dur_s <= 0.1:
-                    dur_s = 15.0
-                dur_s = float(max(5.0, min(1800.0, dur_s)))
-
-                preset_key = str(getattr(self.job, "ace15_preset_id", "") or '').strip()
-                payload = _ace15_load_preset_payload(preset_key)
-                if not payload:
-                    raise RuntimeError("Ace Step 1.5: presetmanager.json missing or empty. Create presets first in the Ace Step 1.5 tool.")
-
-                envpy = _ace15_detect_env_python()
-                proj = _ace15_detect_project_root()
-                clipy = _ace15_cli_py(proj)
-                if not envpy.exists():
-                    raise RuntimeError(
-                        f"Ace Step 1.5 env python not found at: {envpy}\n"
-                        "Install it first via Optional Installs → Ace Step 1.5 Music."
-                    )
-                if not clipy.exists():
-                    raise RuntimeError(
-                        f"Ace Step 1.5 cli.py not found at: {clipy}\n"
-                        "Make sure ACE-Step-1.5 repo is installed correctly."
-                    )
-
-                out_tmp = os.path.join(audio_dir, "ace15_out")
-                Path(out_tmp).mkdir(parents=True, exist_ok=True)
-
-                ace_fmt = str(getattr(self.job, "ace15_audio_format", "wav") or "wav").lower().strip()
-                if ace_fmt not in ("mp3","wav"):
-                    ace_fmt = "wav"
-
-                audio_out = os.path.join(audio_dir, f"music_ace15.{ace_fmt}")
-                music_file = str(audio_out)
-                ace_log = os.path.join(audio_dir, "ace15_log.txt")
-                ace_meta = os.path.join(audio_dir, "ace15_meta.json")
-
-                # Lyrics wiring
-                lyrics_enabled = bool(getattr(self.job, "ace15_lyrics_enabled", False))
-                lyrics_text = str(getattr(self.job, "ace15_lyrics_text", "") or '').strip()
-
-                # Seed handling (resume friendly)
-                manifest.setdefault("music", {})
-                ace_state = {}
-                try:
-                    ace_state = (manifest.get("music") or {}).get("ace15") or {}
-                except Exception:
-                    ace_state = {}
-
-                seed = None
-                try:
-                    seed = int(ace_state.get("seed")) if str(ace_state.get("seed", "")).strip() != "" else None
-                except Exception:
-                    seed = None
-                if seed is None:
-                    seed = random.randint(0, 2**31 - 1)
-
-                fingerprint = _compute_ace15_fingerprint(preset_key, payload, lyrics_text if lyrics_enabled else "", int(seed), dur_s, clipy)
-
-                # Idempotent skip
-                if _file_ok(audio_out, 1024) and _file_ok(ace_meta, 10):
-                    try:
-                        prev = json.loads(_safe_read_text(ace_meta) or "{}")
-                        if str(prev.get("fingerprint") or '') == fingerprint:
-                            manifest.setdefault("paths", {})["music_file"] = audio_out
-                            manifest.setdefault("music", {})
-                            manifest["music"].setdefault("ace15", {})
-                            manifest["music"]["ace15"].update({
-                                "mode": "ace15",
-                                "preset_key": preset_key,
-                                "seed": int(seed),
-                                "duration_sec": round(float(dur_s), 3),
-                                "fingerprint": fingerprint,
-                                "output_file": audio_out,
-                            })
-                            _safe_write_json(manifest_path, manifest)
-                            return
-                    except Exception:
-                        pass
-
-                # Build config.toml for ACE-Step-1.5 cli.py
-                cfg = {}
-
-                # Required / core
-                cfg["task_type"] = "text2music"
-                cfg["save_dir"] = str(out_tmp)
-                cfg["output_dir"] = str(out_tmp)
-                cfg["audio_format"] = str(getattr(self.job, "ace15_audio_format", "wav") or "wav").lower()
-                cfg["duration"] = float(dur_s)
-                cfg["batch_size"] = 1
-                cfg["seed"] = int(seed)
-
-                # Preset payload mapping (best-effort, keys vary by build)
-                # Caption / prompt
-                caption = str(payload.get("caption") or '').strip()
-                if caption:
-                    cfg["caption"] = caption
-
-                # Musical controls
-                try:
-                    bpm = int(payload.get("bpm") or 0)
-                except Exception:
-                    bpm = 0
-                if bpm > 0:
-                    cfg["bpm"] = bpm
-                # timesignature/keyscale (allow auto)
-                ts = str(payload.get("timesignature") or payload.get("time_sig") or "auto").strip() or "auto"
-                ks = str(payload.get("keyscale") or payload.get("key_scale") or "auto").strip() or "auto"
-                if ts and ts.lower() != "auto":
-                    cfg["timesignature"] = ts
-                if ks and ks.lower() != "auto":
-                    cfg["keyscale"] = ks
-
-                # Backend and LM toggles
-                backend = str(payload.get("backend") or '').strip()
-                if backend:
-                    cfg["backend"] = backend
-
-                thinking = bool(payload.get("thinking", False))
-                cfg["thinking"] = bool(thinking)
-
-                # Negative prompt for LM guidance
-                neg = str(payload.get("lm_negative_prompt") or payload.get("negatives") or '').strip()
-                if neg:
-                    cfg["lm_negative_prompt"] = neg
-
-                # COT toggles
-                for k in ("use_cot_caption", "use_cot_language", "use_cot_metas"):
-                    if k in payload:
-                        cfg[k] = bool(payload.get(k))
-
-                # Model selections
-                main_sel = str(payload.get("main_model_path") or payload.get("main_model") or payload.get("dit_model") or '').strip()
-                if main_sel:
-                    cfg["main_model_path"] = main_sel
-                    # Important: some ACE builds route DiT selection through config_path (SFT fix)
-                    cfg["config_path"] = main_sel
-                    # Compatibility
-                    cfg["main_model"] = main_sel
-                    cfg["dit_model"] = main_sel
-
-                lm_sel = str(payload.get("lm_model_path") or payload.get("lm_model") or '').strip()
-                if lm_sel:
-                    cfg["lm_model_path"] = lm_sel
-                    cfg["lm_model"] = lm_sel
-
-                # Optional generation controls
-                try:
-                    gs = float(payload.get("guidance_scale") or payload.get("guidance") or 0.0)
-                except Exception:
-                    gs = 0.0
-                if gs and gs > 0.0:
-                    cfg["guidance_scale"] = float(gs)
-
-                im = str(payload.get("infer_method") or payload.get("infer_method") or '').strip()
-                if im and im.lower() != "auto":
-                    cfg["infer_method"] = im
-
-                try:
-                    steps = int(payload.get("inference_steps") or payload.get("steps") or 0)
-                except Exception:
-                    steps = 0
-                if steps and steps > 0:
-                    cfg["inference_steps"] = int(steps)
-
-                # Lyrics / instrumental
-                if not lyrics_enabled:
-                    cfg["instrumental"] = True
-                    cfg["lyrics"] = "[Instrumental]"
-                    cfg["use_cot_lyrics"] = False
-                else:
-                    cfg["instrumental"] = False
-                    # If user left lyrics empty, let ACE try auto-lyrics (requires thinking in many builds).
-                    if lyrics_text:
-                        cfg["lyrics"] = lyrics_text
-                        cfg["use_cot_lyrics"] = False
-                    else:
-                        cfg["lyrics"] = None
-                        cfg["use_cot_lyrics"] = True if bool(thinking) else False
-
-                # Write config file into temp out dir (so it gets preserved with outputs)
-                cfg_path = os.path.join(out_tmp, f"planner_ace15_{int(time.time())}.toml")
-                _safe_write_text(cfg_path, _ace15_toml_dumps_flat(cfg))
-
-                env_run = os.environ.copy()
-                env_run["PYTHONIOENCODING"] = "utf-8"
-                env_run["PYTHONUTF8"] = "1"
-                # Force UTF-8 mode to avoid Windows UnicodeEncodeError in ACE-Step console output
-                cmd = [str(envpy), "-X", "utf8", str(clipy), "-c", str(cfg_path)]
-                _ace_t0 = time.time()
-
-                # Run ACE-Step 1.5 with stdin so we can auto-continue when it waits for Enter.
-                out_lines = []
-                rc = 0
-                try:
-                    proc = subprocess.Popen(
-                        cmd,
-                        cwd=str(proj),
-                        env=env_run,
-                        stdout=subprocess.PIPE,
-                        stdin=subprocess.PIPE,
-                        stderr=subprocess.STDOUT,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        bufsize=1,
-                    )
-                    assert proc.stdout is not None
-                    assert proc.stdin is not None
-                    for line in proc.stdout:
-                        if self._external_cancel_requested() or self._stop_requested:
-                            try:
-                                proc.terminate()
-                            except Exception:
-                                pass
-                            try:
-                                proc.kill()
-                            except Exception:
-                                pass
-                            raise RuntimeError("Cancelled by user.")
-                        out_lines.append((line or '').rstrip("\n"))
-
-                        # Auto-continue for ACE-Step interactive draft prompt (it writes instruction.txt and waits for Enter).
-                        if "Press Enter when ready to continue." in line:
-                            try:
-                                proc.stdin.write("\n")
-                                proc.stdin.flush()
-                                out_lines.append("NOTE: Auto-pressed Enter to continue.")
-                            except Exception:
-                                pass
-                    rc = proc.wait()
-                finally:
-                    # Move repo instruction.txt into the temp output folder so it doesn't block future runs.
-                    try:
-                        instr = Path(proj) / "instruction.txt"
-                        if instr.exists() and instr.is_file():
-                            stamp = time.strftime("%Y%m%d_%H%M%S", time.localtime())
-                            dst = Path(out_tmp) / f"instruction_used_{stamp}.txt"
-                            try:
-                                shutil.move(str(instr), str(dst))
-                            except Exception:
-                                pass
-                    except Exception:
-                        pass
-
-                # Write log (always overwrite)
-                try:
-                    log_txt = []
-                    log_txt.append("CMD: " + " ".join(cmd))
-                    log_txt.append(f"CWD: {proj}")
-                    log_txt.append("")
-                    log_txt.append("--- OUTPUT ---")
-                    log_txt.extend(out_lines)
-                    _safe_write_text(ace_log, "\n".join(log_txt).strip() + "\n")
-                except Exception:
-                    pass
-
-                if rc != 0:
-                    tail = ("\n".join(out_lines))[-2000:] if out_lines else "Unknown error"
-                    raise RuntimeError(f"Ace Step 1.5 failed (code {rc}):\n{tail}")
-
-                # Pick newest audio file from out_tmp and normalize name for the pipeline
-                newest = ""
-                try:
-                    auds = list_audio_files(Path(out_tmp))
-                    if auds:
-                        # Prefer the requested output format if present
-                        try:
-                            want_ext = f".{ace_fmt}"
-                        except Exception:
-                            want_ext = ".wav"
-                        best = None
-                        for p in auds:
-                            try:
-                                if str(p).lower().endswith(want_ext):
-                                    best = p
-                                    break
-                            except Exception:
-                                continue
-                        newest = str(best or auds[0])
-                    else:
-                        newest = ""
-                except Exception:
-                    newest = ""
-
-                # Fallback: ACE-Step sometimes ignores output_dir and saves into its default outputs folder.
-                if not newest or not os.path.isfile(newest):
-                    try:
-                        want_exts = {".wav", ".mp3"}
-                        want_ext = f".{ace_fmt}".lower().strip()
-                        if want_ext not in want_exts:
-                            want_ext = ".wav"
-                        roots = [
-                            Path(out_tmp),
-                            Path(proj) / "outputs",
-                            Path(proj) / "output",
-                            Path(proj),
-                        ]
-                        cand = []
-                        for r in roots:
-                            try:
-                                if not r.exists():
-                                    continue
-                                for p in r.rglob("*"):
-                                    try:
-                                        if not p.is_file():
-                                            continue
-                                        ext = p.suffix.lower()
-                                        if ext not in want_exts:
-                                            continue
-                                        # only consider files created/modified after the run started
-                                        if p.stat().st_mtime < (_ace_t0 - 5.0):
-                                            continue
-                                        cand.append(p)
-                                    except Exception:
-                                        continue
-                            except Exception:
-                                continue
-                        # prefer requested format, then newest mtime
-                        if cand:
-                            cand.sort(key=lambda p: (0 if p.suffix.lower() == want_ext else 1, -p.stat().st_mtime))
-                            newest = str(cand[0])
-                    except Exception:
-                        pass
-
-                if not newest or not os.path.isfile(newest):
-                    raise RuntimeError(f"Ace Step 1.5 produced no audio in: {out_tmp}")
-
-                try:
-                    shutil.copy2(newest, audio_out)
-                except Exception:
-                    # fallback: move/rename
-                    try:
-                        shutil.move(newest, audio_out)
-                    except Exception:
-                        pass
-
-                if not _audio_file_ok_lenient(audio_out):
-                    raise RuntimeError(f"Ace Step 1.5 output missing/too small: {audio_out}")
-
-                meta_obj = {
-                    "mode": "ace15",
-                    "preset_key": preset_key,
-                    "seed": int(seed),
-                    "duration_sec": round(float(dur_s), 3),
-                    "lyrics_enabled": bool(lyrics_enabled),
-                    "fingerprint": fingerprint,
-                    "output_file": audio_out,
-                    "ts": time.time(),
-                }
-                _safe_write_json(ace_meta, meta_obj)
-
-                # Wire into manifest for Chunk 6B mixer
-                manifest.setdefault("paths", {})["music_file"] = audio_out
-                manifest.setdefault("music", {})
-                manifest["music"].setdefault("ace15", {})
-                manifest["music"]["ace15"].update({
-                    "mode": "ace15",
-                    "preset_key": preset_key,
-                    "seed": int(seed),
-                    "duration_sec": round(float(dur_s), 3),
-                    "fingerprint": fingerprint,
-                    "output_file": audio_out,
-                })
-                _safe_write_json(manifest_path, manifest)
-
 # Run ace generation as its own step (after assembly duration is locked, before audio mux)
             try:
                 if bool(getattr(self.job, "music_background", False)) and str(getattr(self.job, "music_mode", "") or '') == "ace":
                     _run(_ace_step_name, step_music_ace_7a, _tail_pct_fn(_ace_step_name))
-                if bool(getattr(self.job, "music_background", False)) and str(getattr(self.job, "music_mode", "") or '') == "ace15":
-                    _ace15_step_name = "Music (Ace Step 1.5)"
-                    _run(_ace15_step_name, step_music_ace15_7a, _tail_pct_fn(_ace15_step_name))
+                if legacy_timing and self.job.music_background and _track_mode == "ace15":
+                    existing = (manifest.get("paths") or {}).get("music_file")
+                    if not existing or not _file_ok(existing, 256):
+                        _run("Music (Ace Step 1.5)", step_music_ace15_7a, 95)
             except Exception:
                 raise
 
@@ -27414,7 +28155,7 @@ class PlannerPane(QWidget):
             except Exception as e:
                 QMessageBox.warning(self, "Cannot start", str(e))
                 return
-            if not self._preflight_lipsync_before_generate(job):
+            if not self._q4_preflight(job) or not self._preflight_lipsync_before_generate(job):
                 return
             try:
                 _LOGGER.log_probe(f"Generate clicked: {job.job_id}")
@@ -27627,6 +28368,7 @@ class PlannerPane(QWidget):
         try:
             self._sync_pause_review_queue_state()
             self._sync_queue_sensitive_controls()
+            self._refresh_external_header()
         except Exception:
             pass
 
@@ -27905,6 +28647,11 @@ class PlannerPane(QWidget):
         dr.addWidget(self.spin_duration)
         dr.addWidget(self.lbl_duration)
         lay.addWidget(self.duration_row)
+        self.chk_overrule_track = QCheckBox("Over-rule track duration")
+        self.chk_overrule_track.setChecked(False)
+        self.chk_overrule_track.setEnabled(False)
+        self.chk_overrule_track.toggled.connect(self._sync_track_duration)
+        lay.addWidget(self.chk_overrule_track)
 
 
         try:
@@ -28614,6 +29361,25 @@ Start each new prompt with a marker like [01] or (01).
         except Exception:
             pass
         self.chk_own_storyline.toggled.connect(self._on_toggle_own_storyline)
+        self.chk_q4_story = QCheckBox("Let Qwen4 do it")
+        self.chk_q4_story.setToolTip("Write and review MiniMax prompts using Qwen4 from LLM Chat or Load own llama.")
+        self.chk_q4_story.setFont(self.chk_own_llama.font())
+        self.lbl_q4_model = QLabel()
+        self.lbl_q4_model.setWordWrap(True)
+        lay.addWidget(self.chk_q4_story)
+        lay.addWidget(self.lbl_q4_model)
+        self.chk_q4_story.toggled.connect(self._toggle_q4_story)
+        self.chk_q4_story.clicked.connect(self._q4_clicked)
+        self.chk_own_llama.toggled.connect(self._refresh_q4_model)
+        self.txt_ace15_lyrics.textChanged.connect(self._refresh_header_actions)
+        self.chk_ace15_lyrics.toggled.connect(self._refresh_header_actions)
+        self.rad_music_file.toggled.connect(self._refresh_header_actions)
+        self.edit_own_llama_model.textChanged.connect(self._refresh_q4_model)
+        for option in (self.chk_own_storyline, self.chk_alternative_storymode, self.chk_create_ref_sheets):
+            option.toggled.connect(lambda on: self.chk_q4_story.setChecked(False) if on else None)
+        self.chk_q4_story.setChecked(bool(_load_planner_settings().get("q4_story", False))
+            and not any(x.isChecked() for x in (self.chk_own_storyline, self.chk_alternative_storymode, self.chk_create_ref_sheets)))
+        self.lbl_q4_model.setVisible(self.chk_q4_story.isChecked())
         lay.addWidget(self.chk_own_storyline)
 
         self.own_storyline_block = QGroupBox("")
@@ -29302,7 +30068,7 @@ These prompts override the normal reused Own Storymode prompts for the video sta
         self.lbl_use_end_images_as_last_frames = QLabel("Use image(s) as last frame(s)")
         self.chk_use_end_images_as_last_frames = QCheckBox("Enabled")
         try:
-            _end_tip = "LTX 2.3 / WanGP only. Load a numbered list of end images. 01 becomes the target end frame for the first clip, 02 for the second clip, and so on. The same assignment is reused during clip recreation and resume."
+            _end_tip = "Load one end image per clip in order. 01 becomes the target end frame for the first clip, 02 for the second clip, and so on. The same assignment is reused during clip recreation and resume."
             self.lbl_use_end_images_as_last_frames.setToolTip(_end_tip)
             self.chk_use_end_images_as_last_frames.setToolTip(_end_tip)
         except Exception:
@@ -31121,6 +31887,56 @@ These prompts override the normal reused Own Storymode prompts for the video sta
             except Exception:
                 pass
 
+    def _history_project_queued(self, folder):
+        target = Path(folder).resolve()
+        return any(item.get("out_dir") and Path(item["out_dir"]).resolve() == target
+                   for item in self._scan_for_external_queue_items())
+
+    def _review_saved_media(self, job, folder, manifest_path, manifest, images, clips):
+        """Review in place. Only an explicit Continue can submit the pipeline."""
+        paths = manifest.get("paths") or {}
+        queued = bool(self._use_framevision_queue)
+        label = "Queue remaining pipeline" if queued else "Continue pipeline"
+        show_images = images and not clips
+        if images and clips:
+            choice = QMessageBox(self)
+            choice.setWindowTitle("Review project")
+            choice.setText("Which results do you want to open?")
+            video = choice.addButton("Review clips", QMessageBox.AcceptRole)
+            pictures = choice.addButton("Review images", QMessageBox.ActionRole)
+            choice.addButton(QMessageBox.Cancel)
+            choice.setDefaultButton(video)
+            choice.exec()
+            if choice.clickedButton() not in (video, pictures):
+                return False
+            show_images = choice.clickedButton() == pictures
+
+        job.encoding.pop("framevision_queue_worker_run", None)
+        while True:
+            payload = dict(job_id=job.job_id, output_dir=folder, manifest_path=manifest_path,
+                           clips_dir=paths.get("clips_dir") or os.path.join(folder, "clips"),
+                           images_dir=paths.get("images_dir") or os.path.join(folder, "images"),
+                           shots_path=paths.get("shots_json") or os.path.join(folder, "story", "shots.json"),
+                           history_review=True,
+                           history_next="Review clips" if show_images and clips else label)
+            task = _HistoryRecreate(job, folder, self, payload)
+            dialog = (ImageReviewDialog if show_images else ClipReviewDialog)(self, worker=task, payload=payload)
+            task.dialog = dialog
+            dialog.btn_cancel_job.setText("Exit")
+            dialog.btn_cancel_job.show()
+            dialog._sync_queue_guard()
+            try:
+                dialog.exec()
+            finally:
+                task.dialog = None
+                dialog.deleteLater()
+            if not task.proceed:
+                return False
+            if show_images and clips:
+                show_images = False
+                continue
+            return True
+
     @Slot()
     def _res_resume(self) -> None:
         if self._review_gpu_actions_blocked():
@@ -31161,8 +31977,9 @@ These prompts override the normal reused Own Storymode prompts for the video sta
             QMessageBox.warning(self, "Cannot resume", f"Failed to read job.json:\n{e}")
             return
 
-        # Done jobs keep the existing behavior.
-        # Partial / failed jobs can optionally open the existing image + clip review popups first.
+        if self._is_planner_busy() or self._history_project_queued(job_dir):
+            QMessageBox.information(self, "Planner", "This project is queued or Planner is busy. Wait for it to finish before editing.")
+            return
         try:
             manifest = _safe_read_json(manifest_path) or {} if (manifest_path and os.path.exists(manifest_path)) else {}
         except Exception:
@@ -31259,11 +32076,6 @@ These prompts override the normal reused Own Storymode prompts for the video sta
             pass
 
         try:
-            status = str(self._derive_job_status(str(job_dir), manifest) or '').strip().lower()
-        except Exception:
-            status = ""
-
-        try:
             enc = dict(getattr(job, "encoding", {}) or {})
         except Exception:
             enc = {}
@@ -31291,32 +32103,32 @@ These prompts override the normal reused Own Storymode prompts for the video sta
             _have_existing_images = False
             _have_existing_clips = False
 
+        enc.pop("planner_resume_pre_review_images_done", None)
+        job.encoding = enc
+        note = f"Resuming in-place: {os.path.basename(job_dir)}"
         if _have_existing_images or _have_existing_clips:
             try:
-                _job_state = "is partial or failed" if status in ("partial", "failed") else "already has existing results"
-                msg = (
-                    f"This job {_job_state}.\n\n"
-                    "Do you want to open the review popups first?\n\n"
-                    "Yes = review existing images first, then existing clips, before resume continues.\n"
-                    "No = resume normally.\n"
-                    "Cancel = do nothing."
-                )
-                ans = QMessageBox.question(
-                    self,
-                    "Resume job",
-                    msg,
-                    QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel,
-                    QMessageBox.Yes,
-                )
-                if ans == QMessageBox.Cancel:
-                    return
-                if ans == QMessageBox.Yes:
-                    enc["planner_resume_review_existing"] = True
-            except Exception:
-                pass
-
-        job.encoding = enc
-        self._run_job(job, job_dir, resume_note=f"Resuming in-place: {os.path.basename(job_dir)}")
+                proceed = self._review_saved_media(job, job_dir, manifest_path, manifest,
+                                                   _have_existing_images, _have_existing_clips)
+            except Exception as exc:
+                QMessageBox.warning(self, "Review failed", str(exc))
+                return
+            if not proceed:
+                return
+            enc["allow_edit_while_running"] = False
+        else:
+            action = "Queue this project" if self._use_framevision_queue else "Resume this project"
+            if QMessageBox.question(self, "Resume", f"No reviewable media found. {action} now?",
+                                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                return
+        if self._review_gpu_actions_blocked() or self._is_planner_busy() or self._history_project_queued(job_dir):
+            QMessageBox.information(self, "Planner", "A job is already active. No pipeline was started.")
+            return
+        if self._use_framevision_queue:
+            self._enqueue_framevision_planner_job(job, job_dir, resume_note=note)
+        else:
+            enc.pop("framevision_queue_worker_run", None)
+            self._run_job(job, job_dir, resume_note=note)
 
     def _res_remove_folder(self) -> None:
         paths = self._get_selected_result_paths()
@@ -32341,14 +33153,8 @@ These prompts override the normal reused Own Storymode prompts for the video sta
                 self.spin_lipsync_tail.setEnabled(uploaded_audio_driven)
             if hasattr(self, "lbl_lipsync_tail"):
                 self.lbl_lipsync_tail.setEnabled(uploaded_audio_driven)
-            if hasattr(self, "sld_duration"):
-                self.sld_duration.setEnabled(not uploaded_audio_driven)
-            if hasattr(self, "spin_duration"):
-                self.spin_duration.setEnabled(not uploaded_audio_driven)
-            if hasattr(self, "lbl_duration_title"):
-                self.lbl_duration_title.setText("Duration (audio-driven)" if uploaded_audio_driven else "Approx duration")
-            if hasattr(self, "lbl_duration"):
-                self.lbl_duration.setText("WAV + tail" if uploaded_audio_driven else _duration_label(int(self._current_duration_seconds())))
+            self._uploaded_audio_driven = uploaded_audio_driven
+            self._sync_track_duration()
         except Exception:
             pass
 
@@ -32874,6 +33680,110 @@ These prompts override the normal reused Own Storymode prompts for the video sta
             'own_llama_template_value': str(item[1] or ''),
             'own_llama_top_p': 0.9,
         }
+
+    def _q4_music_brief_available(self):
+        if not (getattr(self, "chk_q4_story", None) and self.chk_q4_story.isChecked()
+                and self._is_minimax_h3_video_model_selected()):
+            return False
+        if self.rad_music_ace15.isChecked():
+            return bool(self.chk_ace15_lyrics.isChecked() and self.txt_ace15_lyrics.toPlainText().strip())
+        return bool(self.rad_music_file.isChecked() and os.path.isfile(getattr(self, "_music_file_path", "") or ""))
+
+    def _refresh_q4_model(self, *_):
+        if not self.chk_q4_story.isChecked() or getattr(self, "_q4_installing", False):
+            return
+        try:
+            path = _planner_q4_model(self._own_llama_ui_payload())
+            mag = _planner_q4_mag()
+            backend = "Magnitude preferred" if mag and mag.find_cli() else "llama.cpp"
+            self.lbl_q4_model.setText(f"{Path(path).name} · {backend}")
+            self.lbl_q4_model.setToolTip(path)
+            return path
+        except ValueError as exc:
+            self.lbl_q4_model.setText(str(exc))
+            self.lbl_q4_model.setToolTip("")
+
+    def _q4_clicked(self, on):
+        if not on:
+            self._q4_declined = False
+            return
+        if not self._refresh_q4_model():
+            QMessageBox.warning(self, "Qwen4", self.lbl_q4_model.text())
+            return
+        self._offer_q4_magnitude()
+
+    def _offer_q4_magnitude(self):
+        if getattr(self, "_q4_installing", False):
+            return False
+        mag = _planner_q4_mag()
+        if not mag or mag.find_cli() or getattr(self, "_q4_declined", False) or os.name != "nt":
+            return True
+        answer = QMessageBox.question(self, "Install Magnitude?",
+            "Magnitude can speed up Qwen4 prompt writing and review on supported systems. Install it now?\n\n"
+            "The official installer adds Magnitude to your Windows user profile and PATH. "
+            "Choose No to use llama.cpp instead.", QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if answer != QMessageBox.Yes:
+            self._q4_declined = True
+            return True
+        # The GUI alone can authorize installation. Saved jobs never install software.
+        import threading
+        self._q4_installing = True
+        self.lbl_q4_model.setText("Installing Magnitude…")
+        self._refresh_header_actions()
+        result = queue.Queue()
+        def install():
+            try:
+                mag.Runtime(_root(), lambda msg: None).ensure_installed(True)
+                result.put("")
+            except Exception as exc:
+                result.put(str(exc) or "Installation failed")
+        threading.Thread(target=install, name="PlannerMagnitudeInstall", daemon=True).start()
+        self._q4_install_timer = QTimer(self)
+        def finish():
+            try:
+                error = result.get_nowait()
+            except queue.Empty:
+                return
+            self._q4_install_timer.stop()
+            self._q4_install_timer.deleteLater()
+            self._q4_installing = False
+            self._refresh_q4_model()
+            self._refresh_header_actions()
+            if error:
+                self._q4_declined = True
+                QMessageBox.warning(self, "Magnitude installation failed",
+                    error + "\n\nYou can still use Qwen4 with llama.cpp if available.")
+            else:
+                QMessageBox.information(self, "Magnitude installed", "Magnitude is ready. Press Generate to start.")
+        self._q4_install_timer.timeout.connect(finish)
+        self._q4_install_timer.start(300)
+        return False
+
+    def _q4_preflight(self, job):
+        if not job.encoding.get("q4_story"):
+            return True
+        if not Path(job.encoding["q4_model"]).is_file():
+            QMessageBox.warning(self, "Qwen4", "Qwen4 is missing. Select a downloaded model in LLM Chat.")
+            return False
+        if not self._offer_q4_magnitude():
+            return False
+        mag = _planner_q4_mag()
+        if not (mag and mag.find_cli()) and not _planner_q4_runner(job.encoding):
+            QMessageBox.warning(self, "Qwen4", "Select llama-server in LLM Chat → Settings or install Magnitude.")
+            return False
+        return True
+
+    def _toggle_q4_story(self, on):
+        if on:
+            for option in (self.chk_own_storyline, self.chk_alternative_storymode, self.chk_create_ref_sheets):
+                option.setChecked(False)
+            self._refresh_q4_model()
+        self._sync_minimax_h3_controls_visibility()
+        self._refresh_header_actions()
+        self._sync_ltx23_end_images_visibility()
+        settings = _load_planner_settings()
+        settings["q4_story"] = bool(on)
+        _save_planner_settings(settings)
 
     def _on_toggle_own_llama(self, on: bool) -> None:
         try:
@@ -33447,36 +34357,54 @@ These prompts override the normal reused Own Storymode prompts for the video sta
         except Exception:
             pass
 
-    def _queue_dir_has_live_jobs(self, folder: str) -> bool:
-        try:
-            d = pathlib.Path(str(folder or '')).resolve()
-            if not d.exists() or not d.is_dir():
-                return False
-            skip_tiny_stale_running = (d.name.lower() == 'running')
-            for p in d.iterdir():
-                try:
-                    if not p.is_file():
-                        continue
-                    name = p.name.lower()
-                    if name.endswith(('.tmp', '.cancel', '.lock')):
-                        continue
-                    if p.suffix.lower() in ('.json', '.job') or name.endswith('.txt'):
-                        # The worker can leave tiny completed/placeholder files behind in
-                        # jobs/running.  Those stale markers should not keep Planner's
-                        # VRAM-heavy review/resume guard locked forever.  Real active
-                        # running job JSON files are larger than this while they run.
-                        if skip_tiny_stale_running:
-                            try:
-                                if int(p.stat().st_size) < 1024:
-                                    continue
-                            except Exception:
-                                pass
-                        return True
-                except Exception:
+    def _fv_live_jobs(self, folder, planner_only=False):
+        """Use worker job records, never progress files or project history."""
+        folder = Path(folder)
+        running = folder.name.lower() == "running"
+        for path in folder.glob("*.json"):
+            name = path.name.lower()
+            if name.startswith("_") or name.endswith((".progress.json", ".meta.json")):
+                continue
+            if not path.is_file():
+                continue
+            # job_helper names pending jobs <id>_<type>.json. Avoid loading
+            # unrelated batch payloads every time the footer refreshes.
+            if planner_only and not running and "_" in name and not any(
+                    key in name for key in ("planner", "tools_ffmpeg")):
+                continue
+            try:
+                job = json.loads(path.read_text(encoding="utf-8-sig"))
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError) as error:
+                # The worker rewrites JSON in place. Guard briefly during a
+                # partial write, but do not count old corrupt placeholders.
+                if running and not planner_only:
+                    try:
+                        if isinstance(error, OSError) or time.time() - path.stat().st_mtime < 10:
+                            yield path, {}
+                    except FileNotFoundError:
+                        pass
+                continue
+            if not isinstance(job, dict) or not job.get("type"):
+                continue
+            if running:
+                status = str(job.get("status", "")).strip().lower()
+                if job.get("finished_at") or status in {
+                        "done", "finished", "completed", "failed", "cancelled", "canceled"}:
                     continue
-        except Exception:
-            pass
-        return False
+                try:
+                    pid = int(job.get("worker_pid") or 0)
+                    if pid > 0:
+                        import psutil
+                        if not psutil.pid_exists(pid):
+                            continue
+                except (ImportError, ValueError, TypeError, OSError, OverflowError):
+                    pass
+            yield path, job
+
+    def _queue_dir_has_live_jobs(self, folder: str) -> bool:
+        return any(self._fv_live_jobs(folder))
 
     def _framevision_queue_has_active_job(self, include_pending: bool = False) -> bool:
         """Return True when the global FrameVision queue is actively holding work.
@@ -33525,7 +34453,12 @@ These prompts override the normal reused Own Storymode prompts for the video sta
         # on direct asset signals, on explicit toggle/queue events, or through
         # the guarded queue poll below.
         try:
+            self._check_planner_music()
+        except (OSError, ValueError, KeyError):
+            pass
+        try:
             self._sync_queue_sensitive_controls()
+            self._refresh_external_header()
         except Exception:
             pass
 
@@ -33676,7 +34609,8 @@ These prompts override the normal reused Own Storymode prompts for the video sta
             pass
         try:
             if hasattr(self, "end_image_targets_group") and self.end_image_targets_group is not None:
-                self.end_image_targets_group.setVisible(bool(visible))
+                self.end_image_targets_group.setVisible(bool(visible) or (
+                    self._is_minimax_h3_video_model_selected() and self.chk_q4_story.isChecked()))
         except Exception:
             pass
 
@@ -33798,6 +34732,9 @@ These prompts override the normal reused Own Storymode prompts for the video sta
             visible = bool(self._is_minimax_h3_video_model_selected())
         except Exception:
             visible = False
+        if hasattr(self, "chk_q4_story"):
+            self.chk_q4_story.setVisible(visible)
+            self.lbl_q4_model.setVisible(visible and self.chk_q4_story.isChecked())
         for _name in (
             "chk_create_ref_sheets",
             "lbl_minimax_h3_clip_length", "minimax_h3_clip_length_row",
@@ -34360,11 +35297,83 @@ These prompts override the normal reused Own Storymode prompts for the video sta
         except Exception:
             pass
 
+    def _set_planner_music_file(self, fn, seconds):
+        self._music_file_path = str(fn)
+        self._music_seconds = seconds
+        self.chk_overrule_track.setChecked(False)
+        self.lbl_music_file.setText(os.path.basename(fn))
+        self.lbl_music_file.setToolTip(str(fn))
+        self.rad_music_file.setChecked(True)
+        self._sync_music_source_ui()
+        self._refresh_header_actions()
+
+    def _sync_track_duration(self, *_):
+        if not hasattr(self, "chk_overrule_track"):
+            return
+        narration = getattr(self, "_uploaded_audio_driven", False)
+        full = getattr(self, "_music_seconds", 0) if (
+            getattr(self, "rad_music_file", None) and self.rad_music_file.isChecked()
+            and getattr(self, "_music_file_path", "")) else 0
+        active = bool(full and not narration)
+        override = active and self.chk_overrule_track.isChecked()
+        self.chk_overrule_track.setEnabled(active)
+        was_active = getattr(self, "_duration_track_active", False)
+        if active and not was_active:
+            self._manual_seconds = self._current_duration_seconds()
+        if active:
+            cap = max(1, int(full) if override else round(full))
+            value = min(cap, getattr(self, "_manual_seconds", 15)) if override else cap
+        else:
+            self._duration_track_active = False
+            cap = self._duration_cap_seconds()
+            value = self._current_duration_seconds()
+            if was_active:
+                value = self._manual_seconds
+        self._duration_track_active = active
+        for control in (self.sld_duration, self.spin_duration):
+            old = control.blockSignals(True)
+            control.setRange(1 if active else 5, cap)
+            control.setValue(value)
+            control.blockSignals(old)
+            control.setEnabled(not narration and (not active or override))
+        self.lbl_duration_title.setText("Duration (audio-driven)" if narration else
+            "Track duration" if active and not override else "First" if override else "Approx duration")
+        label = _duration_label(self._current_duration_seconds())
+        if active and not override and abs(full - round(full)) >= 0.001:
+            label = f"{int(full // 60)}m {full % 60:06.3f}s"
+        self.lbl_duration.setText("WAV + tail" if narration else label)
+        self.chk_overrule_track.setToolTip(
+            f"Full track {full:.2f} s. Use only the opening section." if active else
+            "Available once a music track has been loaded or generated.")
+
+    def _watch_planner_music(self, job, out_dir):
+        self._pending_music_result = None
+        if job.music_mode == "ace15" and self.rad_music_ace15.isChecked():
+            self._pending_music_result = (Path(out_dir) / "manifest.json", int(job.encoding.get("ace_requested_seconds") or job.approx_duration_sec),
+                                          self.cmb_ace15_preset.currentIndex(), self.txt_ace15_lyrics.toPlainText())
+
+    def _check_planner_music(self):
+        pending = getattr(self, "_pending_music_result", None)
+        if not pending:
+            return
+        path, duration, preset, lyrics = pending
+        if (not self.rad_music_ace15.isChecked() or duration != self._current_duration_seconds()
+                or preset != self.cmb_ace15_preset.currentIndex() or lyrics != self.txt_ace15_lyrics.toPlainText()):
+            self._pending_music_result = None
+            return
+        if path.is_file():
+            info = (_safe_read_json(str(path)) or {}).get("track_timing") or {}
+            if info.get("source") == "ace15" and os.path.isfile(info["original"]):
+                self._pending_music_result = None
+                self._set_planner_music_file(info["original"], float(info["full_seconds"]))
+
     def _duration_cap_seconds(self) -> int:
         try:
             is_ace15 = bool(getattr(self, "rad_music_ace15", None) and self.rad_music_ace15.isChecked())
         except Exception:
             is_ace15 = False
+        if getattr(self, "_duration_track_active", False):
+            return max(1, round(self._music_seconds))
         return 480 if is_ace15 else 1800
 
     def _current_duration_seconds(self) -> int:
@@ -34379,6 +35388,8 @@ These prompts override the normal reused Own Storymode prompts for the video sta
             return 15
 
     def _on_duration_slider_changed(self, value: int) -> None:
+        if getattr(self, "_duration_track_active", False) and self.chk_overrule_track.isChecked():
+            self._manual_seconds = int(value)
         try:
             cap = int(self._duration_cap_seconds())
         except Exception:
@@ -34405,6 +35416,8 @@ These prompts override the normal reused Own Storymode prompts for the video sta
             pass
 
     def _on_duration_spin_changed(self, value: int) -> None:
+        if getattr(self, "_duration_track_active", False) and self.chk_overrule_track.isChecked():
+            self._manual_seconds = int(value)
         try:
             cap = int(self._duration_cap_seconds())
         except Exception:
@@ -34429,56 +35442,6 @@ These prompts override the normal reused Own Storymode prompts for the video sta
             self.lbl_duration.setText(_duration_label(int(v)))
         except Exception:
             pass
-
-    def _apply_duration_cap_guard(self, notify: bool = False) -> None:
-        try:
-            prev_cap = int(getattr(self, "_last_duration_cap_seconds", 1800) or 1800)
-        except Exception:
-            prev_cap = 1800
-        try:
-            cap = int(self._duration_cap_seconds())
-        except Exception:
-            cap = 1800
-        try:
-            self._last_duration_cap_seconds = int(cap)
-        except Exception:
-            pass
-        try:
-            self.sld_duration.setMaximum(cap)
-        except Exception:
-            pass
-        try:
-            if hasattr(self, "spin_duration"):
-                self.spin_duration.setMaximum(cap)
-        except Exception:
-            pass
-
-        try:
-            cur = int(self._current_duration_seconds())
-        except Exception:
-            cur = cap
-        clamped = max(5, min(int(cur), int(cap)))
-
-        try:
-            self.sld_duration.blockSignals(True)
-            self.sld_duration.setValue(clamped)
-            self.sld_duration.blockSignals(False)
-        except Exception:
-            pass
-        try:
-            if hasattr(self, "spin_duration"):
-                self.spin_duration.blockSignals(True)
-                self.spin_duration.setValue(clamped)
-                self.spin_duration.blockSignals(False)
-        except Exception:
-            pass
-        try:
-            self.lbl_duration.setText(_duration_label(int(clamped)))
-        except Exception:
-            pass
-
-        if notify and cap == 480 and prev_cap != 480:
-            self._show_timed_notification("Maximum duration set to 8 minutes for Ace Step maximum allowed time limit", 5000)
 
     def _sync_music_source_ui(self) -> None:
         """Enable/disable widgets depending on selected music source.
@@ -34540,7 +35503,11 @@ These prompts override the normal reused Own Storymode prompts for the video sta
                 pass
 
         try:
-            self._apply_duration_cap_guard(notify=bool(is_ace15))
+            was_active = getattr(self, "_duration_track_active", False)
+            would_clamp = is_ace15 and not was_active and self._current_duration_seconds() > 480
+            self._sync_track_duration()
+            if would_clamp:
+                self._show_timed_notification("ACE Step supports up to 8 minutes.", 5000)
         except Exception:
             pass
 
@@ -34928,23 +35895,15 @@ These prompts override the normal reused Own Storymode prompts for the video sta
         if not fn:
             return
         try:
-            self._music_file_path = str(fn)
-        except Exception:
-            pass
-        try:
-            if hasattr(self, "lbl_music_file"):
-                self.lbl_music_file.setText(os.path.basename(fn) if fn else "No file selected")
-                self.lbl_music_file.setToolTip(fn)
-        except Exception:
-            pass
-        try:
-            if hasattr(self, "rad_music_file"):
-                self.rad_music_file.setChecked(True)
-        except Exception:
-            pass
-        self._sync_music_source_ui()
+            seconds = _planner_track_seconds(fn)
+        except Exception as exc:
+            QMessageBox.warning(self, "Cannot read music duration", str(exc))
+            return
+        self._set_planner_music_file(fn, seconds)
 
     def _clear_music_file(self) -> None:
+        self.chk_overrule_track.setChecked(False)
+        self._music_seconds = 0
         try:
             self._music_file_path = ""
         except Exception:
@@ -34956,6 +35915,7 @@ These prompts override the normal reused Own Storymode prompts for the video sta
         except Exception:
             pass
         self._sync_music_source_ui()
+        self._refresh_header_actions()
 
 
 
@@ -35071,7 +36031,7 @@ These prompts override the normal reused Own Storymode prompts for the video sta
         # Ready-made music file (if present)
         try:
             p = str(getattr(self, "_music_file_path", "") or '').strip()
-            if p:
+            if p and self.rad_music_file.isChecked():
                 out["music"].append(p)
         except Exception:
             pass
@@ -35112,6 +36072,8 @@ These prompts override the normal reused Own Storymode prompts for the video sta
             own_story = bool(getattr(self, "chk_own_storyline", None) and self.chk_own_storyline.isChecked())
         except Exception:
             own_story = False
+        if not prompt and not own_story and self._q4_music_brief_available():
+            prompt = "Create a music video inspired by the lyrics and mood of the track."
         if not prompt and not own_story:
             raise ValueError("Prompt is empty.")
         # Own storymode does not require an extra prompt; keep a small placeholder for titles/folders.
@@ -35337,7 +36299,19 @@ These prompts override the normal reused Own Storymode prompts for the video sta
             enc.update(self._own_llama_ui_payload())
         except Exception:
             pass
+        if self._is_minimax_h3_video_model_selected() and self.chk_q4_story.isChecked():
+            if music_mode != "file":
+                attachments["music"] = []
+            enc.update(q4_story=True, q4_model=_planner_q4_model(enc),
+                       own_storyline_enabled=False, alternative_storymode=False,
+                       create_ref_sheets_enabled=False)
+            enc["own_llama_runner_path"] = _planner_q4_runner(enc)
 
+
+        if music_mode == "ace15":
+            enc["ace_requested_seconds"] = self._current_duration_seconds()
+        enc["overrule_track_duration"] = bool(music_mode == "file" and getattr(self, "_duration_track_active", False)
+                                                and self.chk_overrule_track.isChecked())
         # Shared H3 Prompt Builder genre/visual preset. Keep the large lock text out
         # of Extra info and out of the story-writing prompts. Store both the selected
         # name and deterministic wrappers in the job so resume/queue runs are stable.
@@ -36098,10 +37072,10 @@ These prompts override the normal reused Own Storymode prompts for the video sta
         except Exception:
             own_story_enabled = False
 
-        prompt_ok = bool(prompt_text_ok or own_story_enabled)
+        prompt_ok = bool(prompt_text_ok or own_story_enabled or self._q4_music_brief_available())
 
         # Allow queuing new jobs while one is running.
-        can_generate = prompt_ok and (not bool(ui_block))
+        can_generate = prompt_ok and (not bool(ui_block)) and not getattr(self, "_q4_installing", False)
         try:
             self.btn_generate.setEnabled(bool(can_generate))
         except Exception:
@@ -36118,7 +37092,8 @@ These prompts override the normal reused Own Storymode prompts for the video sta
             pass
 
         try:
-            self.btn_cancel.setEnabled(bool(running))
+            target = getattr(self, "_queued_cancel_path", None)
+            self.btn_cancel.setEnabled(bool(running) or bool(target and not Path(target + ".cancel").exists()))
         except Exception:
             pass
 
@@ -36206,7 +37181,7 @@ These prompts override the normal reused Own Storymode prompts for the video sta
         try:
             if self._worker and self._worker.isRunning():
                 job = self._build_job()
-                if not self._preflight_lipsync_before_generate(job):
+                if not self._q4_preflight(job) or not self._preflight_lipsync_before_generate(job):
                     return
                 output_base = (self.out_dir_edit.text() or '').strip() or self._default_out_dir()
                 output_base = _abspath_from_root(output_base)
@@ -36225,7 +37200,7 @@ These prompts override the normal reused Own Storymode prompts for the video sta
             QMessageBox.warning(self, "Cannot start", str(e))
             return
 
-        if not self._preflight_lipsync_before_generate(job):
+        if not self._q4_preflight(job) or not self._preflight_lipsync_before_generate(job):
             return
 
         try:
@@ -37080,255 +38055,59 @@ These prompts override the normal reused Own Storymode prompts for the video sta
         except Exception:
             pass
 
-    def _scan_for_external_running(self) -> Optional[dict]:
-        """Best-effort recovery if state file is missing/corrupt.
-        Detect an FV 'queue lock' job by looking for a Planner project folder that has
-        _planner_lock_job.txt but no _planner_done.flag yet.
-        """
-        # Standalone mode: do not attempt to recover/guard against FrameVision queue locks.
-        try:
-            if not bool(getattr(self, "_use_framevision_queue", True)):
-                return None
-        except Exception:
-            pass
-        # Prefer syncing against the FrameVision queue folders using the lock file metadata.
-        try:
-            best = self._external_best_active()
-            if best:
-                return best
-        except Exception:
-            pass
-
-        try:
-            base = _root() / "output" / "planner"
-            if not base.exists():
-                return None
-            best = None
-            best_m = 0.0
-            for p in base.iterdir():
-                try:
-                    if not p.is_dir():
-                        continue
-                    lock_txt = p / "_planner_lock_job.txt"
-                    done_flag = p / "_planner_done.flag"
-                    if lock_txt.exists() and (not done_flag.exists()):
-                        mt = float(p.stat().st_mtime)
-                        if mt > best_m:
-                            best_m = mt
-                            best = {
-                                "out_dir": str(p.resolve()),
-                                "done_flag": str(done_flag.resolve()),
-                                "active_flag": str((p / "_planner_active.flag").resolve()),
-                            }
-                except Exception:
-                    continue
-            return best
-        except Exception:
-            return None
-
-
-    def _fv_guess_queue_dirs(self, pending_dir: str) -> dict:
-        """Given the FrameVision 'pending' folder, try to infer sibling dirs for running/finished."""
-        out = {}
-        try:
-            p = pathlib.Path(str(pending_dir)).resolve()
-            out["pending"] = str(p)
-            base = p.parent
-            # Common sibling names used across versions.
-            for name in ("running", "run", "active"):
-                d = base / name
-                if d.exists():
-                    out["running"] = str(d)
-                    break
-            for name in ("finished", "done", "complete", "completed", "finished_jobs"):
-                d = base / name
-                if d.exists():
-                    out["finished"] = str(d)
-                    break
-            for name in ("failed", "fail", "error", "errors"):
-                d = base / name
-                if d.exists():
-                    out["failed"] = str(d)
-                    break
-            # Fallbacks even if they don't exist yet.
-            out.setdefault("running", str(base / "running"))
-            out.setdefault("finished", str(base / "done"))
-            out.setdefault("failed", str(base / "failed"))
-        except Exception:
-            pass
-        return out
-
-    def _fv_job_marker_exists(self, folder: str, job_id: str) -> bool:
-        """Best-effort check whether a given job_id is represented in a queue folder."""
-        try:
-            if not folder or not job_id:
-                return False
-            d = pathlib.Path(folder)
-            if not d.exists():
-                return False
-            # Fast-path common file/folder patterns.
-            candidates = [
-                d / f"{job_id}.json",
-                d / f"{job_id}.txt",
-                d / f"{job_id}",
-            ]
-            for c in candidates:
-                if c.exists():
-                    return True
-            # Controlled glob fallback (avoid expensive recursive scans).
-            for pat in (f"{job_id}.*", f"*{job_id}*.json", f"*{job_id}*"):
-                for _ in d.glob(pat):
-                    return True
-            return False
-        except Exception:
-            return False
-
-    def _parse_planner_lock_file(self, lock_path: str) -> dict:
-        out = {}
-        try:
-            with open(lock_path, "r", encoding="utf-8") as f:
-                for line in f.read().splitlines():
-                    if "=" in line:
-                        k, v = line.split("=", 1)
-                        out[str(k).strip()] = str(v).strip()
-        except Exception:
-            pass
-        return out
-
     def _scan_for_external_queue_items(self) -> list:
-        """Scan Planner output folders for jobs enqueued into the FrameVision queue.
-        Supports both the old _planner_lock_job.txt fake-lock marker and the new
-        _planner_queue_job.txt real worker-job marker.
-        Returns a list of dicts with status: pending/running/finished/failed/unknown.
-        """
-        items = []
-        try:
-            if not bool(getattr(self, "_use_framevision_queue", True)):
-                return items
-        except Exception:
-            pass
-        try:
-            base = _root() / "output" / "planner"
-            if not base.exists():
-                return items
-            for p in base.iterdir():
-                try:
-                    if not p.is_dir():
+        if not getattr(self, "_use_framevision_queue", True):
+            return []
+        items = {}
+        for state in ("pending", "running"):
+            for path, job in self._fv_live_jobs(_root() / "jobs" / state, planner_only=True):
+                args = job.get("args")
+                args = args if isinstance(args, dict) else {}
+                flag = ""
+                if job["type"] == "tools_ffmpeg" and args.get("done_flag"):
+                    flag = str(args["done_flag"])
+                    if Path(flag).name != "_planner_done.flag" or os.path.exists(flag):
                         continue
-                    queue_txt = p / "_planner_queue_job.txt"
-                    lock_txt = p / "_planner_lock_job.txt"
-                    done_flag = p / "_planner_done.flag"
-
-                    if queue_txt.exists():
-                        info = self._parse_planner_lock_file(str(queue_txt))
-                        job_id = info.get("fv_job_id", "") or info.get("job_id", "") or info.get("planner_job_id", "")
-                        pending_dir = info.get("pending_dir", "")
-                        qdirs = self._fv_guess_queue_dirs(pending_dir)
-                        if self._fv_job_marker_exists(qdirs.get("running", ""), job_id):
-                            status = "running"
-                        elif self._fv_job_marker_exists(qdirs.get("pending", ""), job_id):
-                            status = "pending"
-                        elif self._fv_job_marker_exists(qdirs.get("finished", ""), job_id):
-                            status = "finished"
-                        elif self._fv_job_marker_exists(qdirs.get("failed", ""), job_id):
-                            status = "failed"
-                        else:
-                            status = "unknown"
-                            # If the final output exists, do not keep counting this forever.
-                            try:
-                                man = p / "manifest.json"
-                                if man.exists():
-                                    data = json.loads(man.read_text(encoding="utf-8", errors="replace"))
-                                    fv = str((data.get("paths") or {}).get("final_video") or data.get("final_video") or '')
-                                    if fv and os.path.isfile(fv):
-                                        status = "finished"
-                            except Exception:
-                                pass
-                        items.append({
-                            "out_dir": str(p.resolve()),
-                            "job_id": job_id,
-                            "pending_dir": pending_dir,
-                            "done_flag": "",
-                            "status": status,
-                            "mtime": float(p.stat().st_mtime) if p.exists() else 0.0,
-                        })
-                        continue
-
-                    if not lock_txt.exists():
-                        continue
-                    info = self._parse_planner_lock_file(str(lock_txt))
-                    job_id = info.get("job_id", "")
-                    pending_dir = info.get("pending_dir", "")
-                    df = info.get("done_flag", "") or str(done_flag)
-                    if df and os.path.exists(df):
-                        status = "finished"
-                    elif done_flag.exists():
-                        status = "finished"
-                    else:
-                        qdirs = self._fv_guess_queue_dirs(pending_dir)
-                        if self._fv_job_marker_exists(qdirs.get("running", ""), job_id):
-                            status = "running"
-                        elif self._fv_job_marker_exists(qdirs.get("pending", ""), job_id):
-                            status = "pending"
-                        elif self._fv_job_marker_exists(qdirs.get("finished", ""), job_id):
-                            status = "finished"
-                        elif self._fv_job_marker_exists(qdirs.get("failed", ""), job_id):
-                            status = "failed"
-                        else:
-                            status = "unknown"
-                    items.append({
-                        "out_dir": str(p.resolve()),
-                        "job_id": job_id,
-                        "pending_dir": pending_dir,
-                        "done_flag": df,
-                        "status": status,
-                        "mtime": float(p.stat().st_mtime) if p.exists() else 0.0,
-                    })
-                except Exception:
+                elif job["type"] != "planner_generate":
                     continue
-        except Exception:
-            pass
-        return items
+                # A pending file can move to running during this scan.
+                items[path.name] = dict(status=state, done_flag=flag, path=str(path),
+                                        out_dir=str(job.get("out_dir") or args.get("out_dir") or ""),
+                                        job_id=str(job.get("id") or path.stem))
+        return list(items.values())
 
     def _external_queue_count(self) -> int:
-        """Count external Planner-lock jobs that are still pending/running/unknown in the FV queue."""
-        try:
-            items = self._scan_for_external_queue_items() or []
-            n = 0
-            for it in items:
-                st = str(it.get("status") or '')
-                if st in ("pending", "running", "unknown"):
-                    n += 1
-            return int(n)
-        except Exception:
-            return 0
+        return len(self._scan_for_external_queue_items())
 
-    def _external_best_active(self) -> Optional[dict]:
-        """Pick the most recent external active item to display as a recovered run state."""
-        try:
-            items = self._scan_for_external_queue_items() or []
-            best = None
-            best_m = 0.0
-            for it in items:
-                st = str(it.get("status") or '')
-                if st in ("pending", "running", "unknown"):
-                    mt = float(it.get("mtime") or 0.0)
-                    # Only old queue-lock jobs have a done_flag and need a recovered
-                    # running guard. Real planner_generate jobs are owned by worker.py and
-                    # are counted through the queue folders instead of blocking this tab.
-                    if not str(it.get("done_flag") or ''):
-                        continue
-                    if mt > best_m:
-                        best_m = mt
-                        out_dir = str(it.get("out_dir") or '')
-                        best = {
-                            "out_dir": out_dir,
-                            "done_flag": str(it.get("done_flag") or ''),
-                            "active_flag": str((pathlib.Path(out_dir) / "_planner_active.flag").resolve()),
-                        }
-            return best
-        except Exception:
-            return None
+    def _scan_for_external_running(self) -> Optional[dict]:
+        # Only a live legacy lock can recover an in-process run.
+        for item in reversed(self._scan_for_external_queue_items()):
+            if item["done_flag"]:
+                return item
+        return None
+
+    def _refresh_external_header(self):
+        if getattr(self, "_running", False) or self._is_planner_busy():
+            return
+        items = self._scan_for_external_queue_items()
+        waiting = len(getattr(self, "_pending_jobs", []) or [])
+        waiting += sum(it["status"] == "pending" for it in items)
+        active = any(it["status"] == "running" for it in items)
+        live = [item for item in items if item["status"] == "running" and not item["done_flag"]]
+        self._queued_cancel_path = live[0]["path"] if len(live) == 1 else None
+        stopping = self._queued_cancel_path and Path(self._queued_cancel_path + ".cancel").exists()
+        if hasattr(self, "btn_cancel"):
+            self.btn_cancel.setEnabled(bool(self._queued_cancel_path and not stopping))
+        current = self.lbl_header_status.text()
+        if not active and not waiting and "queued:" not in current and self._header_mode != "running":
+            return
+        text = "Running in FrameVision Queue" if active else ("Waiting" if waiting else "Idle")
+        if stopping:
+            text = "Stopping Planner…"
+        if waiting:
+            text += f" — queued: {waiting}"
+        if current != text:
+            self._set_header_status(text, mode="running" if active else "idle")
 
     def _is_planner_busy(self) -> bool:
         # Busy if the in-process worker is running OR we recovered an external FV-locked run.
@@ -37386,10 +38165,11 @@ These prompts override the normal reused Own Storymode prompts for the video sta
             if not isinstance(info, dict):
                 return
             done_flag = str(info.get("done_flag") or '').strip()
-            if done_flag and os.path.exists(done_flag):
-                # External run finished; clear and continue with our queued jobs.
-                self._append_log("----")
-                self._append_log("[QUEUE] Recovered run finished (done flag detected).")
+            if getattr(self, "_worker", None) and self._worker.isRunning():
+                return
+            if not done_flag or os.path.exists(done_flag) or not any(
+                    it["done_flag"] == done_flag for it in self._scan_for_external_queue_items()):
+                self._append_log("[QUEUE] Recovered Planner job left the active queue.")
                 self._set_external_running(None)
                 try:
                     self._persist_running = None
@@ -37407,12 +38187,6 @@ These prompts override the normal reused Own Storymode prompts for the video sta
         # Load saved queue + running guard.
         state = self._load_planner_queue_state()
         pending_loaded = []
-        running = None
-
-        try:
-            running = state.get("running")
-        except Exception:
-            running = None
 
         # Restore pending jobs
         try:
@@ -37438,24 +38212,8 @@ These prompts override the normal reused Own Storymode prompts for the video sta
         except Exception:
             pass
 
-        # Validate running guard (if done_flag already exists, clear it)
-        ext = None
-        try:
-            if isinstance(running, dict):
-                done_flag = str(running.get("done_flag") or '')
-                if done_flag and os.path.exists(done_flag):
-                    running = None
-                else:
-                    ext = running
-        except Exception:
-            ext = None
-
-        if ext is None:
-            try:
-                if bool(getattr(self, "_use_framevision_queue", True)):
-                    ext = self._scan_for_external_running()
-            except Exception:
-                ext = None
+        # A saved guard can outlive cancellation or removal from the queue.
+        ext = self._scan_for_external_running()
 
         # Track for persistence + polling
         try:
@@ -37605,6 +38363,8 @@ These prompts override the normal reused Own Storymode prompts for the video sta
         except Exception:
             pass
         try:
+            if not resume_note:
+                self._watch_planner_music(job, out_dir)
             self._preview_reset_for_new_job(out_dir)
             self._preview_poll_from_last_output_dir(force=True)
         except Exception:
@@ -37795,6 +38555,8 @@ These prompts override the normal reused Own Storymode prompts for the video sta
 
 # Preview thumbs: reset immediately when a new job starts (prevents stale thumbs).
         try:
+            if not resume_note:
+                self._watch_planner_music(job, out_dir)
             self._preview_reset_for_new_job(out_dir)
         except Exception:
             pass
@@ -37890,6 +38652,16 @@ These prompts override the normal reused Own Storymode prompts for the video sta
                 pass
             self._set_header_status("Running: Cancelling…", mode="running")
             self._worker.request_stop()
+            return
+        target = getattr(self, "_queued_cancel_path", None)
+        if target:
+            try:
+                from helpers.queue_system import request_planner_stop
+                if request_planner_stop(Path(target)):
+                    self._append_log("Stopping the running Planner job…")
+                    self._refresh_external_header()
+            except Exception as exc:
+                QMessageBox.warning(self, "Could not cancel Planner", str(exc))
 
     @Slot(dict)
     def _on_finished(self, result: dict) -> None:
@@ -37956,13 +38728,15 @@ These prompts override the normal reused Own Storymode prompts for the video sta
     @Slot(str)
     def _on_failed(self, err: str) -> None:
         self._append_log("----")
-        self._append_log(f"FAILED: {err}")
+
 
         is_cancel = False
         try:
             is_cancel = ("cancel" in str(err).lower()) or ("aborted" in str(err).lower())
         except Exception:
             is_cancel = False
+
+        self._append_log("Cancelled." if is_cancel else f"FAILED: {err}")
 
         # If we used a queue lock, signal the worker that the planner run is finished.
         try:
@@ -38003,7 +38777,7 @@ These prompts override the normal reused Own Storymode prompts for the video sta
             pass
 
 
-        self._set_header_status("Done", mode="done")
+        self._set_header_status("Cancelled" if is_cancel else "Failed", mode="idle")
         self._set_running(False)
 
         # Don't scare the user with an error popup for a normal Cancel action.
@@ -38049,6 +38823,59 @@ These prompts override the normal reused Own Storymode prompts for the video sta
                 QMessageBox.information(self, "Output folder", out_dir)
         except Exception:
             QMessageBox.information(self, "Output folder", out_dir)
+
+class _HistoryRecreate(PipelineWorker):
+    """Reuse the pipeline's single-item renderers without starting its run loop."""
+    def __init__(self, job, folder, pane, payload):
+        super().__init__(job, folder)
+        self.pane = pane
+        self.payload = payload
+        self.dialog = None
+        self.proceed = False
+        self.finished.connect(self._deliver_result)
+        self.signals.log.connect(pane._append_log)
+
+    def post_review_command(self, cmd):
+        action = cmd.get("type")
+        if self.isRunning():
+            return
+        if action in ("continue", "cancel"):
+            self.proceed = action == "continue"
+            return
+        if action not in ("regen", "clip_regen"):
+            return
+        if self.pane._review_gpu_actions_blocked() or self.pane._is_planner_busy() or self.pane._history_project_queued(self.out_dir):
+            raise RuntimeError("Wait for the active job to finish before recreating.")
+        self.command = dict(cmd)
+        self.error = self.result_path = ""
+        self.dialog.on_regen_started(cmd["sid"])
+        self.start()
+
+    def run(self):
+        cmd, data = self.command, self.payload
+        self._pending_clip_backup = None
+        try:
+            kwargs = dict(sid=cmd["sid"], new_prompt=cmd.get("prompt"), seed_override=cmd.get("seed"),
+                          manifest_path=data["manifest_path"], images_dir=data["images_dir"])
+            if cmd["type"] == "clip_regen":
+                path = self._regen_one_clip(**kwargs, clips_dir=data["clips_dir"], shots_path=data["shots_path"])
+            else:
+                path = self._regen_one_image(**kwargs)
+            self.result_path = str(path)
+        except Exception as exc:
+            self.error = str(exc) or type(exc).__name__
+
+    @Slot()
+    def _deliver_result(self):
+        if self.dialog is None:
+            return
+        sid = self.command["sid"]
+        if self.error:
+            self.dialog.on_regen_failed(sid, self.error)
+        else:
+            self.dialog.on_regen_done(sid, self.result_path)
+            self.pane._preview_add(self.result_path)
+
 
 class ImageReviewDialog(QDialog):
     """Chunk 8A: Review all generated images and optionally regenerate individual shots with edited prompts."""
@@ -38195,6 +39022,8 @@ class ImageReviewDialog(QDialog):
             pass
 
     def _queue_guard_active(self) -> bool:
+        if self._payload.get("details_only"):
+            return True
         try:
             p = getattr(self, "_planner_parent", None)
             if p is None:
@@ -38213,14 +39042,18 @@ class ImageReviewDialog(QDialog):
         except Exception:
             blocked = False
         try:
+            if self._payload.get("history_review"):
+                self.btn_cancel_job.setEnabled(not self._regen_busy)
+                self.lst.setEnabled(not self._regen_busy)
+                self.prompt_edit.setReadOnly(self._regen_busy or blocked)
             if blocked:
                 self.btn_recreate.setEnabled(False)
                 self.btn_continue.setEnabled(not bool(getattr(self, "_regen_busy", False)))
-                self.btn_continue.setText("Check clips")
+                self.btn_continue.setText("Exit" if self._payload.get("history_review") else "Check clips")
                 self.lbl_queue_guard.setText("A job is still running in FrameVision Queue. Recreate is disabled. You can still check existing clips; missing images will not be created until the queue is finished.")
                 self.lbl_queue_guard.setVisible(True)
             else:
-                self.btn_continue.setText("Continue pipeline")
+                self.btn_continue.setText(self._payload.get("history_next", "Continue pipeline"))
                 self.lbl_queue_guard.setText("")
                 self.lbl_queue_guard.setVisible(False)
                 if not bool(getattr(self, "_regen_busy", False)):
@@ -38229,7 +39062,18 @@ class ImageReviewDialog(QDialog):
         except Exception:
             pass
 
+    def reject(self):
+        if self._payload.get("history_review") and self._regen_busy:
+            return
+        super().reject()
+
     def closeEvent(self, ev):  # type: ignore[override]
+        if self._payload.get("history_review"):
+            if self._regen_busy:
+                ev.ignore()
+                return
+            self._sent_terminal_cmd = True
+            self._worker.post_review_command({"type": "cancel"})
         if not self._sent_terminal_cmd:
             try:
                 self._worker.post_review_command({"type": "continue"})
@@ -38471,6 +39315,8 @@ class ImageReviewDialog(QDialog):
         self.accept()
 
     def _on_cancel_job(self) -> None:
+        if self._payload.get("history_review") and self._regen_busy:
+            return
         try:
             self._worker.post_review_command({"type": "cancel"})
         except Exception:
@@ -38673,6 +39519,8 @@ class ClipReviewDialog(QDialog):
     """Chunk 8B: Review generated clips and optionally regenerate individual clips in the worker thread."""
 
     def _queue_guard_active(self) -> bool:
+        if self._payload.get("details_only"):
+            return True
         try:
             p = getattr(self, "_planner_parent", None)
             if p is None:
@@ -38691,6 +39539,10 @@ class ClipReviewDialog(QDialog):
         except Exception:
             blocked = False
         try:
+            if self._payload.get("history_review"):
+                self.btn_cancel_job.setEnabled(not self._regen_busy)
+                self.lst.setEnabled(not self._regen_busy)
+                self.prompt_edit.setReadOnly(self._regen_busy or blocked)
             if blocked:
                 self.btn_recreate.setEnabled(False)
                 self.btn_continue.setEnabled(not bool(getattr(self, "_regen_busy", False)))
@@ -38698,7 +39550,7 @@ class ClipReviewDialog(QDialog):
                 self.lbl_queue_guard.setText("A job is still running in FrameVision Queue. Recreate is disabled. You can inspect/play existing clips, then Exit back to Results / History.")
                 self.lbl_queue_guard.setVisible(True)
             else:
-                self.btn_continue.setText("Continue pipeline")
+                self.btn_continue.setText(self._payload.get("history_next", "Continue pipeline"))
                 self.lbl_queue_guard.setText("")
                 self.lbl_queue_guard.setVisible(False)
                 if not bool(getattr(self, "_regen_busy", False)):
@@ -38935,6 +39787,8 @@ class ClipReviewDialog(QDialog):
         self.btn_stop.clicked.connect(self._on_stop)
         self.btn_recreate.clicked.connect(self._on_recreate)
         def _do_continue():
+            if self._regen_busy:
+                return
             try:
                 if self._queue_guard_active():
                     # Queue-busy review/details mode: Exit without continuing or
@@ -38959,6 +39813,8 @@ class ClipReviewDialog(QDialog):
             self.accept()
 
         def _do_cancel():
+            if self._payload.get("history_review") and self._regen_busy:
+                return
             try:
                 self._worker.post_review_command({"type": "cancel"})
             except Exception:
@@ -38992,7 +39848,18 @@ class ClipReviewDialog(QDialog):
             pass
         return _clipreview_on_recreate(self)
 
+    def reject(self):
+        if self._payload.get("history_review") and self._regen_busy:
+            return
+        super().reject()
+
     def closeEvent(self, ev):  # type: ignore[override]
+        if self._payload.get("history_review"):
+            if self._regen_busy:
+                ev.ignore()
+                return
+            self._sent_terminal_cmd = True
+            self._worker.post_review_command({"type": "cancel"})
         try:
             self._on_stop()
         except Exception:
@@ -39058,6 +39925,8 @@ class ClipReviewDialog(QDialog):
 
     def _persist_prompt_for_sid(self, sid: str) -> None:
         """Persist the prompt editor text into manifest shots[sid].i2v_prompt (lightweight, UI thread)."""
+        if self._payload.get("details_only") or (self._payload.get("history_review") and self._queue_guard_active()):
+            return
         sid = str(sid or '').strip()
         if not sid or not self._manifest_path:
             return
@@ -39074,6 +39943,8 @@ class ClipReviewDialog(QDialog):
             if not isinstance(rec, dict):
                 rec = {}
             old = str(rec.get("i2v_prompt") or '').strip()
+            if old == prompt:
+                return
             if old and old != prompt and "i2v_prompt_original" not in rec:
                 rec["i2v_prompt_original"] = old
             rec["i2v_prompt"] = prompt
@@ -39748,13 +40619,19 @@ def _clipreview_on_recreate(self) -> None:
         QMessageBox.warning(self, "Empty prompt", "Prompt is empty.")
         return
 
+    self._on_stop()
+    if getattr(self, "_player", None) is not None:
+        try:
+            self._player.setSource(QUrl())
+        except Exception:
+            pass
     # Persist prompt immediately so regen uses it and it survives restarts
     try:
         self._persist_prompt_for_sid(sid)
     except Exception:
         pass
 
-    self._set_busy(True, f"Queued: {sid}…")
+    self._set_busy(True, f"Recreating {sid}…")
 
     seed_override = None
     try:
@@ -39764,7 +40641,15 @@ def _clipreview_on_recreate(self) -> None:
         seed_override = None
 
     try:
-        if _planner_last_frame_chain_enabled(getattr(getattr(self, "_worker", None), "job", None).encoding if getattr(getattr(self, "_worker", None), "job", None) else {}):
+        enc = self._worker.job.encoding or {}
+        cascade = _planner_last_frame_chain_enabled(enc)
+        if cascade:
+            manifest = _safe_read_json(self._manifest_path) or {}
+            clips = (manifest.get("paths") or {}).get("clips") or []
+            entry = next((c for c in clips if c.get("id") in _planner_sid_aliases(sid)), {})
+            rec = (manifest.get("shots") or {}).get(sid) or {}
+            cascade = _planner_recreate_model(entry, rec, manifest, enc) != "minimax_h3"
+        if cascade:
             if not _planner_warn_chain_regen(self, sid):
                 self._set_busy(False, "")
                 return
@@ -39797,6 +40682,8 @@ def _clipreview_on_recreate(self) -> None:
         self.accept()
 
     def _on_cancel_job(self) -> None:
+        if self._payload.get("history_review") and self._regen_busy:
+            return
         try:
             self._worker.post_review_command({"type": "cancel"})
         except Exception:

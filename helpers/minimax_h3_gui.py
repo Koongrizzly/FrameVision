@@ -1866,6 +1866,7 @@ class MainWindow(QMainWindow):
         v.addWidget(self.refmod_group)
 
         loras = QGroupBox("LoRA adapters (up to 3)"); lf = QFormLayout(loras)
+        self.lora_group = loras
         lnote = QLabel(f"Optional MiniMax H3 diffusion-model LoRAs. Browse starts in {DEFAULT_LORA_DIR}. Files from any other folder can also be selected. Strength 1.0 = normal; 0 disables that slot.")
         lnote.setWordWrap(True)
         lnote.setMinimumWidth(0)
@@ -4007,44 +4008,77 @@ class MainWindow(QMainWindow):
     def safe_preset(self):
         self.mode.setCurrentIndex(0); self.res_class.setCurrentText("576 × 320"); self.aspect.setCurrentText("16:9"); self._set_frame_count(124); self.steps.setValue(10); self.cfg.setValue(1.0); self.shift.setValue(12); self.audio_shift.setValue(3); self.sampler.setCurrentText("euler"); self.scheduler.setCurrentText("simple")
 
+    @staticmethod
+    def _lora_key(mode):
+        return "ref2va" if int(mode) == 2 else "fl2va"
+
+    def _lora_rows_snapshot(self):
+        return [{"path": row.path(), "strength": float(strength.value())}
+                for row, strength in self.lora_rows]
+
+    def _lora_update_title(self):
+        label = "Ref2VA" if self._lora_key(self.mode.currentIndex()) == "ref2va" else "Text + Image / Continue"
+        self.lora_group.setTitle(f"LoRA adapters — {label} (up to 3)")
+
+    def _restore_lora_rows(self, rows):
+        self._switching_loras = True
+        try:
+            for i, (row, strength) in enumerate(self.lora_rows):
+                item = rows[i] if i < len(rows) and isinstance(rows[i], dict) else {}
+                row.edit.setText(str(item.get("path") or ""))
+                strength.setValue(float(item.get("strength", 1.0)))
+        finally:
+            self._switching_loras = False
+
     def _lora_state_dict(self):
-        return {
-            "version": 1,
-            "loras": [
-                {"path": row.path(), "strength": float(strength.value())}
-                for row, strength in self.lora_rows
-            ],
-        }
+        current = self._lora_rows_snapshot()
+        self._lora_sets[self._active_lora_key] = current
+        # Older helpers still read the visible slots from the top-level list.
+        return {"version": 2, "active_group": self._active_lora_key,
+                "loras": current, "groups": copy.deepcopy(self._lora_sets)}
 
     def _save_lora_state(self, *args):
-        if getattr(self, "_batch_submitting", False): return
+        if getattr(self, "_batch_submitting", False) or getattr(self, "_switching_loras", False):
+            return
         try:
             PRESET_DIR.mkdir(parents=True, exist_ok=True)
             self._write_h3_json(LORA_STATE_FILE, self._lora_state_dict())
         except Exception as exc:
-            if hasattr(self, "log"):
-                self.append_log(f"LoRA settings save warning: {exc}\n")
+            self.append_log(f"LoRA settings save warning: {exc}\n")
 
     def _load_lora_state(self):
-        # Dedicated LoRA persistence is deliberately loaded after the normal
-        # GUI settings so embedded FrameVision helper recreation cannot clear it.
-        if not LORA_STATE_FILE.is_file():
-            # Migrate the LoRA values already restored by the legacy all-settings file.
-            if any(row.path() for row, _strength in self.lora_rows):
-                self._save_lora_state()
-            return
+        self._active_lora_key = self._lora_key(self.mode.currentIndex())
+        self._lora_sets = {"fl2va": [], "ref2va": []}
+        self._lora_update_title()
         try:
-            data = json.loads(LORA_STATE_FILE.read_text(encoding="utf-8"))
-            saved_loras = data.get("loras", []) if isinstance(data, dict) else []
-            for i, (row, strength) in enumerate(self.lora_rows):
-                item = saved_loras[i] if i < len(saved_loras) and isinstance(saved_loras[i], dict) else {}
-                row.edit.setText(str(item.get("path", "")))
-                strength.setValue(float(item.get("strength", 1.0)))
+            data = json.loads(LORA_STATE_FILE.read_text(encoding="utf-8-sig")) if LORA_STATE_FILE.is_file() else {}
+            if isinstance(data.get("groups"), dict):
+                for key in self._lora_sets:
+                    self._lora_sets[key] = data["groups"].get(key, [])
+            else:
+                # A legacy list has no mode marker. Associate it only with the
+                # restored mode so unrelated adapters cannot leak across models.
+                self._lora_sets[self._active_lora_key] = data.get("loras", self._lora_rows_snapshot())
+            self._restore_lora_rows(self._lora_sets[self._active_lora_key])
+            if "groups" not in data:
+                self._save_lora_state()
         except Exception as exc:
-            if hasattr(self, "log"):
-                self.append_log(f"LoRA settings load warning: {exc}\n")
+            self.append_log(f"LoRA settings load warning: {exc}\n")
+
+    def _on_lora_mode_changed(self, mode):
+        self._lora_update_title()
+        if getattr(self, "_batch_submitting", False):
+            return
+        key = self._lora_key(mode)
+        if key != self._active_lora_key:
+            self._lora_sets[self._active_lora_key] = self._lora_rows_snapshot()
+            self._active_lora_key = key
+            self._restore_lora_rows(self._lora_sets[key])
+        self._save_lora_state()
+        self.save_last()
 
     def _connect_lora_persistence(self):
+        self.mode.currentIndexChanged.connect(self._on_lora_mode_changed)
         # Save immediately on every LoRA edit.  FrameVision may destroy/recreate
         # the embedded helper without delivering this window a normal closeEvent.
         for row, strength in self.lora_rows:
@@ -5744,6 +5778,11 @@ print("FRAMEVISION_MINIMAX_ALL_DOWNLOADS_COMPLETE", flush=True)
                             raise ValueError("Invalid LoRA strength.")
                         resolved.append({"path": resolve(lora["path"]), "strength": float(strength)})
                     settings["loras"] = resolved + [{"path": "", "strength": 1.0}] * (len(self.lora_rows)-len(resolved))
+                elif self._lora_key(settings["mode"]) != self._lora_key(snapshot["mode"]):
+                    saved = self._lora_sets[self._lora_key(settings["mode"])]
+                    settings["loras"] = [copy.deepcopy(saved[i]) if i < len(saved)
+                                         else {"path": "", "strength": 1.0}
+                                         for i in range(len(self.lora_rows))]
                 for lora in settings["loras"]:
                     if lora["path"] and lora["strength"] != 0 and not Path(lora["path"]).is_file():
                         raise ValueError(f"Missing LoRA: {lora['path']}")

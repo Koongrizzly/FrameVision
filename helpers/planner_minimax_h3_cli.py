@@ -18,19 +18,21 @@ def read_settings():
     try:
         d = json.loads(settings.read_text(encoding="utf-8-sig"))
         if slots.is_file():
-            d["loras"] = json.loads(slots.read_text(encoding="utf-8-sig"))["loras"]
+            state = json.loads(slots.read_text(encoding="utf-8-sig"))
+            d["loras"] = state.get("loras", [])
+            if isinstance(state.get("groups"), dict):
+                d["lora_groups"] = state["groups"]
         for key in ("inference_engine", "steps", "sampler", "scheduler", "cfg", "shift", "audio_shift"):
             if key not in d:
                 raise ValueError(f"Missing {key}")
         if d["inference_engine"] not in (0, 1) or int(d["steps"]) < 1:
             raise ValueError("Invalid engine or steps")
-        d["active_loras"] = [(row["path"], float(row.get("strength", 1)))
-                             for row in d.get("loras", []) if row.get("path") and float(row.get("strength", 1))]
+        if "lora_groups" not in d:
+            # Legacy single-list settings have no reliable file-to-mode mapping.
+            key = "ref2va" if d.get("mode") == 2 else "fl2va"
+            d["lora_groups"] = {key: d.get("loras", [])}
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         raise RuntimeError(f"Open MiniMax H3 and save your generation settings first. {exc}") from exc
-    for path, _ in d["active_loras"]:
-        if not Path(path).is_file():
-            raise ValueError(f"Missing MiniMax GUI LoRA: {path}")
     if d.get("use_hybrid_model"):
         hybrid = find_hybrid(d)
         if not hybrid:
@@ -147,7 +149,7 @@ def tela_command(d, shot, mode, cp, out):
                width=shot.width, height=shot.height, frames=shot.frames, steps=d["steps"],
                seed=shot.seed, cfg=d["cfg"], shift=f"{d['shift']:g}/{d['audio_shift']:g}",
                scheduler=d["scheduler"].title(), sampler=d["sampler"], quant=hint,
-               experimental_checkpoint=True, text_quant=text, first=str(Path(shot.first_frame).resolve()) if shot.first_frame else "", last="",
+               experimental_checkpoint=True, text_quant=text, first=str(Path(shot.first_frame).resolve()) if shot.first_frame else "", last=str(Path(shot.last_frame).resolve()) if getattr(shot, "last_frame", "") else "",
                references=[str(Path(ref).resolve()) for ref in shot.ref_image], refmods=[], lora=path, ref_lora=path,
                lora_strength=strength, extra_loras=loras[1:], window=0, cache="reuse",
                output=str(out.parent), output_file=str(out), spark=d.get("tela_spark", True))
@@ -182,6 +184,8 @@ def python_command(d, shot, mode, cp, out):
             cmd.append("--continue-audio-memory")
     if shot.first_frame:
         cmd += ["--first-frame", shot.first_frame]
+    if getattr(shot, "last_frame", ""):
+        cmd += ["--last-frame", shot.last_frame]
     if shot.ref_image:
         cmd += ["--ref-image-size", d.get("ref_size", "match")]
         for ref in shot.ref_image:
@@ -254,7 +258,19 @@ def render(d, shot, log=print):
         raise ValueError("Tela requires a first frame for continuation.")
     if native and shot.frames == 480:
         shot.frames = 481
-    mode = "Ref2VA" if shot.ref_image else ("FL2VA" if shot.first_frame or shot.continue_video else "Text2VA")
+    mode = "Ref2VA" if shot.ref_image else ("FL2VA" if shot.first_frame or getattr(shot, "last_frame", "") or shot.continue_video else "Text2VA")
+    # Resolve at render time from the batch snapshot. A single project can
+    # alternate between reference shots and first-frame continuations.
+    group = "ref2va" if mode == "Ref2VA" else "fl2va"
+    if "lora_groups" in d:
+        rows = d["lora_groups"].get(group, [])
+        d = dict(d, active_loras=[(row["path"], float(row.get("strength", 1)))
+                                  for row in rows if row.get("path") and float(row.get("strength", 1)) != 0])
+    for path, _ in d["active_loras"]:
+        if not Path(path).is_file():
+            raise ValueError(f"Missing MiniMax {group} LoRA: {path}")
+    if native and not d["active_loras"] and int(d["steps"]) <= 8:
+        log(f"[minimax-h3] WARNING: {mode} has no active LoRA at {d['steps']} steps. Check MiniMax H3 LoRA settings before using a base checkpoint.")
     cp = d.get("ref2va_model" if shot.ref_image else "fl2va_model") or ""
     cmd, env, cp = (tela_command if native else python_command)(d, shot, mode, cp, out)
     engine = "Tela" if native else "Comfy / Python"
@@ -277,6 +293,7 @@ def main():
     parser.add_argument("--seed", type=int, default=-1)
     parser.add_argument("--ref-image", action="append", default=[])
     parser.add_argument("--first-frame", default="")
+    parser.add_argument("--last-frame", default="")
     parser.add_argument("--continue-video", default="")
     render(read_settings(), parser.parse_args())
 
