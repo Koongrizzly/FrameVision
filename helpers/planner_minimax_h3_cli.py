@@ -141,14 +141,14 @@ def tela_command(d, shot, mode, cp, out):
                 B.ensure_local_model(name)
     if B.needed_models(mode, cp, text):
         raise ValueError("Tela models missing. Complete setup in MiniMax H3 first.")
-    loras = d["active_loras"]
+    loras = [(str(Path(p).resolve()), strength) for p, strength in d["active_loras"]]
     path, strength = loras[0] if loras else ("", 1.0)
     cfg = dict(mode=mode, checkpoint=cp, ref_checkpoint=cp, prompt=shot.prompt,
                width=shot.width, height=shot.height, frames=shot.frames, steps=d["steps"],
                seed=shot.seed, cfg=d["cfg"], shift=f"{d['shift']:g}/{d['audio_shift']:g}",
                scheduler=d["scheduler"].title(), sampler=d["sampler"], quant=hint,
-               experimental_checkpoint=True, text_quant=text, first=shot.first_frame, last="",
-               references=shot.ref_image, refmods=[], lora=path, ref_lora=path,
+               experimental_checkpoint=True, text_quant=text, first=str(Path(shot.first_frame).resolve()) if shot.first_frame else "", last="",
+               references=[str(Path(ref).resolve()) for ref in shot.ref_image], refmods=[], lora=path, ref_lora=path,
                lora_strength=strength, extra_loras=loras[1:], window=0, cache="reuse",
                output=str(out.parent), output_file=str(out), spark=d.get("tela_spark", True))
     cmd, actual, seed = B.command(cfg)
@@ -207,6 +207,45 @@ def python_command(d, shot, mode, cp, out):
     return cmd, dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8"), cp
 
 
+def _run_tela(cmd, env, out, log):
+    """Match the native GUI queue and Music Clip Creator launch context."""
+    cwd = Path(cmd[0]).resolve().parent
+    folder = out.parent.parent / "logs" if out.parent.name.lower() == "clips" else out.parent / "logs"
+    folder.mkdir(parents=True, exist_ok=True)
+    trace = folder / (out.stem + ".tela.log")
+    log(f"[minimax-h3] Tela log: {trace}")
+    with trace.open("a", encoding="utf-8", errors="replace") as stream:
+        from datetime import datetime
+        stream.write(f"\n--- {datetime.now().isoformat(timespec='seconds')} ---\nCWD: {cwd}\n")
+        for key in ("TELA_MODELS", "TELA_CACHE", "TELA_OUTPUT_DIR", "TELA_OVERWRITE"):
+            stream.write(f"{key}={env.get(key, '')}\n")
+        stream.write("Command: " + subprocess.list2cmdline(cmd) + "\n")
+        if out.exists():
+            stream.write("Output already exists. No render started.\n")
+            raise FileExistsError(f"Tela output already exists. Use Resume or Recreate.\n{out}")
+        stream.flush()
+        start = stream.tell()
+        try:
+            result = subprocess.run(cmd, cwd=str(cwd), env=env, stdin=subprocess.DEVNULL,
+                                    stdout=stream, stderr=subprocess.STDOUT,
+                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except OSError as exc:
+            stream.write(f"Launch failed: {exc}\n")
+            raise RuntimeError(f"Could not launch Tela: {exc}\nLog: {trace}") from exc
+        size = out.stat().st_size if out.is_file() else 0
+        stream.write(f"\nExit {result.returncode} | Output bytes: {size}\n")
+    if result.returncode == 0 and size >= 1024:
+        return
+    with trace.open("rb") as stream:
+        stream.seek(max(start, trace.stat().st_size - 32768))
+        lines = [line.strip() for line in stream.read().decode("utf-8", "replace").splitlines() if line.strip()]
+    lines = lines[:-1]  # Omit our exit summary, including when Tela emitted no output.
+    errors = [line for line in lines if any(word in line.lower() for word in
+              ("error", "failed", "invalid", "cannot", "missing", "unknown", "fatal", "unsupported"))]
+    detail = "\n".join((errors or lines)[-3:])[-800:] or "Tela emitted no diagnostic text."
+    raise RuntimeError(f"Tela failed to produce {out.name} (exit {result.returncode})\n{detail}\nLog: {trace}")
+
+
 def render(d, shot, log=print):
     out = Path(shot.output).resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -224,8 +263,10 @@ def render(d, shot, log=print):
         f"| {Path(cp).name if cp else 'backend default'} | steps={d['steps']} {d['sampler']}/{d['scheduler']} "
         f"CFG={d['cfg']} shift={d['shift']}/{d['audio_shift']} "
         f"Spark={d.get('tela_spark', True) if native else 'N/A'} refs={len(shot.ref_image)} LoRAs={adapters}")
+    if native:
+        return _run_tela(cmd, env, out, log)
     result = subprocess.run(cmd, cwd=str(ROOT), env=env)
-    if result.returncode not in ((0,) if native else (0, 3)) or not out.is_file() or out.stat().st_size < 1024:
+    if result.returncode not in (0, 3) or not out.is_file() or out.stat().st_size < 1024:
         raise RuntimeError(f"{engine} failed to produce {out.name} (exit {result.returncode})")
 
 

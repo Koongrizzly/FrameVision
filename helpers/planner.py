@@ -3986,33 +3986,60 @@ _MINIMAX_H3_PRESETS = {
     # MiniMax H3 has its own quality ladder; do not reuse the three-tier LTX mapping.
     "low": {"model":"minimax_h3", "engine":"framevision_minimax_h3", "quality":"low",
             "res":"832x480", "res_landscape":"832x480", "res_portrait":"480x832", "res_square":"480x480",
-            "fps":24, "min_sec":5.0, "max_sec":60.0, "max_frames":1433, "label":"480p"},
+            "fps":24, "min_sec":3.0, "max_sec":60.0, "max_frames":1433, "label":"480p"},
     "default": {"model":"minimax_h3", "engine":"framevision_minimax_h3", "quality":"default",
             "res":"960x544", "res_landscape":"960x544", "res_portrait":"544x960", "res_square":"544x544",
-            "fps":24, "min_sec":5.0, "max_sec":60.0, "max_frames":1433, "label":"Default 960x544"},
+            "fps":24, "min_sec":3.0, "max_sec":60.0, "max_frames":1433, "label":"Default 960x544"},
     "medium": {"model":"minimax_h3", "engine":"framevision_minimax_h3", "quality":"medium",
             "res":"1280x704", "res_landscape":"1280x704", "res_portrait":"704x1280", "res_square":"704x704",
-            "fps":24, "min_sec":5.0, "max_sec":60.0, "max_frames":1433, "label":"704p"},
+            "fps":24, "min_sec":3.0, "max_sec":60.0, "max_frames":1433, "label":"704p"},
     "high": {"model":"minimax_h3", "engine":"framevision_minimax_h3", "quality":"high",
             "res":"1344x768", "res_landscape":"1344x768", "res_portrait":"768x1344", "res_square":"768x768",
-            "fps":24, "min_sec":5.0, "max_sec":60.0, "max_frames":1433, "label":"High 1344x768"},
+            "fps":24, "min_sec":3.0, "max_sec":60.0, "max_frames":1433, "label":"High 1344x768"},
     "ultra": {"model":"minimax_h3", "engine":"framevision_minimax_h3", "quality":"ultra",
             "res":"1920x1088", "res_landscape":"1920x1088", "res_portrait":"1088x1920", "res_square":"1088x1088",
-            "fps":24, "min_sec":5.0, "max_sec":60.0, "max_frames":1433, "label":"Ultra 1088p"},
+            "fps":24, "min_sec":3.0, "max_sec":60.0, "max_frames":1433, "label":"Ultra 1088p"},
 }
 
+_H3_MIN_FRAMES = 73  # 17 * 4 + 5, approximately three seconds at 24 fps.
+
+
+def _planner_h3_frame_choices(max_frames: int = 1433):
+    try:
+        cap = max(_H3_MIN_FRAMES, min(1433, int(max_frames or 1433)))
+    except (TypeError, ValueError):
+        cap = 1433
+    choices = list(range(_H3_MIN_FRAMES, cap + 1, 17))
+    if cap >= 480:
+        choices.append(480)  # Existing 20-second GUI preset. Tela maps it to 481.
+    return sorted(choices)
+
+
 def _planner_native_h3_frames(frames: int, max_frames: int = 1433) -> int:
-    # MiniMax H3 uses its own native frame ladder. 124 frames is the first
-    # usable size (the UI can still call this 5 seconds); longer sizes advance
-    # in 17-frame increments. Keep 480 as an accepted GUI-compatible size.
-    vals = sorted(set(list(range(124, min(1433, int(max_frames or 1433)) + 1, 17)) + ([480] if int(max_frames or 1433) >= 480 else [])))
-    if not vals:
-        return 124
     try:
         n = int(frames)
-    except Exception:
-        n = 124
-    return int(min(vals, key=lambda x: abs(x - n)))
+    except (TypeError, ValueError):
+        n = _H3_MIN_FRAMES
+    return min(_planner_h3_frame_choices(max_frames), key=lambda x: abs(x - n))
+
+
+def _planner_h3_clip_label(seconds):
+    frames = _planner_native_h3_frames(int(seconds) * 24)
+    return f"{seconds} sec ({frames} frames)"
+
+
+def _planner_plan_h3_frames(shots, profile, encoding, target_sec):
+    """Record render lengths separately from editorial durations for hard cuts."""
+    if profile.get("model") != "minimax_h3" or not shots:
+        return
+    cap = int(profile.get("max_frames") or 1433)
+    if _planner_last_frame_chain_enabled(encoding):
+        _planner_fit_minimax_continuous_native_durations(shots, target_sec, cap)
+        return
+    for shot in shots:
+        requested = round(float(shot.get("duration_sec") or 3.0) * 24)
+        shot["minimax_native_frames"] = _planner_native_h3_frames(requested, cap)
+
 
 def _planner_fit_minimax_continuous_native_durations(shots: List[Dict[str, Any]], target_total_sec: float, max_frames: int = 1433) -> None:
     """Snap MiniMax continuation-shot durations to H3's real frame ladder.
@@ -4027,13 +4054,7 @@ def _planner_fit_minimax_continuous_native_durations(shots: List[Dict[str, Any]]
     """
     if not shots:
         return
-    try:
-        mx = max(124, min(1433, int(max_frames or 1433)))
-    except Exception:
-        mx = 1433
-    allowed = sorted(set(list(range(124, mx + 1, 17)) + ([480] if mx >= 480 else [])))
-    if not allowed:
-        return
+    allowed = _planner_h3_frame_choices(max_frames)
 
     def _nearest_idx(n: int) -> int:
         return min(range(len(allowed)), key=lambda i: abs(int(allowed[i]) - int(n)))
@@ -4045,7 +4066,7 @@ def _planner_fit_minimax_continuous_native_durations(shots: List[Dict[str, Any]]
             sec = max(0.0, float((sh or {}).get("duration_sec") or 0.0))
         except Exception:
             sec = 0.0
-        n = int(round(sec * 24.0)) if sec > 0.0 else 124
+        n = int(round(sec * 24.0)) if sec > 0.0 else _H3_MIN_FRAMES
         wanted.append(n)
         idxs.append(_nearest_idx(n))
 
@@ -8756,7 +8777,7 @@ def _resolve_generation_profile(video_model_label: str, gen_quality_label: str, 
             src = planner_upscale_settings if isinstance(planner_upscale_settings, dict) else {}
             override = src.get("minimax_h3_clip_length_sec", None)
             if override is not None:
-                sec = max(5.0, min(60.0, float(override)))
+                sec = max(prof["min_sec"], min(60.0, float(override)))
                 fps = max(1, int(prof.get("fps") or 24))
                 hard_max_frames = int(_MINIMAX_H3_PRESETS.get(gk, {}).get("max_frames") or 1433)
                 native_frames = _planner_native_h3_frames(int(round(sec * fps)), hard_max_frames)
@@ -13747,6 +13768,7 @@ class PipelineWorker(QThread):
                         "video_model_key": str(gen_profile.get("model", "hunyuan")),
                     })
                 _offline_storyline_fit_durations(out_shots, target_total, min_sec, max_sec)
+                _planner_plan_h3_frames(out_shots, gen_profile, self.job.encoding, target_total)
                 _safe_write_json(shots_path_local, out_shots)
                 _safe_write_text(shots_raw_path_local, "\n".join(f"[{i+1:02d}] {bt}" for i, bt in enumerate(beats)).strip() + "\n")
 
@@ -14603,6 +14625,11 @@ class PipelineWorker(QThread):
                         except Exception:
                             pass
 
+                    # Timestamped and transcript-driven prompts keep their own timing.
+                    _h3_target = (eff_target if _needs_time_fit and not _own_storyline_timestamp_mode
+                                  else sum(sh["duration_sec"] for sh in out_shots))
+                    _planner_plan_h3_frames(out_shots, gen_profile, self.job.encoding, _h3_target)
+
                     # Debug raw file: keep a copy of the user prompts (for resume/repair)
                     try:
                         raw_lines = []
@@ -15044,20 +15071,7 @@ class PipelineWorker(QThread):
 
                 _fit_durations_total(out_shots, target_total, min_sec, max_sec)
 
-                # MiniMax continuation is frame-ladder based, not arbitrary seconds.
-                # Quantize the whole story together so its requested total stays as
-                # close as possible without shortening any generated transition tail.
-                try:
-                    _dur_model_key = _video_model_key((self.job.encoding or {}).get("video_model") or "")
-                    _dur_chain_on = bool(_planner_last_frame_chain_enabled(getattr(self.job, "encoding", {})))
-                    if _dur_model_key == "minimax_h3" and _dur_chain_on:
-                        _planner_fit_minimax_continuous_native_durations(
-                            out_shots,
-                            target_total,
-                            int(gen_profile.get("max_frames") or 1433),
-                        )
-                except Exception:
-                    pass
+                _planner_plan_h3_frames(out_shots, gen_profile, self.job.encoding, target_total)
 
                 # Chunk 2: Drama curve labels + shot language rules (camera variety, meaningful close-ups, late establishing)
                 for j, _sh in enumerate(out_shots, start=1):
@@ -19939,8 +19953,10 @@ class PipelineWorker(QThread):
                     if not prompt: prompt=str((sh or {}).get("description") or (sh or {}).get("visual_description") or self.job.prompt or '').strip()
                     try:dsec=float((sh or {}).get("duration_sec") or 5.2)
                     except Exception:dsec=5.2
-                    dsec=max(float(prof.get("min_sec") or 5.0),min(float(prof.get("max_sec") or 60.0),dsec))
-                    frames=_planner_native_h3_frames(int(round(dsec*fps)),max_frames); seed=_planner_direct_video_seed(sid,rec)
+                    dsec=max(float(prof.get("min_sec") or 3.0),min(float(prof.get("max_sec") or 60.0),dsec))
+                    # Re-evaluate after edits or resume, so stale frame metadata cannot override a new duration.
+                    frames = _planner_native_h3_frames(round(dsec * fps), max_frames)
+                    seed = _planner_direct_video_seed(sid, rec)
                     out_file=os.path.join(clips_dir,f"{self.job.job_id}_{sid}.mp4")
 
                     # Map <Subject N> to the Nth loaded MiniMax reference. This keeps
@@ -29122,14 +29138,14 @@ These prompts override the normal reused Own Storymode prompts for the video sta
         _mm_clip_row.setContentsMargins(0, 0, 0, 0)
         _mm_clip_row.setSpacing(8)
         self.sld_minimax_h3_clip_length = QSlider(Qt.Horizontal)
-        self.sld_minimax_h3_clip_length.setMinimum(5)
+        self.sld_minimax_h3_clip_length.setMinimum(3)
         self.sld_minimax_h3_clip_length.setMaximum(60)
         self.sld_minimax_h3_clip_length.setSingleStep(1)
         self.sld_minimax_h3_clip_length.setPageStep(5)
         self.sld_minimax_h3_clip_length.setTickInterval(5)
         self.sld_minimax_h3_clip_length.setTickPosition(QSlider.TicksBelow)
-        self.lbl_minimax_h3_clip_length_value = QLabel("8 sec")
-        _mm_clip_tip = "MiniMax H3 only. Sets the maximum requested length of each generated clip. Native MiniMax frame counts are chosen automatically."
+        self.lbl_minimax_h3_clip_length_value = QLabel(_planner_h3_clip_label(8))
+        _mm_clip_tip = "Planner chooses each shot from 73 frames up to the displayed maximum at 24 fps. The 73-frame option is experimental. Seconds are approximate."
         self.lbl_minimax_h3_clip_length.setToolTip(_mm_clip_tip)
         self.sld_minimax_h3_clip_length.setToolTip(_mm_clip_tip)
         self.lbl_minimax_h3_clip_length_value.setToolTip(_mm_clip_tip)
@@ -33796,32 +33812,32 @@ These prompts override the normal reused Own Storymode prompts for the video sta
 
     def _refresh_minimax_h3_clip_length_slider(self) -> None:
         # MiniMax clip duration is intentionally session-only. Every Planner restart
-        # begins at 8 seconds, then the user can move it anywhere from 5 to 60.
+        # begins at 8 seconds, then the user can move it anywhere from 3 to 60.
         try:
             cur = int(getattr(self, "_minimax_h3_clip_length_session", 8) or 8)
         except Exception:
             cur = 8
-        cur = max(5, min(60, cur))
+        cur = max(3, min(60, cur))
         self._minimax_h3_clip_length_session = int(cur)
         try:
             sld = getattr(self, "sld_minimax_h3_clip_length", None)
             if sld is not None:
                 sld.blockSignals(True)
-                sld.setMinimum(5)
+                sld.setMinimum(3)
                 sld.setMaximum(60)
                 sld.setValue(int(cur))
                 sld.blockSignals(False)
             lbl = getattr(self, "lbl_minimax_h3_clip_length_value", None)
             if lbl is not None:
-                lbl.setText(f"{int(cur)} sec")
+                lbl.setText(_planner_h3_clip_label(cur))
         except Exception:
             pass
 
     def _on_minimax_h3_clip_length_changed(self, value: int) -> None:
-        cur = max(5, min(60, int(value or 8)))
+        cur = max(3, min(60, int(value or 8)))
         self._minimax_h3_clip_length_session = int(cur)
         try:
-            self.lbl_minimax_h3_clip_length_value.setText(f"{int(cur)} sec")
+            self.lbl_minimax_h3_clip_length_value.setText(_planner_h3_clip_label(cur))
         except Exception:
             pass
         try:

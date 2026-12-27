@@ -450,6 +450,29 @@ def _make_pacman_icon(size: int = 18) -> QtGui.QIcon:
     return QtGui.QIcon(pm)
 
 
+def _make_rebellion_icon(size: int = 18) -> QtGui.QIcon:
+    """Gold Vanguard tank in the game's pixel art style."""
+    pm = QtGui.QPixmap(size, size)
+    pm.fill(Qt.transparent)
+    p = QtGui.QPainter(pm)
+    try:
+        p.setWindow(0, 0, 18, 18)
+        dark = QtGui.QColor("#192932")
+        steel = QtGui.QColor("#82949a")
+        gold = QtGui.QColor("#ffb930")
+        p.fillRect(2, 10, 14, 6, dark)
+        for x in (3, 7, 11):
+            p.fillRect(x, 12, 3, 3, steel)
+        p.fillRect(1, 8, 15, 3, gold)
+        p.fillRect(4, 4, 8, 4, dark)
+        p.fillRect(5, 5, 6, 3, gold)
+        p.fillRect(11, 5, 7, 2, steel)
+        p.fillRect(4, 8, 2, 3, dark)
+    finally:
+        p.end()
+    return QtGui.QIcon(pm)
+
+
 def _make_jet_icon(size: int = 18) -> QtGui.QIcon:
     """Simple jet fighter icon (triangle body + tail + canopy)."""
     pm = QtGui.QPixmap(size, size); pm.fill(Qt.transparent)
@@ -864,7 +887,17 @@ EASTER_EGGS: List[Dict] = [
         "script": r"helpers\\frameshooters.py",
         "unlock_seconds": 60 * 60 * 12,  # 12 hours
         "message": "Another easter egg unlocked,\nNow you are never bored again while waiting for that movie to finish upscaling",
-    },]
+    },
+    {
+        # The zero-hour test build used "silicon_rebellion" as its persistent ID.
+        "id": "silicon_rebellion_100h",
+        "label": "The Silicon Rebellion",
+        "icon_fn": lambda: _make_rebellion_icon(18),
+        "script": r"helpers\silicon_rebellion.py",
+        "unlock_seconds": 100 * 60 * 60,
+        "message": "100 hours in FrameVision! The Silicon Rebellion is unlocked.\nOpen Settings > Easter Eggs. Get going fast, Commander!",
+    },
+]
 
 
 def _check_for_unlocks(total_seconds: Optional[int] = None) -> None:

@@ -5309,6 +5309,10 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         header.addWidget(title)
         header.addSpacing(12)
         header.addWidget(self.lbl_pinned_chats_info, 1)
+        self.btn_edit_pinned = QtWidgets.QPushButton("Edit…")
+        self.btn_edit_pinned.setToolTip("Change the model, instructions and tags for the selected pinned chat.")
+        self.btn_edit_pinned.setEnabled(False)
+        header.addWidget(self.btn_edit_pinned, 0)
         header.addWidget(self.btn_pinned_chats_refresh, 0)
         header.addWidget(self.btn_pinned_chats_back, 0)
         lay.addLayout(header)
@@ -5332,7 +5336,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
             "4. Right-click that chat in the chat list.\n"
             "5. Choose Add to pinned chats.\n"
             "6. Add one or more tags (for example: video, minimax h3, prompt enhancer) and choose whether Agent may use it.\n"
-            "7. Later, click the pinned chat to start a fresh chat with that saved instruction.\n\n"
+            "7. Select a pin and click Edit to choose a model, or double-click to start a fresh chat.\n\n"
             "Pinned chats are reusable templates. They do not continue the old chat history unless you open the original normal chat."
         )
         self.lbl_pinned_chats_help.setObjectName("SubtleLabel")
@@ -5350,9 +5354,25 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         self.btn_pinned_chats_refresh.clicked.connect(self._refresh_pinned_chats_view)
         self.btn_pinned_chats_back.clicked.connect(self._show_chat_view)
         self.btn_pinned_chats_info.clicked.connect(self._show_pinned_chats_info)
+        self.lst_pinned_chats.currentRowChanged.connect(lambda row: self.btn_edit_pinned.setEnabled(row >= 0))
+        self.btn_edit_pinned.clicked.connect(self._edit_selected_pin)
         self.lst_pinned_chats.itemDoubleClicked.connect(lambda item: self._start_pinned_chat_from_item(item))
         self.lst_pinned_chats.customContextMenuRequested.connect(self._pinned_chats_context_menu)
         return view
+
+    def _edit_selected_pin(self):
+        pin = self._pinned_chat_from_item(self.lst_pinned_chats.currentItem())
+        if pin:
+            self._edit_pinned_chat_template(pin)
+
+    def _pin_model(self, pin):
+        path = str(pin.get("pinned_model_path") or "")
+        if not path:
+            return self.current_model_path(), "Current selection"
+        models = self.settings_dialog.cmb_model
+        if models.findData(path) < 0 or not os.path.isfile(path):
+            return path, "Unavailable"
+        return path, "Fixed model"
 
     def _show_pinned_chats_info(self):
         lbl = getattr(self, "lbl_pinned_chats_help", None)
@@ -5417,6 +5437,26 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
 
         lay.addWidget(QtWidgets.QLabel("Name"))
         lay.addWidget(ed_name)
+        model = QtWidgets.QComboBox(dlg)
+        model.setSizeAdjustPolicy(QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        model.setMinimumContentsLength(28)
+        current = self.current_model_path()
+        model.addItem("Follow current selection — " + (os.path.basename(current) or "None selected"), "")
+        choices = self.settings_dialog.cmb_model
+        for i in range(choices.count()):
+            path = str(choices.itemData(i) or "")
+            if path:
+                model.addItem(choices.itemText(i), path)
+                model.setItemData(model.count()-1, path, QtCore.Qt.ToolTipRole)
+        saved = str(pinned.get("pinned_model_path") or "")
+        if saved and model.findData(saved) < 0:
+            model.addItem("Unavailable — " + os.path.basename(saved), saved)
+        model.setCurrentIndex(model.findData(saved) if saved else 0)
+        lay.addWidget(QtWidgets.QLabel("Model for new chats opened from this pin"))
+        lay.addWidget(model)
+        note = QtWidgets.QLabel("Existing conversations keep their own model. Agent skills use the agent’s model.")
+        note.setWordWrap(True)
+        lay.addWidget(note)
         lay.addWidget(QtWidgets.QLabel("Description"))
         lay.addWidget(ed_desc)
         lay.addWidget(QtWidgets.QLabel("Tags"))
@@ -5462,6 +5502,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
             if not template:
                 QtWidgets.QMessageBox.information(dlg, "Pinned chat", "The template instruction cannot be empty.")
                 continue
+            pinned["pinned_model_path"] = str(model.currentData() or "")
             pinned["name"] = name[:120]
             pinned["description"] = ed_desc.toPlainText().strip()[:1000]
             pinned["tags"] = tags
@@ -5519,8 +5560,10 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
             shown = name + (f"   [{tags}]" if tags else "")
             if not agent_enabled:
                 shown += "   [Agent off]"
+            path, policy = self._pin_model(p)
+            shown += f"\n{policy} — {os.path.basename(path) or 'No model selected'}"
             item = QtWidgets.QListWidgetItem(shown)
-            tip = name
+            tip = name + f"\n{policy}: {path or 'No model selected'}"
             if tags:
                 tip += f"\nTags: {tags}"
             tip += f"\nAgent skill: {'enabled' if agent_enabled else 'disabled'}"
@@ -5558,8 +5601,15 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         s.title = name
         s.created_at = now
         s.updated_at = now
-        s.model_path = self.current_model_path()
+        path, policy = self._pin_model(pinned)
+        if policy == "Unavailable":
+            QtWidgets.QMessageBox.warning(self, "Pinned model unavailable",
+                f"{path}\n\nSelect the pin and click Edit to choose an available model.")
+            return
+        s.model_path = path
         tk, tv = self.current_template_choice()
+        if path != self.current_model_path() and tk in ("builtin", "file"):
+            tk, tv = "auto", ""
         s.template_kind = tk
         s.template_value = tv
         # Keep pinned-chat instructions scoped to this new session only.
@@ -5569,7 +5619,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         s.messages = [{
             "id": str(uuid.uuid4()),
             "role": "info",
-            "content": f"Pinned Chat: {name}\n\nFresh chat started from a reusable template.",
+            "content": f"Pinned Chat: {name}\n\nSelected model: {os.path.basename(path) or 'None selected'}",
             "thinking": "",
             "attachments": [],
             "timestamp": now,
@@ -5589,7 +5639,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         menu = QtWidgets.QMenu(self)
         act_start = menu.addAction("Start new chat from this")
         act_rename = menu.addAction("Rename pinned chat")
-        act_edit = menu.addAction("Pinned chat settings / tags")
+        act_edit = menu.addAction("Edit model, instructions and tags…")
         act_delete = menu.addAction("Delete pinned chat")
         chosen = menu.exec(self.lst_pinned_chats.mapToGlobal(pos))
         if chosen == act_start:
@@ -13879,6 +13929,8 @@ else:
 
         if self.server_ready and self.loaded_model_path:
             state_text = f"loaded ({self._mag_backend}): {loaded_model}"
+            if self.loaded_model_path != self.current_model_path():
+                state_text = f"Next message: {selected_model}   •   {state_text}"
         elif self._mag_task is not None or (self.server_process and self.server_process.state() != QtCore.QProcess.NotRunning):
             state_text = f"loading: {selected_model}"
         else:
@@ -13887,6 +13939,7 @@ else:
         speed_text = str(getattr(self, "_current_llm_speed_text", "") or getattr(self, "_last_llm_speed_text", "") or "").strip()
         speed_part = f"{speed_text}   •   " if speed_text else ""
 
+        self.lbl_model_info.setToolTip(f"Selected: {self.current_model_path() or 'None'}\nLoaded: {self.loaded_model_path or 'None'}")
         self.lbl_title.setText(s.title if s else "New Chat")
         self.lbl_model_info.setText(
             f"{speed_part}ctx: {int(self.settings_dialog.sp_ctx_size.value())}   •   max tokens: {int(self.settings_dialog.sp_max_tokens.value())}   •   timeout: {int(self.settings_dialog.sp_generation_timeout.value())}s   •   {state_text}"
