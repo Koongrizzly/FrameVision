@@ -1,5 +1,5 @@
 # FrameVision — CUDA (GPU) requirements for SDXL + Describer (Vision) — clean, compatible pins
-# Torch/TorchVision/Torchaudio are installed separately with CUDA wheels. Do NOT add them here.
+# Torch/TorchVision/Torchaudio are installed separately with CUDA wheels. Do NOT add them here..
 
 # Core inference stack
 diffusers==0.30.0
