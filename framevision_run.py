@@ -1,28 +1,35 @@
-# --- FrameVision CMD startup status (keep normal output in startup log) ---
+# Mirror startup messages to a disposable splash with its own Qt event loop.
 import sys as _fv_startup_sys
-import time as _fv_startup_time
 
-_fv_startup_last_status = None
-
-
-def _fv_startup_status(message):
-    """Show only intentional startup messages in the attached Windows console."""
-    global _fv_startup_last_status
-    if _fv_startup_sys.platform != "win32":
-        return
+_fv_splash = None
+if __name__ == "__main__" and not getattr(_fv_startup_sys, "frozen", False):
     try:
-        # start.bat redirects stdout/stderr to the startup log. CONOUT$ bypasses
-        # that redirection for these four messages only.
-        with open("CONOUT$", "w", encoding="utf-8") as console:
-            if _fv_startup_last_status is not None:
-                remaining = 1.2 - (_fv_startup_time.monotonic() - _fv_startup_last_status)
-                if remaining > 0:
-                    _fv_startup_time.sleep(remaining)
-            print(message, file=console, flush=True)
-            _fv_startup_last_status = _fv_startup_time.monotonic()
-    except Exception:
-        # Launches without an attached console must still start normally.
-        pass
+        import os as _boot_os
+        import subprocess as _boot_proc
+        _fv_splash = _boot_proc.Popen(
+            [_fv_startup_sys.executable, "-m", "helpers.intro_screen"],
+            cwd=_boot_os.path.dirname(_boot_os.path.abspath(__file__)),
+            stdin=_boot_proc.PIPE, bufsize=0,
+            creationflags=getattr(_boot_proc, "CREATE_NO_WINDOW", 0),
+        )
+    except Exception as exc:
+        print("Intro unavailable", exc, file=_fv_startup_sys.stderr)
+
+
+def _fv_startup_status(message, *, ready=False):
+    """Send each short status to both destinations independently."""
+    if _fv_splash is not None and _fv_splash.poll() is None:
+        try:
+            line = ("R" if ready else "S") + message.replace("\n", " ") + "\n"
+            _fv_splash.stdin.write(line.encode("utf-8"))
+        except (OSError, ValueError):
+            pass  # Esc or a disabled intro may have closed the pipe already.
+    if _fv_startup_sys.platform == "win32":
+        try:
+            with open("CONOUT$", "w", encoding="utf-8") as console:
+                print(message, file=console, flush=True)
+        except OSError:
+            pass
 
 
 _fv_startup_status("Loading FrameVision 2.6.3, please wait")
@@ -298,7 +305,7 @@ _fv_startup_status("Saved settings (if any) restored.")
 with _fv_profile_section("import startup helper utilities"):
     from helpers.no_wheel_guard import install_no_wheel_guard
     from helpers.ui_fixups import schedule_all_ui_fixes
-    from helpers.intro_screen import run_intro_if_enabled
+    from helpers.intro_screen import run_startup_cleanup, _schedule_startup_installers
 
 def _toggle_fullscreen(win):
     if win.windowState() & Qt.WindowFullScreen:
@@ -368,6 +375,92 @@ def _set_framevision_windows_app_id():
         pass
 
 
+def _watch_startup(checkpoint):
+    """Sample only the GUI stack during startup. No local values or project data."""
+    import threading
+    import traceback
+    finished = threading.Event()
+    ident = threading.get_ident()
+
+    def sample():
+        for _ in range(36):
+            if finished.wait(5):
+                return
+            frame = sys._current_frames().get(ident)
+            if frame is not None:
+                stack = traceback.extract_stack(frame, limit=14)
+                del frame
+                checkpoint("Startup GUI stack: " + " > ".join(
+                    f"{entry.filename.split(chr(92))[-1].split('/')[-1]}:{entry.lineno} {entry.name}"
+                    for entry in stack))
+
+    threading.Thread(target=sample, name="Startup diagnostics", daemon=True).start()
+    return finished.set
+
+
+class _StartupWindow(QtCore.QObject):
+    """Run deferred session/setup callbacks before mapping the main window."""
+    def __init__(self, win, checkpoint, stop_trace):
+        super().__init__(win)
+        self.win = win
+        self.log = checkpoint
+        self.stop_trace = stop_trace
+        self.settings_done = False
+        self.timer = QTimer(self)
+        self.timer.setInterval(100)
+        self.timer.timeout.connect(self.tick)
+        self.shown = False
+        self.painted = False
+        self.steady = 0
+
+    def start(self):
+        import time
+        self.now = time.monotonic
+        self.last = self.begin = self.now()
+        self.timer.start()
+
+    def eventFilter(self, obj, event):
+        if event.type() == QtCore.QEvent.Type.Paint and not self.painted:
+            self.painted = True
+            self.log("First main window paint")
+        return False
+
+    def tick(self):
+        now = self.now()
+        gap = now - self.last
+        self.last = now
+        if gap > 1:
+            self.log(f"Startup event loop paused for {gap:.2f}s")
+        if not self.settings_done or QtCore.QThread.currentThread().loopLevel() > 1:
+            self.steady = 0
+            return
+        self.steady = self.steady + 1 if gap < .30 else 0
+        if not self.shown:
+            # Include the 750 ms lazy-tab restore. Long callbacks restart the check.
+            if self.steady < 3 or now - self.begin < .8:
+                return
+            self.shown = True
+            self.steady = 0
+            self.log("Deferred setup settled; showing main window")
+            _fv_startup_status("Finishing window layout...")
+            self.win.installEventFilter(self)
+            self.win.show()
+            self.win.update()
+            self.mapped = self.now()
+            self.log("Main window show returned")
+            return
+        if self.steady < 5:
+            return
+        if not self.painted and now - self.mapped < 3:
+            return
+        # A minimized or fully obscured window may receive no paint events.
+        self.timer.stop()
+        self.win.removeEventFilter(self)
+        self.stop_trace()
+        self.log(f"Ready; event loop responsive, painted={self.painted}")
+        _fv_startup_status("FrameVision ready.", ready=True)
+
+
 def main():
     _fv_profile_mark("main() entered")
 
@@ -384,49 +477,47 @@ def main():
         app.setApplicationDisplayName("FrameVision")
         _apply_framevision_app_icon(app)
 
+    # Apply once before constructing the large widget tree, as in the direct app entry.
+    with _fv_profile_section("apply startup theme"):
+        try:
+            app_mod.apply_theme(app, app_mod.config.get("theme", "Auto"))
+        except Exception:
+            pass
+
+    from helpers.app_lifecycle import checkpoint
+    stop_trace = _watch_startup(checkpoint)
+    app.aboutToQuit.connect(stop_trace)
     with _fv_profile_section("MainWindow construction"):
         win = app_mod.MainWindow()
         _apply_framevision_app_icon(app, win)
-
-    # Delay-load tab integrations after QApplication exists
-    with _fv_profile_section("tab integration first pass"):
+    checkpoint("MainWindow constructor returned")
+    _fv_startup_status("Restoring tabs and open projects...")
+    with _fv_profile_section("tab integration"):
         try:
-                    try:
-                        from helpers.tab_integration import integrate_into_main_window
-                        integrate_into_main_window(win)
-                    except Exception:
-                        pass
-        except Exception:
-            pass
+            from helpers.tab_integration import integrate_into_main_window
+            integrate_into_main_window(win)
+        except Exception as exc:
+            checkpoint(f"Tab integration failed: {exc!r}")
+    checkpoint("Tab integration finished")
 
-    # Ensure Settings tab re-layout gets applied after UI builds
-    with _fv_profile_section("schedule Settings tab install"):
+    def build_settings():
+        checkpoint("Settings installation started")
         try:
-            from PySide6.QtCore import QTimer
             from helpers.settings_tab import install_settings_tab
-            QTimer.singleShot(0, lambda: install_settings_tab(win))
-        except Exception:
-            pass
+            install_settings_tab(win)
+        except Exception as exc:
+            checkpoint(f"Settings installation failed: {exc!r}")
+        finally:
+            checkpoint("Settings installation finished")
+            startup.settings_done = True
 
-    # Apply saved/auto theme at startup
-    with _fv_profile_section("apply startup theme"):
-        try:
-            from helpers.framevision_app import apply_theme, config
-            apply_theme(app, config.get("theme", "Auto"))
-
-        except Exception:
-            pass
-
-    with _fv_profile_section("tab integration second pass"):
-        integrate_into_main_window(win)
-
-    _fv_startup_status("Loading open projects and intro screen...")
-
-    with _fv_profile_section("intro screen check/run"):
-        run_intro_if_enabled(win)
-
-    with _fv_profile_section("show main window"):
-        win.show()  # do not auto-maximize via timers
+    startup = _StartupWindow(win, checkpoint, stop_trace)
+    QTimer.singleShot(0, build_settings)
+    try:
+        run_startup_cleanup()
+    except Exception as exc:
+        checkpoint(f"Startup cleanup failed: {exc!r}")
+    _schedule_startup_installers()
 
     # Auto-switch theme when set to 'Auto'
     with _fv_profile_section("setup auto theme timer"):
@@ -475,10 +566,8 @@ def main():
     except Exception:
         pass
 
-    # Report readiness after the intro has finished and the event loop is running.
-    # A Qt timer keeps the minimum message spacing without blocking the GUI.
-    QTimer.singleShot(1200, lambda: _fv_startup_status("FrameVision ready."))
-
+    startup.start()
+    checkpoint("Entering Qt event loop with main window hidden")
     sys.exit(app.exec())
 
 if __name__ == "__main__":
