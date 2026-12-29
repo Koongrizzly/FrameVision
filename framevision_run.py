@@ -25,7 +25,7 @@ def _fv_startup_status(message):
         pass
 
 
-_fv_startup_status("FrameVision loading...")
+_fv_startup_status("Loading FrameVision 2.6.3, please wait")
 # --- End CMD startup status ---
 
 
@@ -376,7 +376,7 @@ def main():
     # Windows otherwise keeps the generic Python taskbar identity/icon.
     _set_framevision_windows_app_id()
 
-    _fv_startup_status("Loading GUI...")
+    _fv_startup_status("Loading all GUI widgets, this can take a minute...")
 
     with _fv_profile_section("QApplication creation"):
         app = QApplication(sys.argv)
@@ -420,7 +420,7 @@ def main():
     with _fv_profile_section("tab integration second pass"):
         integrate_into_main_window(win)
 
-    _fv_startup_status("Loading Intro screen...")
+    _fv_startup_status("Loading open projects and intro screen...")
 
     with _fv_profile_section("intro screen check/run"):
         run_intro_if_enabled(win)
