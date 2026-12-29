@@ -42,7 +42,7 @@ def main() -> None:
         return
 
     # Delegate all logic (install checks, worker, fixes, etc.) to start.bat.
-    # This mirrors the old behavior 1:1, just with an .exe entry point.
+    # This mirrors the old behavior 1:1, just with an .exe entry point..
     try:
         subprocess.Popen(
             ["cmd", "/c", "call", "start.bat"],
