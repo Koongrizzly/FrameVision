@@ -41,6 +41,31 @@ except ImportError:
 # The same completion class is used by chat, Planner and the Telegram mixin.
 # Snapshot the active exact API ID at request construction, not from GUI text.
 _MAGNITUDE_IDS = {}
+# Only local Qwen4 endpoints launched by this chat are registered here.
+_QWEN4_CHAT_ENDPOINTS = set()
+_QWEN4_EFFORTS = (("Instant", "off"), ("Light", "low"), ("Thinking", "high"), ("Deep", "xhigh"))
+
+
+def _is_qwen4_model(model_path: str) -> bool:
+    # Detect the actual checkpoint name, not an unrelated directory path.
+    name = str(model_path or "").replace("\\", "/").rsplit("/", 1)[-1]
+    return bool(re.search(r"qwen[ ._-]*4(?![0-9])", name, re.I))
+
+
+def _qwen4_reasoning_payload(effort, magnitude=False):
+    if effort not in ("off", "low", "high", "xhigh"):
+        raise ValueError(f"Unsupported Qwen4 reasoning level: {effort!r}")
+    if magnitude:
+        # Magnitude advertises "none" for disabled reasoning. Keep "off" for llama.cpp.
+        return {"reasoning_effort": "none" if effort == "off" else effort}
+    # Top-level effort is supported by current llama-server. The matching
+    # enable_thinking kwarg also avoids the older Qwen4 template's off/true
+    # conflict; the effort kwarg supports older Jinja-aware builds.
+    return {
+        "reasoning_effort": effort,
+        "chat_template_kwargs": {"enable_thinking": effort != "off", "reasoning_effort": effort},
+        "reasoning_format": "deepseek",
+    }
 try:
     from PySide6 import QtMultimedia, QtMultimediaWidgets
 except Exception:
@@ -1118,6 +1143,7 @@ def _sanitize_text_for_tts(text: str) -> str:
 NANO_REVISION = "ad9bbdbd80e1e017f9c0a86856b62144594f5569"
 _NANO_LOCK = threading.Lock()
 _NANO_CACHE = {}
+_NANO_VOICE_FILE_STATE = {}
 
 
 def _nano_voice_log(fv_root, event):
@@ -1140,26 +1166,83 @@ def _nano_downloader_script(fv_root):
     return os.path.join(fv_root, "presets", "extra_env", "nano_edge_tts_downloader.py")
 
 
+def _nano_voice_header(path):
+    """Read/validate a Nano style pack without loading NumPy or its tensor data."""
+    with open(path, "rb") as f:
+        size = int.from_bytes(f.read(8), "little")
+        if not 0 < size < 1000000:
+            raise ValueError("Invalid voice header")
+        names = json.loads(f.read(size))
+        data_size = os.fstat(f.fileno()).st_size - 8 - size
+    if not isinstance(names, dict):
+        raise ValueError("Invalid voice header")
+    entries = {k: v for k, v in names.items() if k != "__metadata__"}
+    if not entries or "af_heart" not in entries:
+        raise ValueError("Missing default voice")
+    ranges = []
+    for name, info in entries.items():
+        if not re.fullmatch(r"[a-z][fm]_[a-z0-9_]+", name):
+            raise ValueError("Invalid voice name")
+        if info["dtype"] != "F32" or info["shape"] != [510, 256]:
+            raise ValueError("Incompatible voice tensor")
+        start, end = info["data_offsets"]
+        if type(start) is not int or type(end) is not int or start < 0 or end - start != 510 * 256 * 4:
+            raise ValueError("Invalid voice offsets")
+        ranges.append((start, end))
+    offset = 0
+    for start, end in sorted(ranges):
+        if start != offset:
+            raise ValueError("Noncontiguous voice data")
+        offset = end
+    if offset != data_size:
+        raise ValueError("Incomplete voice data")
+    return entries
+
+
+def _nano_compatible_helper(path):
+    """Permit a customized Python helper, not missing/truncated model graphs."""
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        compile(tree, str(path), "exec")
+        for node in tree.body:
+            if isinstance(node, ast.ClassDef) and node.name == "OnnxTTS":
+                methods = {n.name for n in node.body if isinstance(n, ast.FunctionDef)}
+                return {"__init__", "processor", "synth", "__call__"} <= methods
+    except (OSError, ValueError, SyntaxError):
+        pass
+    return False
+
+
 def _nano_ready(fv_root):
     folder = Path(_nano_model_dir(fv_root))
     try:
         data = json.loads((folder / "installed.json").read_text(encoding="utf-8"))
         files = data["files"]
-        return (data["revision"] == NANO_REVISION and bool(files)
-                and all((folder / name).is_file() and (folder / name).stat().st_size == size
-                        for name, size in files.items()))
-    except (OSError, ValueError, KeyError, TypeError):
+        if data["revision"] != NANO_REVISION or not isinstance(files, dict) or not files:
+            return False
+        for name, size in files.items():
+            path = folder / name
+            if not path.is_file():
+                return False
+            if path.stat().st_size == size:
+                continue
+            # The stock installer records exact byte sizes. Only the two
+            # intentionally customizable files may differ from that manifest.
+            if name == "voices.safetensors":
+                _nano_voice_header(path)
+            elif name == "onnx_tts.py" and _nano_compatible_helper(path):
+                continue
+            else:
+                return False
+        return True
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return False
 
 
 def _nano_voices(fv_root):
     try:
-        with open(os.path.join(_nano_model_dir(fv_root), "voices.safetensors"), "rb") as f:
-            size = int.from_bytes(f.read(8), "little")
-            if not 0 < size < 1000000:
-                raise ValueError("Invalid voice header")
-            names = json.loads(f.read(size))
-        return sorted(k for k in names if k != "__metadata__")
+        names = _nano_voice_header(Path(_nano_model_dir(fv_root)) / "voices.safetensors")
+        return sorted(names)
     except Exception:
         return ["af_heart", "af_bella", "am_michael", "am_fenrir", "bf_emma", "bm_george"]
 
@@ -1176,7 +1259,71 @@ def _nano_engine(folder):
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         _NANO_CACHE[key] = mod.OnnxTTS(folder=runtime, threads=4)
-    return _NANO_CACHE[key]
+        _NANO_VOICE_FILE_STATE.pop(key, None)
+    engine = _NANO_CACHE[key]
+    # The Windows UTF-8 compatibility runtime may contain an earlier copy
+    # of the pack. Use the actual installed voice file as the source of truth
+    # and refresh only the embeddings when that file changes, not the graphs.
+    path = Path(key) / "voices.safetensors"
+    stat = path.stat()
+    signature = (stat.st_size, stat.st_mtime_ns)
+    if _NANO_VOICE_FILE_STATE.get(key) != signature:
+        from safetensors.numpy import load_file
+        engine.voices = load_file(str(path))
+        _NANO_VOICE_FILE_STATE[key] = signature
+    return engine
+
+
+def _nano_voice_choice(primary, enabled=False, secondary="", mix=30):
+    """Snapshot a single voice or a weighted pair using the existing worker API."""
+    primary = str(primary or "af_heart")
+    secondary = str(secondary or primary)
+    mix = max(0, min(100, int(mix)))
+    if not enabled or mix == 0 or primary == secondary:
+        return primary
+    if mix == 100:
+        return secondary
+    return f"{primary}:{100 - mix}+{secondary}:{mix}"
+
+
+def _nano_voice_chunks(engine, text, voice):
+    """Yield the normal model inputs with optional per-chunk style interpolation.
+
+    Works with both the stock and previously modified onnx_tts.py. Keep
+    English phonemization even for experimental non-English voice packs.
+    """
+    import numpy as np
+    if voice in engine.voices and voice[0] in ("a", "b"):
+        yield from engine.processor(text, voice)
+        return
+    if voice in engine.voices:
+        pairs = [(voice, 1.0)]
+    else:
+        pairs = []
+        for term in voice.split("+"):
+            name, sep, weight = term.partition(":")
+            if not sep or name not in engine.voices:
+                raise ValueError(f"Unknown Nano voice: {name}")
+            value = float(weight)
+            if not math.isfinite(value) or value < 0:
+                raise ValueError("Invalid Nano voice mix weight")
+            if value:
+                pairs.append((name, value))
+        if not pairs:
+            raise ValueError("Empty Nano voice mix")
+    largest = max(w for _, w in pairs)
+    total = sum(w / largest for _, w in pairs)
+    primary = pairs[0][0]
+    pairs = [(engine.voices[n], np.float32((w / largest) / total)) for n, w in pairs]
+    # Match the first nonzero voice's accent where supported. Foreign styles use
+    # American English phonemes, not multilingual speech synthesis.
+    anchor = primary if primary[0] in ("a", "b") else "af_heart"
+    for ids, tags, _style in engine.processor(text, anchor):
+        style = np.zeros((1, 256), dtype=np.float32)
+        for pack, weight in pairs:
+            index = min(len(ids) - 3, len(pack) - 1)
+            style += pack[index][None] * weight
+        yield ids, tags, style
 
 
 def _llm_voice_temp_dir(fv_root: str) -> str:
@@ -2732,11 +2879,36 @@ class ServerBootThread(QtCore.QThread):
             self.msleep(900)
 
 
+class _VoiceStatus(QtWidgets.QLabel):
+    def __init__(self):
+        super().__init__()
+        self.setTextFormat(QtCore.Qt.PlainText)
+        self.hide()
+        self.timer = QtCore.QTimer(self)
+        self.timer.setSingleShot(True)
+        self.timer.timeout.connect(self.hide)
+
+    def setText(self, text):
+        text = str(text or "")
+        super().setText(text)
+        self.timer.stop()
+        self.setVisible(bool(text))
+        if text.startswith(("Conversation stopped", "Voice ready")):
+            self.timer.start(3000)
+
+
+class _EffortCombo(QtWidgets.QComboBox):
+    def wheelEvent(self, event):
+        event.ignore()
+
+
 class MagnitudeBootThread(QtCore.QThread):
     statusChanged = QtCore.Signal(str)
 
     def __init__(self, root, roots, paths, model, context, install_allowed, parent=None):
         super().__init__(parent)
+        self.manual_preload = False
+        self._probe = None
         self.model, self.context = model, context
         self.roots, self.paths = roots, paths
         self.install_allowed = install_allowed
@@ -2763,7 +2935,13 @@ class MagnitudeBootThread(QtCore.QThread):
             if self.model:
                 self.model_id = self.mapping.get(self.model, "")
                 if self.model_id:
+                    self.statusChanged.emit("Loading Magnitude model…")
                     self.runtime.load(self.model_id, self.context)
+                    if self.manual_preload:
+                        self.runtime.check()
+                        self.statusChanged.emit("Warming up Magnitude…")
+                        self._verify_inference()
+                        self.runtime.check()
                 else:
                     self.runtime.stop()
             else:
@@ -2776,9 +2954,48 @@ class MagnitudeBootThread(QtCore.QThread):
             except Exception as stop_exc:
                 self.error += "; cleanup: " + str(stop_exc)
 
+    def _verify_inference(self):
+        # Exercise the selected local model without touching conversation state.
+        import http.client
+        from urllib.parse import urlsplit
+        url = urlsplit(_mag.BASE.rstrip("/") + "/v1/chat/completions")
+        if url.scheme != "http" or url.hostname not in ("127.0.0.1", "localhost", "::1"):
+            raise RuntimeError("Magnitude warm-up requires a local HTTP endpoint.")
+        payload = {"model": self.model_id, "messages": [{"role": "user", "content": "OK"}],
+                   "max_tokens": 1, "stream": False}
+        if _is_qwen4_model(self.model):
+            payload.update(_qwen4_reasoning_payload("off", magnitude=True))
+        conn = http.client.HTTPConnection(url.hostname, url.port, timeout=240)
+        self._probe = conn
+        try:
+            self.runtime.check()
+            conn.request("POST", url.path, json.dumps(payload).encode(),
+                         {"Content-Type": "application/json"})
+            self.runtime.check()
+            response = conn.getresponse()
+            body = response.read(1048576).decode("utf-8", "replace")
+            if response.status != 200:
+                raise RuntimeError(f"Magnitude warm-up HTTP {response.status} — {body[:300]}")
+            result = json.loads(body)
+            if result.get("error"):
+                raise RuntimeError(str(result["error"])[:400])
+            choices = result.get("choices") or []
+            if not choices or not isinstance(choices[0].get("message"), dict):
+                raise RuntimeError("Magnitude warm-up returned no completion.")
+            self.runtime.log("Manual Load verified with a one-token completion for " + self.model_id)
+        finally:
+            self._probe = None
+            conn.close()
+
     def requestInterruption(self):
         super().requestInterruption()
         self.runtime.cancelled.set()
+        sock = getattr(self._probe, "sock", None)
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
 
 
 class MagnitudeDrafterThread(QtCore.QThread):
@@ -2820,13 +3037,177 @@ class MagnitudeDrafterThread(QtCore.QThread):
         self.runtime.cancelled.set()
 
 
+def _video_chat_parts(root, paths, cancelled):
+    """Sample only the current turn. No frame files, thumbnails or persistent cache."""
+    if len(paths) > 4:
+        raise ValueError("Attach at most four videos per message.")
+    def tool(name):
+        filename = name + (".exe" if os.name == "nt" else "")
+        for folder in ("presets/bin", "presets/bin/ffmpeg/bin", "presets/bin/ffmpeg"):
+            candidate = os.path.join(root, folder, filename)
+            if os.path.isfile(candidate):
+                return candidate
+        found = shutil.which(filename)
+        if not found:
+            raise RuntimeError(f"Video inspection requires {filename} in presets/bin or PATH.")
+        return found
+
+    def capture(args):
+        if cancelled():
+            raise RuntimeError("Video inspection stopped.")
+        # FFREPORT can otherwise create a log in the working directory.
+        env = os.environ.copy()
+        env.pop("FFREPORT", None)
+        with subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, env=env,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as proc:
+            deadline = time.monotonic() + 15
+            try:
+                while True:
+                    try:
+                        data, err = proc.communicate(timeout=0.2)
+                        break
+                    except subprocess.TimeoutExpired:
+                        if cancelled():
+                            raise RuntimeError("Video inspection stopped.")
+                        if time.monotonic() >= deadline:
+                            raise RuntimeError("Video frame extraction timed out.")
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.communicate()
+            if proc.returncode:
+                raise RuntimeError("Video inspection failed: " + err.decode("utf-8", "replace")[-350:])
+            return data
+
+    ffmpeg, probe = tool("ffmpeg"), tool("ffprobe")
+    parts = []
+    for path in paths:
+        if not os.path.isfile(path):
+            raise RuntimeError("Video attachment missing: " + os.path.basename(path))
+        inputs = ["-v", "error", "-protocol_whitelist", "file",
+                  "-format_whitelist", "mov,matroska,webm,avi"]
+        meta = json.loads(capture([probe, *inputs, "-select_streams", "V:0",
+            "-show_entries", "stream=duration,index:format=duration", "-of", "json", path]))
+        streams = meta.get("streams", [])
+        if not streams:
+            raise RuntimeError("No video stream found in " + os.path.basename(path))
+        duration = 0
+        for obj in (streams[0], meta.get("format", {})):
+            try:
+                duration = float(obj.get("duration", 0))
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(duration) and duration > 0:
+                break
+        else:
+            raise RuntimeError("Cannot determine video duration for " + os.path.basename(path))
+        # Decode short clips in one pass. For long clips, seek across the
+        # whole timeline instead of decoding hours or sending only the start.
+        fps = 5
+        limit = 120 // len(paths)
+        sampled = duration * fps > limit
+        count = limit if sampled else max(1, math.ceil(duration * fps))
+        step = duration / count if sampled else 1.0 / fps
+        parts.append({"type": "text", "text": f"{os.path.basename(path)} ({duration:.2f}s). Sampled stills only, approximate times, no audio."})
+        def frames():
+            scale = "scale=w='min(960,iw)':h='min(960,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2"
+            for j in range(count if sampled else 1):
+                seek = ["-ss", f"{j * step:.6f}"] if sampled else []
+                filters = scale if sampled else f"fps={fps}:start_time=0:round=up," + scale
+                data = capture([ffmpeg, "-nostdin", *inputs, *seek, "-i", path,
+                    "-map", "0:" + str(streams[0]["index"]), "-frames:v", str(1 if sampled else count),
+                    "-an", "-sn", "-vf", filters, "-c:v", "mjpeg", "-q:v", "3", "-f", "image2pipe", "pipe:1"])
+                start = 0
+                i = j
+                while start < len(data):
+                    if cancelled():
+                        raise RuntimeError("Video inspection stopped.")
+                    end = data.find(b"\xff\xd9", start)
+                    if end < 0 or not data.startswith(b"\xff\xd8", start):
+                        raise RuntimeError("Invalid video preview frame.")
+                    yield i * step, data[start:end + 2]
+                    start = end + 2
+                    i += 1
+        sent = 0
+        for at, frame in frames():
+            parts.append({"type": "text", "text": f"~{at:.2f} s"})
+            parts.append({"type": "image_url", "image_url": {
+                "url": "data:image/jpeg;base64," + base64.b64encode(frame).decode("ascii")}})
+            sent += 1
+        if not sent:
+            raise RuntimeError("No frames decoded for " + os.path.basename(path))
+    return parts
+
+
+def _magnitude_video_sheet(samples, cancelled):
+    """Pack every sampled still into one in-memory JPEG, in chronological order."""
+    frames, notes = [], []
+    clip = 0
+    timestamp = ""
+    for item in samples:
+        if item["type"] == "text":
+            label = item["text"]
+            if label.startswith("~") and label.endswith(" s") and re.fullmatch(r"~[0-9.]+ s", label):
+                timestamp = label[1:]
+            else:
+                clip += 1
+                notes.append(f"Clip {clip}: {label}")
+        elif item["type"] == "image_url":
+            frames.append((clip, timestamp, item["image_url"]["url"]))
+    if not frames:
+        raise RuntimeError("No video frames to send.")
+    cols = math.ceil(math.sqrt(len(frames)))
+    rows = math.ceil(len(frames) / cols)
+    def decode(url):
+        img = QtGui.QImage.fromData(base64.b64decode(url.split(",", 1)[1]))
+        if img.isNull():
+            raise RuntimeError("Cannot decode sampled frame.")
+        return img
+    first = decode(frames[0][2])
+    scale = min(1., (2400 // cols - 4) / first.width(), (2400 // rows - 32) / first.height())
+    w = min(2400 // cols, max(160, int(first.width() * scale) + 4))
+    h = min(2400 // rows, max(80, int(first.height() * scale) + 32))
+    sheet = QtGui.QImage(cols * w, rows * h, QtGui.QImage.Format.Format_RGB32)
+    sheet.fill(QtGui.QColor("#101820"))
+    painter = QtGui.QPainter(sheet)
+    try:
+        painter.setRenderHint(QtGui.QPainter.RenderHint.SmoothPixmapTransform)
+        font = QtGui.QFont()
+        font.setPixelSize(18)
+        font.setBold(True)
+        painter.setFont(font)
+        painter.setPen(QtGui.QColor("#ffffff"))
+        for i, (num, stamp, url) in enumerate(frames):
+            if cancelled():
+                raise RuntimeError("Video inspection stopped.")
+            img = first if not i else decode(url)
+            x, y = (i % cols) * w, (i // cols) * h
+            ratio = min((w - 4) / img.width(), (h - 32) / img.height())
+            iw, ih = max(1, int(img.width()*ratio)), max(1, int(img.height()*ratio))
+            painter.drawImage(QtCore.QRect(x+(w-iw)//2, y+30+(h-32-ih)//2, iw, ih), img)
+            painter.drawText(x+6, y+22, (f"C{num} " if clip > 1 else "") + stamp)
+    finally:
+        painter.end()
+    buf = QtCore.QBuffer()
+    if not buf.open(QtCore.QIODevice.OpenModeFlag.WriteOnly) or not sheet.save(buf, "JPEG", 92):
+        raise RuntimeError("Could not encode video contact sheet.")
+    jpg = bytes(buf.data())
+    buf.close()
+    notes.append(f"The following image contains {len(frames)} timestamped video stills in {cols} columns. "
+                 "Read left to right, then top to bottom. Ignore empty cells and labels when assessing the scene.")
+    return [{"type": "text", "text": "\n".join(notes)},
+            {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," +
+                                                   base64.b64encode(jpg).decode("ascii")}}]
+
+
 class ChatCompletionThread(QtCore.QThread):
     succeeded = QtCore.Signal(object)
     failed = QtCore.Signal(str)
     speedUpdated = QtCore.Signal(str)
     voiceSnapshot = QtCore.Signal(str)
 
-    def __init__(self, base_url: str, messages: List[Dict], max_tokens: int, temperature: float, top_p: float, top_k: int = 40, repeat_penalty: float = 1.05, timeout_s: int = 600, parent=None, enable_thinking: Optional[bool] = None, response_format: Optional[Dict[str, Any]] = None):
+    def __init__(self, base_url: str, messages: List[Dict], max_tokens: int, temperature: float, top_p: float, top_k: int = 40, repeat_penalty: float = 1.05, timeout_s: int = 600, parent=None, enable_thinking: Optional[bool] = None, response_format: Optional[Dict[str, Any]] = None, reasoning_effort: Optional[str] = None):
         super().__init__(parent)
         self.base_url = base_url.rstrip("/")
         self.messages = messages
@@ -2835,6 +3216,16 @@ class ChatCompletionThread(QtCore.QThread):
         self.temperature = temperature
         self.top_p = top_p
         self.enable_thinking = enable_thinking
+        self.reasoning_effort = reasoning_effort
+        self.is_qwen4 = (self.base_url in _QWEN4_CHAT_ENDPOINTS or _is_qwen4_model(self.magnitude_id))
+        if self.reasoning_effort is None and self.is_qwen4:
+            if enable_thinking is not None:
+                self.reasoning_effort = "high" if enable_thinking else "off"
+            elif not self.magnitude_id:
+                # The previous llama-server startup disabled reasoning globally.
+                # Preserve that behavior for legacy/background callers that do
+                # not select a reasoning mode explicitly.
+                self.reasoning_effort = "off"
         self.stream_voice = False
         self.response_format = dict(response_format or {}) if isinstance(response_format, dict) else None
         try:
@@ -2936,13 +3327,14 @@ class ChatCompletionThread(QtCore.QThread):
             payload["model"] = self.magnitude_id
             for key in ("top_k", "repeat_penalty", "repeat_last_n", "reasoning_format"):
                 payload.pop(key, None)
-        if self.enable_thinking is not None and not self.magnitude_id:
-            # llama.cpp applies this to Qwen chat templates. This is the real
-            # thinking switch; /no_think text alone is not reliable.
+        if self.reasoning_effort is not None:
+            payload.update(_qwen4_reasoning_payload(self.reasoning_effort, bool(self.magnitude_id)))
+        elif self.enable_thinking is not None and not self.magnitude_id:
+            # Existing binary switch for other model families.
             payload["chat_template_kwargs"] = {
                 "enable_thinking": bool(self.enable_thinking)
             }
-        if self.magnitude_id and self.enable_thinking is not None:
+        elif self.magnitude_id and self.enable_thinking is not None:
             payload["reasoning_effort"] = "high" if self.enable_thinking else "none"
         if self.response_format and not grammar_fallback_reason and not self.magnitude_id:
             payload["response_format"] = self.response_format
@@ -2958,6 +3350,31 @@ class ChatCompletionThread(QtCore.QThread):
                     "Use the specified property names; do not substitute scene/component headings. "
                     "Do not return markdown or explanations.\n" + json.dumps(schema, ensure_ascii=False),
                 }]
+        if getattr(self, "video_paths", ()):
+            # Expand a request-local copy only. Neither history nor the thread owns JPEG data.
+            outgoing = list(payload["messages"])
+            index = next(i for i in reversed(range(len(self.messages))) if outgoing[i]["role"] == "user")
+            user = dict(outgoing[index])
+            content = user["content"]
+            parts = list(content) if isinstance(content, list) else [{"type": "text", "text": content}]
+            self.video_stage = ("Sampling frames", time.monotonic(), 0)
+            samples = _video_chat_parts(self.video_root, self.video_paths, self.isInterruptionRequested)
+            if self.magnitude_id:
+                self.video_stage = ("Building sheet", time.monotonic(), 0)
+                samples = _magnitude_video_sheet(samples, self.isInterruptionRequested)
+                # Keep old turns as text only for this request. Preserve current
+                # reference images and leave saved conversation data untouched.
+                for j, prior in enumerate(outgoing[:index]):
+                    old = prior.get("content")
+                    if isinstance(old, list) and any(p.get("type") == "image_url" for p in old):
+                        kept = [p for p in old if p.get("type") != "image_url"]
+                        outgoing[j] = dict(prior, content=kept or "[Earlier image omitted]")
+            parts.extend(samples)
+            if self.isInterruptionRequested():
+                raise RuntimeError("Video inspection stopped.")
+            user["content"] = parts
+            outgoing[index] = user
+            payload["messages"] = outgoing
         body = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(
             f"{self.base_url}/v1/chat/completions",
@@ -2974,7 +3391,15 @@ class ChatCompletionThread(QtCore.QThread):
         voice_checkpoint = 0
         first_token_at = None
         try:
+            video = bool(getattr(self, "video_paths", ()))
+            if video:
+                if self.isInterruptionRequested():
+                    raise RuntimeError("Video inspection stopped.")
+                self.video_prep_s = time.perf_counter() - started_at
+                self.video_stage = ("Waiting for Magnitude" if self.magnitude_id else "Waiting for llama.cpp", time.monotonic(), 0)
             with urllib.request.urlopen(req, timeout=float(self.timeout_s)) as resp:
+                if video:
+                    self.video_stage = ("Waiting for first token", time.monotonic(), 0)
                 for raw_line in resp:
                     line = raw_line.decode("utf-8", errors="replace").strip()
                     if not line or line.startswith(":"):
@@ -3010,6 +3435,10 @@ class ChatCompletionThread(QtCore.QThread):
                     if piece or think_piece:
                         if first_token_at is None:
                             first_token_at = time.perf_counter()
+                        if video:
+                            now = time.monotonic()
+                            phase = "Writing reply" if piece or content else "Reasoning"
+                            self.video_stage = (phase, now, len(content)+len(reasoning)+len(piece)+len(think_piece))
                     if self.magnitude_id:
                         content += piece
                         reasoning += think_piece
@@ -3089,6 +3518,7 @@ class ChatCompletionThread(QtCore.QThread):
             "tokens_per_second": tokens_per_second,
             "speed_source": "estimate" if tokens_estimated else "api",
             "magnitude": bool(self.magnitude_id),
+            "video_prep_s": getattr(self, "video_prep_s", None),
             "ttft_s": max(0.0, first_token_at - started_at) if first_token_at is not None else None,
             "decode_tok_s": (completion_tokens / max(0.001, time.perf_counter() - first_token_at)
                              if self.magnitude_id and first_token_at is not None and completion_tokens > 1
@@ -3144,7 +3574,10 @@ class NanoTtsThread(QtCore.QThread):
                 _nano_voice_log(root, f"Nano engine ready ({self.voice})")
                 if not self.output_path:
                     # Warm the selected accent's text frontend as well as the ONNX graphs.
-                    engine("Hello.", voice=self.voice, speed=self.speed)
+                    for ids, tags, style in _nano_voice_chunks(engine, "Hello.", self.voice):
+                        if self.isInterruptionRequested():
+                            self.canceled.emit(); return
+                        engine.synth(ids, tags, style, speed=self.speed)
                     if not self.isInterruptionRequested():
                         self.warmed.emit()
                     return
@@ -3152,7 +3585,7 @@ class NanoTtsThread(QtCore.QThread):
                 with wave.open(tmp, "wb") as w:
                     w.setnchannels(1); w.setsampwidth(2); w.setframerate(24000)
                     frames = 0
-                    for ids, tags, style in engine.processor(self.text, self.voice):
+                    for ids, tags, style in _nano_voice_chunks(engine, self.text, self.voice):
                         if self.isInterruptionRequested():
                             break
                         audio = np.asarray(engine.synth(ids, tags, style, speed=self.speed))
@@ -3227,7 +3660,7 @@ class NanoStreamingVoiceThread(QtCore.QThread):
                         if self.isInterruptionRequested():
                             return
                         engine = _nano_engine(_nano_model_dir(self.fv_root))
-                        for ids, tags, style in engine.processor(part, self.voice):
+                        for ids, tags, style in _nano_voice_chunks(engine, part, self.voice):
                             if self.isInterruptionRequested():
                                 return
                             audio = np.asarray(engine.synth(ids, tags, style, speed=self.speed))
@@ -3359,6 +3792,11 @@ class BubbleColorButton(QtWidgets.QPushButton):
 # -----------------------------
 # Settings dialog
 # -----------------------------
+class _NanoMixSlider(QtWidgets.QSlider):
+    def wheelEvent(self, event):
+        event.ignore()
+
+
 class SettingsDialog(QtWidgets.QDialog):
     settingsChanged = QtCore.Signal()
 
@@ -3713,6 +4151,28 @@ class SettingsDialog(QtWidgets.QDialog):
         self.cmb_nano_voice = QtWidgets.QComboBox()
         self.cmb_nano_voice.addItems(_nano_voices(self.fv_root))
         self.cmb_nano_voice.setCurrentText("af_heart")
+        self.chk_nano_blend = QtWidgets.QCheckBox("Enable voice blending")
+        self.chk_nano_blend.setToolTip("Blend the two voice embeddings before synthesis. No additional inference model is needed.")
+        self.cmb_nano_voice2 = QtWidgets.QComboBox()
+        self.cmb_nano_voice2.addItems(_nano_voices(self.fv_root))
+        self.cmb_nano_voice2.setCurrentText("af_nicole" if self.cmb_nano_voice2.findText("af_nicole") >= 0 else "af_bella")
+        self.cmb_nano_voice2.setToolTip("Experimental non-English voice packs use English pronunciation.")
+        self.sl_nano_mix = _NanoMixSlider(QtCore.Qt.Horizontal)
+        self.sl_nano_mix.setRange(0, 100)
+        self.sl_nano_mix.setSingleStep(1)
+        self.sl_nano_mix.setPageStep(10)
+        self.sl_nano_mix.setValue(30)
+        self.sl_nano_mix.setToolTip("Percentage of the secondary voice. 0% = primary only; 100% = secondary only.")
+        self.lbl_nano_mix = QtWidgets.QLabel()
+        self.lbl_nano_mix.setAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
+        mix_host = QtWidgets.QWidget()
+        mix_lay = QtWidgets.QHBoxLayout(mix_host)
+        mix_lay.setContentsMargins(0, 0, 0, 0)
+        mix_lay.addWidget(self.sl_nano_mix, 1)
+        mix_lay.addWidget(self.lbl_nano_mix)
+        self.chk_nano_blend.toggled.connect(self._update_nano_blend)
+        self.sl_nano_mix.valueChanged.connect(self._update_nano_blend)
+        self._update_nano_blend()
         self.sp_nano_speed = QtWidgets.QDoubleSpinBox()
         self.sp_nano_speed.setRange(0.75, 1.5)
         self.sp_nano_speed.setSingleStep(0.05)
@@ -3724,7 +4184,10 @@ class SettingsDialog(QtWidgets.QDialog):
         self.chk_nano_stream.setToolTip("Start speaking completed sentences while the LLM is still generating. Text-only chat is unchanged.")
         self.cmb_nano_voice.setToolTip("Applies to the next spoken answer or voice test. Audio already rendered keeps its original voice.")
         self.btn_nano_test.setToolTip("Stop current speech and preview the selected voice and speed.")
-        voice_layout.addRow("English voice", self.cmb_nano_voice)
+        voice_layout.addRow("Primary voice", self.cmb_nano_voice)
+        voice_layout.addRow(self.chk_nano_blend)
+        voice_layout.addRow("Secondary voice", self.cmb_nano_voice2)
+        voice_layout.addRow("Voice mix", mix_host)
         voice_layout.addRow("Speaking speed", self.sp_nano_speed)
         voice_layout.addRow(self.chk_nano_stream)
         voice_layout.addRow(self.btn_nano_test)
@@ -3737,6 +4200,15 @@ class SettingsDialog(QtWidgets.QDialog):
         self.chk_telegram_tts.setChecked(True)
         self.chk_stt_auto = QtWidgets.QCheckBox("Automatically send desktop transcription")
         self.chk_stt_auto.setChecked(False)
+        self.sp_conversation_pause = QtWidgets.QDoubleSpinBox()
+        self.sp_conversation_pause.setRange(1,4); self.sp_conversation_pause.setSingleStep(.25); self.sp_conversation_pause.setValue(1.5)
+        self.sp_conversation_pause.setSuffix(" s pause")
+        self.sp_conversation_pause.setToolTip("Silence before automatic submission")
+        self.sp_conversation_level = QtWidgets.QSpinBox()
+        self.sp_conversation_level.setRange(-60,-15); self.sp_conversation_level.setValue(-38); self.sp_conversation_level.setSuffix(" dB")
+        self.sp_conversation_level.setToolTip("Speech threshold: lower (more negative) is more sensitive")
+        stt_layout.addRow("Conversation pause", self.sp_conversation_pause)
+        stt_layout.addRow("Mic threshold", self.sp_conversation_level)
         stt_layout.addRow(QtWidgets.QLabel("Automatic multilingual recognition · 8 CPU threads · installs on first use"))
         for control in (self.chk_telegram_stt, self.chk_telegram_tts, self.chk_stt_auto):
             stt_layout.addRow(control)
@@ -3881,6 +4353,22 @@ class SettingsDialog(QtWidgets.QDialog):
             except Exception:
                 pass
 
+    def _update_nano_blend(self, *_):
+        enabled = self.chk_nano_blend.isChecked()
+        self.cmb_nano_voice2.setEnabled(enabled)
+        self.sl_nano_mix.setEnabled(enabled)
+        self.lbl_nano_mix.setEnabled(enabled)
+        mix = self.sl_nano_mix.value()
+        self.lbl_nano_mix.setText(f"{100 - mix}% / {mix}%")
+
+    def nano_voice_choice(self):
+        return _nano_voice_choice(
+            self.cmb_nano_voice.currentText(),
+            self.chk_nano_blend.isChecked(),
+            self.cmb_nano_voice2.currentText(),
+            self.sl_nano_mix.value(),
+        )
+
     def _update_bubble_color_mode(self):
         auto_mode = self.chk_bubble_auto.isChecked()
         self.btn_bubble_auto_color.setEnabled(auto_mode)
@@ -3958,7 +4446,7 @@ class SettingsDialog(QtWidgets.QDialog):
             <h3>Local language models and settings</h3>
             <p>FrameVision scans the selected GGUF model folder (normally <b>models/llama</b>). Use <b>Refresh</b> after adding models. llama.cpp is the standard inference runtime; the optional Magnitude runtime can scan for compatible GGUF models and leaves other models on llama.cpp. No separate model downloads are required for Magnitude scanning.</p>
             <p>Use an appropriate model for the task: a general chat or storytelling model for creative work, a coding model for code, and a vision-capable model for understanding images. For llama.cpp vision models, place the matching <b>mmproj</b> GGUF beside the model or in its mmproj subfolder and reload.</p>
-            <p>Context size determines how much conversation and attached text the model can process; Max tokens limits answer length within that context. Increase them when writing long stories, shot lists or code, provided your model and memory allow it. Chat templates, system prompts, sampling options and compatible MTP acceleration can be configured in Settings.</p>
+            <p>Context size determines how much conversation and attached text the model can process; Max tokens limits answer length within that context. Increase them when writing long stories, shot lists or code, provided your model and memory allow it. Chat templates, system prompts, sampling options and compatible MTP acceleration can be configured in Settings. Qwen4 offers a reasoning menu beside Send: Instant, Light, Thinking and Deep. The selected native effort applies to the next chat request without reloading the model.</p>
 
             <h3>Persistent memory and FrameVision knowledge</h3>
             <p>You can save useful information to memory or projects from the chat, and files placed in <b>assets/memories/user_files</b> can be used for memory tasks.</p>
@@ -3968,12 +4456,13 @@ class SettingsDialog(QtWidgets.QDialog):
             <p>Pinned chats are reusable specialist instructions for local LLMs. Create and reuse your own skills for tasks that benefit from specialized prompting. Agent workflows can also use selected pinned chats as skills, for example the advanced FrameVision prompt writer. The Planner can select relevant pinned-chat skills for story enhancement.</p>
 
             <h3>Voice chat and hands-free conversation</h3>
-            <p><b>Nano Edge TTS</b> runs on the CPU and reads the final answer aloud, not the model's thinking text. Enable <b>Answer with voice</b> to hear replies. You can select an English voice, speaking speed, and test the voice in Settings. <b>Stream voice answers</b> starts speaking completed sentences while the LLM is still generating.</p>
+            <p><b>Nano Edge TTS</b> runs on the CPU and reads the final answer aloud, not the model's thinking text. Enable <b>Answer with voice</b> to hear replies. You can select a primary voice, optionally blend a secondary voice with a percentage slider, adjust speaking speed, and test the result in Settings. Additional non-English styles are experimental and still use English pronunciation. <b>Stream voice answers</b> starts speaking completed sentences while the LLM is still generating.</p>
             <p><b>Parakeet v3 INT8</b> provides local multilingual speech recognition on the CPU. Hold <b>Mic</b> to record and release to transcribe, or select <b>Voice file</b> to transcribe a recording. Voice input tools install on first use. Automatic submission of desktop transcriptions is optional.</p>
             <p>Use <b>Conversation</b> for hands-free listening and spoken replies. Adjust the silence delay and microphone sensitivity to suit your surroundings. Press Conversation again or say <i>stop listening</i> to end the session. Right-click a spoken reply for <b>Say it again</b>, <b>Resume speaking</b> or <b>Stop talking</b>; available actions depend on the current speech state.</p>
 
             <h3>Attachments and generated media</h3>
             <p>Use the <b>+</b> button to attach images, videos, audio files, or text/code files, or paste a screenshot from the clipboard. Image understanding depends on the loaded vision-capable LLM; a text-only LLM can still send an image to a supported Agent workflow as a reference or source.</p>
+            <p>In Chat, attach a video with + and ask a vision model about it. Video is sampled at 5 fps in RAM (up to four clips, 120 frames total divided equally, longer clips sampled evenly) with FFmpeg and FFprobe. Magnitude receives one timestamped contact sheet per video request. No sound is sent. Reattach to inspect it again. The original file stays in place.</p>
             <p>Right-click a generated image to edit it, create a video from it, or upscale it. Right-click a generated video to upscale it or access supported video actions. You can also attach an existing source file to start an edit or upscale.</p>
 
             <h3>Guided agent workflows and available tools</h3>
@@ -4748,7 +5237,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         if len(jobs) >= 3: return
         folder = Path(self.fv_root) / 'temp' / 'telegram_voice'; folder.mkdir(parents=True, exist_ok=True)
         path = str(folder / (uuid.uuid4().hex + '.wav'))
-        th = NanoTtsThread(_nano_model_dir(self.fv_root), self.settings_dialog.cmb_nano_voice.currentText(), self.settings_dialog.sp_nano_speed.value(), spoken, path, self)
+        th = NanoTtsThread(_nano_model_dir(self.fv_root), self.settings_dialog.nano_voice_choice(), self.settings_dialog.sp_nano_speed.value(), spoken, path, self)
         th.chat_id = str(chat_id); jobs.append(th)
         th.succeeded.connect(self._telegram_voice_ready)
         th.failed.connect(self._telegram_voice_failed)
@@ -5090,7 +5579,10 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         self.lbl_title = QtWidgets.QLabel("New Chat")
         self.lbl_title.setObjectName("ChatHeader")
         self.cmb_model_quick = QtWidgets.QComboBox()
-        self.cmb_model_quick.setMinimumWidth(420)
+        self.cmb_model_quick.setMinimumWidth(130)
+        self.cmb_model_quick.setSizeAdjustPolicy(QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.cmb_model_quick.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
+        self.lbl_title.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
         self.lbl_status = QtWidgets.QLabel("Idle")
         self.lbl_status.setObjectName("StatusIdle")
 
@@ -5119,12 +5611,11 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         self.btn_stop = QtWidgets.QPushButton("Stop")
         self.btn_stop.setEnabled(False)
 
-        tb_lay.addWidget(self.lbl_title)
-        tb_lay.addStretch(1)
+        tb_lay.addWidget(self.lbl_title, 1)
         tb_lay.addWidget(self.btn_mode_chat, 0)
         tb_lay.addWidget(self.btn_mode_agent, 0)
         tb_lay.addSpacing(4)
-        tb_lay.addWidget(self.cmb_model_quick, 0)
+        tb_lay.addWidget(self.cmb_model_quick, 2)
         tb_lay.addWidget(self.lbl_status, 0)
         tb_lay.addWidget(self.btn_load)
         tb_lay.addWidget(self.btn_unload)
@@ -5145,20 +5636,21 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
 
         self.lbl_model_info = QtWidgets.QLabel("")
         self.lbl_model_info.setObjectName("SubtleLabel")
+        self.lbl_model_info.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
         cw_lay.addWidget(self.lbl_model_info)
 
         composer = QtWidgets.QFrame()
         composer.setObjectName("ComposerFrame")
         comp_lay = QtWidgets.QVBoxLayout(composer)
-        comp_lay.setContentsMargins(14, 12, 14, 12)
-        comp_lay.setSpacing(10)
+        comp_lay.setContentsMargins(9, 7, 9, 7)
+        comp_lay.setSpacing(6)
 
         self.ed_prompt = PromptEdit()
         self.ed_prompt.setPlaceholderText("Send a message to the model…")
         # Let the composer be resized with the vertical splitter.
-        # Minimum is roughly one text line; maximum is roughly twenty lines.
+        # Minimum is roughly three text lines; maximum is roughly twenty lines.
         _line_h = max(18, self.ed_prompt.fontMetrics().lineSpacing())
-        self.ed_prompt.setMinimumHeight(_line_h + 18)
+        self.ed_prompt.setMinimumHeight(3 * _line_h + 30)
         self.ed_prompt.setMaximumHeight((_line_h * 20) + 28)
         self.ed_prompt.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Expanding)
 
@@ -5181,7 +5673,8 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         send_row = QtWidgets.QHBoxLayout()
         self.btn_attach = QtWidgets.QPushButton("+")
         self.btn_attach.setFixedWidth(42)
-        self.chk_answer_voice = QtWidgets.QCheckBox("Answer with voice")
+        self.chk_answer_voice = QtWidgets.QPushButton("Voice")
+        self.chk_answer_voice.setCheckable(True)
         self.chk_answer_voice.setToolTip("Use Nano Edge TTS (CPU) to read only the final assistant answer. Thinking/reasoning text is never spoken.")
         self.btn_stop_talking = QtWidgets.QPushButton("Stop talking")
         self.btn_stop_talking.setToolTip("Stop the current voice answer without stopping the LLM chat.")
@@ -5191,29 +5684,42 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         send_row.addWidget(self.btn_attach, 0)
         self.btn_mic = QtWidgets.QPushButton("Mic")
         self.btn_mic.setToolTip("Hold to record; release to transcribe. CPU voice tools install on first use.")
-        self.btn_stt_file = QtWidgets.QPushButton("Voice file")
+        self.attach_menu = QtWidgets.QMenu(self.btn_attach)
+        self.attach_files_action = self.attach_menu.addAction("Attach files…")
+        self.btn_stt_file = self.attach_menu.addAction("Transcribe voice file…")
+        self.btn_attach.setMenu(self.attach_menu)
+        self.btn_attach.setToolTip("Attach files or transcribe a voice file")
+        self.btn_attach.setStyleSheet("QPushButton {min-width: 20px; padding: 4px;} QPushButton::menu-indicator {image: none;}")
         self.btn_stt_file.setToolTip("Transcribe an existing audio recording into the chat prompt.")
         send_row.addWidget(self.btn_mic)
-        send_row.addWidget(self.btn_stt_file)
         self.btn_conversation = QtWidgets.QPushButton("Conversation")
         self.btn_conversation.setCheckable(True)
         self.btn_conversation.setToolTip("Hands-free conversation. Click again or say Stop listening to end.")
         send_row.addWidget(self.btn_conversation)
-        self.sp_conversation_pause = QtWidgets.QDoubleSpinBox()
-        self.sp_conversation_pause.setRange(1,4); self.sp_conversation_pause.setSingleStep(.25); self.sp_conversation_pause.setValue(1.5)
-        self.sp_conversation_pause.setSuffix(" s pause")
-        self.sp_conversation_pause.setToolTip("Silence before automatic submission")
-        self.sp_conversation_level = QtWidgets.QSpinBox()
-        self.sp_conversation_level.setRange(-60,-15); self.sp_conversation_level.setValue(-38); self.sp_conversation_level.setSuffix(" dB")
-        self.sp_conversation_level.setToolTip("Speech threshold: lower (more negative) is more sensitive")
-        send_row.addWidget(self.sp_conversation_pause); send_row.addWidget(self.sp_conversation_level)
-        self.lbl_stt = QtWidgets.QLabel("Voice input · on demand")
+        self.lbl_stt = _VoiceStatus()
         self.lbl_stt.setWordWrap(True)
-        send_row.addSpacing(10)
-        send_row.addWidget(self.chk_answer_voice, 0)
-        send_row.addWidget(self.btn_stop_talking, 0)
+        send_row.setSpacing(6)
+        send_row.addWidget(self.chk_answer_voice)
+        send_row.addWidget(self.btn_stop_talking)
         send_row.addStretch(1)
-        send_row.addWidget(self.btn_send, 0)
+        self.reasoning_controls = _EffortCombo()
+        self.reasoning_controls.setAccessibleName("Qwen4 reasoning")
+        for label, effort in _QWEN4_EFFORTS:
+            self.reasoning_controls.addItem(label, effort)
+        self.reasoning_controls.hide()
+        send_row.addWidget(self.reasoning_controls)
+        send_row.addWidget(self.btn_send)
+        for button, label, glyph in (
+                (self.btn_mic, "Hold to record", "\ue720"),
+                (self.btn_conversation, "Conversation", "\ue7f6"),
+                (self.chk_answer_voice, "Answer with voice", "\ue767"),
+                (self.btn_stop_talking, "Stop talking", "\ue71a")):
+            button.setAccessibleName(label)
+            if os.name == "nt" and "Segoe MDL2 Assets" in QtGui.QFontDatabase.families():
+                button.setText(glyph)
+                button.setStyleSheet("font-family: 'Segoe MDL2 Assets'; font-size: 18px; min-width: 22px; padding: 5px 8px;")
+            if button.isCheckable():
+                button.setObjectName("ModeToggleButton")
 
         comp_lay.addWidget(self.lst_attachments)
         comp_lay.addWidget(self.ed_prompt)
@@ -5254,6 +5760,10 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         splitter.setSizes([280, 1200])
 
         self.settings_dialog = SettingsDialog(self.fv_root, self)
+        self.sp_conversation_pause = self.settings_dialog.sp_conversation_pause
+        self.sp_conversation_level = self.settings_dialog.sp_conversation_level
+        for spin in (self.sp_conversation_pause, self.sp_conversation_level):
+            spin.valueChanged.connect(lambda *_: self._queue_save())
         self.settings_dialog.settingsChanged.connect(self._settings_changed)
 
         self.btn_new_chat.clicked.connect(self._new_chat)
@@ -5264,10 +5774,11 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         self.lst_chats.customContextMenuRequested.connect(self._chat_list_context_menu)
         self.ed_search.textChanged.connect(self._apply_chat_filter)
         self.btn_send.clicked.connect(self._send_message)
+        self.reasoning_controls.currentIndexChanged.connect(lambda *_: self._queue_save())
         self.btn_conversation.toggled.connect(self._conversation_toggle)
         self.btn_mic.pressed.connect(self._voice_record_start)
         self.btn_mic.released.connect(self._voice_record_stop)
-        self.btn_stt_file.clicked.connect(self._voice_pick_file)
+        self.btn_stt_file.triggered.connect(self._voice_pick_file)
         for control in (self.settings_dialog.chk_telegram_stt, self.settings_dialog.chk_telegram_tts, self.settings_dialog.chk_stt_auto):
             control.toggled.connect(lambda *_: self._queue_save())
         self.ed_prompt.sendRequested.connect(self._send_message)
@@ -5276,12 +5787,15 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         self.btn_stop.clicked.connect(self._stop_generation)
         self.btn_settings.clicked.connect(self._show_settings)
         self.btn_framevision_fullscreen.clicked.connect(self._toggle_framevision_fullscreen)
-        self.btn_load.clicked.connect(self._load_selected_model)
+        self.btn_load.clicked.connect(lambda *_: self._load_selected_model(manual=True))
         self.btn_unload.clicked.connect(self._unload_model)
         self.cmb_model_quick.currentIndexChanged.connect(self._quick_model_changed)
         self.settings_dialog.btn_refresh_models.clicked.connect(self._sync_models_from_settings)
-        self.btn_attach.clicked.connect(self._pick_attachments)
+        self.attach_files_action.triggered.connect(self._pick_attachments)
         self.settings_dialog.cmb_nano_voice.currentTextChanged.connect(lambda *_: self._queue_save())
+        self.settings_dialog.cmb_nano_voice2.currentTextChanged.connect(lambda *_: self._queue_save())
+        self.settings_dialog.chk_nano_blend.toggled.connect(lambda *_: self._queue_save())
+        self.settings_dialog.sl_nano_mix.valueChanged.connect(lambda *_: self._queue_save())
         self.settings_dialog.sp_nano_speed.valueChanged.connect(lambda *_: self._queue_save())
         self.settings_dialog.btn_nano_test.clicked.connect(self._test_nano_voice)
         self.settings_dialog.chk_nano_stream.toggled.connect(lambda *_: self._queue_save())
@@ -6322,6 +6836,15 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         if not isinstance(data, dict):
             data = {}
         self.settings_dialog.chk_magnitude.setChecked(bool(data.get("magnitude_enabled", False)))
+        for spin, key, default in ((self.sp_conversation_pause, "conversation_pause", 1.5),
+                                   (self.sp_conversation_level, "conversation_level", -38)):
+            try:
+                spin.setValue(type(default)(data.get(key, default)))
+            except (TypeError, ValueError, OverflowError):
+                spin.setValue(default)
+        effort = str(data.get("qwen4_reasoning_effort", "off"))
+        index = next((i for i, (_, value) in enumerate(_QWEN4_EFFORTS) if value == effort), 0)
+        self.reasoning_controls.setCurrentIndex(index)
         self._mag_consent = bool(data.get("magnitude_install_allowed", False))
         runner = data.get("runner_path", "")
         if isinstance(runner, str):
@@ -6424,6 +6947,14 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         try:
             voice = str(data.get("nano_voice", "af_heart"))
             self.settings_dialog.cmb_nano_voice.setCurrentText(voice)
+            secondary = str(data.get("nano_voice2", "af_nicole"))
+            self.settings_dialog.cmb_nano_voice2.setCurrentText(secondary)
+            self.settings_dialog.sl_nano_mix.setValue(int(data.get("nano_mix", 30)))
+        except (ValueError, TypeError):
+            pass
+        self.settings_dialog.chk_nano_blend.setChecked(bool(data.get("nano_blend", False)))
+        self.settings_dialog._update_nano_blend()
+        try:
             self.settings_dialog.sp_nano_speed.setValue(float(data.get("nano_speed", 1.0)))
         except (ValueError, TypeError):
             pass
@@ -6460,6 +6991,9 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         settings = {
             "runner_path": self.settings_dialog.ed_runner.text().strip(),
             "magnitude_enabled": self.settings_dialog.chk_magnitude.isChecked(),
+            "qwen4_reasoning_effort": self._selected_reasoning_effort(),
+            "conversation_pause": self.sp_conversation_pause.value(),
+            "conversation_level": self.sp_conversation_level.value(),
             "magnitude_install_allowed": self._mag_consent,
             "model_root": self.settings_dialog.ed_model_root.text().strip(),
             "model_path": self.current_model_path(),
@@ -6497,6 +7031,9 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
             "telegram_tts": self.settings_dialog.chk_telegram_tts.isChecked(),
             "stt_auto_send": self.settings_dialog.chk_stt_auto.isChecked(),
             "nano_voice": self.settings_dialog.cmb_nano_voice.currentText(),
+            "nano_voice2": self.settings_dialog.cmb_nano_voice2.currentText(),
+            "nano_mix": self.settings_dialog.sl_nano_mix.value(),
+            "nano_blend": self.settings_dialog.chk_nano_blend.isChecked(),
             "nano_speed": self.settings_dialog.sp_nano_speed.value(),
             "nano_stream_voice": self.settings_dialog.chk_nano_stream.isChecked(),
             "answer_with_voice": bool(getattr(self, "chk_answer_voice", None).isChecked()) if getattr(self, "chk_answer_voice", None) is not None else bool(getattr(self, "voice_answer_enabled", False)),
@@ -7906,6 +8443,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
     def _show_settings(self):
         self.settings_dialog.refresh_models()
         self.settings_dialog.refresh_templates()
+        self._refresh_nano_voices()
         self.settings_dialog.showMaximized()
         self.settings_dialog.raise_()
         self.settings_dialog.activateWindow()
@@ -8266,7 +8804,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
                 return
         self._magnitude_drafter_begin(model, mode, argument, expected_id=ident)
 
-    def _magnitude_begin(self, model):
+    def _magnitude_begin(self, model, manual=False):
         if self._mag_task is not None:
             return
         if any(th is not None and th.isRunning() for th in
@@ -8300,6 +8838,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         except Exception as exc:
             self._set_status(str(exc), "error")
             return
+        task.manual_preload = manual
         task.root_key = root
         task.template = self.current_template_choice()
         self._mag_task = task
@@ -8493,7 +9032,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
             "--host", "127.0.0.1",
             "--port", str(port),
             "-c", str(int(self.settings_dialog.sp_ctx_size.value())),
-            "--reasoning-budget", "0",
+            "--reasoning-budget", "-1" if _is_qwen4_model(model_path) else "0",
         ]
         runner_path = self._resolve_runner_for_feature_check()
         self._server_mtp_args_active = False
@@ -8548,16 +9087,21 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
                 pass
             self.server_boot_thread = None
 
-    def _load_selected_model(self):
+    def _load_selected_model(self, manual=False):
         if getattr(self, "_ace_handoff_waiting", False):
             return
         if self._mag_task is not None:
             return
         if self._same_loaded_config():
+            if manual and self._mag_backend == "Magnitude":
+                # A live service may have evicted idle weights. Explicit Load
+                # repeats the guarded startup and verification path.
+                self._magnitude_begin(self.current_model_path(), manual=True)
+                return
             self._set_status("Ready" + (" — Magnitude" if self._mag_backend == "Magnitude" else ""), "ready")
             return
         if self._magnitude_should_try():
-            self._magnitude_begin(self.current_model_path())
+            self._magnitude_begin(self.current_model_path(), manual=manual)
             return
         try:
             server_exe, model = self._validate_runner_and_model()
@@ -8700,6 +9244,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         self._set_status(msg, "error")
 
     def _on_server_finished(self, *_args):
+        _QWEN4_CHAT_ENDPOINTS.discard(self.server_url.rstrip("/"))
         self._remove_llm_lock()
         self._cleanup_boot_thread()
         was_ready = self.server_ready
@@ -8741,6 +9286,9 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
     def _on_server_ready(self):
         self.server_ready = True
         self.loaded_model_path = self.current_model_path()
+        _QWEN4_CHAT_ENDPOINTS.discard(self.server_url.rstrip("/"))
+        if _is_qwen4_model(self.loaded_model_path):
+            _QWEN4_CHAT_ENDPOINTS.add(self.server_url.rstrip("/"))
         self.loaded_template = self.current_template_choice()
         self.loaded_ctx_size = int(self.settings_dialog.sp_ctx_size.value())
         self.loaded_mtp_enabled = bool(getattr(self, "_server_mtp_args_active", False))
@@ -8800,6 +9348,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
             QtCore.QTimer.singleShot(250, self._load_selected_model)
 
     def _stop_process_only(self):
+        _QWEN4_CHAT_ENDPOINTS.discard(self.server_url.rstrip("/"))
         if self._mag_task is not None:
             self._mag_cancel_pending = True
             self._mag_task.requestInterruption()
@@ -9660,7 +10209,9 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         self.btn_stop.setEnabled(True)
         self._current_llm_speed_text = ""
         self._update_header()
-        self._set_status("Generating…", "loading")
+        effort = (self._selected_reasoning_effort()) if _is_qwen4_model(self.loaded_model_path) else None
+        mode_label = dict((v, k) for k, v in _QWEN4_EFFORTS).get(effort, "")
+        self._set_status(f"Generating… ({mode_label})" if mode_label else "Generating…", "loading")
 
         pending_update = self._pending_generation_update if isinstance(self._pending_generation_update, dict) else None
         if pending_update and str(pending_update.get("session_id") or "") == s.id:
@@ -9679,7 +10230,25 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
             self.settings_dialog.sp_repeat_penalty.value(),
             self.settings_dialog.sp_generation_timeout.value(),
             self,
+            reasoning_effort=effort,
         )
+        turn = s.messages
+        if pending_update and str(pending_update.get("session_id") or "") == s.id:
+            stop = self._find_message_index(s, str(pending_update.get("assistant_message_id") or ""))
+            if stop >= 0:
+                turn = turn[:stop]
+        latest = next((m for m in reversed(turn) if m.get("role") == "user"), {})
+        self.chat_thread.video_paths = [a["path"] for a in latest.get("attachments") or []
+                                        if a.get("kind") == "video" and a.get("path")]
+        self.chat_thread.video_root = self.fv_root
+        if self.chat_thread.video_paths:
+            self.chat_thread.video_started = time.monotonic()
+            self.chat_thread.video_stage = ("Sampling frames", self.chat_thread.video_started, 0)
+            if not hasattr(self, "_video_status_timer"):
+                self._video_status_timer = QtCore.QTimer(self)
+                self._video_status_timer.timeout.connect(self._refresh_video_progress)
+            self._refresh_video_progress()
+            self._video_status_timer.start(500)
         self.chat_thread.target_session_id = target_session_id
         self._prepare_stream_voice(self.chat_thread)
         self.chat_thread.succeeded.connect(self._on_chat_succeeded)
@@ -10897,7 +11466,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         self._stream_voice_state = {
             "owner": owner, "worker": None, "queued": "", "final": False,
             "key": None, "muted": False, "failed": False, "cache_valid": True,
-            "voice": self.settings_dialog.cmb_nano_voice.currentText(),
+            "voice": self.settings_dialog.nano_voice_choice(),
             "speed": self.settings_dialog.sp_nano_speed.value(),
         }
         owner.stream_voice = True
@@ -11311,12 +11880,20 @@ else:
         self._queue_save()
 
     def _refresh_nano_voices(self):
-        combo = self.settings_dialog.cmb_nano_voice
-        selected = combo.currentText() or "af_heart"
-        combo.blockSignals(True)
-        combo.clear(); combo.addItems(_nano_voices(self.fv_root))
-        combo.setCurrentText(selected if combo.findText(selected) >= 0 else "af_heart")
-        combo.blockSignals(False)
+        names = _nano_voices(self.fv_root)
+        for combo, default in ((self.settings_dialog.cmb_nano_voice, "af_heart"),
+                               (self.settings_dialog.cmb_nano_voice2, "af_nicole")):
+            selected = combo.currentText() or default
+            if selected not in names:
+                selected = default if default in names else ("af_heart" if "af_heart" in names else names[0])
+            old_block = combo.blockSignals(True)
+            try:
+                combo.clear()
+                combo.addItems(names)
+                combo.setCurrentText(selected)
+            finally:
+                combo.blockSignals(old_block)
+        self.settings_dialog._update_nano_blend()
 
     def _ensure_nano_available(self):
         if _nano_ready(self.fv_root):
@@ -11395,7 +11972,7 @@ else:
         job = self._voice_job_id
         self._cancel_active_nano_thread()
         self._voice_stop_requested = False
-        th = NanoTtsThread(_nano_model_dir(self.fv_root), self.settings_dialog.cmb_nano_voice.currentText(),
+        th = NanoTtsThread(_nano_model_dir(self.fv_root), self.settings_dialog.nano_voice_choice(),
                            self.settings_dialog.sp_nano_speed.value(), "", "", self)
         self._nano_tts_thread = th
         self._connect_desktop_nano_thread(th, job, warm=True)
@@ -11457,7 +12034,7 @@ else:
             self._voice_stop_requested = False
             self._set_stop_talking_visible(True)
 
-            th = NanoTtsThread(_nano_model_dir(self.fv_root), self.settings_dialog.cmb_nano_voice.currentText(), self.settings_dialog.sp_nano_speed.value(), spoken, out_path, self)
+            th = NanoTtsThread(_nano_model_dir(self.fv_root), self.settings_dialog.nano_voice_choice(), self.settings_dialog.sp_nano_speed.value(), spoken, out_path, self)
             self._nano_pending_session_id = str(session_id or "")
             self._nano_pending_message_id = str(message_id or "")
             self._connect_desktop_nano_thread(th, voice_job_id, session_id, message_id)
@@ -12587,6 +13164,7 @@ else:
             self.settings_dialog.sp_repeat_penalty.value(),
             self.settings_dialog.sp_generation_timeout.value(),
             self,
+            reasoning_effort="off" if _is_qwen4_model(self.loaded_model_path) else None,
         )
         self._planner_skill_thread = thread
         thread.succeeded.connect(self._planner_agent_story_skill_succeeded)
@@ -12990,6 +13568,31 @@ else:
 
         self._start_reply_request_for_current_session()
 
+    def _refresh_video_progress(self):
+        worker = self.chat_thread
+        if not getattr(worker, "video_paths", ()) or worker.isInterruptionRequested():
+            self._video_status_timer.stop()
+            return
+        phase, last, chars = worker.video_stage
+        now = time.monotonic()
+        if self.lbl_status.text() != phase:
+            self._set_status(phase, "loading")
+        detail = f"{phase} • {int(now - worker.video_started)}s elapsed"
+        if hasattr(worker, "video_prep_s"):
+            detail += f" • video prep {worker.video_prep_s:.1f}s"
+        if chars:
+            detail += f" • {chars:,} characters received"
+            if now - last >= 5:
+                detail += f" • last output {int(now - last)}s ago"
+        if detail != self._current_llm_speed_text:
+            self._on_chat_speed_updated(detail)
+
+    def _stop_video_progress(self):
+        timer = getattr(self, "_video_status_timer", None)
+        if timer is not None and timer.isActive():
+            timer.stop()
+            self._current_llm_speed_text = ""
+
     def _on_chat_speed_updated(self, text: str):
         self._current_llm_speed_text = str(text or "").strip()
         self._update_header()
@@ -13018,6 +13621,7 @@ else:
         self._queue_save()
 
     def _on_chat_succeeded(self, payload):
+        self._stop_video_progress()
         target_session_id = str(getattr(self.chat_thread, "target_session_id", "") or self._active_generation_session_id or self.current_session_id or "")
         s = self._find_session(target_session_id) if target_session_id else self._current_session()
         if not s:
@@ -13037,6 +13641,8 @@ else:
                 estimated = payload.get("speed_source") == "estimate"
                 approximate = "~" if estimated else ""
                 stat_notes = " • estimated (thinking + answer)" if estimated else ""
+                if payload.get("video_prep_s") is not None:
+                    stat_notes += f" • video prep {payload['video_prep_s']:.1f}s"
                 if payload.get("loop_detected"):
                     stat_notes += " • stopped early"
                 if tok_s > 0:
@@ -13111,6 +13717,7 @@ else:
         self._finish_stream_or_speak(reply, s.id, mid)
 
     def _on_chat_failed(self, message: str):
+        self._stop_video_progress()
         self._cancel_stream_voice()
         self._auto_retry_templates = []
         self.pending_retry_generation = False
@@ -13144,6 +13751,7 @@ else:
             self._set_status("Runner stopped", "error")
 
     def _on_chat_finished(self):
+        self._stop_video_progress()
         state = self._stream_voice_state
         if state is not None and state["owner"] is self.chat_thread and not state["final"]:
             self._cancel_stream_voice()
@@ -13159,6 +13767,8 @@ else:
             self._set_status("Stopping Magnitude setup…", "loading")
             return
         if self.chat_thread and self.chat_thread.isRunning():
+            self._stop_video_progress()
+            self.chat_thread.requestInterruption()
             self._cancel_stream_voice()
             self.chat_view.add_message("info", "Stopping local generation and unloading the current model…")
             self.pending_generate_session_id = ""
@@ -13912,6 +14522,10 @@ else:
             self.pending_attachments = []
             self._refresh_attachment_list()
 
+    def _selected_reasoning_effort(self):
+        index = self.reasoning_controls.currentIndex()
+        return _QWEN4_EFFORTS[index][1] if 0 <= index < len(_QWEN4_EFFORTS) else "off"
+
     def _update_header(self):
         s = self._current_session()
         selected_model = os.path.basename(self.current_model_path()) if self.current_model_path() else "No model selected"
@@ -13939,6 +14553,14 @@ else:
         speed_text = str(getattr(self, "_current_llm_speed_text", "") or getattr(self, "_last_llm_speed_text", "") or "").strip()
         speed_part = f"{speed_text}   •   " if speed_text else ""
 
+        qwen4 = _is_qwen4_model(self.current_model_path())
+        self.reasoning_controls.setVisible(qwen4)
+        self.reasoning_controls.setToolTip(
+            "Qwen4 native reasoning for the next chat request. Instant: off; Light: low; Thinking: high; Deep: xhigh. "
+            "Use the native/Auto Jinja template. Light/Thinking/Deep can still answer simple requests directly. "
+            "Max tokens includes reasoning and answer. No model reload is needed to change modes."
+            if qwen4 else "Native four-level reasoning is available for Qwen4 checkpoints. Other models keep their existing behavior."
+        )
         self.lbl_model_info.setToolTip(f"Selected: {self.current_model_path() or 'None'}\nLoaded: {self.loaded_model_path or 'None'}")
         self.lbl_title.setText(s.title if s else "New Chat")
         self.lbl_model_info.setText(
