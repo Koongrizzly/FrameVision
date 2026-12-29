@@ -1,5 +1,10 @@
 # FrameVision Licensing
 
+In short : 
+You are free to use or change whatever you like, use it for private or commercial work.
+Follow local laws and licences that come with models and checkpoints used
+Be nice and give credits (means say thank you) when using work of somebody who gave it for free :-)
+
 FrameVision uses a split-license structure.
 
 ## FrameVision main application
