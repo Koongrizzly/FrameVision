@@ -57,6 +57,220 @@ from typing import Dict, List, Optional, Any, Callable, Tuple
 _THIS_FILE = Path(__file__).resolve()
 _PROJECT_ROOT = _THIS_FILE.parents[1]  # one folder up from helpers/
 
+import importlib.util
+
+# Planner final-cut upscalers
+_planner_finish_ROOT = Path(__file__).resolve().parents[1]
+_planner_finish_ENGINES = {"relayvsr": "RelayVSR INT8", "seedvr2_tela": "SeedVR2 7B · Tela", "taomate": "TaoMate RefVSR · Tela"}
+
+
+def _planner_finish_read(name):
+    try:
+        data = json.loads((_planner_finish_ROOT / "presets/setsave" / name).read_text(encoding="utf-8-sig"))
+        return data if isinstance(data, dict) else {}
+    except (ValueError, OSError):
+        return {}
+
+
+def _planner_finish_options(key):
+    if key == "relayvsr":
+        d = _planner_finish_read("fv_vsr.json")
+        return {"residency": d.get("residency", "static"), "encoder": d.get("encoder", "auto")}
+    if key == "seedvr2_tela":
+        d = {**_planner_finish_read("seedvr2_settings.json"), **_planner_finish_read("seedvr2_settings_late.json")}
+        folder = _planner_finish_ROOT / "models/seedvr2"
+        fp = (folder/"seedvr2_7b_fp16.safetensors").is_file()
+        use_fp = fp and (d.get("tela_model") == 1 or not (folder/"seedvr2_7b_int8_convrot.safetensors").is_file())
+        return dict(model=int(use_fp), quant="bf16" if use_fp else "int8",
+                    **{k: d.get("tela_"+k, v) for k,v in dict(color="lab", batch=0, overlap=2, tile=0,
+                        tile_overlap=64, budget="auto", noise=1., seed=-1).items()})
+    if key == "taomate":
+        d = _planner_finish_read("taomate_settings.json")
+        return {k:d.get(k,v) for k,v in dict(checkpoint="", quant="auto", text_quant="auto", steps=2,
+                denoise=0.5, spark=True, budget="auto", seed=-1, prompt="").items()}
+    raise ValueError("Unknown Planner upscaler")
+
+
+def _planner_finish_missing(cfg):
+    key, opt = cfg["engine_key"], cfg["options"]
+    req = ["presets/bin/ffmpeg.exe", "presets/bin/ffprobe.exe"]
+    if key == "relayvsr":
+        req += ["runtime/fv_relayvsr/runner.py","runtime/fv_relayvsr/native_inference.py",
+                "environments/relayvsr/Scripts/python.exe"]
+        req += ["models/relayvsr/native/"+p for p in ("native_comfy/main.py",
+                "native_comfy/comfy/ldm/wan/model_vsr.py","diffusion_models/relayvsr_x4_int8_convrot.safetensors",
+                "vae/relayvsr_flash_vae_x4_fp32.safetensors")]
+    else:
+        req.append("runtime/fv_tela/backend.py")
+        if key == "seedvr2_tela":
+            req += ["models/seedvr2/ema_vae_fp16.safetensors", "models/seedvr2/seedvr2_7b_" +
+                    ("fp16" if opt.get("model") else "int8_convrot") + ".safetensors"]
+        elif key == "taomate":
+            req += ["runtime/fv_tela/taomate.py", "models/taomate_refvsr/adapter.safetensors",
+                    "models/taomate_refvsr/upsampler.safetensors"]
+            if not opt.get("checkpoint"):
+                return ["Select a checkpoint and save settings in TaoMate first."]
+            req += [opt["checkpoint"], *opt.get("references", [])]
+        else:
+            raise ValueError("Unknown Planner upscaler")
+    return [p for p in req if not (_planner_finish_ROOT / p).is_file()]
+
+
+def _planner_finish_runtime(name):
+    spec = importlib.util.spec_from_file_location("planner_"+name, _planner_finish_ROOT / "runtime/fv_tela" / (name+".py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _planner_finish_command(cfg, source, folder):
+    key, scale = cfg["engine_key"], int(cfg["scale"])
+    opts = dict(cfg["options"])
+    out = folder / "render.mp4"
+    if scale not in (2,3,4):
+        raise ValueError("Invalid Planner upscale factor")
+    if key == "relayvsr":
+        cmd = [sys.executable,"-u",str(_planner_finish_ROOT/"runtime/fv_relayvsr/runner.py"),"--input",str(source),
+               "--output",str(out),"--scale",str(scale),"--ffmpeg",str(_planner_finish_ROOT/"presets/bin/ffmpeg.exe"),
+               "--ffprobe",str(_planner_finish_ROOT/"presets/bin/ffprobe.exe"),"--native","--residency-engine",
+               opts["residency"],"--encoder",opts["encoder"]]
+        return cmd, {}, out
+    if key == "seedvr2_tela":
+        b = _planner_finish_runtime("backend")
+        program, args = b.seedvr2_command(str(source),str(out),scale=scale,**opts)
+        return [program,*args],b.env(),out
+    if key == "taomate" and scale == 2:
+        job = _planner_finish_runtime("taomate").build(str(source),dict(opts,output=str(folder),size="2x",refmods=[]))
+        return job["cmd"],job["env"],Path(job["output"])
+    raise ValueError("Unsupported Planner upscaler or scale")
+
+
+def _planner_finish_render(cfg, source, target, logfile, cancelled):
+    problems = _planner_finish_missing(cfg)
+    if problems:
+        raise RuntimeError("Missing upscaler requirements: " + ", ".join(problems))
+    def run(cmd, env=None):
+        if cancelled():
+            raise RuntimeError("Planner cancelled")
+        with subprocess.Popen(cmd, cwd=_planner_finish_ROOT, env={**os.environ, **(env or {})}, stdout=log,
+                              stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                              creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0)) as proc:
+            try:
+                while proc.poll() is None:
+                    if cancelled():
+                        raise RuntimeError("Planner cancelled during upscaling")
+                    try:
+                        proc.wait(timeout=.5)
+                    except subprocess.TimeoutExpired:
+                        pass
+            finally:
+                if proc.poll() is None:
+                    if os.name == "nt":
+                        subprocess.run(["taskkill","/PID",str(proc.pid),"/T","/F"],stdout=log,stderr=log)
+                    if proc.poll() is None:
+                        proc.kill()
+            if proc.returncode:
+                raise RuntimeError(f"Upscaling failed (exit {proc.returncode}). See {logfile}")
+    def probe(path):
+        result = subprocess.run([str(_planner_finish_ROOT/"presets/bin/ffprobe.exe"),"-v","error","-select_streams","v:0",
+                "-show_entries","stream=width,height,duration:format=duration","-of","json",str(path)],
+                capture_output=True,timeout=30,check=True)
+        meta = json.loads(result.stdout)
+        stream = meta["streams"][0]
+        return stream["width"],stream["height"],float(stream.get("duration") or meta["format"]["duration"])
+    with tempfile.TemporaryDirectory(dir=Path(target).parent,prefix="planner_vsr_") as tmp, open(logfile,"ab") as log:
+        folder = Path(tmp)
+        width,height,duration = probe(source)
+        cmd,env,out = _planner_finish_command(cfg,source,folder)
+        run(cmd,env)
+        # Some engines generate silent video. Keep the assembled mix and reject partial renders.
+        mux = folder/"mixed.mp4"
+        run([str(_planner_finish_ROOT/"presets/bin/ffmpeg.exe"),"-nostdin","-v","error","-i",str(out),"-i",str(source),
+             "-map","0:v:0","-map","1:a?","-c","copy","-movflags","+faststart",str(mux)])
+        w,h,seconds = probe(mux)
+        if (w,h) != (width*cfg["scale"],height*cfg["scale"]) or abs(seconds-duration) > .5:
+            raise RuntimeError(f"Unexpected upscale output {w}×{h}, {seconds:.2f}s. Original retained.")
+        if cancelled():
+            raise RuntimeError("Planner cancelled")
+        os.replace(mux,target)
+
+
+def _planner_taomate_clips(cfg, folder, manifest, manifest_path, cancelled, report):
+    """Render approved takes separately. Keep the original paths for review and chaining."""
+    originals = manifest["paths"]["clips"]
+    if not originals:
+        raise RuntimeError("TaoMate needs completed clips.")
+    ids = [str(item["id"]) for item in originals]
+    if len(set(ids)) != len(ids):
+        raise RuntimeError("Duplicate shot IDs in TaoMate input.")
+    # Videoclip Creator scans a whole folder, so keep different shot lists separate.
+    dest = Path(folder) / "taomate" / _sha1_text(json.dumps(ids))[:16]
+    dest.mkdir(parents=True, exist_ok=True)
+    records = manifest.setdefault("taomate_clips", {})
+    opts = dict(cfg["options"])
+    opts.pop("references", None)  # legacy snapshots may contain global references
+    def stamp(path):
+        st = Path(path).stat()
+        return [str(Path(path).resolve()), st.st_size, st.st_mtime_ns]
+    weights = [stamp(_planner_finish_ROOT / path) for path in (
+        opts["checkpoint"], "models/taomate_refvsr/adapter.safetensors",
+        "models/taomate_refvsr/upsampler.safetensors")]
+    prepared = []
+    for index, (sid, clip) in enumerate(zip(ids, originals), 1):
+        if cancelled():
+            raise RuntimeError("Planner cancelled")
+        src = clip["file"]
+        shot = (manifest.get("shots") or {}).get(sid) or {}
+        refs = list(clip.get("reference_images", shot.get("reference_images")) or [])
+        if len(refs) > 4:
+            raise RuntimeError(f"TaoMate {sid} has more than four references")
+        for ref in refs:
+            if not Path(ref).is_file():
+                raise RuntimeError(f"TaoMate {sid} missing reference: {ref}")
+        target = dest / f"clip_{index:05d}.mp4"
+        key = _sha1_text(json.dumps([stamp(src), [stamp(r) for r in refs], opts, weights], sort_keys=True))
+        previous = records.get(sid) or {}
+        reuse = (previous.get("key") == key and target.is_file()
+                 and previous.get("output") == stamp(target) and _planner_resume_video(str(target)))
+        report(index, len(ids), sid, refs, reuse)
+        if not reuse:
+            effective = dict(cfg, scale=2, options=dict(opts, references=refs))
+            _planner_finish_render(effective, src, target, dest/"taomate.log", cancelled)
+            records[sid] = dict(key=key, output=stamp(target), file=str(target),
+                                source=src, reference_images=refs)
+            _safe_write_json(manifest_path, manifest)
+        prepared.append(dict(clip, file=str(target)))
+    return prepared, str(dest)
+
+
+def _planner_finish_estimate(family, seconds, *, backend="", size="", steps=0):
+    """Read only measured video timings. Avoid counting unknown durations as zero."""
+    import sqlite3
+    from contextlib import closing
+    path = _planner_finish_ROOT/"presets/setsave/queue_benchmarks.sqlite3"
+    if not path.is_file():
+        return ""
+    try:
+        with closing(sqlite3.connect(path.resolve().as_uri()+"?mode=ro",uri=True,timeout=.1)) as db:
+            row = db.execute("SELECT data FROM summary WHERE id=1").fetchone()
+        if not row:
+            return ""
+        model = json.loads(row[0])["totals"]["video_models"][family]
+        matches = [model]
+        if backend:
+            label = size.replace("x","×") + f" · {steps} steps"
+            matches = [values[label] for group,values in model.get("profiles",{}).items()
+                       if group.startswith(backend+" · ") and label in values]
+        clock = sum(float(m.get("full_time",0)) for m in matches)
+        duration = sum(float(m.get("full_video",0)) for m in matches)
+        count = sum(int(m.get("covered_jobs",0)) for m in matches)
+        if duration>0 and clock>0 and count:
+            return f"~{max(1,round(seconds*clock/duration/60))} min based on {count} timed job(s)"
+    except (sqlite3.Error, OSError, TypeError, KeyError, ValueError, AttributeError, OverflowError):
+        pass
+    return ""
+
+
 def _root() -> Path:
     return _PROJECT_ROOT
 
@@ -2715,6 +2929,119 @@ def _planner_track_seconds(path):
     raise ValueError(f"Cannot measure the music track {path}. {result.stderr.strip()[:300]}")
 
 
+def _planner_flash_active(root):
+    """Check only the local Flash installation, including a detached service."""
+    if os.name != "nt":
+        return False
+    binary = str(root / "runtime/fv_ace_music/acemusic.exe").casefold()
+    envdir = str(root / "environments/fv_ace_music").casefold() + "\\"
+    result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+        "$ErrorActionPreference='Stop'; Get-CimInstance Win32_Process | Where-Object "
+        "{$_.Name -like 'python*' -or $_.Name -eq 'acemusic.exe'} | "
+        "Select-Object ExecutablePath,CommandLine,Name | ConvertTo-Json -Compress"],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=25,
+        creationflags=subprocess.CREATE_NO_WINDOW)
+    if result.returncode:
+        raise RuntimeError("Cannot check ACE Music Flash service. " + result.stderr[-400:])
+    rows = json.loads(result.stdout.strip() or "[]")
+    for row in ([rows] if isinstance(rows, dict) else rows):
+        exe = str(row.get("ExecutablePath") or "").casefold().replace("/", "\\")
+        cmd = str(row.get("CommandLine") or "").casefold().replace("/", "\\")
+        if exe == binary or exe.startswith(envdir) or envdir in cmd:
+            return True
+    return False
+
+
+def _planner_flash_track(worker, audio_dir):
+    """Use the same basic Flash CLI as the queue, inside this Planner job."""
+    import tempfile
+    job, root = worker.job, _root()
+    duration = int(job.encoding.get("ace_requested_seconds") or job.approx_duration_sec)
+    prompt = job.music_preset.strip()
+    lyrics = job.ace15_lyrics_text.strip() if job.ace15_lyrics_enabled else ""
+    fmt = job.ace15_audio_format
+    if not prompt or not 15 <= duration <= 600 or fmt not in ("wav", "mp3"):
+        raise ValueError("ACE Music Flash needs a music description, 15–600 seconds and WAV or MP3.")
+    if job.ace15_lyrics_enabled and not lyrics:
+        raise ValueError("Enter lyrics or turn off Lyrics for an instrumental Flash track.")
+    seed = _planner_seed_int_for_job(str(job.job_id), job.encoding.get("planner_job_variation_seed"),
+                                    purpose="ace_flash") & 0x7fffffff
+    fingerprint = _sha1_text(json.dumps([prompt, lyrics, duration, seed, fmt]))
+    folder = Path(audio_dir) / "ace_flash"
+    folder.mkdir(exist_ok=True, parents=True)
+    target = folder / f"flash_{fingerprint[:16]}.{fmt}"
+    meta = dict(mode="ace_flash", seed=seed, duration_sec=duration, fingerprint=fingerprint,
+                output_file=str(target), lyrics_enabled=bool(lyrics))
+    if target.is_file():
+        try:
+            _planner_track_seconds(target)
+        except ValueError:
+            pass
+        else:
+            worker.signals.log.emit("[music] Reusing completed Flash track " + str(target))
+            return meta
+
+    runtime = root / "runtime/fv_ace_music"
+    binary = runtime / "acemusic.exe"
+    models = root / "models/ace_music_v1_flash"
+    if not binary.is_file() or not models.is_dir():
+        raise RuntimeError("Install ACE Music Flash from Optional Installs before generating music.")
+    if (runtime / "queue_resident.json").exists() or _planner_flash_active(root):
+        raise RuntimeError("ACE Music Flash is already active. Unload it in FrameVision and resume.")
+    env = dict(os.environ, ACEMUSIC_RUNTIME_DIR=str(root / "environments/fv_ace_music"),
+               XDG_CONFIG_HOME=str(root / "presets/setsave/ace_music_config"),
+               HF_HOME=str(root / "models/.hf_cache"), HF_HUB_CACHE=str(root / "models/.hf_cache/hub"),
+               UV_CACHE_DIR=str(root / "environments/.uv_cache"), PIP_CACHE_DIR=str(root / "environments/.pip_cache"))
+    library = root / "data/ace-flash"
+    library.mkdir(parents=True, exist_ok=True)
+    log = folder / "flash.log"
+    worker.signals.log.emit(f"[music] ACE Music Flash · {duration}s · seed {seed} · {log}")
+    with tempfile.TemporaryDirectory(dir=folder) as temp, log.open("ab") as stream:
+        tmp = Path(temp) / target.name
+        def run(args, label, timeout, stopping=False):
+            worker.signals.stage.emit("ACE Music Flash · " + label)
+            proc = subprocess.Popen([str(binary), *args], cwd=str(root), env=env,
+                stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            deadline = time.monotonic() + timeout
+            try:
+                while proc.poll() is None:
+                    if not stopping and (worker._stop_now() or worker._external_cancel_requested()):
+                        raise InterruptedError("Cancelled by user.")
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError(f"Flash timed out during {label}. See {log}")
+                    time.sleep(.25)
+                if proc.returncode and not stopping:
+                    raise RuntimeError(f"Flash failed during {label} (exit {proc.returncode}). See {log}")
+                return proc.returncode
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=10)
+        try:
+            run(["service","start","--models",str(models),"--out",str(library)], "Loading models", 3600)
+            args = ["run",prompt,"--duration",str(duration),"--seed",str(seed),"-o",str(tmp),"--json"]
+            if lyrics:
+                path = Path(temp) / "lyrics.txt"
+                path.write_text(lyrics, encoding="utf-8")
+                args.extend(["--lyrics-file",str(path)])
+            run(args, "Generating music", 7200)
+            if not tmp.is_file():
+                raise RuntimeError(f"Flash did not export the requested track. See {log}")
+            _planner_track_seconds(tmp)
+        finally:
+            code = run(["service","stop"], "Unloading models", 90, stopping=True)
+            deadline = time.monotonic() + 30
+            while _planner_flash_active(root):
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(f"Flash did not release its service. Unload it before resuming. See {log}")
+                time.sleep(1)
+            if code:
+                worker.signals.log.emit(f"[music] Flash stop returned {code}. No Flash process remains.")
+        os.replace(tmp, target)
+    return meta
+
+
 def _planner_track_input(path, audio_dir, requested):
     """Keep the original intact. Whisper, Creator and the muxer share the same excerpt."""
     full = _planner_track_seconds(path)
@@ -3211,14 +3538,11 @@ def _planner_prepare_end_image_assignments(
     if not shots_list:
         return {}
     m = manifest if isinstance(manifest, dict) else {}
-    shot_map = m.setdefault("shots", {}) if isinstance(m.get("shots"), dict) else {}
-    if not isinstance(shot_map, dict):
-        shot_map = {}
-        m["shots"] = shot_map
-    paths = m.setdefault("paths", {}) if isinstance(m.get("paths"), dict) else {}
-    if not isinstance(paths, dict):
-        paths = {}
-        m["paths"] = paths
+    if not isinstance(m.get("shots"), dict):
+        m["shots"] = {}
+    if not isinstance(m.get("paths"), dict):
+        m["paths"] = {}
+    shot_map, paths = m["shots"], m["paths"]
 
     raw_files: List[str] = []
     try:
@@ -9235,6 +9559,14 @@ def _planner_q4_skill(mode):
     return path.name, template
 
 
+def _planner_q4_count(seconds, profile):
+    low = _H3_MIN_FRAMES
+    limit = min(int(profile["max_frames"]), int(float(profile["max_sec"]) * 24))
+    high = low + 17 * max(0, (limit - low) // 17)
+    total = max(1, math.ceil(seconds * 24 - 1e-6))
+    return max(1, math.ceil(total / high), round(2 * total / (low + high)))
+
+
 def _planner_q4_plan(job, profile, manifest, manifest_path, out_dir, refs):
     enc = job.encoding
     target = float(job.approx_duration_sec)
@@ -9243,9 +9575,8 @@ def _planner_q4_plan(job, profile, manifest, manifest_path, out_dir, refs):
     low = _H3_MIN_FRAMES
     limit = min(int(profile["max_frames"]), int(float(profile["max_sec"]) * 24))
     steps = max(0, (limit - low) // 17)
-    high = low + 17 * steps
     total = max(1, math.ceil(target * 24 - 1e-6))
-    count = max(1, math.ceil(total / high), round(2 * total / (low + high)))
+    count = _planner_q4_count(target, profile)
     needed = max(0, math.ceil((total - count * low) / 17))
     rng = random.Random(_planner_seed_int_for_job(str(job.job_id),
                         enc.get("planner_job_variation_seed"), purpose="q4_clip_lengths"))
@@ -9300,6 +9631,99 @@ def _planner_q4_plan(job, profile, manifest, manifest_path, out_dir, refs):
     return timing
 
 
+def _planner_q4_check_ids(prompt, count):
+    if not 1 <= count <= 3:
+        raise ValueError("Qwen4 Ref2VA needs one to three references.")
+    for kind, token in re.findall(r"<\s*(picture|subject)\s+([^>]*)>", prompt, re.I):
+        token = token.strip()
+        if not token.isdecimal() or not 1 <= int(token) <= count:
+            raise ValueError(f"Unknown <{kind} {token}>. Use reference IDs 1 to {count}.")
+
+
+def _planner_q4_bind(manifest, pool, prompt, shot, log):
+    """Compile project IDs to contiguous, clip-local IDs without editing the storyboard."""
+    if shot.get("q4_mode") != "Ref2VA":
+        return prompt, pool, shot
+    info = (manifest.get("project") or {}).get("references") or {}
+    files = list(info.get("copied_files") or pool)
+    _planner_q4_check_ids(prompt, len(files))
+    tag = re.compile(r"<\s*(subject|picture)\s+(\d+)\s*>", re.I)
+    quoted = re.compile(r'"[^"\n]*"|“[^”\n]*”')
+    def visual(text):
+        return quoted.sub("", re.split(r"(?i)\b(?:overall_soundscape|non_diegetic_music)\s*:", text)[0])
+    def used(text):
+        return sorted({int(m[2]) for m in tag.finditer(visual(text))})
+    sid = str(shot.get("id", ""))
+    records = manifest.get("shots") or {}
+    ids = used(prompt)
+    # Older drafts sometimes say "the couple" after an explicitly tagged two-shot.
+    if not ids and re.search(r"(?i)\bthe couple\b", visual(prompt)):
+        match = re.fullmatch(r"S(\d+)", sid)
+        if match:
+            prev = records.get("S" + str(int(match[1])-1).zfill(len(match[1]))) or {}
+            pair = used(prev.get("i2v_prompt") or "")
+            if len(pair) == 2:
+                ids = pair
+                prompt = re.sub(r"(?i)\bthe couple\b", f"<Subject {pair[0]}> and <Subject {pair[1]}>", prompt, count=1)
+    if not ids:
+        log(f"[Ref2VA] {sid} no visual IDs · text only")
+        return prompt, [], dict(shot, q4_mode="T2VA")
+    if len(files) != int(info.get("ref_count") or len(files)):
+        raise RuntimeError(f"{sid}: reference slots missing. Restore the project images.")
+    for i in ids:
+        if not 1 <= i <= len(files) or not os.path.isfile(files[i-1]):
+            raise RuntimeError(f"{sid}: missing project picture {i}")
+    local = {n:k for k,n in enumerate(ids,1)}
+    # Collect short identity cues from the existing project-wide definitions.
+    definition = re.compile(r"(?i)<subject\s+(\d+)>\s*:\s*(?:the\s+)?([\w -]{1,48}?)\s+(?:shown\s+)?in\s+<picture\s+(\d+)>\s*\.?")
+    labels = {}
+    for text in [prompt] + [v.get("i2v_prompt") or "" for v in records.values() if isinstance(v,dict)]:
+        for m in definition.finditer(text):
+            if m[1] == m[3]:
+                labels.setdefault(int(m[1]), m[2].strip())
+    def voice(i):
+        label = labels.get(i,"").lower()
+        if re.search(r"\b(woman|female|girl)\b", label):
+            return "female"
+        if re.search(r"\b(man|male|boy)\b", label):
+            return "male"
+        return ""
+    def speaker(m):
+        choices = [i for i in ids if voice(i) == ("female" if m[1].lower()=="she" else "male")]
+        return f"<Subject {choices[0]}> " if len(choices)==1 else m[0]
+    speech = r"(?:says|asks|replies|whispers|shouts|cries|answers|yells|murmurs|calls out)"
+    def describe(m):
+        i = int(m[1])
+        verb = m[2]
+        if not voice(i) or i not in ids:
+            return m[0]
+        return f"<Subject {i}> {verb} in a clear {voice(i)} voice"
+    def action(text):
+        text = re.sub(r"(?i)\b(she|he)\s+(?="+speech+r"\b)",speaker,text)
+        # Bind a quote immediately following a tagged action to its actor.
+        text = re.sub(r"(?i)(<subject\s+(\d+)>\s+(?:points|nods|turns|gestures|smiles|looks|pauses|leans)\b[^.!?<>\n]{0,80}\.\s+)$",
+                      r"\1<Subject \2> says, ", text)
+        return re.sub(r"(?i)<subject\s+(\d+)>\s+("+speech+r")(?=\s*[:,]\s*$)",describe,text)
+    pieces, pos = [], 0
+    for quote in quoted.finditer(prompt):
+        pieces.extend([action(prompt[pos:quote.start()]),quote[0]])
+        pos = quote.end()
+    prompt = "".join(pieces) + prompt[pos:]
+    # Move standard inline definitions to the opening, preserving appearance details.
+    prompt = definition.sub("",prompt)
+    def substitute(m):
+        return f"<{m[1].title()} {local[int(m[2])] }>" if int(m[2]) in local else m[0]
+    prompt = tag.sub(substitute,prompt)
+    headers = []
+    for i,k in local.items():
+        if not re.search(fr"(?i)<Subject {k}>\s*[^<>\n]{{0,100}}<Picture {k}>", prompt):
+            headers.append(f"<Subject {k}>: The {labels.get(i,'subject')} shown in <Picture {k}>.")
+    if any(' voice' in part for part in pieces):
+        headers.append("Only the indicated speaker moves their lips during each line. Keep voices distinct.")
+    log(f"[Ref2VA] {sid} project → clip picture IDs: {local}")
+    return "\n".join(headers+[prompt]), [files[i-1] for i in ids], shot
+
+
 def _planner_q4_validate(prompt, mode, nrefs):
     if not isinstance(prompt, str) or len(prompt.strip()) < 50:
         raise ValueError("Empty or incomplete prompt")
@@ -9308,9 +9732,8 @@ def _planner_q4_validate(prompt, mode, nrefs):
             raise ValueError("Missing " + field)
     if not re.search(r"(integrated_multimodal_description|detailed_description|scene description)\s*\]?:?", prompt, re.I):
         raise ValueError("Missing visual description")
-    pics = list(dict.fromkeys(int(n) for n in re.findall(r"<\s*picture\s+(\d+)\s*>", prompt, re.I)))
-    if mode == "Ref2VA" and pics != list(range(1, nrefs+1)):
-        raise ValueError(f"Map all {nrefs} references using <Picture N> in numerical order")
+    if mode == "Ref2VA":
+        _planner_q4_check_ids(prompt, nrefs)
     if mode == "T2VA" and re.search(r"<\s*(picture|subject)\s+\d+", prompt, re.I):
         raise ValueError("Text-only shots cannot use picture or subject IDs")
     if mode in ("I2VA", "L2VA", "FL2VA"):
@@ -9321,13 +9744,20 @@ def _planner_q4_validate(prompt, mode, nrefs):
 
 _Q4_NUMBER = re.compile(r"(?im)^[ \t#*]*(?:prompt[ \t]+|S)?(\d+)(?:[.):]|[ \t]*[-–—]|(?=[* \t]*$))[* \t]*")
 
+def _planner_clean_numbering(text):
+    text = re.sub(r"(?im)^[ \t#*]*(?:\[shot\s+|shot\s+|prompt\s+)(\d+)\]?[ \t]*(?:[:.)-]|(?=\s*$))", r"\1. ", text)
+    return re.sub(r"(?i)(?:^|\s+)\**(overall[ _]soundscape|non[ _-]diegetic[ _]music)\**[ \t]*:\**[ \t]*",
+                  lambda m: "\n" + re.sub(r"[ -]", "_", m[1].lower()) + ": ", text)
+
+
 def _planner_q4_numbered(text, plan, nrefs, review=False):
     """Read plain numbered prompts without scoring or editing their content."""
     if review and text.strip().rstrip(".").upper() == "NONE":
         return {}
+    text = _planner_clean_numbering(text)
     headings = list(_Q4_NUMBER.finditer(text))
     found = {}
-    if not headings and len(plan) == 1:
+    if not headings and len(plan) == 1 and text.strip():
         return _planner_q4_numbered("1. " + text, plan, nrefs, review)
     for i, match in enumerate(headings):
         number = int(match[1])
@@ -9340,6 +9770,9 @@ def _planner_q4_numbered(text, plan, nrefs, review=False):
         end = headings[i+1].start() if i+1 < len(headings) else len(text)
         prompt = re.sub(r"(?m)^(?:-{3,}|~~~(?:text)?|`{3}(?:text)?)\s*$", "", text[match.end():end]).strip()
         try:
+            if re.match(r"(?i)^\[Shot\s+\d+\]", prompt):
+                prompt = re.sub(r"(?i)^\[Shot\s+\d+\]\s*(?=\[Shot\s+1\])", "", prompt)
+                prompt = "integrated_multimodal_description: " + prompt
             _planner_q4_validate(prompt, row["mode"], nrefs)
         except ValueError as exc:
             raise ValueError(f"{key} — {exc}") from exc
@@ -9372,6 +9805,9 @@ def _planner_q4_story(worker, profile, manifest, manifest_path, story_dir, trans
         if cache.get("key") == saved_key:
             plan, count, key = saved, len(saved), saved_key
     if not isinstance(cache, dict) or cache.get("key") != key:
+        if cache:
+            log("[Qwen4] Story inputs changed. Saving the previous draft before replanning.")
+            _safe_write_json(str(path.with_suffix(".previous.json")), cache)
         cache = dict(key=key, model=model, plan=plan, draft={}, reviewed={})
     draft, reviewed = cache["draft"], cache["reviewed"]
     ids = [row["id"] for row in plan]
@@ -9392,6 +9828,17 @@ def _planner_q4_story(worker, profile, manifest, manifest_path, story_dir, trans
         # The skill supplies the format. Only pass user material and required media inputs.
         system = "\n\n".join(template for _, template in skills.values())
         system += "\n\nApply the single-prompt format separately to each numbered prompt."
+        if "Ref2VA" in skills:
+            system = system.replace("Use each supplied picture once", "Use each visible subject's picture once")
+            system += ("\nRef2VA: use fixed project IDs. Map each visible reference once as "
+                       "<Subject N>: The person shown in <Picture N>. Use a specific description where known. "
+                       "Only map visible subjects. Repeat their tags even for a recurring pair. "
+                       "Do not tag absent people mentioned in speech. Omit mappings for scenery or title cards.")
+        system += ("\nStart each field on a separate line. Preserve environmental sounds and scene-specific music. "
+                   "For dialogue identify the speaker for every line, e.g. <Subject N> whispers in a soft, low voice, "
+                   "\"Wait here.\" Use actual numbered tags only in Ref2VA. Keep voice age, timbre and accent "
+                   "consistent per speaker. Other mouths stay still. No unassigned quotes or pronoun-only attribution. "
+                   "Keep spoken lines short in the requested language. Respect silent shots.")
         parts = [job.prompt, job.extra_info, brief["lyrics"] or transcript]
         if refs:
             parts.extend(["References: " + ", ".join(brief["references"]), guidance])
@@ -9407,6 +9854,8 @@ def _planner_q4_story(worker, profile, manifest, manifest_path, story_dir, trans
         followup = ("Good job! Now check if any prompts are too similar to earlier ones and replace those "
                     "with something different. Return only the complete replacement prompts with their "
                     "original numbers. If you wouldn't change any, reply NONE.")
+        followup += (" Also replace any prompt that calls for speech without specifying the words "
+                     "when dialogue was requested. Keep the same action and reference numbers.")
         context, tokens, prompt_cost = _q4_limits(count, system, user, followup)
         log(f"[Qwen4] Context {context:,} tokens · draft limit {tokens:,} tokens")
         def run(ask):
@@ -9426,11 +9875,76 @@ def _planner_q4_story(worker, profile, manifest, manifest_path, story_dir, trans
                     log("[Qwen4] " + msg)
                     if phase == "Draft":
                         raise
-                    raise RuntimeError(msg + " Resume to retry review.") from exc
+                    if phase == "Review":
+                        log("[Qwen4] Optional review truncated. Keeping validated draft.")
+                        return "NONE"
+                    raise RuntimeError(msg + " Resume to retry prompt repair.") from exc
+
+            def repair(raw):
+                # Preserve valid numbered shots, request only missing/invalid ones.
+                text = _planner_clean_numbering(raw)
+                headings = list(_Q4_NUMBER.finditer(text))
+                valid, issues, seen = {k:v for k,v in draft.items() if k in ids}, {}, set()
+                for i, match in enumerate(headings):
+                    n = int(match[1])
+                    if not 1 <= n <= count:
+                        continue
+                    sid = ids[n-1]
+                    if n in seen:
+                        if sid not in draft:
+                            valid.pop(sid, None)
+                        issues[sid] = "duplicate number"
+                        continue
+                    seen.add(n)
+                    end = headings[i+1].start() if i+1 < len(headings) else len(text)
+                    try:
+                        valid.update(_planner_q4_numbered(text[match.start():end], plan, len(refs), review=True))
+                    except ValueError as exc:
+                        issues[sid] = str(exc)
+                for attempt in range(2):
+                    missing = [sid for sid in ids if sid not in valid]
+                    if not missing:
+                        break
+                    if worker._stop_requested or worker._external_cancel_requested():
+                        raise InterruptedError("Cancelled by user.")
+                    cache["draft"] = dict(valid)
+                    save()
+                    reason = ", ".join(f"{ids.index(k)+1} ({issues.get(k, 'missing')})" for k in missing)
+                    log(f"[Qwen4] Keeping {len(valid)}/{count} prompts. Repairing {reason}")
+                    stage(f"Qwen4 · Repairing {len(missing)} of {count} prompts")
+                    fix = ("Return only corrected prompts for these numbers: " + reason +
+                           ". Keep original numbering. Use one heading like 2. on its own line, then "
+                           "integrated_multimodal_description:, overall_soundscape: and non_diegetic_music: on separate lines. "
+                           "Use only supplied picture and subject numbers.")
+                    history = [dict(role="assistant",content=raw),dict(role="user",content=fix)]
+                    reply = request("Repair", history, raw)
+                    cache["repair_reply"] = reply
+                    try:
+                        fixed = _planner_q4_numbered(reply, plan, len(refs), review=True)
+                        valid.update({k:v for k,v in fixed.items() if k in missing})
+                    except ValueError as exc:
+                        log(f"[Qwen4] Repair rejected: {exc}")
+                    cache["draft"] = dict(valid)
+                    save()
+                if len(valid) != count:
+                    raise ValueError("Unresolved Qwen4 prompts: " + ", ".join(k for k in ids if k not in valid))
+                return valid
 
             raw = cache.get("draft_reply", "")
-            if not raw or len(draft) != count:
-                cache.update(system=system, request=user)
+            cache.update(system=system, request=user)
+            if raw and not all(sid in draft for sid in ids):
+                try:
+                    parsed = _planner_q4_numbered(raw, plan, len(refs))
+                except ValueError as exc:
+                    log(f"[Qwen4] Checking incomplete saved draft: {exc}")
+                    draft.update(repair(raw))
+                    save()
+                else:
+                    draft.clear()
+                    draft.update(parsed)
+                    save()
+                    log(f"[Qwen4] Recovered {count} saved prompts for review.")
+            if not raw or not all(sid in draft for sid in ids):
                 partial = cache.get("draft_partial", "")
                 previous = -1
                 while True:
@@ -9471,17 +9985,29 @@ def _planner_q4_story(worker, profile, manifest, manifest_path, story_dir, trans
                 draft.clear()
                 reviewed.clear()
                 save()
-                draft.update(_planner_q4_numbered(raw, plan, len(refs)))
+                try:
+                    draft.update(_planner_q4_numbered(raw, plan, len(refs)))
+                except ValueError as exc:
+                    log(f"[Qwen4] {exc}")
+                    draft.update(repair(raw))
+                cache["draft"] = draft
                 save()
             if worker._stop_requested or worker._external_cancel_requested():
                 raise InterruptedError("Cancelled by user.")
+            cache["draft"] = draft
+            raw = "\n\n".join(f"{i}.\n{draft[k]['prompt']}" for i,k in enumerate(ids,1))
+            save()
             stage(f"Qwen4 · Checking all {count} prompts for similar scenes")
             history = [dict(role="assistant", content=raw), dict(role="user", content=followup)]
             reply = request("Review", history, raw)
             cache.pop("review_partial", None)
             cache.update(followup=followup, review_reply=reply)
             save()
-            replacements = _planner_q4_numbered(reply, plan, len(refs), review=True)
+            try:
+                replacements = _planner_q4_numbered(reply, plan, len(refs), review=True)
+            except ValueError as exc:
+                log(f"[Qwen4] Optional review format rejected ({exc}). Keeping validated draft.")
+                replacements = {}
             reviewed.update(draft)
             reviewed.update(replacements)
             changed = [k for k in ids if reviewed[k]["prompt"] != draft[k]["prompt"]]
@@ -9855,6 +10381,7 @@ def _planner_invalidate_chain_from_sid(*, manifest_path: str, shots_path: str, i
             continue
         kept_clips.append(it)
     paths['clips'] = kept_clips
+    paths['resume_invalidated'] = sorted(set(paths.get('resume_invalidated') or []) | set(clip_sids))
 
     # Drop downstream chain-derived images so the next resume rebuilds them from the new clip chain.
     kept_images = []
@@ -9968,7 +10495,7 @@ class PlannerJob:
     music_volume: int         # 0-100
 
     # Chunk 7A music source
-    music_mode: str           # none | file | ace15
+    music_mode: str           # none | file | ace15 | ace_flash
     music_preset: str         # legacy simple preset name (kept for job.json compatibility)
 
     # Ace Step 1.5 (Chunk 7A replacement)
@@ -10245,6 +10772,113 @@ def _file_ok(path: str, min_bytes: int = 2) -> bool:
         return os.path.isfile(path) and os.path.getsize(path) >= min_bytes
     except Exception:
         return False
+
+def _planner_resume_video(path, discovered=False):
+    """Check MP4 box boundaries without decoding each tracked clip on the UI thread."""
+    if not _file_ok(path, 1024):
+        return False
+    try:
+        if Path(path).suffix.lower() in (".mp4", ".mov", ".m4v"):
+            size = os.path.getsize(path)
+            boxes, pos = set(), 0
+            with open(path, "rb") as stream:
+                while pos < size:
+                    stream.seek(pos)
+                    head = stream.read(8)
+                    if len(head) != 8:
+                        return False
+                    length = int.from_bytes(head[:4], "big")
+                    header = 8
+                    if length == 1:
+                        length = int.from_bytes(stream.read(8), "big")
+                        header = 16
+                    elif length == 0:
+                        length = size - pos
+                    if length < header or pos + length > size:
+                        return False
+                    if length > header:
+                        boxes.add(head[4:])
+                    pos += length
+            if not {b"moov", b"mdat"} <= boxes:
+                return False
+            if not discovered:
+                return True
+        probe = subprocess.run([_planner_find_media_tool("ffprobe"), "-v", "error",
+            "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "json", path],
+            capture_output=True, timeout=8, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        return probe.returncode == 0 and any(v.get("width") and v.get("height")
+            for v in json.loads(probe.stdout).get("streams", []))
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return False
+
+
+def _planner_resume_index(job, folder, manifest, shots):
+    """Reconcile saved takes and interrupted writes before review and rendering."""
+    paths = manifest.setdefault("paths", {})
+    records = manifest.setdefault("shots", {})
+    enc = job.encoding or {}
+    engine = _video_model_key(enc.get("video_model") or "")
+    directory = Path(folder) / "clips"
+    side = _safe_read_json(str(directory / "clips_manifest.json"))
+    def indexed(items):
+        return {str(it["id"]): it for it in items or [] if isinstance(it, dict) and it.get("id")}
+    main = indexed(paths.get("clips"))
+    extra = indexed(side.get("clips")) if isinstance(side, dict) and side.get("engine", engine) == engine else {}
+    ids = [str(sh.get("id") or f"S{i:02d}") for i, sh in enumerate(shots, 1)]
+    if not ids:
+        ids = _planner_chain_sid_order("", manifest) or list(extra)
+    blocked = set(paths.get("resume_invalidated") or [])
+    chained = _planner_last_frame_chain_enabled(enc)
+    found, gap = {}, ""
+    for sid in ids:
+        rec = records.get(sid) or {}
+        candidates = [main.get(sid)]
+        if sid not in blocked:
+            candidates.extend([dict(file=rec.get("clip_file"), seed=rec.get("clip_seed")), extra.get(sid)])
+        if not (chained and gap):
+            for item in candidates:
+                if not item or not item.get("file"):
+                    continue
+                path = Path(item["file"])
+                if not path.is_absolute() and (Path(folder)/path).is_file():
+                    path = Path(folder)/path
+                if _planner_resume_video(str(path)):
+                    found[sid] = dict(item, id=sid, file=str(path))
+                    break
+            if sid not in found and sid not in blocked and re.fullmatch(r"[\w.-]+", sid):
+                names = [f"{job.job_id}_{sid}.mp4"]
+                if engine == "ltx25":
+                    names.extend(f"{alias}.mp4" for alias in _planner_sid_aliases(sid))
+                for name in names:
+                    if Path(name).name == name and _planner_resume_video(str(directory/name), True):
+                        found[sid] = dict(id=sid, file=str(directory/name))
+                        break
+        if sid in found:
+            blocked.discard(sid)
+            records.setdefault(sid, {})["clip_file"] = found[sid]["file"]
+        else:
+            if chained and gap:
+                blocked.add(sid)
+                rec.pop("clip_file", None)
+            gap = gap or sid
+    if blocked or "resume_invalidated" in paths:
+        paths["resume_invalidated"] = sorted(blocked)
+    paths["clips"] = list(found.values())
+    if found:
+        paths["clips_dir"] = str(directory)
+    summary = f"{len(found)}/{len(ids)} clips ready" if shots else f"{len(found)} saved clips"
+    if gap:
+        summary += f" · first missing {gap}"
+    return found, summary
+
+
+def _planner_preserve_replaced_clip(output):
+    """Only invoked at render time. Don't let a failed retry destroy an old take."""
+    source = Path(output)
+    if source.is_file():
+        import uuid
+        source.rename(source.with_name(source.name + "." + uuid.uuid4().hex[:8] + ".previous"))
+
 
 def _extract_first_json(raw: str) -> Optional[Any]:
     """Best-effort extraction of the first JSON-like object/array from model text.
@@ -11732,8 +12366,12 @@ class PipelineWorker(QThread):
                         prompt, count=1)
             elif shots_path and self.job.encoding.get("q4_story"):
                 inputs = next((v for v in _load_shots_list(shots_path) if v.get("id") == sid), {})
+            render_prompt = prompt
+            if inputs.get("q4_mode") == "Ref2VA":
+                render_prompt, _mm_refs, inputs = _planner_q4_bind(
+                    manifest, _mm_pool, prompt, inputs, self.signals.log.emit)
             frames, _actual_mode = _planner_h3_render(
-                _h3, _saved_h3, self.signals.log.emit, prompt, out_file, _mm_w, _mm_h, frames, seed,
+                _h3, _saved_h3, self.signals.log.emit, render_prompt, out_file, _mm_w, _mm_h, frames, seed,
                 _mm_refs, _continue_video, _cont_mode == "last_frame_ref", inputs, self._stop_now)
             if bridge:
                 _actual_mode = {"FL2VA": "first_last_frame", "I2VA": "first_frame", "L2VA": "last_frame"}[inputs["q4_mode"]]
@@ -11745,6 +12383,7 @@ class PipelineWorker(QThread):
                 clip_entry["continuation_mode"] = _actual_mode
                 clip_entry["backend"] = "Tela" if _saved_h3["inference_engine"] else "Comfy / Python"
                 clip_entry["duration_sec"] = round(frames / 24.0, 2)
+            rec["render_prompt"] = render_prompt
             rec["reference_images"] = list(_mm_refs)
             rec["video_model"] = "minimax_h3"
             rec["model_key"] = "minimax_h3"
@@ -13036,6 +13675,33 @@ class PipelineWorker(QThread):
 
         return str(out_file)
 
+    def _report_progress(self, value):
+        # A skipped stage or a repeated review must never rewind the whole job.
+        pct = min(100, max(self._last_pct, int(value)))
+        if pct != self._last_pct:
+            self._last_pct = pct
+            self.signals.progress.emit(pct)
+
+    def _clip_work(self, shots, weight=None):
+        # Count a shot when its iteration completes (including verified reuse).
+        # Other engines use duration as a proxy for frames at their fixed FPS.
+        weights = []
+        for shot in shots:
+            try:
+                amount = weight(shot) if weight else round(float(shot["duration_sec"]) * 24)
+                weights.append(max(1, int(amount)))
+            except (TypeError, KeyError, ValueError, OverflowError):
+                weights.append(120)
+        total, done = sum(weights), 0
+        start = self._clip_start
+        up = _safe_read_json(os.path.join(self.out_dir, _PLANNER_UPSCALE_JSON_NAME)) or self.job.encoding.get("planner_upscale") or {}
+        finish = 80 if up.get("enabled") and up.get("engine_key") == "taomate" else 95
+        self._report_progress(start)
+        for i, shot in enumerate(shots, 1):
+            yield i, shot
+            done += weights[i-1]
+            self._report_progress(start + (finish - start) * done // total)
+
     def _tick(self, msg: str, pct: int, sleep_s: float = 0.25) -> None:
         if self._external_cancel_requested() or self._stop_requested:
             raise RuntimeError("Cancelled by user.")
@@ -13045,8 +13711,7 @@ class PipelineWorker(QThread):
             _LOGGER.log_probe(f"job:{self.job.job_id} {msg}")
         except Exception:
             pass
-        self._last_pct = int(pct)
-        self.signals.progress.emit(pct)
+        self._report_progress(pct)
         time.sleep(sleep_s)
 
 
@@ -13280,6 +13945,8 @@ class PipelineWorker(QThread):
                     _LOGGER.log_probe(f"job:{self.job.job_id} {msg}")
                 except Exception:
                     pass
+            self._last_pct = 0
+            self._clip_start = 15
             self.signals.progress.emit(0)
             # -----------------------------
             # Stepwise, idempotent artifact pipeline 
@@ -13321,7 +13988,9 @@ class PipelineWorker(QThread):
                 "planner_job_variation_seed": self.job.encoding.get("planner_job_variation_seed") or self.job.encoding.get("job_variation_seed"),
             }, sort_keys=True))
 
-            manifest = _safe_read_json(manifest_path) or {}
+            manifest = _safe_read_json(manifest_path) if os.path.exists(manifest_path) else {}
+            if not isinstance(manifest, dict):
+                raise RuntimeError("Cannot read project manifest.json")
             manifest.setdefault("job_id", self.job.job_id)
             manifest["project_root"] = str(_root())
             manifest["output_dir"] = self.out_dir
@@ -13421,7 +14090,7 @@ class PipelineWorker(QThread):
             music_files = []
             music_new = []
             try:
-                music_files = (at.get("music") or []) if self.job.music_mode != "ace15" else []
+                music_files = (at.get("music") or []) if self.job.music_mode not in ("ace15", "ace_flash") else []
             except Exception:
                 music_files = []
             try:
@@ -13468,12 +14137,12 @@ class PipelineWorker(QThread):
                 except Exception:
                     pass
 
-            elif bool(getattr(self.job, "music_background", False)) and str(getattr(self.job, "music_mode", "") or '') in ("ace", "ace15"):
+            elif bool(getattr(self.job, "music_background", False)) and str(getattr(self.job, "music_mode", "") or '') in ("ace", "ace15", "ace_flash"):
                 # Ace-Step background music (legacy "ace" or new "ace15"): reserve slot; ACE 1.5 runs before story planning.
                 mm = str(getattr(self.job, "music_mode", "") or '')
                 manifest.setdefault("project", {}).setdefault("audio", {})
                 manifest["project"]["audio"].update({
-                    "source": ("ace_step_15" if mm == "ace15" else "ace_step"),
+                    "source": {"ace15":"ace_step_15", "ace_flash":"ace_flash"}.get(mm, "ace_step"),
                     "status": "pending_generation",
                     # Keep legacy field for old jobs; new jobs store ace15_preset_id too.
                     "preset": str(getattr(self.job, "music_preset", "") or "Cinematic"),
@@ -13484,12 +14153,12 @@ class PipelineWorker(QThread):
                 if not _file_ok(notes_path, 2):
                     _safe_write_text(
                         notes_path,
-                        "PENDING: Auto music background (Ace-Step).\n"
+                        "PENDING: Auto music background.\n"
                     )
                 manifest.setdefault("paths", {})["music_pending_txt"] = notes_path
                 try:
                     if _LOGGER.enabled:
-                        _LOGGER.log_job("[music] Ace-Step selected (pending generation)")
+                        _LOGGER.log_job("[music] Generator selected (pending generation)")
                 except Exception:
                     pass
 
@@ -13578,12 +14247,19 @@ class PipelineWorker(QThread):
                     dst = os.path.join(refs_dir, f"ref_{idx:02d}{ext}")
                     ok = False
                     try:
-                        _shutil.copy2(src, dst)
+                        # Resume uses the project copy even after a source is moved.
+                        if _q4 and _file_ok(dst) and (self.job.encoding.get("planner_resume_run")
+                                or os.path.abspath(src) == os.path.abspath(dst)):
+                            self.signals.log.emit(f"[Qwen4] Using project reference {idx}: {dst}")
+                        else:
+                            _shutil.copy2(src, dst)
                         ok = True
                     except Exception:
                         ok = False
                     if ok:
                         copied_paths.append(dst)
+                    if not ok and _q4:
+                        raise RuntimeError(f"Cannot copy reference {idx}: {src} → {dst}. Check the file and permissions.")
                     copy_map.append({"src": src, "dst": dst if ok else "", "ok": ok})
 
                 manifest.setdefault("project", {}).setdefault("references", {})
@@ -13636,6 +14312,7 @@ class PipelineWorker(QThread):
                         _set_step(name, "done")
                 except Exception as e:
                     err_path = os.path.join(errors_dir, f"{name.replace(' ', '_').lower()}.txt")
+                    self.signals.log.emit(f"[ERROR] {name} · {type(e).__name__}: {e} · {err_path}")
                     _safe_write_text(err_path, str(e))
                     _set_step(name, "failed", str(e))
                     raise
@@ -14177,12 +14854,21 @@ class PipelineWorker(QThread):
             legacy_timing = bool(self.job.encoding.get("planner_resume_run")
                                  and "overrule_track_duration" not in self.job.encoding
                                  and (manifest.get("shots") or _file_ok(os.path.join(story_dir, "qwen4_story.json"))))
+            def step_flash_music():
+                meta = _planner_flash_track(self, audio_dir)
+                manifest.setdefault("music", {})["ace_flash"] = meta
+                manifest["paths"]["music_file"] = meta["output_file"]
+                manifest["project"]["audio"]["status"] = "ready"
+                _safe_write_json(manifest_path, manifest)
+
+            if _track_mode == "ace_flash" and self.job.music_background:
+                _run("Music (ACE Music Flash)", step_flash_music, 1)
             if _track_mode == "ace15" and self.job.music_background and not legacy_timing:
-                _run("Music (Ace Step 1.5)", step_music_ace15_7a, 4)
-            if (_track_mode in ("file", "ace15") and not legacy_timing and not _speech_clock
+                _run("Music (Ace Step 1.5)", step_music_ace15_7a, 1)
+            if (_track_mode in ("file", "ace15", "ace_flash") and not legacy_timing and not _speech_clock
                     and (_track_mode == "file" or self.job.music_background)):
                 original = manifest["paths"].get("music_file")
-                if not original and (_track_mode == "ace15" or (self.job.attachments or {}).get("music")):
+                if not original and (_track_mode in ("ace15", "ace_flash") or (self.job.attachments or {}).get("music")):
                     raise RuntimeError("The selected music track is missing.")
                 if original:
                     manual = self.job.encoding.get("overrule_track_duration", False)
@@ -14195,7 +14881,7 @@ class PipelineWorker(QThread):
                     manifest["track_timing"] = dict(source=_track_mode, original=original,
                         full_seconds=full, seconds=_track_target, override=bool(manual))
                     manifest["project"]["audio"]["status"] = "ready"
-                    if _track_mode == "ace15":
+                    if _track_mode in ("ace15", "ace_flash"):
                         manifest["paths"].pop("music_pending_txt", None)
                         Path(audio_dir, "music_pending.txt").unlink(missing_ok=True)
                     _safe_write_json(manifest_path, manifest)
@@ -14330,7 +15016,7 @@ class PipelineWorker(QThread):
 
                 last_result = None
                 base = max(0, int(self._last_pct))
-                span = 6  # we occupy a small progress window before Plan
+                span = 2
                 if proc.stdout:
                     for line in proc.stdout:
                         if self._external_cancel_requested() or self._stop_requested:
@@ -14355,8 +15041,7 @@ class PipelineWorker(QThread):
                                     v = int(msg.get("value", 0) or 0)
                                     pct = min(99, max(0, v))
                                     mapped = min(11, max(base, base + int((pct / 100.0) * span)))
-                                    self._last_pct = mapped
-                                    self.signals.progress.emit(mapped)
+                                    self._report_progress(mapped)
                                 elif t == "result":
                                     last_result = msg.get("data") or {}
                                 elif t == "error":
@@ -14450,7 +15135,7 @@ class PipelineWorker(QThread):
                 if already_done:
                     _skip("Whisper (auto transcript)", "Up to date.")
                 else:
-                    _run("Whisper (auto transcript)", step_whisper_auto, 6)
+                    _run("Whisper (auto transcript)", step_whisper_auto, 3)
 
             # Load Whisper results for downstream steps (word-count gate)
             _lyrics_mode = "instrumental"
@@ -14617,13 +15302,13 @@ class PipelineWorker(QThread):
                     up_to_date = (
                         _file_ok(refs_guidance_path, 50)
                         and _file_ok(refs_describe_path, 50)
-                        and _refs_prev.get("status") == "done"
+                        and _refs_prev.get("status") in ("done", "skipped")
                         and (_refs_prev.get("fingerprint") or '') == (_ref_fp or '')
                     )
                     if up_to_date:
                         _skip("Refs (Qwen3-VL Describe)", "refs_guidance.txt up-to-date (fingerprint match)")
                     else:
-                        _run("Refs (Qwen3-VL Describe)", step_refs_qwen_describe, 9)
+                        _run("Refs (Qwen3-VL Describe)", step_refs_qwen_describe, 5)
             except Exception:
                 # If anything breaks here, fail soft: don't block the rest of the planner.
                 try:
@@ -14666,11 +15351,13 @@ class PipelineWorker(QThread):
                     raise RuntimeError("Qwen4 prompt mode requires MiniMax H3.")
                 def _make_q4_prompts():
                     nonlocal _own_storyline_prompts
-                    if (self.job.attachments or {}).get("minimax_video_refs") and len(_copied_refs) != len(self.job.attachments["minimax_video_refs"]):
+                    attachments = self.job.attachments or {}
+                    expected = attachments.get("minimax_video_refs") or attachments.get("ref_images") or attachments.get("images") or []
+                    if expected and len(_copied_refs) != len(expected):
                         raise RuntimeError("Check missing MiniMax reference images.")
                     _own_storyline_prompts = _planner_q4_story(self, gen_profile, manifest, manifest_path,
                         story_dir, _transcript_text_full, _refs_guidance_excerpt, _copied_refs)
-                _run("Qwen4 story", _make_q4_prompts, 10)
+                _run("Qwen4 story", _make_q4_prompts, 6)
                 _own_storyline_enabled = True
                 _own_storyline_digest = _sha1_text(json.dumps(_own_storyline_prompts, sort_keys=True, ensure_ascii=False))
                 self.job.encoding.update(own_storyline_enabled=True, own_storyline_prompts=_own_storyline_prompts,
@@ -15507,7 +16194,7 @@ class PipelineWorker(QThread):
                 _skip("Plan (story + constraints)", "plan.json up-to-date (fingerprint match)")
                 plan_changed = False
             else:
-                _run("Plan (story + constraints)", step_plan, 12)
+                _run("Plan (story + constraints)", step_plan, 9)
                 plan_changed = True
 
 # Step B: Shots
@@ -16449,7 +17136,7 @@ class PipelineWorker(QThread):
                     srec.update({"status": "stale", "note": "Plan changed; regenerating shots", "ts": time.time()})
                     manifest["steps"]["Shots (seeded shot list)"] = srec
                     _safe_write_json(manifest_path, manifest)
-                _run("Shots (seeded shot list)", step_shots, 28)
+                _run("Shots (seeded shot list)", step_shots, 10)
 
 
             # Chunk 4: Qwen Edit 2511 reference-image mode flag (used to avoid Character Bible injection).
@@ -16702,7 +17389,7 @@ class PipelineWorker(QThread):
                         raise
 
                 # Always (re)write manual bible when enabled so the user sees it applied immediately.
-                _run("Character Bible", step_own_character_bible, 20)
+                _run("Character Bible", step_own_character_bible, 10)
 
             elif (not bool(_planner_auto_character_bible_enabled)):
                 # Explain why Character Bible is skipped (auto bible off vs empty own bible)
@@ -16748,7 +17435,7 @@ class PipelineWorker(QThread):
                     except Exception:
                         pass
                 else:
-                    _run("Character Bible", step_character_bible, 40)
+                    _run("Character Bible", step_character_bible, 10)
 
 
 
@@ -17393,7 +18080,7 @@ class PipelineWorker(QThread):
                 _skip("Image prompts (from shots)", "Resume: reused existing image_prompts.txt")
                 _set_step("Image prompts (from shots)", "done", "Resume: reused existing image_prompts.txt")
             else:
-                _run("Image prompts (from shots)", step_image_prompts, 44)
+                _run("Image prompts (from shots)", step_image_prompts, 11)
 
             
                         # Step C2: Render REAL images for all shots using Txt2Img engine selection
@@ -17777,10 +18464,11 @@ class PipelineWorker(QThread):
                         except Exception:
                             pass
 
+                self._clip_start = 30
                 def _img_step_pct(idx: int, total_n: int) -> int:
                     """Map per-shot progress during the Images step into a stable header percent range."""
-                    base = 52
-                    end = 69
+                    base = 12
+                    end = 27
                     try:
                         t = int(total_n)
                         i = int(idx)
@@ -17858,7 +18546,7 @@ class PipelineWorker(QThread):
                         self.signals.stage.emit(f"Images — {sid} (skip {i}/{total})")
                         self.signals.log.emit(f"[IMG] {sid}: existing image found; skipping regeneration")
                         try:
-                            self.signals.progress.emit(_img_step_pct(i, total))
+                            self._report_progress(_img_step_pct(i, total))
                         except Exception:
                             pass
 
@@ -17937,7 +18625,7 @@ class PipelineWorker(QThread):
                                 self.signals.stage.emit(f"Images — {sid} (from previous target {i}/{total})")
                                 self.signals.log.emit(f"[IMG] {sid}: using {_prev_sid}'s assigned end image as this shot image; skipping regeneration")
                                 try:
-                                    self.signals.progress.emit(_img_step_pct(i, total))
+                                    self._report_progress(_img_step_pct(i, total))
                                 except Exception:
                                     pass
                                 try:
@@ -17990,7 +18678,7 @@ class PipelineWorker(QThread):
                         self.signals.stage.emit(f"Images — {sid} (chain placeholder {i}/{total})")
                         self.signals.log.emit(f"[IMG] {sid}: wrote placeholder, will be replaced by the previous clip last frame")
                         try:
-                            self.signals.progress.emit(_img_step_pct(i, total))
+                            self._report_progress(_img_step_pct(i, total))
                         except Exception:
                             pass
                         continue
@@ -17998,7 +18686,7 @@ class PipelineWorker(QThread):
                     # Live header updates (per-shot) while rendering images.
                     self.signals.stage.emit(f"Images — {sid} ({i}/{total})")
                     try:
-                        self.signals.progress.emit(_img_step_pct(i, total))
+                        self._report_progress(_img_step_pct(i, total))
                     except Exception:
                         pass
 
@@ -19698,9 +20386,9 @@ class PipelineWorker(QThread):
                     if _shots_n > 0 and len(_existing) >= _shots_n:
                         _skip("Images (all shots)", f"{len(_existing)}/{_shots_n} images already exist")
                     else:
-                        _run("Images (all shots)", step_render_all_images, 52)
+                        _run("Images (all shots)", step_render_all_images, 12)
                 except Exception:
-                    _run("Images (all shots)", step_render_all_images, 52)
+                    _run("Images (all shots)", step_render_all_images, 12)
 
 
 
@@ -19736,7 +20424,7 @@ class PipelineWorker(QThread):
             if _file_ok(transcript_path, 2):
                 _skip("Transcript (optional)", "transcript.txt already exists")
             else:
-                _run("Transcript (optional)", step_transcript, 55)
+                _run("Transcript (optional)", step_transcript, self._clip_start - 3)
 
                         # Step E: I2V prompts (compiled per shot)
             i2v_prompts_path = os.path.join(prompts_dir, "i2v_prompts.txt")
@@ -20231,7 +20919,7 @@ class PipelineWorker(QThread):
                         self.signals.log.emit("[I2V] Split image/video prompts enabled — regenerating i2v_prompts.txt/json from the second Own Storymode box")
                     except Exception:
                         pass
-                _run("I2V prompts (from shots)", step_i2v_prompts, 70)
+                _run("I2V prompts (from shots)", step_i2v_prompts, self._clip_start - 2)
 
             # MiniMax H3 optional automatic reference-sheet pass.
             # This intentionally runs AFTER I2V prompt creation so the Planner can decide which
@@ -20735,7 +21423,7 @@ class PipelineWorker(QThread):
                 self.signals.log.emit(f"[minimax-refsheet] created/reused {len(generated)} sheet(s) and updated per-shot MiniMax bindings")
 
             if _video_model_key(str((self.job.encoding or {}).get("video_model") or "")) == "minimax_h3" and bool((self.job.encoding or {}).get("create_ref_sheets_enabled")):
-                _run("Create ref sheet(s)", step_minimax_create_ref_sheets, 74)
+                _run("Create ref sheet(s)", step_minimax_create_ref_sheets, self._clip_start - 1)
 
             # Step F: Video clips (HunyuanVideo 1.5)
             # Creates stable per-shot MP4s for later assembly (Chunk 6).
@@ -20809,6 +21497,7 @@ class PipelineWorker(QThread):
                     pass
                 return int(_planner_seed_int_for_job(sid, (self.job.encoding or {}).get("planner_job_variation_seed"), sid=sid, purpose="video") or 0)
 
+            _review_restart = False
             def step_video_clips_ltx25() -> None:
                 shots = _load_shots_list(shots_path)
                 if not shots: raise RuntimeError("shots.json is empty; cannot generate LTX 2.5 clips")
@@ -20827,93 +21516,18 @@ class PipelineWorker(QThread):
                 # Resume must preserve completed LTX 2.5 clips.  Older code reset
                 # clips_out to [] and immediately rendered S01 again, even when a
                 # cancelled project already had many valid clips on disk.
-                _ltx25_resume_run = bool((self.job.encoding or {}).get("planner_resume_run"))
-                _ltx25_existing_by_id: Dict[str, Dict[str, Any]] = {}
-
-                def _remember_ltx25_existing(_sid: Any, _file: Any, _meta: Optional[Dict[str, Any]] = None) -> None:
-                    _sid_s = str(_sid or "").strip()
-                    _file_s = str(_file or "").strip()
-                    if not _sid_s or not _file_s:
-                        return
-                    try:
-                        if not os.path.isfile(_file_s) or os.path.getsize(_file_s) < 1024:
-                            return
-                    except Exception:
-                        return
-                    _item = dict(_meta) if isinstance(_meta, dict) else {}
-                    _item["id"] = _sid_s
-                    _item["file"] = _file_s
-                    _ltx25_existing_by_id.setdefault(_sid_s, _item)
-
+                _ltx25_resume_run = _review_restart or bool((self.job.encoding or {}).get("planner_resume_run"))
+                _ltx25_existing_by_id = {}
                 if _ltx25_resume_run:
-                    # 1) Main project manifest: authoritative when present.
-                    try:
-                        _saved = ((manifest.get("paths") or {}).get("clips") or [])
-                        if isinstance(_saved, list):
-                            for _it in _saved:
-                                if isinstance(_it, dict):
-                                    _remember_ltx25_existing(_it.get("id"), _it.get("file"), _it)
-                    except Exception:
-                        pass
-
-                    # 2) Per-shot clip_file survives some review/recreate paths even
-                    # when paths.clips was only partially written.
-                    try:
-                        if isinstance(shot_map, dict):
-                            for _sid0, _rec0 in shot_map.items():
-                                if isinstance(_rec0, dict):
-                                    _remember_ltx25_existing(_sid0, _rec0.get("clip_file"), {"id": str(_sid0), "file": _rec0.get("clip_file"), "seed": _rec0.get("clip_seed")})
-                    except Exception:
-                        pass
-
-                    # 3) Partial clip manifest is updated after every completed LTX
-                    # clip, specifically so cancellation can resume safely.
-                    try:
-                        _cm = _safe_read_json(clips_manifest_path) or {}
-                        _cm_clips = _cm.get("clips") if isinstance(_cm, dict) else []
-                        if isinstance(_cm_clips, list):
-                            for _it in _cm_clips:
-                                if isinstance(_it, dict):
-                                    _remember_ltx25_existing(_it.get("id"), _it.get("file"), _it)
-                    except Exception:
-                        pass
-
-                    # 4) Filesystem fallback for older manifests.  Prefer the exact
-                    # current job filename, then canonical/legacy SID forms.  This is
-                    # deliberately only active during Resume.
-                    try:
-                        for _idx0, _sh0 in enumerate(shots, start=1):
-                            _sid0 = str((_sh0 or {}).get("id") or f"S{_idx0:02d}").strip()
-                            if _sid0 in _ltx25_existing_by_id:
-                                continue
-                            _cands = [
-                                os.path.join(clips_dir, f"{self.job.job_id}_{_sid0}.mp4"),
-                                os.path.join(clips_dir, f"{_sid0}.mp4"),
-                            ]
-                            for _alias0 in _planner_sid_aliases(_sid0):
-                                _cands.append(os.path.join(clips_dir, f"{_alias0}.mp4"))
-                                try:
-                                    _cands.extend(str(x) for x in sorted(Path(clips_dir).glob(f"*_{_alias0}.mp4"), key=lambda q: q.stat().st_mtime, reverse=True))
-                                except Exception:
-                                    pass
-                            _seen_cands = set()
-                            for _cand0 in _cands:
-                                if not _cand0 or _cand0 in _seen_cands:
-                                    continue
-                                _seen_cands.add(_cand0)
-                                try:
-                                    if os.path.isfile(_cand0) and os.path.getsize(_cand0) >= 1024:
-                                        _remember_ltx25_existing(_sid0, _cand0, {"id": _sid0, "file": _cand0})
-                                        break
-                                except Exception:
-                                    pass
-                    except Exception:
-                        pass
+                    _ltx25_existing_by_id, summary = _planner_resume_index(self.job, self.out_dir, manifest, shots)
+                    shot_map = manifest["shots"]
+                    self.signals.log.emit("[Resume] " + summary)
+                    _safe_write_json(manifest_path, manifest)
 
                 id_to_img={}
                 for it in ((manifest.get("paths") or {}).get("images") or []):
                     if isinstance(it,dict) and it.get("id") and it.get("file"): id_to_img[str(it["id"])]=str(it["file"])
-                for i, sh in enumerate(shots, start=1):
+                for i, sh in self._clip_work(shots):
                     # Planner Cancel is "stop after the current clip". Never launch a
                     # new LTX 2.5 process once either the local button or remote marker
                     # has requested cancellation.
@@ -20965,9 +21579,10 @@ class PipelineWorker(QThread):
                         _safe_write_json(clips_manifest_path, {"clips": clips_out, "profile": prof, "engine": "ltx25"})
                         self.signals.stage.emit(f"Clips (LTX 2.5) — {sid} (skip {i}/{len(shots)})")
                         self.signals.log.emit(f"[ltx25] {sid}: resume found valid completed clip; skipping regeneration")
-                        self.signals.progress.emit(min(99, 72 + int((i - 1) * (25 / max(1, len(shots))))))
                         continue
 
+                    if _ltx25_resume_run:
+                        _planner_preserve_replaced_clip(out_file)
                     args=[sys.executable,str(cli),"--prompt",prompt,"--output",out_file,"--width",str(w),"--height",str(h),"--frames",str(frames),"--fps",str(fps),"--seed",str(seed)]
 
                     # LTX 2.5 has its own direct clip loop, so it must explicitly honor
@@ -21162,41 +21777,19 @@ class PipelineWorker(QThread):
                 # loop always started rendering at S01 again.  Build a live per-shot
                 # clip index from the project manifest so Resume can keep completed
                 # clips (including a manually recreated take whose filename changed).
-                _mm_resume_run = bool((self.job.encoding or {}).get("planner_resume_run"))
+                _mm_resume_run = _review_restart or bool((self.job.encoding or {}).get("planner_resume_run"))
                 _mm_existing_by_id = {}
-                try:
-                    _mm_manifest_clips = ((manifest.get("paths") or {}).get("clips") or [])
-                    if isinstance(_mm_manifest_clips, list):
-                        for _it in _mm_manifest_clips:
-                            if not isinstance(_it, dict):
-                                continue
-                            _sid0 = str(_it.get("id") or "").strip()
-                            _fp0 = str(_it.get("file") or "").strip()
-                            if _sid0 and _fp0 and os.path.isfile(_fp0) and os.path.getsize(_fp0) >= 1024:
-                                _mm_existing_by_id[_sid0] = dict(_it)
-                except Exception:
-                    pass
-                try:
-                    if isinstance(shot_map, dict):
-                        for _sid0, _rec0 in shot_map.items():
-                            if not isinstance(_rec0, dict):
-                                continue
-                            _fp0 = str(_rec0.get("clip_file") or "").strip()
-                            if _sid0 and _fp0 and os.path.isfile(_fp0) and os.path.getsize(_fp0) >= 1024:
-                                _mm_existing_by_id.setdefault(str(_sid0), {"id": str(_sid0), "file": _fp0})
-                except Exception:
-                    pass
+                if _mm_resume_run:
+                    _mm_existing_by_id, summary = _planner_resume_index(self.job, self.out_dir, manifest, shots)
+                    shot_map = manifest["shots"]
+                    self.signals.log.emit("[Resume] " + summary)
+                    _safe_write_json(manifest_path, manifest)
 
                 prev_clip=""
                 seen_refs=set()
                 _mm_resume_chain_broken = False
                 _subject_re=re.compile(r"<\s*Subject\s+(\d+)\s*>",re.I)
-                for i,sh in enumerate(shots,start=1):
-                    if self._stop_now() or self._external_cancel_requested():
-                        raise InterruptedError("Cancelled by user.")
-                    sid=str((sh or {}).get("id") or f"S{i:02d}"); rec=shot_map.get(sid) if isinstance(shot_map.get(sid),dict) else {}
-                    prompt=str(rec.get("i2v_prompt") or rec.get("prompt") or (sh or {}).get("prompt") or '').strip()
-                    if not prompt: prompt=str((sh or {}).get("description") or (sh or {}).get("visual_description") or self.job.prompt or '').strip()
+                def shot_frames(sh):
                     try:dsec=float((sh or {}).get("duration_sec") or 5.2)
                     except Exception:dsec=5.2
                     dsec=max(float(prof.get("min_sec") or 3.0),min(float(prof.get("max_sec") or 60.0),dsec))
@@ -21206,6 +21799,15 @@ class PipelineWorker(QThread):
                         frames = _planner_native_h3_frames(planned, max_frames)
                     else:
                         frames = _planner_native_h3_frames(round(dsec * fps), max_frames)
+                    return frames
+
+                for i,sh in self._clip_work(shots, shot_frames):
+                    if self._stop_now() or self._external_cancel_requested():
+                        raise InterruptedError("Cancelled by user.")
+                    sid=str((sh or {}).get("id") or f"S{i:02d}"); rec=shot_map.get(sid) if isinstance(shot_map.get(sid),dict) else {}
+                    prompt=str(rec.get("i2v_prompt") or rec.get("prompt") or (sh or {}).get("prompt") or '').strip()
+                    if not prompt: prompt=str((sh or {}).get("description") or (sh or {}).get("visual_description") or self.job.prompt or '').strip()
+                    frames = shot_frames(sh)
                     seed = _planner_direct_video_seed(sid, rec)
                     out_file=os.path.join(clips_dir,f"{self.job.job_id}_{sid}.mp4")
 
@@ -21311,7 +21913,10 @@ class PipelineWorker(QThread):
                     # Literal <picture N> wins over every heuristic.  If the user explicitly
                     # requested a picture that cannot be resolved, stop instead of silently
                     # producing a text-to-video character replacement.
-                    if sh.get("q4_mode") and sh["q4_mode"] != "Ref2VA":
+                    if sh.get("q4_mode") == "Ref2VA":
+                        shot_refs = []  # Resolve only when rendering, after the resume check.
+                        _picture_indices = []
+                    elif sh.get("q4_mode"):
                         _picture_indices, shot_refs, used_subjects = [], [], []
                     if _picture_indices:
                         _hard_refs=[]
@@ -21365,7 +21970,7 @@ class PipelineWorker(QThread):
                             "resolution": str(_reuse_item.get("resolution") or f"{w}x{h}"),
                             "model_key": "minimax_h3",
                             "video_model": "minimax_h3",
-                            "reference_images": list(_reuse_item.get("reference_images") or shot_refs),
+                            "reference_images": list(_reuse_item.get("reference_images", rec.get("reference_images", shot_refs)) or []),
                         })
                         clips_out.append(_reuse_item)
                         rec.update({
@@ -21373,7 +21978,7 @@ class PipelineWorker(QThread):
                             "clip_seed": _reuse_item.get("seed", seed),
                             "video_model": "minimax_h3",
                             "model_key": "minimax_h3",
-                            "reference_images": list(_reuse_item.get("reference_images") or shot_refs),
+                            "reference_images": list(_reuse_item.get("reference_images", rec.get("reference_images", shot_refs)) or []),
                         })
                         shot_map[sid] = rec
                         manifest.setdefault("paths", {})["clips"] = clips_out
@@ -21384,7 +21989,6 @@ class PipelineWorker(QThread):
                         prev_clip = _mm_existing_file
                         self.signals.stage.emit(f"Clips (MiniMax H3) — {sid} (skip {i}/{len(shots)})")
                         self.signals.log.emit(f"[minimax-h3] {sid}: resume found valid completed clip; skipping regeneration")
-                        self.signals.progress.emit(min(99, 72 + int((i - 1) * (25 / max(1, len(shots))))))
                         continue
                     elif _mm_resume_run and chain_on:
                         # The first missing chained clip is the resume boundary.  Do not
@@ -21392,11 +21996,18 @@ class PipelineWorker(QThread):
                         # no longer match after cancel/recreate.
                         _mm_resume_chain_broken = True
 
+                    render_shot = sh
+                    if sh.get("q4_mode") == "Ref2VA":
+                        prompt, shot_refs, render_shot = _planner_q4_bind(
+                            manifest, refs, prompt, sh, self.signals.log.emit)
                     new_refs = {os.path.normcase(os.path.abspath(p)) for p in shot_refs} - seen_refs
                     self.signals.stage.emit(f"Clips (MiniMax H3) — {sid} ({i}/{len(shots)})")
+                    if _mm_resume_run:
+                        _planner_preserve_replaced_clip(out_file)
                     frames, _actual_mode = _planner_h3_render(
                         _h3, _saved_h3, self.signals.log.emit, prompt, out_file, w, h, frames, seed,
-                        shot_refs, prev_clip if chain_on else "", bool(new_refs), sh, self._stop_now)
+                        shot_refs, prev_clip if chain_on else "", bool(new_refs), render_shot, self._stop_now)
+                    rec["render_prompt"] = prompt
                     seen_refs.update(os.path.normcase(os.path.abspath(p)) for p in shot_refs)
                     prev_clip=out_file
                     item={"id":sid,"file":out_file,"frames":frames,"fps":24,"duration_sec":round(frames/24.0,2),"seed":seed,"resolution":f"{w}x{h}","model_key":"minimax_h3","video_model":"minimax_h3","reference_images":list(shot_refs),"continued_from_previous":bool(chain_on and i>1),"continuation_mode":_actual_mode,"steps":prof["steps"],"backend":prof["backend"]}
@@ -21576,7 +22187,7 @@ class PipelineWorker(QThread):
                 except Exception:
                     shots_mtime = 0.0
 
-                for i, sh in enumerate(shots, start=1):
+                for i, sh in self._clip_work(shots):
                     if self._external_cancel_requested() or self._stop_requested:
                         raise RuntimeError("Cancelled by user.")
 
@@ -21738,7 +22349,6 @@ class PipelineWorker(QThread):
                                     self.signals.log.emit(f"[hunyuan15] {sid}: resume found valid clip file; skipping regeneration")
                                 else:
                                     self.signals.log.emit(f"[hunyuan15] {sid}: existing clip found; skipping regeneration")
-                                self.signals.progress.emit(min(99, 72 + int((i - 1) * (25 / max(1, len(shots))))))
 
                                 clips_out.append({
                                     "id": sid,
@@ -21811,7 +22421,6 @@ class PipelineWorker(QThread):
                     self.signals.stage.emit(f"Clips (Hunyuan) — {sid} ({i}/{len(shots)})")
                     self.signals.log.emit(f"[hunyuan15] {sid}: {frames} frames @ {fps} fps, target_size={target_size}, steps={steps}")
                     self.signals.log.emit(f"[hunyuan15] {sid}: start image -> {img_path}")
-                    self.signals.progress.emit(min(99, 72 + int((i - 1) * (25 / max(1, len(shots))))))
 
                     # Capture stdout/stderr
                     try:
@@ -22684,7 +23293,7 @@ class PipelineWorker(QThread):
                     pass
 
                 clips_out: List[Dict[str, Any]] = []
-                for i, sh in enumerate(shots, start=1):
+                for i, sh in self._clip_work(shots):
                     if self._external_cancel_requested() or self._stop_requested:
                         raise RuntimeError("Cancelled by user.")
                     if not isinstance(sh, dict):
@@ -22887,7 +23496,6 @@ class PipelineWorker(QThread):
                         self.signals.log.emit(f"[ltx23] {sid}: narration continues as voice-over B-roll (no mouth animation requested)")
                     if end_image_path:
                         self.signals.log.emit(f"[ltx23] {sid}: end image -> {end_image_path}")
-                    self.signals.progress.emit(min(99, 72 + int((i - 1) * (25 / max(1, len(shots))))))
                     actual_backend = ltx23_backend
                     try:
                         with open(log_file, "w", encoding="utf-8", errors="ignore") as lf:
@@ -23086,7 +23694,7 @@ class PipelineWorker(QThread):
                 except Exception:
                     clips_out = []
 
-                for i, sh in enumerate(shots, start=1):
+                for i, sh in self._clip_work(shots):
                     if not isinstance(sh, dict):
                         continue
                     sid = str(sh.get("id") or '').strip()
@@ -23234,7 +23842,6 @@ class PipelineWorker(QThread):
 
                     self.signals.stage.emit(f"Clips (WAN 2.2 Turbo) — {sid} ({i}/{len(shots)})")
                     self.signals.log.emit(f"[wan22] {sid}: {frames} frames @ {fps} fps, size={size_str}, steps={steps}, guidance={guidance}")
-                    self.signals.progress.emit(min(99, 72 + int((i - 1) * (25 / max(1, len(shots))))))
 
                     _run_wan22_clip(
                         prompt=prompt,
@@ -23375,17 +23982,17 @@ class PipelineWorker(QThread):
             # Run or skip based on selected video model
             mk = _video_model_key(self.job.encoding.get("video_model") or '')
             if mk == "ltx23" and bool(getattr(self.job, "lipsync_enabled", False)):
-                _run("Prepare LTX narration lip-sync", step_prepare_ltx_lipsync, 70)
+                _run("Prepare LTX narration lip-sync", step_prepare_ltx_lipsync, self._clip_start - 1)
             if mk == "wan22":
-                _run("Video clips (WAN 2.2 Turbo)", step_video_clips_wan22, 95)
+                _run("Video clips (WAN 2.2 Turbo)", step_video_clips_wan22, self._clip_start)
             elif mk == "hunyuan":
-                _run("Video clips (HunyuanVideo 1.5)", step_video_clips_hunyuan15, 95)
+                _run("Video clips (HunyuanVideo 1.5)", step_video_clips_hunyuan15, self._clip_start)
             elif mk == "ltx23":
-                _run("Video clips (LTX 2.3)", step_video_clips_ltx23, 95)
+                _run("Video clips (LTX 2.3)", step_video_clips_ltx23, self._clip_start)
             elif mk == "ltx25":
-                _run("Video clips (LTX 2.5)", step_video_clips_ltx25, 95)
+                _run("Video clips (LTX 2.5)", step_video_clips_ltx25, self._clip_start)
             elif mk == "minimax_h3":
-                _run("Video clips (MiniMax H3)", step_video_clips_minimax_h3, 95)
+                _run("Video clips (MiniMax H3)", step_video_clips_minimax_h3, self._clip_start)
             else:
                 _skip("Video clips", "Video model not wired yet")
 
@@ -23398,6 +24005,14 @@ class PipelineWorker(QThread):
                     shots_path=shots_path,
                     images_dir=images_dir,
                 )
+
+                if mk in ("minimax_h3", "ltx25"):
+                    # Recreate writes directly to disk. Assembly needs the reviewed takes.
+                    reviewed = _safe_read_json(manifest_path)
+                    if not isinstance(reviewed, dict) or not reviewed.get("paths"):
+                        raise RuntimeError("Could not reload the reviewed clips.")
+                    manifest.clear()
+                    manifest.update(reviewed)
 
             # In last-frame-first-frame mode, the clip reviewer can prune later clips after a recreate.
             # Before assembly, rerun the clip stage once so the chain continues from the first missing clip
@@ -23420,18 +24035,26 @@ class PipelineWorker(QThread):
                             _need_chain_clip_resume = True
                             break
                     if _need_chain_clip_resume:
+                        if mk in ("minimax_h3", "ltx25"):
+                            if not _manifest_resume:
+                                raise RuntimeError("Cannot reload project after review")
+                            manifest.clear()
+                            manifest.update(_manifest_resume)
+                            _review_restart = True
                         self.signals.log.emit("[CHAIN] Clip review removed later clips; resuming clip generation from the first missing shot before assembly")
                         if mk == "wan22":
-                            _run("Video clips (WAN 2.2 Turbo resume)", step_video_clips_wan22, 95)
+                            _run("Video clips (WAN 2.2 Turbo resume)", step_video_clips_wan22, self._clip_start)
                         elif mk == "hunyuan":
-                            _run("Video clips (HunyuanVideo 1.5 resume)", step_video_clips_hunyuan15, 95)
+                            _run("Video clips (HunyuanVideo 1.5 resume)", step_video_clips_hunyuan15, self._clip_start)
                         elif mk == "ltx23":
-                            _run("Video clips (LTX 2.3 resume)", step_video_clips_ltx23, 95)
+                            _run("Video clips (LTX 2.3 resume)", step_video_clips_ltx23, self._clip_start)
                         elif mk == "ltx25":
-                            _run("Video clips (LTX 2.5 resume)", step_video_clips_ltx25, 95)
+                            _run("Video clips (LTX 2.5 resume)", step_video_clips_ltx25, self._clip_start)
                         elif mk == "minimax_h3":
-                            _run("Video clips (MiniMax H3 resume)", step_video_clips_minimax_h3, 95)
+                            _run("Video clips (MiniMax H3 resume)", step_video_clips_minimax_h3, self._clip_start)
             except Exception as _chain_resume_err:
+                if mk in ("minimax_h3", "ltx25"):
+                    raise
                 try:
                     self.signals.log.emit(f"[CHAIN] Resume-after-review check failed: {_chain_resume_err}")
                 except Exception:
@@ -23441,6 +24064,34 @@ class PipelineWorker(QThread):
             final_video = os.path.join(final_dir, f"{self.job.job_id}_final.mp4")
             timeline_json = os.path.join(final_dir, "timeline.json")
             assembly_log = os.path.join(final_dir, "assembly_log.txt")
+
+            def _finish_snapshot():
+                path = os.path.join(self.out_dir, _PLANNER_UPSCALE_JSON_NAME)
+                settings = _safe_read_json(path) if os.path.isfile(path) else None
+                return settings if isinstance(settings, dict) else dict(self.job.encoding.get("planner_upscale") or {})
+
+            _finish_cfg = _finish_snapshot()
+            _per_clip = bool(_finish_cfg.get("enabled") and _finish_cfg.get("engine_key") == "taomate")
+            _assembly_clips = manifest.get("paths", {}).get("clips", [])
+            _assembly_dir = clips_dir
+            if not _per_clip and manifest["paths"].get("final_upscaled_path") == os.path.join(final_dir, "final_cut.mp4"):
+                manifest["paths"].pop("final_upscaled_path", None)
+            if _per_clip:
+                def _run_taomate():
+                    nonlocal _assembly_clips, _assembly_dir
+                    _vram_release("before TaoMate")
+                    def report(i, count, sid, refs, reuse):
+                        msg = f"TaoMate 2× · {sid} ({i}/{count}) · {len(refs)} refs"
+                        if reuse:
+                            msg += " · reused"
+                        self.signals.stage.emit(msg)
+                        self.signals.log.emit(msg + " " + ", ".join(Path(r).name for r in refs))
+                        self._report_progress(80 + 15 * (i-1) // count)
+                    _assembly_clips, _assembly_dir = _planner_taomate_clips(
+                        _finish_cfg, self.out_dir, manifest, manifest_path,
+                        lambda: self._stop_now() or self._external_cancel_requested(), report)
+                    self._report_progress(95)
+                _run("TaoMate RefVSR per clip", _run_taomate, 80)
 
             # Assembly fingerprint: if clips + shot durations + encode settings didn't change, allow skip.
             _clip_fingerprint = ""
@@ -23452,7 +24103,7 @@ class PipelineWorker(QThread):
                 _clip_fingerprint = ""
 
             try:
-                _clips_list = (manifest.get("paths") or {}).get("clips") or []
+                _clips_list = _assembly_clips
             except Exception:
                 _clips_list = []
 
@@ -23468,6 +24119,7 @@ class PipelineWorker(QThread):
             _assembly_fingerprint = _sha1_text(json.dumps({
                 "clips_fingerprint": _clip_fingerprint,
                 "clips_stats": _clips_stats,
+                "taomate": [manifest["taomate_clips"][str(c["id"])]["output"] for c in _assembly_clips] if _per_clip else None,
                 "music_clock": _track_target,
                 "shots_sha1": _sha1_file(shots_path) if os.path.exists(shots_path) else "",
                 "encode": {
@@ -23487,7 +24139,7 @@ class PipelineWorker(QThread):
 
             def step_final() -> None:
                 # NOTE: This step does NOT add audio yet (Chunk 6B). It creates a stable visual "final cut".
-                clips = (manifest.get("paths") or {}).get("clips")
+                clips = _assembly_clips
                 if not isinstance(clips, list) or not clips:
                     raise RuntimeError("No clips found. Run 'Video clips' step first (Chunk 5).")
 
@@ -23648,7 +24300,7 @@ class PipelineWorker(QThread):
                 bitrate_kbps = int(self.job.encoding.get("bitrate_kbps") or 3000)
 
                 # Normalize each clip to match first clip (fps/res) with cover-crop.
-                norm_dir = os.path.join(final_dir, "_normalized")
+                norm_dir = os.path.join(final_dir, "_normalized_taomate" if _per_clip else "_normalized")
                 os.makedirs(norm_dir, exist_ok=True)
 
                 log_lines: List[str] = []
@@ -23788,7 +24440,7 @@ class PipelineWorker(QThread):
                     else:
                         span = max(1, (p1 - p0))
                         mapped = p0 + int(round(((idx - 1) / max(1, (nclips - 1))) * span))
-                    self.signals.progress.emit(int(max(p0, min(p1, mapped))))
+                    self._report_progress(max(p0, min(p1, mapped)))
 
                 # Fit complete normalized shots to the audio clock, including H3 frame rounding.
                 if _track_target:
@@ -25131,7 +25783,7 @@ class PipelineWorker(QThread):
                 # Decide audio sources:
                 # Decide audio sources:
                 # HeartMula (and any explicit music mode) must include music even if the Background music toggle is off.
-                force_music = str(getattr(self.job, "music_mode", "") or '').strip() in ("ace", "ace15", "heartmula", "file")
+                force_music = str(getattr(self.job, "music_mode", "") or '').strip() in ("ace", "ace15", "heartmula", "file", "ace_flash")
                 have_music = bool((not bool(getattr(self.job, "silent", False))) and bool(music_file) and os.path.exists(music_file) and (bool(getattr(self.job, "music_background", False)) or force_music))
                 have_narr = bool(narr_wav_ready and os.path.exists(narration_wav))
 
@@ -25288,7 +25940,7 @@ class PipelineWorker(QThread):
                         'audio': _file_fingerprint(audio_path),
                         'preset': _file_fingerprint(preset_path),
                         'vp': str(_vp),
-                        'clips_dir': _fingerprint_clips_dir(str(clips_dir)),
+                        'clips_dir': _fingerprint_clips_dir(str(_assembly_dir)),
                         'job_id': str(getattr(self.job, 'job_id', '') or ''),
                     }, sort_keys=True))
                 except Exception:
@@ -25297,11 +25949,11 @@ class PipelineWorker(QThread):
             def step_videoclip_creator_10a() -> None:
                 nonlocal final_cut_mp4, final_video, music_file
                 # Safety checks
-                if not os.path.isdir(str(clips_dir)):
+                if not os.path.isdir(str(_assembly_dir)):
                     raise RuntimeError(f"Clips folder not found: {clips_dir}")
                 
                 # Choose audio for videoclip creator
-                force_music = str(getattr(self.job, 'music_mode', '') or '').strip() in ('ace', 'ace15', 'heartmula', 'file')
+                force_music = str(getattr(self.job, 'music_mode', '') or '').strip() in ('ace', 'ace15', 'heartmula', 'file', 'ace_flash')
                 have_music = bool((not bool(getattr(self.job, 'silent', False))) and bool(music_file) and os.path.exists(music_file) and (bool(getattr(self.job, 'music_background', False)) or force_music))
                 have_narr = bool((not bool(getattr(self.job, 'silent', False))) and bool(getattr(self.job, 'narration_enabled', False)) and _file_ok(narration_wav, 512))
                 audio_for_creator = ''
@@ -25349,10 +26001,10 @@ class PipelineWorker(QThread):
                     try:
                         total_dur = 0.0
                         # Sum durations of the generated clips (mp4) in clips_dir.
-                        for fn in sorted(os.listdir(str(clips_dir))):
+                        for fn in sorted(os.listdir(str(_assembly_dir))):
                             if not fn.lower().endswith(".mp4"):
                                 continue
-                            p = os.path.join(str(clips_dir), fn)
+                            p = os.path.join(str(_assembly_dir), fn)
                             try:
                                 d = float(_probe_duration_sec(p) or 0.0)
                             except Exception:
@@ -25467,11 +26119,11 @@ class PipelineWorker(QThread):
                 # Prefer the tool's own discovery helper when available (most robust duration probing).
                 if hasattr(_ams, "discover_video_sources"):
                     try:
-                        sources = _ams.discover_video_sources(str(clips_dir), ffprobe2)
+                        sources = _ams.discover_video_sources(str(_assembly_dir), ffprobe2)
                     except Exception:
                         sources = []
                 elif hasattr(_ams, "scan_sources"):
-                    sources = _ams.scan_sources(str(clips_dir), ffprobe2)
+                    sources = _ams.scan_sources(str(_assembly_dir), ffprobe2)
                 else:
                     def _scan_sources_fallback(_folder: str, _ffprobe: str):
                         exts = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
@@ -25522,13 +26174,13 @@ class PipelineWorker(QThread):
                         return out
                     # Try a few likely legacy function names before using the built-in fallback.
                     if hasattr(_ams, "scan_clips"):
-                        sources = _ams.scan_clips(str(clips_dir), ffprobe2)
+                        sources = _ams.scan_clips(str(_assembly_dir), ffprobe2)
                     elif hasattr(_ams, "scan_folder"):
-                        sources = _ams.scan_folder(str(clips_dir), ffprobe2)
+                        sources = _ams.scan_folder(str(_assembly_dir), ffprobe2)
                     elif hasattr(_ams, "list_sources"):
-                        sources = _ams.list_sources(str(clips_dir), ffprobe2)
+                        sources = _ams.list_sources(str(_assembly_dir), ffprobe2)
                     else:
-                        sources = _scan_sources_fallback(str(clips_dir), ffprobe2)
+                        sources = _scan_sources_fallback(str(_assembly_dir), ffprobe2)
 
                 # Normalize sources to support both dict-style and attribute-style access.
                 # Some auto_music_sync versions expect objects with .duration/.path attributes,
@@ -25910,7 +26562,7 @@ class PipelineWorker(QThread):
                     'preset_id': preset_id,
                     'preset_file': preset_path,
                     'audio_path': str(audio_for_creator),
-                    'clips_dir': str(clips_dir),
+                    'clips_dir': str(_assembly_dir),
                     'payload_path': payload_path,
                 }
                 _safe_write_json(timeline_json, tl)
@@ -25929,17 +26581,6 @@ class PipelineWorker(QThread):
             # - Build a small "tail plan" of remaining steps and reserve 95–99 for them.
             # - Each tail step gets its own % target; 100 is only emitted at the very end.
             # -----------------------------
-            def _peek_planner_upscale_settings(job_dir2: str) -> dict:
-                try:
-                    p2 = os.path.join(str(job_dir2), _PLANNER_UPSCALE_JSON_NAME)
-                    if not p2 or (not os.path.isfile(p2)):
-                        return {}
-                    with open(p2, "r", encoding="utf-8", errors="ignore") as f:
-                        obj2 = json.load(f)
-                    return obj2 if isinstance(obj2, dict) else {}
-                except Exception:
-                    return {}
-
             def _build_tail_targets(step_names: List[str], start_pct: int = 95, end_pct: int = 99) -> Tuple[Dict[str, int], Dict[str, Tuple[int, int]]]:
                 names = [s for s in (step_names or []) if isinstance(s, str) and s.strip()]
                 if not names:
@@ -25964,7 +26605,7 @@ class PipelineWorker(QThread):
                     windows[nm] = (int(a), int(max(a, b)))
                 return targets, windows
 
-            _pre_up = _peek_planner_upscale_settings(str(self.out_dir or ''))
+            _pre_up = _finish_cfg
             _pre_want_up = bool((_pre_up or {}).get("enabled", False))
             _pre_have_engine = bool(str((_pre_up or {}).get("engine_key") or '').strip())
             _pre_interp_cfg = _planner_interp_profile(self.job.encoding.get("video_model") or "", self.job.encoding.get("gen_quality_preset") or "", _pre_up)
@@ -25987,7 +26628,7 @@ class PipelineWorker(QThread):
                     pass
                 _tail_steps.append(str(_audio_step_name))
 
-            if bool(_pre_want_up and _pre_have_engine):
+            if bool(_pre_want_up and _pre_have_engine and not _per_clip):
                 _tail_steps.append("Upscale final cut ")
             if bool(_pre_want_interp):
                 _tail_steps.append("Interpolate final output ")
@@ -26106,7 +26747,7 @@ class PipelineWorker(QThread):
                 try:
                     p2 = os.path.join(str(job_dir2), _PLANNER_UPSCALE_JSON_NAME)
                     if not p2 or (not os.path.isfile(p2)):
-                        return {}
+                        return dict((self.job.encoding or {}).get("planner_upscale") or {})
                     with open(p2, "r", encoding="utf-8", errors="ignore") as f:
                         obj2 = json.load(f)
                     return obj2 if isinstance(obj2, dict) else {}
@@ -26280,7 +26921,7 @@ class PipelineWorker(QThread):
                 manifest.setdefault("paths", {})["final_cut_path"] = final_cut_mp4
 
                 job_dir2 = str(self.out_dir or '')
-                settings = _read_planner_upscale_settings(job_dir2)
+                settings = _finish_cfg
                 if not bool(settings.get("enabled", False)):
                     raise RuntimeError("internal: called but planner upscaling is disabled")
 
@@ -26295,6 +26936,18 @@ class PipelineWorker(QThread):
                 os.makedirs(final_dir, exist_ok=True)
                 log_up = os.path.join(final_dir, "upscale_log.txt")
 
+                if engine_key in _planner_finish_ENGINES:
+                    label = _planner_finish_ENGINES[engine_key]
+                    self._tick(f"[upscale] {label} {settings['scale']}×", self._last_pct, 0.02)
+                    _planner_finish_render(settings,final_cut_mp4,out_up,log_up,
+                                   lambda:self._stop_now() or self._external_cancel_requested())
+                    manifest["paths"].update(final_upscaled_path=out_up,current_final_path=out_up)
+                    record = manifest.setdefault("steps",{}).setdefault(_upscale_step_name,{})
+                    record.update(status="done",note=f"{label} {settings['scale']}×",ts=time.time())
+                    _safe_write_json(manifest_path, manifest)
+                    return
+
+                # Older saved projects can still finish using the original backend.
                 # Real-ESRGAN x4plus (normal speed)
                 if engine_key == "realesrgan4x":
                     rootp = str(_root())
@@ -26969,7 +27622,7 @@ class PipelineWorker(QThread):
                 _safe_write_json(manifest_path, manifest)
             except Exception:
                 pass
-            _up_settings = _read_planner_upscale_settings(str(self.out_dir or ''))
+            _up_settings = _finish_cfg
             _want_up = bool(_up_settings.get("enabled", False))
             _have_engine = bool(str(_up_settings.get("engine_key") or '').strip())
 
@@ -27004,10 +27657,17 @@ class PipelineWorker(QThread):
                 "ffprobe": str(ffprobe2),
             }, sort_keys=True))
 
+            if _up_settings.get("engine_key") in _planner_finish_ENGINES:
+                _up_fp = _sha1_text(_up_fp + json.dumps(_up_settings,sort_keys=True))
             up_prev = (manifest.get("steps") or {}).get(_upscale_step_name) or {}
             out_up_path = os.path.join(final_dir, "final_cut_upscaled.mp4")
 
-            if _want_up and _have_engine:
+            if _per_clip:
+                if not _file_ok(final_cut_mp4, 1024):
+                    raise RuntimeError("Missing assembled TaoMate cut")
+                manifest["paths"].update(final_upscaled_path=final_cut_mp4, current_final_path=final_cut_mp4)
+                _safe_write_json(manifest_path, manifest)
+            elif _want_up and _have_engine:
                 if _file_ok(out_up_path, 1024) and up_prev.get("fingerprint") == _up_fp and up_prev.get("status") == "done":
                     _skip(_upscale_step_name, "upscaled output up-to-date (fingerprint match)")
                 else:
@@ -27057,7 +27717,7 @@ class PipelineWorker(QThread):
 
             def _step_interpolate_60fps() -> None:
                 # Input selection
-                src = out_up_path if _file_ok(out_up_path, 1024) else final_cut_mp4
+                src = out_up_path if _want_up and not _per_clip and _file_ok(out_up_path, 1024) else final_cut_mp4
                 if not _file_ok(src, 1024):
                     raise RuntimeError("No valid source video for interpolation.")
 
@@ -27142,7 +27802,7 @@ class PipelineWorker(QThread):
 
             if _want_interp:
                 # Determine current source for fingerprinting
-                _interp_src = out_up_path if _file_ok(out_up_path, 1024) else final_cut_mp4
+                _interp_src = out_up_path if _want_up and not _per_clip and _file_ok(out_up_path, 1024) else final_cut_mp4
                 _interp_fps_out = max(2, int((_interp_cfg or {}).get("fps_out") or 60))
                 _interp_fps_in = max(1, int((_interp_cfg or {}).get("fps_in") or 20))
                 _interp_factor = max(1, int((_interp_cfg or {}).get("factor") or 3))
@@ -27468,6 +28128,7 @@ class PipelineWorker(QThread):
             }
             self.signals.finished.emit(result)
         except Exception as e:
+            self.signals.log.emit(f"[Planner stopped] {type(e).__name__}: {e}")
             self.signals.failed.emit(str(e))
 
 
@@ -27940,6 +28601,7 @@ class PlannerPane(QWidget):
     """
 
     def __init__(self, parent: Optional[QWidget] = None):
+        planner_started = time.perf_counter()
         super().__init__(parent)
 
         # Queue mode (Settings → Use FrameVision Queue)
@@ -28155,6 +28817,14 @@ class PlannerPane(QWidget):
             except Exception as e:
                 QMessageBox.warning(self, "Cannot start", str(e))
                 return
+            try:
+                self._save_draft()
+                job = self._review_plan(job)
+            except Exception as exc:
+                QMessageBox.warning(self, "Cannot review project", str(exc))
+                return
+            if job is None:
+                return
             if not self._q4_preflight(job) or not self._preflight_lipsync_before_generate(job):
                 return
             try:
@@ -28170,14 +28840,22 @@ class PlannerPane(QWidget):
             run_n = _next_slug_counter(output_base, slug)
             out_dir = os.path.join(output_base, f"{slug}_{run_n:03d}")
 
-            # FrameVision queue mode now creates a real worker-owned Planner job.
-            # Standalone mode keeps the old internal sequential Planner queue.
-            try:
-                if bool(getattr(self, "_use_framevision_queue", True)):
-                    if self._enqueue_framevision_planner_job(job, out_dir, title=title, slug=slug):
-                        return
-            except Exception:
-                pass
+            if job.encoding.get("planner_test_run"):
+                slug += "_test15"
+                title += " (15s test)"
+                out_dir = os.path.join(output_base, f"{slug}_{_next_slug_counter(output_base,slug):03d}")
+            # Multiple pending projects with identical titles may not have a folder yet.
+            reserved = {str(item.get("out_dir")) for item in self._pending_jobs}
+            while out_dir in reserved or os.path.exists(out_dir):
+                run_n = int(out_dir.rsplit("_",1)[1])+1
+                out_dir = os.path.join(output_base,f"{slug}_{run_n:03d}")
+            self._editing_post_dir = ""
+            if self._use_framevision_queue:
+                try:
+                    self._enqueue_framevision_planner_job(job,out_dir,title=title,slug=slug)
+                except Exception as exc:
+                    QMessageBox.warning(self,"Cannot queue Planner job",str(exc))
+                return
 
             # If a direct/internal job is already running, queue this job for later inside Planner.
             try:
@@ -28383,6 +29061,11 @@ class PlannerPane(QWidget):
         except ModuleNotFoundError:
             from fancy_banner import install_fancy_banner
         install_fancy_banner(self, 'Planner', 'production')
+        self._draft_pending = True
+        try:
+            _LOGGER.log_probe(f"Planner GUI built in {time.perf_counter()-planner_started:.2f}s (draft and previews deferred)")
+        except Exception:
+            pass
         
 
     # -------------------------
@@ -28639,8 +29322,8 @@ class PlannerPane(QWidget):
 
         self.sld_duration.valueChanged.connect(self._on_duration_slider_changed)
         self.spin_duration.valueChanged.connect(self._on_duration_spin_changed)
-        self.sld_duration.setValue(15)
-        self.spin_duration.setValue(15)
+        self.sld_duration.setValue(180)
+        self.spin_duration.setValue(180)
         self.lbl_duration.setText(_duration_label(int(self.sld_duration.value())))
 
         dr.addWidget(self.sld_duration, 1)
@@ -28940,8 +29623,12 @@ class PlannerPane(QWidget):
         # Generate with Ace Step 1.5 (toggle-like radio). When off, no Ace settings are shown.
         row_ace15 = QHBoxLayout()
         row_ace15.setSpacing(8)
-        self.rad_music_ace15 = QRadioButton("Generate with Ace Step 1.5")
+        self.rad_music_ace15 = QRadioButton("Generate with")
         row_ace15.addWidget(self.rad_music_ace15)
+        self.music_engine = QComboBox()
+        self.music_engine.addItem("ACE Step 1.5", "ace15")
+        self.music_engine.addItem("ACE Music Flash", "ace_flash")
+        row_ace15.addWidget(self.music_engine)
         row_ace15.addStretch(1)
         music_lay.addLayout(row_ace15)
 
@@ -28965,7 +29652,17 @@ class PlannerPane(QWidget):
             except Exception:
                 pass
         row_preset.addWidget(self.cmb_ace15_preset, 1)
+        self.flash_presets = QComboBox()
+        self.flash_presets.addItem("Custom music description", "")
+        self.flash_description = QPlainTextEdit()
+        self.flash_description.setPlaceholderText("Describe the music, mood, instruments and tempo, or select a Flash preset above.")
+        self.flash_description.setMaximumHeight(95)
+        self.flash_description.setToolTip("ACE Music Flash uses the project duration (15 seconds to 10 minutes). Edit the preset text freely.")
+        self.flash_presets.currentIndexChanged.connect(
+            lambda *_: self.flash_description.setPlainText(self.flash_presets.currentData() or ""))
+        row_preset.addWidget(self.flash_presets, 1)
         ace15_lay.addLayout(row_preset)
+        ace15_lay.addWidget(self.flash_description)
 
         # Output format
         row_fmt = QHBoxLayout()
@@ -28982,7 +29679,7 @@ class PlannerPane(QWidget):
         row_lyrics = QHBoxLayout()
         row_lyrics.setSpacing(8)
         self.chk_ace15_lyrics = QCheckBox("Lyrics")
-        self.chk_ace15_lyrics.setToolTip("When enabled, Ace Step 1.5 will use the lyrics in the box. Turn this off for instrumental music.")
+        self.chk_ace15_lyrics.setToolTip("When enabled, the music generator will use the lyrics in the box. Turn this off for instrumental music.")
         try:
             self.chk_ace15_lyrics.toggled.connect(self._sync_toggle_visibility)
         except Exception:
@@ -28990,7 +29687,7 @@ class PlannerPane(QWidget):
         row_lyrics.addWidget(self.chk_ace15_lyrics)
 
         self.btn_ace15_ai_lyrics = QPushButton("Let AI create lyrics")
-        self.btn_ace15_ai_lyrics.setToolTip("Use the current prompt, extra info, and own storyline to generate lyrics for Ace Step 1.5. Click again to randomize a new lyric.")
+        self.btn_ace15_ai_lyrics.setToolTip("Use the current prompt, extra info, and own storyline to generate lyrics for the selected music model. Click again to randomize a new lyric.")
         try:
             self.btn_ace15_ai_lyrics.clicked.connect(self._generate_ace15_ai_lyrics)
         except Exception:
@@ -29033,7 +29730,7 @@ class PlannerPane(QWidget):
         row_file.addWidget(self.lbl_music_file, 1)
         music_lay.addLayout(row_file)
 
-        note = QLabel("Tip: Select Ace Step 1.5 to generate music, or attach your own file. Whisper checks imported files only.")
+        note = QLabel("Tip: Generate music with ACE Step 1.5 or ACE Music Flash, or attach your own file. Whisper checks imported files only.")
         note.setWordWrap(True)
         note.setStyleSheet("opacity: 0.75;")
         music_lay.addWidget(note)
@@ -29042,6 +29739,7 @@ class PlannerPane(QWidget):
         lay.addWidget(self.music_block)
 
         try:
+            self.music_engine.currentIndexChanged.connect(self._select_music_engine)
             self.rad_music_ace15.toggled.connect(self._sync_music_source_ui)
             self.rad_music_file.toggled.connect(self._sync_music_source_ui)
             self.chk_ace15_lyrics.toggled.connect(self._sync_music_source_ui)
@@ -29631,8 +30329,8 @@ These prompts override the normal reused Own Storymode prompts for the video sta
             "MiniMax H3",
             "More later",
         ])
-        # First-use/default Planner video model: LTX 2.5.
-        self.cmb_video_model.setCurrentIndex(4)
+        # First-use default. Existing jobs keep their saved backend.
+        self.cmb_video_model.setCurrentText("MiniMax H3")
         grid.addWidget(self.cmb_video_model, 1, 1)
 
         grid.addWidget(QLabel("Generation quality"), 2, 0)
@@ -30210,415 +30908,129 @@ These prompts override the normal reused Own Storymode prompts for the video sta
         except Exception:
             return {}
 
-    def _write_upscale_json(self, project_dir: str, obj: dict) -> None:
-        p = self._upscale_json_path(project_dir)
-        try:
-            if not project_dir:
-                return
-            os.makedirs(str(project_dir), exist_ok=True)
-        except Exception:
-            pass
-        try:
-            with open(p, "w", encoding="utf-8") as f:
-                json.dump(obj if isinstance(obj, dict) else {}, f, indent=2, ensure_ascii=False)
-        except Exception:
-            pass
-
-    def _planner_detect_engines(self) -> List[Tuple[str, str]]:
-        """Reuse helpers/upsc.py engine detection. Returns [(label, exe)]."""
-        try:
-            from helpers import upsc as _upsc  # type: ignore
-        except Exception:
+    def _write_upscale_json(self, project_dir, obj):
+        if project_dir and os.path.isdir(project_dir):
             try:
-                import upsc as _upsc  # type: ignore
-            except Exception:
-                _upsc = None  # type: ignore
+                _safe_write_json(self._upscale_json_path(project_dir),obj)
+            except OSError as exc:
+                self._append_log(f"Could not save final video settings: {exc}")
 
-        if _upsc is None:
-            return []
+    def _can_edit_post(self):
+        folder = getattr(self,"_editing_post_dir","")
+        return (folder and not getattr(self,"_restoring_draft",False)
+                and os.path.isdir(folder) and not self._history_project_queued(folder)
+                and not (self._is_planner_busy() and self._active_project_dir == folder))
 
-        try:
-            eng = _upsc.detect_engines()  # type: ignore[attr-defined]
-            if isinstance(eng, list):
-                out: List[Tuple[str, str]] = []
-                for it in eng:
-                    try:
-                        lab, exe = it
-                        out.append((str(lab), str(exe)))
-                    except Exception:
-                        pass
-                return out
-        except Exception:
-            pass
-        return []
-
-    def _planner_models_for_engine(self, engine_label: str) -> Tuple[List[str], Optional[dict]]:
-        """Reuse helpers/upsc.py model listing where available.
-
-        Returns (model_text_list, optional_model_data_template).
-        """
-        lab = (engine_label or '').strip().lower()
-
-        try:
-            from helpers import upsc as _upsc  # type: ignore
-        except Exception:
-            try:
-                import upsc as _upsc  # type: ignore
-            except Exception:
-                _upsc = None  # type: ignore
-
-        if _upsc is None:
-            return (["(default)"], None)
-
-        try:
-            if "ultrasharp" in lab and hasattr(_upsc, "scan_ultrasharp_models"):
-                return (list(_upsc.scan_ultrasharp_models()), None)  # type: ignore
-            if "srmd (ncnn via realesrgan)" in lab and hasattr(_upsc, "scan_srmd_realesrgan_models"):
-                return (list(_upsc.scan_srmd_realesrgan_models()), None)  # type: ignore
-            if lab.startswith("srmd (ncnn)") and hasattr(_upsc, "scan_srmd_models"):
-                return (list(_upsc.scan_srmd_models()), None)  # type: ignore
-            if "waifu2x" in lab and hasattr(_upsc, "scan_waifu2x_models"):
-                return (list(_upsc.scan_waifu2x_models()), None)  # type: ignore
-            if "realsr (ncnn)" in lab and hasattr(_upsc, "scan_realsr_ncnn_models"):
-                return (list(_upsc.scan_realsr_ncnn_models()), None)  # type: ignore
-            if lab.startswith("real-esrgan") and hasattr(_upsc, "scan_realsr_models"):
-                return (list(_upsc.scan_realsr_models()), None)  # type: ignore
-        except Exception:
-            pass
-
-        # Engines without model catalogs in helpers/upsc.py (SwinIR/LapSRN/Upscayl/GFPGAN) are represented as default-only.
-        return (["(default)"], None)
-
-    def _build_upscaling_group(self) -> QGroupBox:
-        box = QGroupBox("Upscaling")
+    def _build_upscaling_group(self):
+        box = QGroupBox("Final video upscaling")
         lay = QVBoxLayout(box)
-        lay.setSpacing(6)
-
-        # OFF view: toggle + info
+        self.chk_planner_upscale = QCheckBox("Enable upscaling")
+        lay.addWidget(self.chk_planner_upscale)
+        self._finish_controls = QWidget()
+        layout = QVBoxLayout(self._finish_controls)
+        layout.setContentsMargins(0,0,0,0)
         row = QHBoxLayout()
-        row.setSpacing(8)
-        self.chk_planner_upscale = QCheckBox("Enable upscaling (Planner)")
-        self.lbl_planner_upscale_info = QLabel("Off — no upscaling will be applied.")
-        try:
-            self.lbl_planner_upscale_info.setStyleSheet("opacity: 0.8;")
-        except Exception:
-            pass
-
-        row.addWidget(self.chk_planner_upscale)
-        row.addWidget(self.lbl_planner_upscale_info, 1)
-        lay.addLayout(row)
-
-        # ON view: select exactly one engine (3 choices)
-        self._upscale_controls = QWidget()
-        v = QVBoxLayout(self._upscale_controls)
-        v.setContentsMargins(0, 0, 0, 0)
-        v.setSpacing(8)
-
-        # Engine radio row
-        eng_row = QHBoxLayout()
-        eng_row.setSpacing(10)
-        eng_row.addWidget(QLabel("Engine"))
-
-        self._upscale_engine_group = QButtonGroup(self)
-        self._upscale_engine_group.setExclusive(True)
-
-        self.rb_upscale_seedvr2 = QRadioButton("SeedVR2 (HQ / slow)")
-        self.rb_upscale_realesrgan4x = QRadioButton("RealESRGAN 4x (normal speed)")
-        self.rb_upscale_anime = QRadioButton("Anime (Fast, anime only)")
-
-        self._upscale_engine_group.addButton(self.rb_upscale_seedvr2)
-        self._upscale_engine_group.addButton(self.rb_upscale_realesrgan4x)
-        self._upscale_engine_group.addButton(self.rb_upscale_anime)
-
-        # Default selection
-        self.rb_upscale_seedvr2.setChecked(True)
-
-        eng_row.addWidget(self.rb_upscale_seedvr2)
-        eng_row.addWidget(self.rb_upscale_realesrgan4x)
-        eng_row.addWidget(self.rb_upscale_anime)
-        eng_row.addStretch(1)
-        v.addLayout(eng_row)
-
-        # Stacked per-engine settings (only selected is visible)
-        self._upscale_stack = QStackedWidget()
-        v.addWidget(self._upscale_stack)
-
-        # --- SeedVR2 settings ---
-        seed_page = QWidget()
-        sg = QGridLayout(seed_page)
-        sg.setContentsMargins(0, 0, 0, 0)
-        sg.setHorizontalSpacing(10)
-        sg.setVerticalSpacing(6)
-
-        sg.addWidget(QLabel("Resolution"), 0, 0)
-        self.cmb_seedvr2_resolution = QComboBox()
-        self.cmb_seedvr2_resolution.addItem("720p (6–10 GB VRAM typical)", 720)
-        self.cmb_seedvr2_resolution.addItem("1080p (8–12 GB VRAM typical)", 1080)
-        self.cmb_seedvr2_resolution.addItem("1440p (10–16 GB VRAM typical)", 1440)
-        # default 1080p (1920 width)
-        try:
-            # keep the default on 1080p
-            self.cmb_seedvr2_resolution.setCurrentIndex(1)
-        except Exception:
-            pass
-        sg.addWidget(self.cmb_seedvr2_resolution, 0, 1)
-
-        # Rough estimate hint (SeedVR2 is very slow; this is a static heuristic).
-        self.lbl_seedvr2_estimate = QLabel("")
-        self.lbl_seedvr2_estimate.setWordWrap(True)
-        self.lbl_seedvr2_estimate.setStyleSheet("opacity: 0.75;")
-        sg.addWidget(self.lbl_seedvr2_estimate, 1, 0, 1, 2)
-
-        self.chk_seedvr2_temporal = QCheckBox("Temporal consistency (recommended for video)")
-        self.chk_seedvr2_temporal.setToolTip("Improves frame-to-frame consistency (less shimmer) but uses more memory and is slower.")
-        self.chk_seedvr2_temporal.setChecked(True)
-        sg.addWidget(self.chk_seedvr2_temporal, 2, 0, 1, 2)
-
-        # Advanced toggle (collapsed by default)
-        self.btn_seedvr2_adv = QToolButton()
-        self.btn_seedvr2_adv.setText("Advanced")
-        self.btn_seedvr2_adv.setCheckable(True)
-        self.btn_seedvr2_adv.setChecked(False)
-        self.btn_seedvr2_adv.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
-        self.btn_seedvr2_adv.setArrowType(Qt.RightArrow)
-        sg.addWidget(self.btn_seedvr2_adv, 3, 0, 1, 2)
-
-        self.seedvr2_adv_widget = QWidget()
-        adv = QGridLayout(self.seedvr2_adv_widget)
-        adv.setContentsMargins(16, 0, 0, 0)
-        adv.setHorizontalSpacing(10)
-        adv.setVerticalSpacing(6)
-
-        adv.addWidget(QLabel("Batch size"), 0, 0)
-        self.spin_seedvr2_batch = QSpinBox()
-        self.spin_seedvr2_batch.setRange(1, 8)
-        self.spin_seedvr2_batch.setValue(1)
-        adv.addWidget(self.spin_seedvr2_batch, 0, 1)
-
-        adv.addWidget(QLabel("Chunk size (frames)"), 1, 0)
-        self.spin_seedvr2_chunk = QSpinBox()
-        self.spin_seedvr2_chunk.setRange(1, 200)
-        self.spin_seedvr2_chunk.setValue(20)
-        adv.addWidget(self.spin_seedvr2_chunk, 1, 1)
-
-        # Helps lower VRAM cards by decoding the VAE in tiles (slower, but avoids OOM).
-        self.chk_seedvr2_vae_decode_tiled = QCheckBox("VAE decode tiled")
-        self.chk_seedvr2_vae_decode_tiled.setChecked(True)
-        self.chk_seedvr2_vae_decode_tiled.setToolTip("Decodes the VAE in smaller tiles. Can help avoid out-of-memory on lower VRAM GPUs, but may be slower.")
-        adv.addWidget(self.chk_seedvr2_vae_decode_tiled, 2, 0, 1, 2)
-
-
-        adv.addWidget(QLabel("Color correction"), 3, 0)
-        self.cmb_seedvr2_color = QComboBox()
-        for cc in ["lab", "wavelet", "wavelet_adaptive", "hsv", "adain", "none"]:
-            self.cmb_seedvr2_color.addItem(cc)
-        self.cmb_seedvr2_color.setCurrentText("lab")
-        adv.addWidget(self.cmb_seedvr2_color, 3, 1)
-
-        adv.addWidget(QLabel("Attention"), 4, 0)
-        self.cmb_seedvr2_attention = QComboBox()
-        for am in ["sdpa", "flash_attn_2", "flash_attn_3", "sageattn_2", "sageattn_3"]:
-            self.cmb_seedvr2_attention.addItem(am)
-        self.cmb_seedvr2_attention.setCurrentText("sdpa")
-        adv.addWidget(self.cmb_seedvr2_attention, 4, 1)
-
-        adv.addWidget(QLabel("DiT model"), 5, 0)
-        self.cmb_seedvr2_dit = QComboBox()
-        # Placeholder for later auto-selection / catalogs.
-        self.cmb_seedvr2_dit.addItem("seedvr2_ema_3b-Q4_K_M.gguf")
-        adv.addWidget(self.cmb_seedvr2_dit, 5, 1)
-
-        sg.addWidget(self.seedvr2_adv_widget, 4, 0, 1, 2)
-        self.seedvr2_adv_widget.setVisible(False)
-
-        self._upscale_stack.addWidget(seed_page)
-
-        # --- RealESRGAN 4x (wired) ---
-        re_page = QWidget()
-        rl = QVBoxLayout(re_page)
-        rl.setContentsMargins(0, 0, 0, 0)
-        rl.setSpacing(6)
-
-        title = QLabel("RealESRGAN 4x (realesrgan-x4plus)")
-        title.setStyleSheet("font-weight: 600;")
-        title.setWordWrap(True)
-
-        desc = QLabel("General-purpose 4× upscaler for real footage.\nModel: models/realesrgan/realesrgan-x4plus (.bin/.param)")
-        desc.setWordWrap(True)
-        desc.setStyleSheet("opacity: 0.8;")
-
-        speed = QLabel("Speed: about 2–4 frames / second (depends on GPU and input resolution).")
-        speed.setWordWrap(True)
-        speed.setStyleSheet("opacity: 0.85;")
-
-        rl.addWidget(title)
-        rl.addWidget(desc)
-        rl.addWidget(speed)
-        rl.addStretch(1)
-        self._upscale_stack.addWidget(re_page)
-
-        # --- Anime upscaler (wired) ---
-        an_page = QWidget()
-        al = QVBoxLayout(an_page)
-        al.setContentsMargins(0, 0, 0, 0)
-        al.setSpacing(6)
-
-        title = QLabel("Anime upscaler (realesrgan-x4plus-anime)")
-        title.setStyleSheet("font-weight: 600;")
-        title.setWordWrap(True)
-
-        desc = QLabel("Fast upscaler for anime / illustrated footage.\nModel: models/realesrgan/realesrgan-x4plus-anime (.bin/.param)\nWarning: using this on real footage will create anime-like results.")
-        desc.setWordWrap(True)
-        desc.setStyleSheet("opacity: 0.8;")
-
-        speed = QLabel("Speed: about 10 frames / second (depends on GPU and input resolution).")
-        speed.setWordWrap(True)
-        speed.setStyleSheet("opacity: 0.85;")
-
-        al.addWidget(title)
-        al.addWidget(desc)
-        al.addWidget(speed)
-        al.addStretch(1)
-        self._upscale_stack.addWidget(an_page)
-
-
-        lay.addWidget(self._upscale_controls)
-
-        # default collapsed
-        self._set_upscale_controls_visible(False)
-
-        # Wiring
-        try:
-            self.chk_planner_upscale.toggled.connect(self._on_planner_upscale_toggled)
-        except Exception:
-            pass
-
-        def _apply_engine_stack() -> None:
-            try:
-                if self.rb_upscale_seedvr2.isChecked():
-                    self._upscale_stack.setCurrentIndex(0)
-                elif self.rb_upscale_realesrgan4x.isChecked():
-                    self._upscale_stack.setCurrentIndex(1)
-                else:
-                    self._upscale_stack.setCurrentIndex(2)
-            except Exception:
-                pass
-
-            # Update SeedVR2 estimate label when relevant
-            try:
-                _update_seedvr2_estimate()
-            except Exception:
-                pass
-            try:
-                proj = str(getattr(self, "_active_project_dir", "") or '')
-                if proj:
-                    self._persist_upscale_settings_for_project(proj, force_write=True)
-            except Exception:
-                pass
-            try:
-                self._sync_settings_summary()
-            except Exception:
-                pass
-
-        try:
-            self.rb_upscale_seedvr2.toggled.connect(lambda _on: _apply_engine_stack())
-            self.rb_upscale_realesrgan4x.toggled.connect(lambda _on: _apply_engine_stack())
-            self.rb_upscale_anime.toggled.connect(lambda _on: _apply_engine_stack())
-        except Exception:
-            pass
-
-        def _toggle_adv(on: bool) -> None:
-            try:
-                self.seedvr2_adv_widget.setVisible(bool(on))
-                self.btn_seedvr2_adv.setArrowType(Qt.DownArrow if bool(on) else Qt.RightArrow)
-            except Exception:
-                pass
-
-        try:
-            self.btn_seedvr2_adv.toggled.connect(_toggle_adv)
-        except Exception:
-            pass
-
-        # Persist on any SeedVR2 setting change
-        def _persist_seedvr2() -> None:
-            try:
-                proj = str(getattr(self, "_active_project_dir", "") or '')
-                if proj:
-                    self._persist_upscale_settings_for_project(proj, force_write=True)
-            except Exception:
-                pass
-            try:
-                _update_seedvr2_estimate()
-            except Exception:
-                pass
-            try:
-                self._sync_settings_summary()
-            except Exception:
-                pass
-
-        def _update_seedvr2_estimate() -> None:
-            """Static heuristic estimate shown when SeedVR2 is selected.
-
-            SeedVR2 runtime varies wildly with GPU, model, clip length and settings.
-            This label is just a reality-check to avoid surprise multi-hour runs.
-            """
-            try:
-                if not hasattr(self, "lbl_seedvr2_estimate"):
-                    return
-                if not (hasattr(self, "rb_upscale_seedvr2") and self.rb_upscale_seedvr2.isChecked()):
-                    # The SeedVR2 page is hidden when another engine is selected.
-                    return
-            except Exception:
-                return
-
-            try:
-                res = int(self.cmb_seedvr2_resolution.currentData() or 1080)
-            except Exception:
-                res = 1080
-
-            # Based on rough user-reported speeds (very approximate):
-            # - 720p : ~12 min for 15 sec
-            # - 1080p: ~25 min for 15 sec (~2.5 min per 1 sec video)
-            # - 1440p: ~35 min for 15 sec (~2.0 min per 1 sec video)
-            if res >= 1440:
-                per_sec = 150.0
-            elif res >= 1080:
-                per_sec = 120.0
-            else:
-                per_sec = 90.0
-            min_per_sec = per_sec / 60.0
-            min_per_min = per_sec * 60.0 / 60.0  # equals per_sec
-            hrs_per_min = min_per_min / 60.0
-
-            txt = (
-                f"Estimate (very rough): ~{min_per_sec:.1f} min render per 1s video "
-                f"(~{int(per_sec)}× realtime). 1 min ≈ {int(min_per_min)} min (~{hrs_per_min:.1f} h). "
-                f"Varies by GPU/settings." 
-            )
-            try:
-                self.lbl_seedvr2_estimate.setText(txt)
-            except Exception:
-                pass
-
-        try:
-            self.cmb_seedvr2_resolution.currentIndexChanged.connect(self._on_seedvr2_resolution_changed)
-            self.chk_seedvr2_temporal.toggled.connect(lambda _on: _persist_seedvr2())
-            self.spin_seedvr2_batch.valueChanged.connect(lambda _v: _persist_seedvr2())
-            self.spin_seedvr2_chunk.valueChanged.connect(lambda _v: _persist_seedvr2())
-            try:
-                self.chk_seedvr2_vae_decode_tiled.toggled.connect(lambda _on: _persist_seedvr2())
-            except Exception:
-                pass
-            self.cmb_seedvr2_color.currentIndexChanged.connect(lambda _i: _persist_seedvr2())
-            self.cmb_seedvr2_attention.currentIndexChanged.connect(lambda _i: _persist_seedvr2())
-            self.cmb_seedvr2_dit.currentIndexChanged.connect(lambda _i: _persist_seedvr2())
-        except Exception:
-            pass
-
-        # Apply initial stack
-        _apply_engine_stack()
-
+        engine = self.cmb_planner_upscale_engine = QComboBox()
+        for key, label in _planner_finish_ENGINES.items():
+            engine.addItem(label, key)
+        scale = self.cmb_planner_upscale_model = QComboBox()
+        for factor in (2,3,4):
+            scale.addItem(f"{factor}×", factor)
+        row.addWidget(engine, 2)
+        row.addWidget(scale)
+        self._finish_size = QLabel()
+        row.addWidget(self._finish_size, 1)
+        layout.addLayout(row)
+        self._finish_note = QLabel()
+        self._finish_note.setWordWrap(True)
+        self._finish_note.setTextFormat(Qt.PlainText)
+        layout.addWidget(self._finish_note)
+        lay.addWidget(self._finish_controls)
+        self._finish_legacy = QLabel()
+        self._finish_legacy.setWordWrap(True)
+        self._finish_legacy.hide()
+        lay.addWidget(self._finish_legacy)
+        for signal in (self.chk_planner_upscale.toggled, engine.currentIndexChanged, scale.currentIndexChanged):
+            signal.connect(self._finish_changed)
+        for c in (self.cmb_video_model,self.cmb_gen_quality,self.cmb_aspect):
+            c.currentIndexChanged.connect(self._finish_preview)
+        self._finish_preview()
         return box
+
+    def _finish_preview(self,*_):
+        if not hasattr(self,"_finish_controls"):
+            return
+        enabled = self.chk_planner_upscale.isChecked()
+        self._finish_controls.setVisible(enabled)
+        key = self.cmb_planner_upscale_engine.currentData()
+        scale = self.cmb_planner_upscale_model
+        if key == "taomate":
+            old = scale.blockSignals(True)
+            scale.setCurrentIndex(0)
+            scale.blockSignals(old)
+        scale.setEnabled(key != "taomate")
+        if enabled:
+            cfg = self._current_upscale_payload()
+            prof = _resolve_generation_profile(self._current_video_model_label(),self.cmb_gen_quality.currentText(),cfg)
+            size = _profile_resolution_for_aspect(prof,self.cmb_aspect.currentText())
+            w,h = map(int,size.split("x"))
+            f = cfg["scale"]
+            self._finish_size.setText(f"{w}×{h} → {w*f}×{h*f}")
+            issues = _planner_finish_missing(cfg)
+            note = {"taomate":"2× before assembly · Each clip uses its own references, if any. Completed clips resume separately.",
+                    "relayvsr":"Uses saved RelayVSR residency and encoder settings.",
+                    "seedvr2_tela":"Uses saved Tela settings • "+str(cfg["options"].get("quant","")).upper()}[key]
+            self._finish_note.setText(("Missing • " + str(issues[0])) if issues else note)
+        self._sync_settings_summary()
+
+    def _finish_changed(self,*_):
+        self._finish_legacy.hide()
+        self._finish_preview()
+        if self._can_edit_post():
+            obj = self._read_upscale_json(self._editing_post_dir)
+            obj.update(self._current_upscale_payload())
+            self._write_upscale_json(self._editing_post_dir,obj)
+
+    def _on_planner_interp60_toggled(self,on):
+        if self._can_edit_post():
+            obj = self._read_upscale_json(self._editing_post_dir)
+            obj["interpolate_60fps_fast"] = bool(on)
+            self._write_upscale_json(self._editing_post_dir,obj)
+
+    def _current_upscale_payload(self):
+        key = self.cmb_planner_upscale_engine.currentData()
+        factor = self.cmb_planner_upscale_model.currentData()
+        enabled = self.chk_planner_upscale.isChecked()
+        opts = _planner_finish_options(key) if enabled else {}
+        payload = dict(enabled=enabled,engine_key=key,engine_label=_planner_finish_ENGINES[key],
+                       model_text=f"{factor}x",scale=factor,options=opts,
+                       interpolate_60fps_fast=bool(getattr(self,"chk_planner_interp60",None) and self.chk_planner_interp60.isChecked()))
+        if self._is_ltx23_video_model_selected() or self._is_ltx25_video_model_selected():
+            k = "ltx25" if self._is_ltx25_video_model_selected() else "ltx23"
+            payload[k+"_clip_length_sec"] = self.sld_ltx23_clip_length.value()
+            if k == "ltx23":
+                payload["ltx23_clip_length_sec_"+self._ltx23_quality_key_ui()] = self.sld_ltx23_clip_length.value()
+        elif self._is_minimax_h3_video_model_selected():
+            payload["minimax_h3_clip_length_sec"] = self.sld_minimax_h3_clip_length.value()
+        return payload
+
+    def _load_upscale_settings_from_project(self,project_dir):
+        obj = self._read_upscale_json(project_dir) or {}
+        self._editing_post_dir = str(project_dir)
+        legacy = obj.get("enabled") and obj.get("engine_key") not in _planner_finish_ENGINES
+        for c, val in ((self.cmb_planner_upscale_engine,obj.get("engine_key","relayvsr")),
+                       (self.cmb_planner_upscale_model,obj.get("scale",2)),
+                       (self.chk_planner_upscale, bool(obj.get("enabled") and not legacy)),
+                       (self.chk_planner_interp60,bool(obj.get("interpolate_60fps_fast")))):
+            old = c.blockSignals(True)
+            if isinstance(c,QComboBox):
+                c.setCurrentIndex(max(0,c.findData(val)))
+            else:
+                c.setChecked(val)
+            c.blockSignals(old)
+        self._finish_legacy.setText("This saved project uses a legacy upscaler. Resume keeps it until you choose a replacement.")
+        self._finish_legacy.setVisible(bool(legacy))
+        self._finish_preview()
 
     def _build_interpolation_group(self) -> QGroupBox:
         box = QGroupBox("Interpolation")
@@ -30645,513 +31057,373 @@ These prompts override the normal reused Own Storymode prompts for the video sta
 
         return box
 
-    def _set_upscale_controls_visible(self, on: bool) -> None:
-        try:
-            self._upscale_controls.setVisible(bool(on))
-        except Exception:
-            pass
-        try:
-            if hasattr(self, "lbl_planner_upscale_info"):
-                if bool(on):
-                    self.lbl_planner_upscale_info.setText("On — settings are saved per project. ")
+    def _review_plan(self,job):
+        import copy, math, shutil
+        e = job.encoding
+        a = job.attachments
+        cfg = e["planner_upscale"]
+        profile = e.get("generation_profile") or {}
+        seconds = float(job.approx_duration_sec)
+        mm = _video_model_key(e["video_model"]) == "minimax_h3"
+        size = _profile_resolution_for_aspect(profile, e["aspect_mode"])
+        w,h = map(int,size.split("x"))
+        prompts = e.get("own_storyline_prompts",[])
+        own = bool(e.get("own_storyline_enabled"))
+        split = e.get("own_storyline_i2v_prompts") or []
+        video_lane = e.get("own_storyline_ltx_i2v_drives_shots") or (mm and e.get("own_storyline_split_i2v_enabled"))
+        timed_prompts = own and e.get("own_storyline_i2v_parser_mode" if video_lane else "own_storyline_parser_mode")=="minimax_timestamped"
+        chain = bool(e.get("use_last_frame_as_next_image"))
+        start = e.get("chain_start_image_path","") if e.get("chain_use_start_image") else ""
+        track = next(iter(a.get("music",[])), "")
+        queue_mode = self._use_framevision_queue
+        attention, blocked = [], []
+        rows = []
+        def row(label,value):
+            rows.append((label,str(value)))
+        def check(path, label):
+            if not path or not Path(path).is_file():
+                blocked.append(f"{label} missing • {path or 'Choose a file first'}")
+        for tool in ("ffmpeg","ffprobe"):
+            if not shutil.which(_planner_find_media_tool(tool)):
+                blocked.append(f"{tool} missing from presets/bin and PATH.")
+        if mm:
+            try:
+                launcher, settings = _planner_h3_settings()
+                tela = settings["inference_engine"] == 1
+                row("Video", f"MiniMax H3  ·  {'Tela' if tela else 'Comfy / Python'}  ·  {settings['steps']} steps")
+                eta = _planner_finish_estimate("MiniMax H3",seconds,backend="Tela" if tela else "ComfyUI",
+                                       size=size,steps=settings["steps"])
+                if eta:
+                    row("Video only",eta+" · mixed precision/settings")
+                if tela:
+                    check(_root()/"runtime/fv_tela/backend.py","Tela backend")
+                    if settings.get("sampler")!="euler" or str(settings.get("scheduler")).lower() not in ("native","simple","beta"):
+                        blocked.append("In MiniMax H3 choose Euler with Native, Simple or Beta for Tela.")
+                    if profile.get("max_frames",0)>719 and seconds*profile.get("fps",24)>719:
+                        attention.append("Tela supports at most 719 frames per shot. Check the maximum clip length.")
                 else:
-                    self.lbl_planner_upscale_info.setText("Off — no upscaling will be applied. ")
-        except Exception:
-            pass
-
-    def _refresh_upscale_engines(self) -> None:
-        try:
-            engines = self._planner_detect_engines()
-        except Exception:
-            engines = []
-        self._planner_upscale_engines = engines
-
-        try:
-            self.cmb_planner_upscale_engine.blockSignals(True)
-            self.cmb_planner_upscale_engine.clear()
-            for lab, exe in engines:
-                self.cmb_planner_upscale_engine.addItem(str(lab), str(exe))
-            self.cmb_planner_upscale_engine.blockSignals(False)
-        except Exception:
-            try:
-                self.cmb_planner_upscale_engine.blockSignals(False)
-            except Exception:
-                pass
-
-        # Populate models for current engine (or default)
-        try:
-            self._refresh_upscale_models_for_current_engine()
-        except Exception:
-            pass
-
-    def _refresh_upscale_models_for_current_engine(self) -> None:
-        try:
-            lab = str(self.cmb_planner_upscale_engine.currentText() or '')
-        except Exception:
-            lab = ""
-        if not lab:
-            try:
-                self.cmb_planner_upscale_model.clear()
-                self.cmb_planner_upscale_model.addItem("(default)")
-            except Exception:
-                pass
-            return
-
-        if lab in self._planner_upscale_models_cache:
-            models = self._planner_upscale_models_cache.get(lab) or ["(default)"]
+                    check(_root()/"environments/.minimax_h3_int4/python.exe","MiniMax Python")
+                    direct_refs = a.get("minimax_video_refs") or (e.get("q4_story") and (a.get("ref_images") or a.get("images")))
+                    if direct_refs or e.get("create_ref_sheets_enabled"):
+                        check(_root()/"helpers/generate_ref.py","MiniMax reference renderer")
+                    if not direct_refs or chain:
+                        check(_root()/"helpers/generate.py","MiniMax renderer")
+            except Exception as exc:
+                row("Video","MiniMax H3")
+                blocked.append(str(exc))
         else:
-            models, _md = self._planner_models_for_engine(lab)
-            if not models:
-                models = ["(default)"]
-            self._planner_upscale_models_cache[lab] = list(models)
-
-        cur = ""
-        try:
-            cur = str(self.cmb_planner_upscale_model.currentText() or '')
-        except Exception:
-            cur = ""
-
-        try:
-            self.cmb_planner_upscale_model.blockSignals(True)
-            self.cmb_planner_upscale_model.clear()
-            for m in models:
-                self.cmb_planner_upscale_model.addItem(str(m))
-            # keep previous if possible
-            if cur and cur in models:
-                self.cmb_planner_upscale_model.setCurrentText(cur)
-            self.cmb_planner_upscale_model.blockSignals(False)
-        except Exception:
-            try:
-                self.cmb_planner_upscale_model.blockSignals(False)
-            except Exception:
-                pass
-
-    def _current_upscale_payload(self) -> dict:
-        enabled = bool(getattr(self, "chk_planner_upscale", None) and self.chk_planner_upscale.isChecked())
-
-        # Planner supports exactly 3 choices (Step 1): SeedVR2, RealESRGAN 4x, Anime.
-        engine_key = "seedvr2"
-        try:
-            if hasattr(self, "rb_upscale_realesrgan4x") and self.rb_upscale_realesrgan4x.isChecked():
-                engine_key = "realesrgan4x"
-            elif hasattr(self, "rb_upscale_anime") and self.rb_upscale_anime.isChecked():
-                engine_key = "anime"
-            else:
-                engine_key = "seedvr2"
-        except Exception:
-            engine_key = "seedvr2"
-
-        # Backward-compatible labels (pipeline still reads engine_label/model_text today).
-        if engine_key == "seedvr2":
-            engine_label = "SeedVR2"
-        elif engine_key == "realesrgan4x":
-            engine_label = "RealESRGAN 4x"
+            row("Video",e["video_model"])
+        length = float(profile.get("max_sec") or 0)
+        count = math.ceil(seconds/length) if length else 0
+        timing = f"{seconds:g} seconds"
+        if length:
+            hi = max(count,int(seconds / max(0.1,float(profile.get("min_sec") or 2.5))))
+            count = max(count,min(80,hi,round(seconds / _planner_preferred_clip_seconds(profile))))
+            if own:
+                supplied = len(split if video_lane else prompts)
+                count = min(hi,supplied)
+                if timed_prompts:
+                    row("Timing", "Prompt timestamps · 15 s test unavailable")
+                elif not e.get("ltx_lipsync_line_count"):
+                    if supplied * length < seconds:
+                        attention.append(f"{supplied} prompts cover at most {supplied*length:g}s at this clip length. Add prompts or increase the clip limit.")
+                    if supplied>hi:
+                        attention.append(f"Only {hi} of {supplied} prompts fit at minimum clip length. Planner can skip middle prompts.")
+            if e.get("ltx_lipsync_line_count"):
+                count = int(e["ltx_lipsync_line_count"])
+            if mm and e.get("q4_story"):
+                count = _planner_q4_count(seconds, profile)
+            timing += f"  ·  up to {length:g}s per clip  ·  " + ("" if e.get("q4_story") else "~") + f"{count} clips"
+        row("Target",timing)
+        row("Render",f"{w} × {h}  ·  {profile.get('fps','?')} fps  ·  {job.resolution_preset}")
+        row("Image model",("Krea 2 reference sheets" if e.get("create_ref_sheets_enabled") else "No separate still generation") if mm else e.get("image_model") or "Automatic")
+        if own:
+            row("Prompts",f"Your storyline  ·  {len(prompts)} prompts" + (f"  ·  {len(split)} video prompts" if split else ""))
+            row("Planning", "MiniMax video prompt list" if mm and video_lane else "Your prompts replace automatic planning")
+            if not prompts and not split:
+                blocked.append("Own storyline is enabled but no prompts were found.")
+        elif e.get("q4_story"):
+            row("Prompts","Qwen4  ·  " + Path(e.get("q4_model") or "").name)
+            check(e.get("q4_model"),"Qwen4 GGUF")
         else:
-            engine_label = "Anime"
+            row("Prompts","Alternative story mode" if e.get("alternative_storymode") else "Automatic story planning")
+        if e.get("minimax_story_genre_preset"):
+            row("Visual preset",e["minimax_story_genre_preset"])
+        refs = a.get("ref_images") or []
+        vrefs = a.get("minimax_video_refs",[]) if mm else []
+        ends = a.get("end_images",[]) if e.get("use_end_images_as_last_frames") else []
+        active = (vrefs or refs or a.get("images") or []) if mm else refs
+        for p in active + ends:
+            check(p,"Reference")
+        row("References", f"{len(active)} available" + (" · MiniMax video references" if vrefs else " · Image references"))
+        row("Story start image", Path(start).name if start else "None selected (optional)")
+        if e.get("chain_use_start_image"):
+            check(start,"Starting image")
+        row("Clip endings", f"{len(ends)} of {count} planned clips · Assigned in order" if ends
+            else "Optional · Select an ending image for each clip")
+        if ends and len(ends) < count:
+            row("Remaining clips", "No custom ending image · Images do not repeat")
+        row("Last-frame chaining", "On · Previous ending starts the next clip" if chain else "Off · Each clip starts independently")
+        if mm and e.get("q4_story"):
+            if len(active)>3:
+                blocked.append("Qwen4 supports up to three references. Remove extra images.")
+            if active and (start or ends):
+                blocked.append("Choose either references or custom start/end images for Qwen4.")
+            if e.get("use_end_images_as_last_frames") and not 1 <= len(ends) <= count:
+                blocked.append(f"Choose 1–{count} ending images or turn off custom endings.")
+            if active:
+                row("MiniMax mode", "Ref2VA first, then I2VA" if chain and count > 1 else "Ref2VA · Fixed picture order")
+        music = {"ace15":"ACE-Step 1.5","ace_flash":"ACE Music Flash"}.get(job.music_mode,"None")
+        if job.music_mode == "file" and track:
+            music = Path(track).name
+            check(track,"Soundtrack")
+        row("Music",music + (f"  ·  {job.music_volume}%" if music != "None" else ""))
+        row("Narration",f"{job.narration_voice}  ·  {job.storytelling_volume}%" if job.narration_enabled else "Off")
+        if job.narration_enabled and job.narration_mode == "clone":
+            check(job.narration_sample_path,"Voice sample")
+        if job.silent:
+            row("Audio", "Silent mode enabled")
+        elif mm:
+            native = music == "None" and not job.narration_enabled
+            preset = str(e.get("videoclip_preset") or "")
+            row("MiniMax audio", "Keep available clip audio in the standard cut" if native and
+                (not preset or preset.lower().startswith("storyline preset")) else "Final audio depends on the selected mix and edit")
+        if job.bake_subtitles or job.lipsync_enabled:
+            row("Speech options", "  ·  ".join(s for s,on in (("Lip-sync",job.lipsync_enabled),("Burn subtitles",job.bake_subtitles)) if on))
+        if cfg.get("enabled"):
+            factor = cfg["scale"]
+            row("Upscaling",f"{cfg['engine_label']}  ·  {factor}×  →  {w*factor} × {h*factor}")
+            if cfg["engine_key"]=="taomate":
+                row("TaoMate", "Per clip before assembly · " + Path(cfg["options"].get("checkpoint","")).name)
+                row("Clip references", "Use each clip's saved images" if mm and (vrefs or refs or e.get("create_ref_sheets_enabled")) else "No references expected")
+            family = {"relayvsr":"RelayVSR","seedvr2_tela":"SeedVR2","taomate":"TaoMate RefVSR"}[cfg["engine_key"]]
+            eta = _planner_finish_estimate(family,seconds)
+            if eta:
+                row("Upscale only",eta+" · mixed resolutions and settings")
+            problems = _planner_finish_missing(cfg)
+            if problems:
+                blocked.append("Upscaler setup incomplete • " + " / ".join(problems[:3]))
+        else:
+            row("Upscaling","Off")
+        interp = _planner_interp_profile(e["video_model"], e.get("gen_quality_preset",""),cfg)
+        row("Interpolation",f"{interp['fps_out']} fps" if interp["enabled"] else "Off")
+        row("Execution","FrameVision Queue" if queue_mode else "Internal Planner queue")
+        if queue_mode:
+            row("Review and edit", "After the queued project finishes")
+        else:
+            row("Intermediate review","Enabled" if e.get("allow_edit_while_running") else "Off")
+        row("Output",self._get_output_base())
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Planner • Review project")
+        dialog.setMinimumWidth(510)
+        lay = QVBoxLayout(dialog)
+        title = QLabel("Blocked • change settings" if blocked else "Check these choices" if attention else "Ready to generate")
+        color = "#ee6565" if blocked else "#e2a53a" if attention else "#30bb95"
+        title.setStyleSheet(f"font-size:18px;font-weight:bold;border-left:4px solid {color};padding:8px;")
+        lay.addWidget(title)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        body = QWidget()
+        grid = QGridLayout(body)
+        grid.setColumnStretch(1,1)
+        grid.setVerticalSpacing(10)
+        grid.setContentsMargins(15,13,15,13)
+        grid.setHorizontalSpacing(20)
+        idx = 0
+        for label,lines in (("Blocked",blocked),("Attention",attention)):
+            for line in lines:
+                value = QLabel(line)
+                value.setTextFormat(Qt.PlainText)
+                value.setWordWrap(True)
+                flag = QLabel(label)
+                flag.setStyleSheet("font-weight:bold;color:" + ("#ee6565" if label=="Blocked" else "#e2a53a"))
+                grid.addWidget(flag,idx,0,Qt.AlignTop)
+                grid.addWidget(value,idx,1)
+                idx += 1
+        for label,line in rows:
+            if label in ("Video","Prompts","Music","Upscaling","Execution"):
+                heading = QLabel({"Video":"Render","Prompts":"Story and continuity","Music":"Sound","Upscaling":"Finishing","Execution":"Delivery"}[label])
+                heading.setStyleSheet("font-weight:600; padding:4px 8px; background:rgba(38,163,162,0.15); border-radius:4px;")
+                grid.addWidget(heading,idx,0,1,2)
+                idx += 1
+            val = QLabel(line)
+            val.setTextFormat(Qt.PlainText)
+            val.setWordWrap(True)
+            val.setMinimumWidth(1)
+            val.setToolTip(line)
+            grid.addWidget(QLabel(label),idx,0,Qt.AlignTop)
+            grid.addWidget(val,idx,1)
+            idx += 1
+        grid.setRowStretch(idx,1)
+        scroll.setWidget(body)
+        lay.addWidget(scroll,1)
+        buttons = QHBoxLayout()
+        lay.addLayout(buttons)
+        back = QPushButton("Back to settings")
+        back.setDefault(True)
+        back.clicked.connect(dialog.reject)
+        buttons.addWidget(back)
+        buttons.addStretch(1)
+        test = QPushButton("15 s test")
+        full = QPushButton("Queue full project" if queue_mode else "Generate full project")
+        for button in (test,full):
+            button.setAutoDefault(False)
+            button.setEnabled(not blocked)
+            buttons.addWidget(button)
+        driven = job.lipsync_enabled and job.lipsync_source == "uploaded"
+        if mm and e.get("q4_story") and len(ends) > _planner_q4_count(15, profile):
+            test.setEnabled(False)
+            test.setToolTip("Too many ending images for the 15 s test.")
+        elif seconds <= 15 or driven or timed_prompts:
+            test.setEnabled(False)
+            test.setToolTip("Tests require a project longer than 15 seconds without fixed prompt or transcript timing.")
+        test.clicked.connect(lambda:dialog.done(2))
+        full.clicked.connect(dialog.accept)
+        dialog.resize(min(830,dialog.screen().availableGeometry().width()-60),
+                      min(835,dialog.screen().availableGeometry().height()-90))
+        result = dialog.exec()
+        if blocked or result not in (1,2):
+            return None
+        if result == 2:
+            job = copy.deepcopy(job)
+            job.approx_duration_sec = 15
+            job.encoding["planner_test_run"] = True
+            if job.music_mode in ("file","ace15","ace_flash"):
+                job.encoding["overrule_track_duration"] = True
+                if job.music_mode != "file":
+                    job.encoding["ace_requested_seconds"] = 15
+        return job
 
-        payload: Dict[str, Any] = {
-            "enabled": bool(enabled),
-            "engine_key": str(engine_key),
-            "engine_label": str(engine_label),
-            # engine_exe is intentionally blank in the simplified 3-choice UI (kept for compatibility).
-            "engine_exe": "",
-            "model_text": "",
-        }
+    # Save the editable form separately from job.json and the recovery queue.
+    _draft_controls = """cmb_video_model cmb_image_model cmb_aspect cmb_gen_quality
+        cmb_videoclip_preset cmb_videoclip_clip_order sld_ltx23_clip_length sld_minimax_h3_clip_length
+        prompt_edit negatives_edit extra_info own_storyline_edit own_storyline_i2v_edit
+        own_char_1 own_char_2 own_char_1_codeword own_char_2_codeword edit_chain_start_image
+        chk_chain_use_start_image chk_use_end_images_as_last_frames cmb_narr_voice cmb_narr_lang
+        voice_sample_path_edit music_engine cmb_ace15_preset cmb_ace15_format chk_ace15_lyrics
+        txt_ace15_lyrics flash_description rad_music_file rad_music_ace15 chk_overrule_track
+        chk_story chk_music chk_bake_subtitles chk_silent sld_story_vol sld_music_vol
+        spin_duration cmb_planner_upscale_engine cmb_planner_upscale_model chk_planner_upscale
+        chk_planner_interp60 out_dir_edit""".split()
+    _draft_lists = {"ref_list":"ref_images","minimax_video_ref_list":"minimax_video_ref","end_image_list":"end_image"}
+    _draft_attributes = ("_ref_strategy","_ref_multi_angle_lora","_ref_qwen2511_high_quality",
+                         "_music_file_path","_music_seconds","_minimax_story_genre_preset","_manual_seconds")
+
+    def _init_draft(self):
+        self._draft_timer = QTimer(self)
+        self._draft_timer.setSingleShot(True)
+        self._draft_timer.timeout.connect(self._save_draft)
+        self._restoring_draft = True
+        self._editing_post_dir = ""
+        self._draft_path = _PLANNER_SETTINGS_PATH.with_name("planner_draft.json")
+        data = _planner_finish_read("planner_draft.json")
         try:
-            if bool(self._is_ltx23_video_model_selected()) and hasattr(self, "sld_ltx23_clip_length") and self.sld_ltx23_clip_length is not None:
-                payload["ltx23_clip_length_sec"] = int(self.sld_ltx23_clip_length.value())
-                payload[f"ltx23_clip_length_sec_{self._ltx23_quality_key_ui()}"] = int(self.sld_ltx23_clip_length.value())
-            elif bool(self._is_ltx25_video_model_selected()) and hasattr(self, "sld_ltx23_clip_length") and self.sld_ltx23_clip_length is not None:
-                payload["ltx25_clip_length_sec"] = int(self.sld_ltx23_clip_length.value())
-        except Exception:
-            pass
-
-        # SeedVR2 detailed settings (only meaningful when selected).
-        if engine_key == "seedvr2":
-            try:
-                payload["seedvr2_resolution"] = int(self.cmb_seedvr2_resolution.currentData() or 1080)
-            except Exception:
-                payload["seedvr2_resolution"] = 1080
-            try:
-                payload["seedvr2_temporal_overlap"] = 1 if bool(self.chk_seedvr2_temporal.isChecked()) else 0
-            except Exception:
-                payload["seedvr2_temporal_overlap"] = 1
-            try:
-                payload["seedvr2_batch_size"] = int(self.spin_seedvr2_batch.value())
-            except Exception:
-                payload["seedvr2_batch_size"] = 1
-            try:
-                payload["seedvr2_chunk_size"] = int(self.spin_seedvr2_chunk.value())
-            except Exception:
-                payload["seedvr2_chunk_size"] = 20
-            try:
-                payload["seedvr2_vae_decode_tiled"] = 1 if bool(self.chk_seedvr2_vae_decode_tiled.isChecked()) else 0
-            except Exception:
-                payload["seedvr2_vae_decode_tiled"] = 1
-            try:
-                payload["seedvr2_color_correction"] = str(self.cmb_seedvr2_color.currentText() or "lab")
-            except Exception:
-                payload["seedvr2_color_correction"] = "lab"
-            try:
-                payload["seedvr2_attention_mode"] = str(self.cmb_seedvr2_attention.currentText() or "sdpa")
-            except Exception:
-                payload["seedvr2_attention_mode"] = "sdpa"
-            try:
-                payload["seedvr2_dit_model"] = str(self.cmb_seedvr2_dit.currentText() or "seedvr2_ema_3b-Q4_K_M.gguf")
-            except Exception:
-                payload["seedvr2_dit_model"] = "seedvr2_ema_3b-Q4_K_M.gguf"
-
-            # Keep model_text aligned with what we actually run later.
-            payload["model_text"] = str(payload.get("seedvr2_dit_model") or "seedvr2_ema_3b-Q4_K_M.gguf")
-        # Anime upscaler (Real-ESRGAN anime model; fixed model name)
-        if engine_key == "anime":
-            payload["model_text"] = "realesrgan-x4plus-anime"
-            payload["scale"] = 4
-
-        # RealESRGAN 4x placeholder (kept for later wiring)
-        if engine_key == "realesrgan4x":
-            payload["model_text"] = "realesrgan-x4plus"
-            payload["scale"] = 4
-
-
-        return payload
-
-    def _persist_upscale_settings_for_project(self, project_dir: str, force_write: bool = False) -> None:
-        """Write planner_upscale.json into the given project folder.
-
-        This JSON acts as the Planner post-settings store (Chunk 9B1+):
-          - Upscaling settings (engine/model + enabled)
-          - Interpolation post-step toggle (Chunk 9C)
-
-        Behavior:
-          - If BOTH toggles are OFF: do nothing unless the file already exists or force_write=True.
-          - If ANY toggle is ON: ensure the file exists and store the current selection/state.
-        """
-        project_dir = str(project_dir or '')
-        if not project_dir:
-            return
-
-        # Gather UI state
-        payload_up = self._current_upscale_payload()
-        enabled_up = bool(payload_up.get("enabled"))
-
-        interp_on = False
-        try:
-            interp_on = bool(getattr(self, "chk_planner_interp60", None) and self.chk_planner_interp60.isChecked())
-        except Exception:
-            interp_on = False
-
-        p = self._upscale_json_path(project_dir)
-        exists = bool(p and os.path.isfile(p))
-
-        if (not enabled_up) and (not interp_on) and (not force_write) and (not exists):
-            return
-
-        # Merge with existing so toggling one feature doesn't wipe the other.
-        cur = {}
-        try:
-            cur = self._read_upscale_json(project_dir) or {}
-        except Exception:
-            cur = {}
-        if not isinstance(cur, dict):
-            cur = {}
-
-        # Always persist both toggles.
-        cur["enabled"] = bool(enabled_up)
-        cur["interpolate_60fps_fast"] = bool(interp_on)
-
-        # Only persist engine/model/settings when upscaling is enabled (preserve prior selections otherwise).
-        if enabled_up:
-            try:
-                # Keep the old keys so existing pipeline code stays compatible.
-                cur["engine_key"] = str(payload_up.get("engine_key") or "seedvr2")
-                cur["engine_label"] = str(payload_up.get("engine_label") or "SeedVR2")
-                cur["engine_exe"] = str(payload_up.get("engine_exe") or '')
-                cur["model_text"] = str(payload_up.get("model_text") or '')
-
-                # SeedVR2 detailed settings (safe to store even if not used yet).
-                for k in [
-                    "seedvr2_resolution",
-                    "seedvr2_temporal_overlap",
-                    "seedvr2_batch_size",
-                    "seedvr2_chunk_size",
-                    "seedvr2_color_correction",
-                    "seedvr2_attention_mode",
-                    "seedvr2_dit_model",
-                ]:
-                    if k in payload_up:
-                        cur[k] = payload_up.get(k)
-            except Exception:
-                pass
-
-        self._write_upscale_json(project_dir, cur)
-
-    def _load_upscale_settings_from_project(self, project_dir: str) -> None:
-        project_dir = str(project_dir or '')
-        if not project_dir:
-            return
-        obj = self._read_upscale_json(project_dir)
-        if not isinstance(obj, dict) or not obj:
-            # If no file, keep UI as-is but collapse controls
-            try:
-                if hasattr(self, "chk_planner_upscale"):
-                    self.chk_planner_upscale.blockSignals(True)
-                    self.chk_planner_upscale.setChecked(False)
-                    self.chk_planner_upscale.blockSignals(False)
-            except Exception:
-                pass
-            try:
-                if hasattr(self, "chk_planner_interp60"):
-                    self.chk_planner_interp60.blockSignals(True)
-                    self.chk_planner_interp60.setChecked(False)
-                    self.chk_planner_interp60.blockSignals(False)
-            except Exception:
-                pass
-            try:
-                self._set_upscale_controls_visible(False)
-            except Exception:
-                pass
-            return
-
-        enabled = bool(obj.get("enabled", False))
-        interp_on = bool(obj.get("interpolate_60fps_fast", False))
-
-        # Update interpolation toggle (independent of upscaling)
-        try:
-            if hasattr(self, "chk_planner_interp60"):
-                self.chk_planner_interp60.blockSignals(True)
-                self.chk_planner_interp60.setChecked(bool(interp_on))
-                self.chk_planner_interp60.blockSignals(False)
-        except Exception:
-            pass
-
-        # Update upscaling toggle + controls
-        try:
-            if hasattr(self, "chk_planner_upscale"):
-                self.chk_planner_upscale.blockSignals(True)
-                self.chk_planner_upscale.setChecked(bool(enabled))
-                self.chk_planner_upscale.blockSignals(False)
-        except Exception:
-            pass
-
-        self._set_upscale_controls_visible(bool(enabled))
-
-        if not enabled:
-            return
-
-        # Restore selected engine (3-choice UI)
-        try:
-            engine_key = str(obj.get("engine_key") or '')
-        except Exception:
-            engine_key = ""
-        if not engine_key:
-            # Backward-compat: infer from old engine_label
-            try:
-                lab = str(obj.get("engine_label") or '')
-            except Exception:
-                lab = ""
-            lab_l = (lab or '').strip().lower()
-            if "anime" in lab_l:
-                engine_key = "anime"
-            elif "realesr" in lab_l:
-                engine_key = "realesrgan4x"
-            else:
-                engine_key = "seedvr2"
-
-        try:
-            # Set radio buttons without triggering extra work
-            if engine_key == "realesrgan4x":
-                self.rb_upscale_realesrgan4x.setChecked(True)
-            elif engine_key == "anime":
-                self.rb_upscale_anime.setChecked(True)
-            else:
-                self.rb_upscale_seedvr2.setChecked(True)
-        except Exception:
-            pass
-
-        # Apply stack visibility
-        try:
-            if engine_key == "realesrgan4x":
-                self._upscale_stack.setCurrentIndex(1)
-            elif engine_key == "anime":
-                self._upscale_stack.setCurrentIndex(2)
-            else:
-                self._upscale_stack.setCurrentIndex(0)
-        except Exception:
-            pass
-
-        # Restore SeedVR2 fields (if present)
-        if engine_key == "seedvr2":
-            try:
-                want_res = int(obj.get("seedvr2_resolution", 1080))
-            except Exception:
-                want_res = 1080
-            try:
-                for i in range(self.cmb_seedvr2_resolution.count()):
-                    if int(self.cmb_seedvr2_resolution.itemData(i) or 0) == int(want_res):
-                        self.cmb_seedvr2_resolution.setCurrentIndex(i)
-                        break
-            except Exception:
-                pass
-
-            try:
-                self.chk_seedvr2_temporal.setChecked(bool(int(obj.get("seedvr2_temporal_overlap", 1)) != 0))
-            except Exception:
-                pass
-
-            try:
-                self.spin_seedvr2_batch.setValue(int(obj.get("seedvr2_batch_size", 1)))
-            except Exception:
-                pass
-            try:
-                self.spin_seedvr2_chunk.setValue(int(obj.get("seedvr2_chunk_size", 20)))
-            except Exception:
-                pass
-            try:
-                if hasattr(self, "chk_seedvr2_vae_decode_tiled"):
-                    self.chk_seedvr2_vae_decode_tiled.setChecked(bool(int(obj.get("seedvr2_vae_decode_tiled", 1)) != 0))
-            except Exception:
-                pass
-            try:
-                self.cmb_seedvr2_color.setCurrentText(str(obj.get("seedvr2_color_correction", "lab")))
-            except Exception:
-                pass
-            try:
-                self.cmb_seedvr2_attention.setCurrentText(str(obj.get("seedvr2_attention_mode", "sdpa")))
-            except Exception:
-                pass
-            try:
-                self.cmb_seedvr2_dit.setCurrentText(str(obj.get("seedvr2_dit_model", "seedvr2_ema_3b-Q4_K_M.gguf")))
-            except Exception:
-                pass
-
-
-    
-    @Slot(int)
-    def _on_seedvr2_resolution_changed(self, _i: int = 0) -> None:
-        """Auto-tune SeedVR2 batch/chunk for the selected resolution.
-
-        Requirement:
-          - 720p: batch=2, chunk=40
-          - 1080p/1440p: batch=1, chunk=20
-        """
-        try:
-            res = int(self.cmb_seedvr2_resolution.currentData() or 1080)
-        except Exception:
-            res = 1080
-
-        try:
-            if res <= 720:
-                if hasattr(self, "spin_seedvr2_batch"):
-                    self.spin_seedvr2_batch.blockSignals(True)
-                    self.spin_seedvr2_batch.setValue(2)
-                    self.spin_seedvr2_batch.blockSignals(False)
-                if hasattr(self, "spin_seedvr2_chunk"):
-                    self.spin_seedvr2_chunk.blockSignals(True)
-                    self.spin_seedvr2_chunk.setValue(40)
-                    self.spin_seedvr2_chunk.blockSignals(False)
-            else:
-                if hasattr(self, "spin_seedvr2_batch"):
-                    self.spin_seedvr2_batch.blockSignals(True)
-                    self.spin_seedvr2_batch.setValue(1)
-                    self.spin_seedvr2_batch.blockSignals(False)
-                if hasattr(self, "spin_seedvr2_chunk"):
-                    self.spin_seedvr2_chunk.blockSignals(True)
-                    self.spin_seedvr2_chunk.setValue(20)
-                    self.spin_seedvr2_chunk.blockSignals(False)
-        except Exception:
-            pass
-
-        # Update the estimate label (best-effort; heuristic)
-        try:
-            if hasattr(self, "lbl_seedvr2_estimate"):
-                if res >= 1440:
-                    per_sec = 150.0
-                elif res >= 1080:
-                    per_sec = 120.0
+            for name in self._draft_attributes:
+                if name in data:
+                    setattr(self,name,data[name])
+            if self._music_file_path:
+                self.lbl_music_file.setText(Path(self._music_file_path).name)
+                self.lbl_music_file.setToolTip(self._music_file_path)
+            for name,kind in self._draft_lists.items():
+                control = getattr(self,name,None)
+                if control is None:
+                    continue
+                for path in data.get(name,[]):
+                    item = QListWidgetItem(Path(path).name)
+                    item.setData(Qt.UserRole,dict(kind=kind,path=path))
+                    item.setToolTip(path)
+                    control.addItem(item)
+                model = control.model()
+                for signal in (model.rowsInserted,model.rowsRemoved,model.rowsMoved,model.modelReset):
+                    signal.connect(self._draft_changed)
+            for name in self._draft_controls:
+                control = getattr(self,name,None)
+                value = data.get(name)
+                if isinstance(control,QComboBox):
+                    if value is not None and value!="More later" and control.findText(str(value))>=0:
+                        control.setCurrentText(str(value))
+                    signal = control.currentIndexChanged
+                elif isinstance(control,(QTextEdit,QPlainTextEdit,QLineEdit)):
+                    if isinstance(value,str):
+                        if isinstance(control,QLineEdit):
+                            control.setText(value)
+                        else:
+                            control.setPlainText(value)
+                    signal = control.textChanged
+                elif isinstance(control,(QSpinBox,QSlider)):
+                    if isinstance(value,int):
+                        control.setValue(value)
+                    signal = control.valueChanged
+                elif isinstance(control,(QCheckBox,QRadioButton)):
+                    if isinstance(value,bool):
+                        control.setChecked(value)
+                    signal = control.toggled
                 else:
-                    per_sec = 90.0
-                min_per_sec = per_sec / 60.0
-                min_per_min = per_sec
-                hrs_per_min = min_per_min / 60.0
-                txt = (
-                    f"Estimate (very rough): ~{min_per_sec:.1f} min render per 1s video "
-                    f"(~{int(per_sec)}× realtime). 1 min ≈ {int(min_per_min)} min (~{hrs_per_min:.1f} h). "
-                    f"Varies by GPU/settings."
-                )
-                self.lbl_seedvr2_estimate.setText(txt)
-        except Exception:
-            pass
+                    continue
+                signal.connect(self._draft_changed)
+            self._last_planner_folder = str(data.get("last_folder",""))
+            if data:
+                self._sync_minimax_image_model_ui()
+                self._update_minimax_story_genre_button()
+                self._renumber_end_images()
+                self._sync_end_images_ui()
+                self._sync_image_model_lock_for_qwen2511_refs()
+                self._sync_track_duration()
+                self._finish_preview()
+                self._refresh_header_actions()
+        finally:
+            self._restoring_draft = False
+        QApplication.instance().aboutToQuit.connect(self._save_draft)
 
-        # Persist + refresh summary
-        try:
-            proj = str(getattr(self, "_active_project_dir", "") or '')
-            if proj:
-                self._persist_upscale_settings_for_project(proj, force_write=True)
-        except Exception:
-            pass
-        try:
-            self._sync_settings_summary()
-        except Exception:
-            pass
+    def _draft_changed(self,*_):
+        if not self._restoring_draft:
+            self._draft_timer.start(800)
 
-
-    @Slot(bool)
-    def _on_planner_upscale_toggled(self, on: bool) -> None:
-        self._set_upscale_controls_visible(bool(on))
+    def _save_draft(self):
+        if not hasattr(self,"_draft_timer") or self._restoring_draft:
+            return
+        self._draft_timer.stop()
+        data = {n:getattr(self,n) for n in self._draft_attributes if hasattr(self,n)}
+        data["last_folder"] = self._active_project_dir or getattr(self,"_last_planner_folder","")
+        for name in self._draft_lists:
+            view = getattr(self,name,None)
+            if view is not None:
+                data[name] = [(view.item(i).data(Qt.UserRole) or {}).get("path","") for i in range(view.count())]
+        for name in self._draft_controls:
+            control = getattr(self,name,None)
+            if isinstance(control,QComboBox):
+                data[name] = control.currentText()
+            elif isinstance(control,(QTextEdit,QPlainTextEdit)):
+                data[name] = control.toPlainText()
+            elif isinstance(control,QLineEdit):
+                data[name] = control.text()
+            elif isinstance(control,(QSpinBox,QSlider)):
+                data[name] = control.value()
+            elif isinstance(control,(QCheckBox,QRadioButton)):
+                data[name] = control.isChecked()
         try:
-            proj = str(getattr(self, "_active_project_dir", "") or '')
-            if proj:
-                self._persist_upscale_settings_for_project(proj, force_write=True)
-        except Exception:
-            pass
-        try:
-            self._sync_settings_summary()
-        except Exception:
-            pass
+            self._draft_path.parent.mkdir(parents=True,exist_ok=True)
+            _safe_write_json(str(self._draft_path),data)
+        except (OSError,ValueError,TypeError) as exc:
+            self._append_log(f"Could not save Planner draft: {exc}")
 
+    def hideEvent(self,event):
+        self._save_draft()
+        super().hideEvent(event)
 
-    @Slot(bool)
-    def _on_planner_interp60_toggled(self, on: bool) -> None:
-        try:
-            proj = str(getattr(self, "_active_project_dir", "") or '')
-            if proj:
-                self._persist_upscale_settings_for_project(proj, force_write=True)
-        except Exception:
-            pass
-
-
-    @Slot(int)
-    def _on_planner_upscale_engine_changed(self, _idx: int = 0) -> None:
-        try:
-            self._refresh_upscale_models_for_current_engine()
-        except Exception:
-            pass
-        try:
-            proj = str(getattr(self, "_active_project_dir", "") or '')
-            if proj and bool(getattr(self, "chk_planner_upscale", None) and self.chk_planner_upscale.isChecked()):
-                self._persist_upscale_settings_for_project(proj, force_write=True)
-        except Exception:
-            pass
-        try:
-            self._sync_settings_summary()
-        except Exception:
-            pass
-
-
-    @Slot(int)
-    def _on_planner_upscale_model_changed(self, _idx: int = 0) -> None:
-        try:
-            proj = str(getattr(self, "_active_project_dir", "") or '')
-            if proj and bool(getattr(self, "chk_planner_upscale", None) and self.chk_planner_upscale.isChecked()):
-                self._persist_upscale_settings_for_project(proj, force_write=True)
-        except Exception:
-            pass
-        try:
-            self._sync_settings_summary()
-        except Exception:
-            pass
-
+    def showEvent(self,event):
+        super().showEvent(event)
+        # Background Planner windows created by the Agent never show. They
+        # must neither inherit nor overwrite the interactive user's draft.
+        if getattr(self,"_draft_pending",False):
+            self._draft_pending = False
+            try:
+                self._init_draft()
+            except Exception as exc:
+                self._append_log(f"Could not restore the last draft: {exc}")
+        if getattr(self,"_preview_deferred",False):
+            self._preview_deferred = False
+            QTimer.singleShot(0,self._preview_restore_from_settings)
 
     def _build_log_group(self) -> QGroupBox:
         box = QGroupBox("Logs")
@@ -31218,6 +31490,11 @@ These prompts override the normal reused Own Storymode prompts for the video sta
                 if not bool(getattr(self, "_results_loaded", False)):
                     self._refresh_results()
                     self._results_loaded = True
+                    self._restoring_history_selection = True
+                    try:
+                        self._select_result_by_job_dir(self._active_project_dir or getattr(self,"_last_planner_folder",""))
+                    finally:
+                        self._restoring_history_selection = False
         except Exception:
             pass
 
@@ -31458,9 +31735,11 @@ These prompts override the normal reused Own Storymode prompts for the video sta
         try:
             p = self._get_selected_result_paths()
             job_dir = str(p.get("job_dir") or '')
+            self._editing_post_dir = ""
             if job_dir:
                 self._active_project_dir = job_dir
-                self._load_upscale_settings_from_project(job_dir)
+                if not getattr(self,"_restoring_history_selection",False):
+                    self._load_upscale_settings_from_project(job_dir)
         except Exception:
             pass
 
@@ -31892,7 +32171,7 @@ These prompts override the normal reused Own Storymode prompts for the video sta
         return any(item.get("out_dir") and Path(item["out_dir"]).resolve() == target
                    for item in self._scan_for_external_queue_items())
 
-    def _review_saved_media(self, job, folder, manifest_path, manifest, images, clips):
+    def _review_saved_media(self, job, folder, manifest_path, manifest, images, clips, summary=""):
         """Review in place. Only an explicit Continue can submit the pipeline."""
         paths = manifest.get("paths") or {}
         queued = bool(self._use_framevision_queue)
@@ -31922,6 +32201,8 @@ These prompts override the normal reused Own Storymode prompts for the video sta
             task = _HistoryRecreate(job, folder, self, payload)
             dialog = (ImageReviewDialog if show_images else ClipReviewDialog)(self, worker=task, payload=payload)
             task.dialog = dialog
+            if summary:
+                dialog.setWindowTitle(dialog.windowTitle() + " · " + summary)
             dialog.btn_cancel_job.setText("Exit")
             dialog.btn_cancel_job.show()
             dialog._sync_queue_guard()
@@ -31980,10 +32261,11 @@ These prompts override the normal reused Own Storymode prompts for the video sta
         if self._is_planner_busy() or self._history_project_queued(job_dir):
             QMessageBox.information(self, "Planner", "This project is queued or Planner is busy. Wait for it to finish before editing.")
             return
-        try:
-            manifest = _safe_read_json(manifest_path) or {} if (manifest_path and os.path.exists(manifest_path)) else {}
-        except Exception:
-            manifest = {}
+        manifest_path = manifest_path or os.path.join(job_dir, "manifest.json")
+        manifest = _safe_read_json(manifest_path) if os.path.exists(manifest_path) else {}
+        if not isinstance(manifest, dict):
+            QMessageBox.warning(self, "Cannot resume", "Cannot read manifest.json. The project was left untouched.")
+            return
 
         # Resume repair for cloned/custom narration voices.
         #
@@ -32081,27 +32363,42 @@ These prompts override the normal reused Own Storymode prompts for the video sta
             enc = {}
         enc.pop("planner_resume_review_existing", None)
 
+        summary = ""
         try:
-            _have_existing_images = False
-            _have_existing_clips = False
-            _paths0 = (manifest.get("paths") or {}) if isinstance(manifest, dict) else {}
-            _imgs0 = _paths0.get("images") if isinstance(_paths0.get("images"), list) else []
-            _clips0 = _paths0.get("clips") if isinstance(_paths0.get("clips"), list) else []
-            for _it0 in _imgs0:
-                if isinstance(_it0, dict):
-                    _fp0 = str(_it0.get("file") or '').strip()
-                    if _fp0 and os.path.isfile(_fp0) and os.path.getsize(_fp0) >= 1024:
-                        _have_existing_images = True
-                        break
-            for _it0 in _clips0:
-                if isinstance(_it0, dict):
-                    _fp0 = str(_it0.get("file") or '').strip()
-                    if _fp0 and os.path.isfile(_fp0) and os.path.getsize(_fp0) >= 1024:
-                        _have_existing_clips = True
-                        break
-        except Exception:
-            _have_existing_images = False
-            _have_existing_clips = False
+            paths = manifest.get("paths") or {}
+            if _video_model_key(enc.get("video_model") or "") in ("minimax_h3", "ltx25"):
+                before = json.dumps(manifest)
+                shots = _load_shots_list(os.path.join(job_dir, "story", "shots.json"))
+                if not shots and paths.get("shots_json"):
+                    shots = _load_shots_list(paths["shots_json"])
+                _, summary = _planner_resume_index(job, job_dir, manifest, shots)
+                paths = manifest["paths"]
+                images = paths.get("images") or []
+                by_id = {str(it.get("id")): it for it in images if isinstance(it, dict)}
+                for sid, rec in manifest["shots"].items():
+                    fp = (rec or {}).get("file")
+                    if (fp and not rec.get("placeholder") and Path(fp).suffix.lower() in (".png", ".jpg", ".jpeg", ".webp")
+                            and _file_ok(fp) and not _file_ok(by_id.get(sid, {}).get("file"))):
+                        if sid not in by_id:
+                            by_id[sid] = {"id": sid}
+                            images.append(by_id[sid])
+                        by_id[sid]["file"] = fp
+                if images:
+                    paths["images"] = images
+                if json.dumps(manifest) != before:
+                    backup = manifest_path + ".before-resume"
+                    if os.path.isfile(manifest_path) and not os.path.exists(backup):
+                        import shutil
+                        shutil.copy2(manifest_path, backup)
+                    _safe_write_json(manifest_path, manifest)
+            def available(key, minimum):
+                return any(isinstance(it, dict) and not it.get("placeholder") and
+                           _file_ok(it.get("file"), minimum) for it in paths.get(key) or [])
+            _have_existing_images = available("images", 2)
+            _have_existing_clips = available("clips", 1024)
+        except Exception as exc:
+            QMessageBox.warning(self, "Cannot resume", f"Could not check saved media. {exc}")
+            return
 
         enc.pop("planner_resume_pre_review_images_done", None)
         job.encoding = enc
@@ -32109,7 +32406,7 @@ These prompts override the normal reused Own Storymode prompts for the video sta
         if _have_existing_images or _have_existing_clips:
             try:
                 proceed = self._review_saved_media(job, job_dir, manifest_path, manifest,
-                                                   _have_existing_images, _have_existing_clips)
+                                                   _have_existing_images, _have_existing_clips, summary)
             except Exception as exc:
                 QMessageBox.warning(self, "Review failed", str(exc))
                 return
@@ -32118,7 +32415,7 @@ These prompts override the normal reused Own Storymode prompts for the video sta
             enc["allow_edit_while_running"] = False
         else:
             action = "Queue this project" if self._use_framevision_queue else "Resume this project"
-            if QMessageBox.question(self, "Resume", f"No reviewable media found. {action} now?",
+            if QMessageBox.question(self, "Resume", f"{summary}\nNo reviewable media found. {action} now?".strip(),
                                     QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
                 return
         if self._review_gpu_actions_blocked() or self._is_planner_busy() or self._history_project_queued(job_dir):
@@ -32984,7 +33281,7 @@ These prompts override the normal reused Own Storymode prompts for the video sta
                 except Exception:
                     mod = ""
                 if eng and mod and mod != "(default)":
-                    txt = "On"
+                    txt = f"{eng} · {mod}"
                 else:
                     txt = "On (select model)"
 
@@ -34466,7 +34763,7 @@ These prompts override the normal reused Own Storymode prompts for the video sta
             q_active = bool(self._framevision_queue_has_active_job(include_pending=True))
         except Exception:
             q_active = False
-        if q_active:
+        if q_active and self.isVisible():
             try:
                 self._preview_poll_from_last_output_dir(force=False)
             except Exception:
@@ -35332,7 +35629,8 @@ These prompts override the normal reused Own Storymode prompts for the video sta
         self._duration_track_active = active
         for control in (self.sld_duration, self.spin_duration):
             old = control.blockSignals(True)
-            control.setRange(1 if active else 5, cap)
+            flash = self.rad_music_ace15.isChecked() and self.music_engine.currentData() == "ace_flash"
+            control.setRange(1 if active else (15 if flash and not narration else 5), cap)
             control.setValue(value)
             control.blockSignals(old)
             control.setEnabled(not narration and (not active or override))
@@ -35346,24 +35644,48 @@ These prompts override the normal reused Own Storymode prompts for the video sta
             f"Full track {full:.2f} s. Use only the opening section." if active else
             "Available once a music track has been loaded or generated.")
 
+    def _select_music_engine(self, *_):
+        self.rad_music_ace15.setChecked(True)
+        self._sync_music_source_ui()
+
+    def _load_flash_genres(self):
+        # Read the same genre library as the standalone GUI. Never change its presets.
+        try:
+            from helpers import ace_music_gui as flash
+            path = flash.FLASH_GENRES
+            if not path.is_file():
+                path = flash.LEGACY_PRESETS / "presetmanager.json"
+            data = _safe_read_json(str(path)) if path.is_file() else flash.DEFAULT_GENRES
+            for genre, group in flash.flash_genres(data)["genres"].items():
+                for name, preset in group["subgenres"].items():
+                    if preset.get("prompt"):
+                        self.flash_presets.addItem(f"{genre} / {name}", preset["prompt"])
+        except Exception as exc:
+            self.flash_presets.setToolTip(f"Cannot load Flash presets. Type a music description. {exc}")
+
+    def _music_selection(self):
+        return (self.music_engine.currentData(), self.cmb_ace15_preset.currentIndex(),
+                self.flash_description.toPlainText(), self.chk_ace15_lyrics.isChecked(),
+                self.txt_ace15_lyrics.toPlainText(), self.cmb_ace15_format.currentData())
+
     def _watch_planner_music(self, job, out_dir):
         self._pending_music_result = None
-        if job.music_mode == "ace15" and self.rad_music_ace15.isChecked():
+        if job.music_mode in ("ace15", "ace_flash") and self.rad_music_ace15.isChecked():
             self._pending_music_result = (Path(out_dir) / "manifest.json", int(job.encoding.get("ace_requested_seconds") or job.approx_duration_sec),
-                                          self.cmb_ace15_preset.currentIndex(), self.txt_ace15_lyrics.toPlainText())
+                                          self._music_selection())
 
     def _check_planner_music(self):
         pending = getattr(self, "_pending_music_result", None)
         if not pending:
             return
-        path, duration, preset, lyrics = pending
+        path, duration, selection = pending
         if (not self.rad_music_ace15.isChecked() or duration != self._current_duration_seconds()
-                or preset != self.cmb_ace15_preset.currentIndex() or lyrics != self.txt_ace15_lyrics.toPlainText()):
+                or selection != self._music_selection()):
             self._pending_music_result = None
             return
         if path.is_file():
             info = (_safe_read_json(str(path)) or {}).get("track_timing") or {}
-            if info.get("source") == "ace15" and os.path.isfile(info["original"]):
+            if info.get("source") == selection[0] and os.path.isfile(info["original"]):
                 self._pending_music_result = None
                 self._set_planner_music_file(info["original"], float(info["full_seconds"]))
 
@@ -35374,6 +35696,8 @@ These prompts override the normal reused Own Storymode prompts for the video sta
             is_ace15 = False
         if getattr(self, "_duration_track_active", False):
             return max(1, round(self._music_seconds))
+        if is_ace15 and self.music_engine.currentData() == "ace_flash":
+            return 600
         return 480 if is_ace15 else 1800
 
     def _current_duration_seconds(self) -> int:
@@ -35458,6 +35782,12 @@ These prompts override the normal reused Own Storymode prompts for the video sta
         except Exception:
             is_file = False
 
+        flash = self.music_engine.currentData() == "ace_flash"
+        if flash and self.flash_presets.count() == 1:
+            self._load_flash_genres()
+        self.cmb_ace15_preset.setVisible(not flash)
+        self.flash_presets.setVisible(flash)
+        self.flash_description.setVisible(flash)
         # Ace settings block
         try:
             self.ace15_block.setVisible(is_ace15)
@@ -35504,10 +35834,10 @@ These prompts override the normal reused Own Storymode prompts for the video sta
 
         try:
             was_active = getattr(self, "_duration_track_active", False)
-            would_clamp = is_ace15 and not was_active and self._current_duration_seconds() > 480
+            would_clamp = is_ace15 and not was_active and self._current_duration_seconds() > (600 if flash else 480)
             self._sync_track_duration()
             if would_clamp:
-                self._show_timed_notification("ACE Step supports up to 8 minutes.", 5000)
+                self._show_timed_notification("ACE Music Flash supports up to 10 minutes." if flash else "ACE Step supports up to 8 minutes.", 5000)
         except Exception:
             pass
 
@@ -36116,7 +36446,7 @@ These prompts override the normal reused Own Storymode prompts for the video sta
 
         if music_requested:
             if sel_ace15:
-                music_mode = "ace15"
+                music_mode = self.music_engine.currentData() or "ace15"
                 try:
                     ace15_preset_id = str(self.cmb_ace15_preset.currentData() or '').strip()
                     if not ace15_preset_id:
@@ -36149,8 +36479,12 @@ These prompts override the normal reused Own Storymode prompts for the video sta
             else:
                 music_mode = "file"
 
-        # Base silent flag
+        # An empty file picker isn't a soundtrack.
         silent = self.chk_silent.isChecked()
+        if (music_mode == "file" and not has_attached_music) or silent:
+            music_requested = False
+            music_mode = "none"
+            attachments["music"] = []
 
         # Chunk 6B: narration is only gated by Storytelling + not silent.
         narration_enabled = bool(storytelling and (not silent))
@@ -36308,7 +36642,17 @@ These prompts override the normal reused Own Storymode prompts for the video sta
             enc["own_llama_runner_path"] = _planner_q4_runner(enc)
 
 
-        if music_mode == "ace15":
+        if music_mode == "ace_flash":
+            attachments["music"] = []
+            ace15_preset_id = ""
+            music_preset = self.flash_description.toPlainText().strip()
+            if not music_preset:
+                raise ValueError("Select an ACE Music Flash preset or type a music description.")
+            if ace15_lyrics_enabled and not ace15_lyrics_text:
+                raise ValueError("Enter lyrics or turn off Lyrics for an instrumental Flash track.")
+            if not (_root() / "runtime/fv_ace_music/acemusic.exe").is_file() or not (_root() / "models/ace_music_v1_flash").is_dir():
+                raise ValueError("Install ACE Music Flash in Optional Installs before generating music.")
+        if music_mode in ("ace15", "ace_flash"):
             enc["ace_requested_seconds"] = self._current_duration_seconds()
         enc["overrule_track_duration"] = bool(music_mode == "file" and getattr(self, "_duration_track_active", False)
                                                 and self.chk_overrule_track.isChecked())
@@ -36514,7 +36858,7 @@ These prompts override the normal reused Own Storymode prompts for the video sta
         try:
             enc["planner_upscale"] = self._current_upscale_payload()
         except Exception:
-            enc["planner_upscale"] = {"enabled": False}
+            raise ValueError("Check the selected upscaler settings before starting.")
 
         # Resolve generation profile (proxy targets) now so fingerprints stay stable.
         # Important: this must run AFTER planner_upscale is stored so SeedVR2 can
@@ -36850,7 +37194,7 @@ These prompts override the normal reused Own Storymode prompts for the video sta
             "- One lyric line per line. No blank lines."
         )
         user_prompt = (
-            "Write lyrics for Ace Step 1.5.\n"
+            f"Write lyrics for {self.music_engine.currentText()}.\n"
             "Use the material below as loose inspiration only. Do NOT turn it into a story that reads like a book.\n"
             "Write a catchy electronic song lyric with a clear repeating hook, natural rhyme, and simple singable lines.\n"
             "Prioritize groove, hook, rhyme, repetition, and emotional vibe over plot detail.\n"
@@ -37218,13 +37562,10 @@ These prompts override the normal reused Own Storymode prompts for the video sta
         run_n = _next_slug_counter(output_base, slug)
         out_dir = os.path.join(output_base, f"{slug}_{run_n:03d}")
 
-        # FrameVision queue mode now creates a real worker-owned Planner job.
-        try:
-            if bool(getattr(self, "_use_framevision_queue", True)):
-                if self._enqueue_framevision_planner_job(job, out_dir, title=title, slug=slug):
-                    return
-        except Exception:
-            pass
+        if self._use_framevision_queue:
+            if not self._enqueue_framevision_planner_job(job,out_dir,title=title,slug=slug):
+                raise RuntimeError("Planner queue submission failed.")
+            return
 
         # Start immediately in standalone/internal mode.
         self._run_job(job, out_dir, title=title, slug=slug)
@@ -37311,6 +37652,9 @@ These prompts override the normal reused Own Storymode prompts for the video sta
 
     def _preview_restore_from_settings(self) -> None:
         """Best-effort restore of header thumbnails after restart (when Preview is ON)."""
+        if not self.isVisible():
+            self._preview_deferred = True
+            return
         # Only restore if the preview toggle is ON.
         try:
             if not (getattr(self, "chk_preview", None) and self.chk_preview.isChecked()):
@@ -38287,7 +38631,8 @@ These prompts override the normal reused Own Storymode prompts for the video sta
         # Keep project-local settings available before the worker starts.
         try:
             self._active_project_dir = str(out_dir or '')
-            self._persist_upscale_settings_for_project(out_dir, force_write=False)
+            if not resume_note:
+                self._write_upscale_json(out_dir, job.encoding.get("planner_upscale", {}))
         except Exception:
             pass
 
@@ -38561,10 +38906,12 @@ These prompts override the normal reused Own Storymode prompts for the video sta
         except Exception:
             pass
 
-        # Persist Planner-only upscaling settings into this project folder (no execution yet)
+        # Snapshot this job, never the current draft. Resume retains the project file.
         try:
             self._active_project_dir = out_dir
-            self._persist_upscale_settings_for_project(out_dir, force_write=False)
+            os.makedirs(out_dir,exist_ok=True)
+            if not resume_note:
+                self._write_upscale_json(out_dir, job.encoding.get("planner_upscale", {}))
         except Exception:
             pass
 
@@ -39459,6 +39806,7 @@ class ImageReviewDialog(QDialog):
                         continue
                     new.append(it)
                 paths["clips"] = new
+                paths["resume_invalidated"] = sorted(set(paths.get("resume_invalidated") or []) | {sid})
                 manifest["paths"] = paths
                 _safe_write_json(self._manifest_path, manifest)
         except Exception:
@@ -39910,7 +40258,7 @@ class ClipReviewDialog(QDialog):
                 if isinstance(it, dict) and it.get("id") and it.get("file"):
                     out.append({"id": str(it.get("id")), "file": str(it.get("file"))})
 
-        if not out and self._clips_dir and os.path.isdir(self._clips_dir):
+        if not out and not self._payload.get("history_review") and self._clips_dir and os.path.isdir(self._clips_dir):
             try:
                 for p in sorted(Path(self._clips_dir).glob("*.mp4")):
                     stem = str(p.stem or '').strip()
