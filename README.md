@@ -15,7 +15,7 @@ Create, Edit, Upscale, Play
 <summary><b>FrameVision v2.6.3 – December 26 2026 Changelog</b></summary>
 
 ### 🆕 New features added since last update
-- TaoMate RefVSR — standalone video upscaler and integrated MiniMax upscaling.
+- TaoMate RefVSR — standalone video upscaler and integrated MiniMax reference detail upscaling (make far away faces better).
 - Meta DeFormer — AI audio separation into 12 instrument stems, waveform previews, VRAM management and silent stem removal.
 - Magnitude — local LLM integration with DFlash2 speculative decoding options.
 - MiniMax batch editor — JSON prompt importing and batch image generation.
@@ -40,8 +40,9 @@ Create, Edit, Upscale, Play
 - NVENC encoding fixes.
 
 ### 🤖 LLM Chat & AI Agent
-- Magnitude backend integration allows much faster use of LLM models such as Qwen4
+- Magnitude backend integration allows much faster use of LLM models such as Qwen4.
 - Drafter model selection and downloading.
+  -> Testing Qwen 4 with DFlash2 in combination with Magnitude went from an average of 29 tokens/second to an average of 120 (about 170 peak while coding) on an rtx 3090
 - Improved model readiness and performance statistics.
 - Voice playback isolation and crash fixes.
 - Repetition and statistics fixes.
