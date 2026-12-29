@@ -293,7 +293,7 @@ with _fv_profile_section("import PySide6 Qt classes"):
 with _fv_profile_section("import helpers.framevision_app"):
     import helpers.framevision_app as app_mod
 
-_fv_startup_status("All settings loaded.")
+_fv_startup_status("Saved settings (if any) restored.")
 
 with _fv_profile_section("import startup helper utilities"):
     from helpers.no_wheel_guard import install_no_wheel_guard
