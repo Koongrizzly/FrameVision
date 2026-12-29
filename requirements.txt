@@ -1,4 +1,4 @@
-# MiniMax-H3 INT4 standalone runtime
+# MiniMax-H3 INT4 standalone runtime.
 # Install with:
 #   python -m pip install -r requirements.txt
 #
