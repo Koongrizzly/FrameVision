@@ -16,42 +16,43 @@ except Exception:
         apply_intro_overlay_from_settings = None
         stop_overlay = None
 
-# startup cleanup
-try:
-    from .startup_cleanup import run_startup_cleanup, auto_install_cleanup_settings
-except Exception:
-    def run_startup_cleanup(): pass
-    def auto_install_cleanup_settings(*a, **k): pass
+if __name__ != "__main__":
+    # startup cleanup
+    try:
+        from .startup_cleanup import run_startup_cleanup, auto_install_cleanup_settings
+    except Exception:
+        def run_startup_cleanup(): pass
+        def auto_install_cleanup_settings(*a, **k): pass
 
-# sysmon settings installer
-try:
-    from .sysmon import auto_install_sysmon_settings
-except Exception:
-    def auto_install_sysmon_settings(*a, **k): pass
+    # sysmon settings installer
+    try:
+        from .sysmon import auto_install_sysmon_settings
+    except Exception:
+        def auto_install_sysmon_settings(*a, **k): pass
 
-# HUD colorizer
-try:
-    from .hud_colorizer import auto_install_hud_colorizer
-except Exception:
-    def auto_install_hud_colorizer(*a, **k): pass
+    # HUD colorizer
+    try:
+        from .hud_colorizer import auto_install_hud_colorizer
+    except Exception:
+        def auto_install_hud_colorizer(*a, **k): pass
 
-# Settings scroll wrapper
-try:
-    from .settings_scroll import auto_wrap_settings_scroll
-except Exception:
-    def auto_wrap_settings_scroll(*a, **k): pass
+    # Settings scroll wrapper
+    try:
+        from .settings_scroll import auto_wrap_settings_scroll
+    except Exception:
+        def auto_wrap_settings_scroll(*a, **k): pass
 
-# Scoped spacing (Settings only)
-try:
-    from .ui_tweaks import install_settings_spacing
-except Exception:
-    def install_settings_spacing(*a, **k): pass
+    # Scoped spacing (Settings only)
+    try:
+        from .ui_tweaks import install_settings_spacing
+    except Exception:
+        def install_settings_spacing(*a, **k): pass
 
-# Theme auto-apply
-try:
-    from .theme_autowire import auto_wire_theme_combo
-except Exception:
-    def auto_wire_theme_combo(*a, **k): pass
+    # Theme auto-apply
+    try:
+        from .theme_autowire import auto_wire_theme_combo
+    except Exception:
+        def auto_wire_theme_combo(*a, **k): pass
 
 ORG="FrameVision"; APP="FrameVision"
 CACHE_DIR = os.path.join(os.path.expanduser("~"), "FrameVision", "cache", "intro_images")
@@ -79,11 +80,18 @@ def _load_pixmap(src: str) -> QPixmap:
 def _scaled_for_screen(pm: QPixmap, scale_percent: int, fullscreen: bool, stretch: bool) -> QPixmap:
     try:
         scr = QApplication.primaryScreen()
-        geo = scr.availableGeometry() if scr else QRect(0,0,1280,720)
-        if fullscreen and stretch:   return pm.scaled(geo.size(), Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
-        if fullscreen and not stretch: return pm.scaled(geo.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        geo = (scr.geometry() if fullscreen else scr.availableGeometry()) if scr else QRect(0,0,1280,720)
+        if fullscreen:
+            from PySide6.QtGui import QPainter
+            image = pm.scaled(geo.size(), Qt.KeepAspectRatioByExpanding if stretch else Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            canvas = QPixmap(geo.size())
+            canvas.fill(Qt.black)
+            painter = QPainter(canvas)
+            painter.drawPixmap((canvas.width()-image.width())//2, (canvas.height()-image.height())//2, image)
+            painter.end()
+            return canvas
         target_w = max(600, int(geo.width() * max(10, min(100, scale_percent)) / 100.0))
-        return pm.scaledToWidth(target_w, Qt.SmoothTransformation)
+        return pm.scaled(min(target_w, geo.width()), geo.height(), Qt.KeepAspectRatio, Qt.SmoothTransformation)
     except Exception:
         return pm
 
@@ -181,14 +189,15 @@ class EggSplash(QSplashScreen):
 def show_intro_if_enabled(main_window: QWidget | None = None):
     try:
         # Startup maintenance + UI installers
-        run_startup_cleanup()
+        if __name__ != "__main__":
+            run_startup_cleanup()
 
         s = QSettings(ORG, APP)
-        if not bool(s.value("intro_enabled", True)): return None
-        follow = bool(s.value("intro_follow_theme", False))
-        fullscreen = bool(s.value("intro_fullscreen", True))
+        if not s.value("intro_enabled", True, type=bool): return None
+        follow = s.value("intro_follow_theme", False, type=bool)
+        fullscreen = s.value("intro_fullscreen", True, type=bool)
         scale_percent = int(s.value("intro_scale_percent", 100) or 100)
-        stretch = bool(s.value("intro_stretch", True))
+        stretch = s.value("intro_stretch", True, type=bool)
         duration_ms = int(s.value("intro_duration_ms", 4000) or 4000)
         if duration_ms < 2500: duration_ms = 2500
 
@@ -212,7 +221,11 @@ def show_intro_if_enabled(main_window: QWidget | None = None):
         scr = QApplication.primaryScreen(); geo = scr.availableGeometry() if scr else QRect(0,0,1280,720)
         sz: QSize = sp.pixmap().size(); x = geo.center().x() - sz.width()//2; y = geo.center().y() - sz.height()//2
         sp.move(max(geo.left(), x), max(geo.top(), y))
-        sp.show()
+        if fullscreen and scr:
+            sp.move(scr.geometry().topLeft())
+            sp.showFullScreen()
+        else:
+            sp.show()
         # Start overlay on splash according to settings (safe try)
         if apply_intro_overlay_from_settings:
             try:
@@ -301,7 +314,132 @@ def run_intro_if_enabled(main_window: QWidget | None = None):
         loop = QEventLoop()
         sp._timer.timeout.connect(loop.quit)
         sp._timer.start()
+        sp.closed.connect(loop.quit)
         loop.exec()
     except Exception:
         pass
     return sp
+
+
+def _loading_intro():
+    import sys
+    import threading
+    import queue
+    import time
+    from PySide6.QtCore import QPropertyAnimation
+    from PySide6.QtGui import QPainter, QPen, QColor, QKeySequence, QShortcut
+
+    app = QApplication([sys.argv[0]])
+    app.setQuitOnLastWindowClosed(False)
+    messages = queue.SimpleQueue()
+
+    def read_status():
+        # Raw reads avoid a buffered stdin lock at shutdown if Esc is pressed.
+        buf = b""
+        try:
+            while True:
+                data = os.read(0, 4096)
+                if not data:
+                    break
+                buf += data
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    messages.put(line.decode("utf-8", "replace").rstrip("\r"))
+        except OSError:
+            pass
+        finally:
+            messages.put(None)  # Runner exited, including failed startup.
+
+    threading.Thread(target=read_status, daemon=True).start()
+    sp = show_intro_if_enabled()
+    if sp is None or sp._closed:
+        return
+    sp.closed.connect(app.quit)
+    sp.setFocusPolicy(Qt.StrongFocus)
+    sp.raise_()
+    sp.activateWindow()
+    sp.setFocus()
+    escape = QShortcut(QKeySequence("Esc"), sp)
+    escape.setContext(Qt.ApplicationShortcut)
+    escape.activated.connect(sp.close)
+
+    # Windows splash windows can remain inactive while MainWindow takes focus.
+    key_state = None
+    if sys.platform == "win32":
+        import ctypes
+        key_state = ctypes.windll.user32.GetAsyncKeyState
+
+    class StatusStrip(QWidget):
+        message = ""
+        ready = False
+
+        def paintEvent(self, event):
+            painter = QPainter(self)
+            try:
+                painter.setRenderHint(QPainter.Antialiasing)
+                painter.fillRect(self.rect(), QColor(5, 9, 17, 198))
+                y = self.height() // 2
+                font = self.font()
+                font.setPixelSize(max(13, min(19, self.width() // 80)))
+                painter.setFont(font)
+                metrics = painter.fontMetrics()
+                hint = "Esc  ·  Hide intro" if self.width() >= 720 else "Esc"
+                right = metrics.horizontalAdvance(hint) + 22
+                painter.setPen(QColor("#c1cbd9"))
+                painter.drawText(self.rect().adjusted(0, 0, -20, 0),
+                                 Qt.AlignRight | Qt.AlignVCenter, hint)
+                painter.setPen(Qt.white)
+                area = self.rect().adjusted(56, 0, -right-20, 0)
+                painter.drawText(area, Qt.AlignLeft | Qt.AlignVCenter,
+                                 metrics.elidedText(self.message, Qt.ElideRight, area.width()))
+                painter.setPen(QPen(QColor("#64dcc0" if self.ready else "#6dcaff"),
+                                    3, Qt.SolidLine, Qt.RoundCap))
+                if self.ready:
+                    painter.drawLine(21, y, 27, y+6)
+                    painter.drawLine(27, y+6, 39, y-7)
+                else:
+                    angle = int(time.monotonic()*300) % 360
+                    painter.drawArc(20, y-10, 20, 20, -angle*16, 255*16)
+            finally:
+                painter.end()
+
+    strip = StatusStrip(sp)
+    strip.setAttribute(Qt.WA_TransparentForMouseEvents)
+    strip.show()
+    fade = QPropertyAnimation(sp, b"windowOpacity", sp)
+    fade.setDuration(220)
+    fade.setStartValue(1.0)
+    fade.setEndValue(0.0)
+    fade.finished.connect(sp.close)
+    earliest = time.monotonic() + sp._timer.interval()/1000
+    closing = False
+
+    def tick():
+        nonlocal closing
+        if key_state and key_state(0x1B) & 0x8000:
+            sp.close()
+            return
+        while not messages.empty():
+            line = messages.get()
+            if line is None:
+                sp.close()
+                return
+            strip.message = line[1:]
+            strip.ready = line.startswith("R")
+        height = max(48, min(74, sp.height() // 16))
+        strip.setGeometry(0, sp.height()-height, sp.width(), height)
+        strip.raise_()
+        strip.update()
+        if strip.ready and not closing and time.monotonic() >= earliest:
+            closing = True
+            fade.start()
+
+    clock = QTimer(sp)
+    clock.timeout.connect(tick)
+    clock.start(33)
+    QTimer.singleShot(0, tick)
+    app.exec()
+
+
+if __name__ == "__main__":
+    _loading_intro()

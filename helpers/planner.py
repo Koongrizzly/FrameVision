@@ -31091,6 +31091,28 @@ These prompts override the normal reused Own Storymode prompts for the video sta
                 launcher, settings = _planner_h3_settings()
                 tela = settings["inference_engine"] == 1
                 row("Video", f"MiniMax H3  ·  {'Tela' if tela else 'Comfy / Python'}  ·  {settings['steps']} steps")
+                # Mirror the launcher's per-shot selection. Reference-free shots
+                # (including title cards and frame continuations) use FL2VA slots.
+                groups = settings.get("lora_groups", {})
+                def show_loras(label, group):
+                    names = []
+                    for slot in groups.get(group, []):
+                        path = slot.get("path")
+                        if not path:
+                            continue
+                        strength = float(slot.get("strength", 1))
+                        if strength == 0:
+                            continue
+                        name = Path(path).name
+                        missing = "" if Path(path).is_file() else " (file missing)"
+                        if missing:
+                            attention.append(f"{label} · Restore {name} or disable it in MiniMax H3 before rendering this mode.")
+                        names.append(f"{name} × {strength:g}{missing}")
+                    row(label, "  ·  ".join(names) or "None")
+                if (a.get("minimax_video_refs") or a.get("ref_images") or a.get("images")
+                        or e.get("create_ref_sheets_enabled")):
+                    show_loras("Ref2VA LoRAs", "ref2va")
+                show_loras("Text / frame LoRAs", "fl2va")
                 eta = _planner_finish_estimate("MiniMax H3",seconds,backend="Tela" if tela else "ComfyUI",
                                        size=size,steps=settings["steps"])
                 if eta:
@@ -31172,7 +31194,7 @@ These prompts override the normal reused Own Storymode prompts for the video sta
             if e.get("use_end_images_as_last_frames") and not 1 <= len(ends) <= count:
                 blocked.append(f"Choose 1–{count} ending images or turn off custom endings.")
             if active:
-                row("MiniMax mode", "Ref2VA first, then I2VA" if chain and count > 1 else "Ref2VA · Fixed picture order")
+                row("MiniMax mode", "Ref2VA first, then I2VA" if chain and count > 1 else "Ref2VA · References selected per shot")
         music = {"ace15":"ACE-Step 1.5","ace_flash":"ACE Music Flash"}.get(job.music_mode,"None")
         if job.music_mode == "file" and track:
             music = Path(track).name

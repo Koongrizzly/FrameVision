@@ -1,6 +1,7 @@
 # helpers/overlay_animations.py
 from __future__ import annotations
 import random, math
+from time import monotonic
 from typing import Tuple, Optional, List, Dict
 from PySide6.QtCore import Qt, QTimer, QRect, QRectF, QSize, QPoint, QEvent
 from PySide6.QtGui import QColor, QPainter, QFont, QPen, QBrush, QLinearGradient
@@ -77,6 +78,13 @@ class _BaseOverlay(QWidget):
 
     def stop(self):
         self._timer.stop()
+        # Detach immediately, before deferred deletion or splash shutdown.
+        for watched in (self._target, getattr(self, "_anchor", None)):
+            if watched is not None:
+                try:
+                    watched.removeEventFilter(self)
+                except RuntimeError:
+                    pass
         self.hide()
         try: self.deleteLater()
         except Exception: pass
@@ -644,18 +652,16 @@ class AuroraFlowOverlay(_BaseOverlay):
     """Quick sweep flash over the logo. No heavy ribbons covering text."""
     def __init__(self, target: QWidget, bands: int = 3, fps: int = 60, speed: float = 0.6, force_topmost: bool = False):
         super().__init__(target, fps=fps, force_topmost=force_topmost)
-        self._t = 0.0
-        self._speed = float(speed)
-
-        # Strong opening sweep (single pass)
+        self._started = monotonic()
         self._sweep_age = 0.0
-        self._sweep_dur = 0.9  # seconds
+        self._sweep_dur = 0.9
 
     def _tick(self):
-        dt = 1.0 / 60.0
-        self._t += dt * self._speed
-        self._sweep_age += dt
-        self.update()
+        # Use wall time even when startup is dropping animation frames.
+        previous = self._sweep_age
+        self._sweep_age = (monotonic() - self._started) % 4.0
+        if previous < self._sweep_dur or self._sweep_age < self._sweep_dur:
+            self.update()  # Includes one clear frame at the end of each sweep.
 
     def paintEvent(self, ev):
         p = QPainter(self)
@@ -664,7 +670,7 @@ class AuroraFlowOverlay(_BaseOverlay):
 
         p.setCompositionMode(QPainter.CompositionMode_Screen)
 
-        # Opening sweep flash: wide soft bar moving across once
+        # Periodic sweep flash
         if self._sweep_age < self._sweep_dur:
             k = self._sweep_age / self._sweep_dur  # 0..1
             cx = int((-0.3 + 1.6*k) * w)  # traverse left->right
@@ -679,9 +685,9 @@ class AuroraFlowOverlay(_BaseOverlay):
 
 # -------- Glitch Shards Overlay (UPDATED) -------------------------------------
 class GlitchShardsOverlay(_BaseOverlay):
-    """Neon glass shards that keep popping around the logo for ~5s.
+    """Neon glass shards that keep popping around the logo.
 
-    - Shards spawn randomly during the first few seconds (not just frame 0)
+    - Shards spawn randomly throughout loading
     - Each shard jitters for ~0.2s, then fades out over ~0.4s
     - Each shard cycles hue so you get different bright colors
     """
@@ -690,7 +696,6 @@ class GlitchShardsOverlay(_BaseOverlay):
 
         self._dt = 1.0 / float(max(30, fps))
         self._age_total = 0.0          # overlay age
-        self._spawn_window = 5.0       # keep spawning this long (sec)
 
         # shard lifetime profile
         self._jitter_dur = 0.20        # twitch time
@@ -724,14 +729,12 @@ class GlitchShardsOverlay(_BaseOverlay):
     def _tick(self):
         self._age_total += self._dt
 
-        # spawn new shards Poisson-style for first few seconds
-        if self._age_total < self._spawn_window:
-            lam = 8.0 * self._dt  # ~8 shards/sec
-            checks = 1 + int(lam * 4)
-            p_spawn = lam / max(1, checks)
-            for _ in range(checks):
-                if random.random() < p_spawn:
-                    self._spawn_shard()
+        lam = 8.0 * self._dt  # ~8 shards/sec
+        checks = 1 + int(lam * 4)
+        p_spawn = lam / max(1, checks)
+        for _ in range(checks):
+            if random.random() < p_spawn:
+                self._spawn_shard()
 
         # cull old shards
         alive = []
@@ -808,7 +811,7 @@ class GlitchShardsOverlay(_BaseOverlay):
 class LightningStrikeOverlay(_BaseOverlay):
     """Jagged lightning bolts from the top. No fullscreen white strobe.
 
-    - Bolts spawn in first ~2 seconds
+    - Two-second storm bursts every four seconds
     - Each bolt lives ~0.18s with a soft blue glow + white core
     """
     def __init__(self, target: QWidget, fps: int = 60, force_topmost: bool = False):
@@ -816,7 +819,7 @@ class LightningStrikeOverlay(_BaseOverlay):
         self._bolts: List[Dict] = []
         self._dt = 1.0 / float(max(30, fps))
         self._age = 0.0
-        self._max_age = 2.0  # only spawn new bolts early
+        self._started = monotonic()
 
     def _spawn_bolt(self):
         x0 = random.uniform(0.3, 0.7)
@@ -855,9 +858,9 @@ class LightningStrikeOverlay(_BaseOverlay):
         })
 
     def _tick(self):
-        self._age += self._dt
+        self._age = (monotonic() - self._started) % 4.0
 
-        if self._age < self._max_age:
+        if self._age < 2.0:
             if len(self._bolts) < 2 and random.random() < 0.04:
                 self._spawn_bolt()
 
@@ -915,13 +918,11 @@ class LightningStrikeOverlay(_BaseOverlay):
 # -------- Micro Particle Warp-in ---------------------------------------------
 class WarpInOverlay(_BaseOverlay):
     """Tiny bright dots rushing IN toward center, like energy converging.
-    Runs ~2 seconds, then naturally stops spawning."""
+    Emits continuously while the overlay is visible."""
     def __init__(self, target: QWidget, emit_rate: float = 80.0, fps: int = 60, force_topmost: bool = False):
         super().__init__(target, fps=fps, force_topmost=force_topmost)
         self._emit_rate = float(emit_rate)
         self._dt = 1.0 / float(max(30, fps))
-        self._age = 0.0
-        self._max_age = 2.0
         self._parts: List[Dict] = []
 
         self._cx = 0.5
@@ -960,15 +961,12 @@ class WarpInOverlay(_BaseOverlay):
         })
 
     def _tick(self):
-        self._age += self._dt
-
-        if self._age < self._max_age:
-            lam = self._emit_rate * self._dt
-            checks = 1 + int(lam * 4)
-            p = lam / max(1, checks)
-            for _ in range(checks):
-                if random.random() < p:
-                    self._spawn_particle(random)
+        lam = self._emit_rate * self._dt
+        checks = 1 + int(lam * 4)
+        p = lam / max(1, checks)
+        for _ in range(checks):
+            if random.random() < p:
+                self._spawn_particle(random)
 
         for prt in self._parts:
             prt["life"] += self._dt
@@ -1039,6 +1037,12 @@ class FireworksOverlay(_BaseOverlay):
             (255, 160, 80),
         ]
 
+        self._particles: List[Dict] = []
+        self._last_tick = monotonic()
+        self._launch_wave()
+
+    def _launch_wave(self):
+        # Only replace the shells. Existing sparks finish fading independently.
         explode_times = [2.0, 2.5, 3.0]
         self._shells: List[Dict] = []
         for et in explode_times:
@@ -1056,8 +1060,6 @@ class FireworksOverlay(_BaseOverlay):
                 "cur_x": x0,
                 "cur_y": y0,
             })
-
-        self._particles: List[Dict] = []
 
     def _explode_shell(self, sh):
         bx = sh["xt"]
@@ -1078,7 +1080,13 @@ class FireworksOverlay(_BaseOverlay):
             })
 
     def _tick(self):
+        now = monotonic()
+        self._dt = min(0.1, now - self._last_tick)
+        self._last_tick = now
         self._t += self._dt
+        if self._t >= 4.0:
+            self._t -= 4.0
+            self._launch_wave()
 
         for sh in self._shells:
             if sh["alive"]:
