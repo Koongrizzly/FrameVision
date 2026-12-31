@@ -1585,6 +1585,14 @@ def _run_vsr_installer(root: Path, filename: str, *args: str) -> Optional[Tuple[
     return str(py), ["-u", str(script), *args], root
 
 
+def _run_upscale_bundle(root: Path) -> Optional[Tuple[str, List[str], Path]]:
+    script = root / "scripts" / "download_externals.py"
+    py = _venv_python(root)
+    if py is None or not script.is_file():
+        return None
+    return str(py), ["-u", str(script), "--upscale-bundle"], root
+
+
 def _run_taomate(root: Path) -> Optional[Tuple[str, List[str], Path]]:
     return _run_vsr_installer(root, "install_taomate.py")
 
@@ -1614,6 +1622,13 @@ def _default_installs() -> List[OptionalInstall]:
             title="MiniMax H3 Video — Tela CUDA + models",
             description="Installs the shared Tela engine if missing and downloads the default MiniMax H3 FL2VA INT4 model, text encoder and VAEs. Reuses existing valid files.",
             runner=_run_tela_minimax,
+        ),
+        OptionalInstall(
+            key="open_upscale_bundle",
+            title="Install open source upscale bundle",
+            description=("RealESRGAN family (including RealESR-General v3), Waifu2x, Upscayl, "
+                         "RealSR, UltraSharp, SRMD and Remacri."),
+            runner=_run_upscale_bundle,
         ),
         OptionalInstall(
             key="taomate_refvsr",
@@ -2513,6 +2528,8 @@ class _OptionRow(QtWidgets.QWidget):
         lay.setSpacing(3)
         lay.addLayout(line)
         lay.addWidget(desc)
+        if opt.key == "open_upscale_bundle":
+            self.details.setChecked(True)
         self.setObjectName("OptionalInstallRow")
 
     def is_checked(self) -> bool:
@@ -2744,6 +2761,7 @@ class OptionalInstallsDialog(QtWidgets.QDialog):
         # up automatically; unknown families remain accessible under Tools.
         families = [
             ("mmh3_video", "Video", "MiniMax H3 Video"), ("tela_engine", "Tools", "Tela"),
+            ("open_upscale_bundle", "Enhancement", "Open source upscale bundle"),
             ("fv_relayvsr", "Enhancement", "RelayVSR"), ("fv_nvidia_vsr", "Enhancement", "NVIDIA VSR"),
             ("wan22", "Video", "WAN 2.2"), ("ltx25", "Video", "LTX 2.5"),
             ("ltx23", "Video", "LTX 2.3"), ("hunyuan15", "Video", "HunyuanVideo 1.5"),
