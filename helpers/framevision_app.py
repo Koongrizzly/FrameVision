@@ -5097,6 +5097,11 @@ class MainWindow(QMainWindow):
         # right: hud + tabs
         _checkpoint("Initializing HUD")
         self.hud = HUD(self)
+        try:
+            from helpers import settings_more as _pet_settings
+            _pet_settings.bind_flash_pets(self)
+        except Exception as exc:
+            print("[Flash pets]", exc)
         self.tabs = QTabWidget(self)
         try:
             self.tabs.setObjectName('main_tabs')

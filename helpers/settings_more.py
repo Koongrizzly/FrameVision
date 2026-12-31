@@ -740,6 +740,49 @@ def _spawn_helper_script(rel_path: Union[str, Sequence[str]]) -> None:
 
 
 # ----------------------------- Easter Eggs registry ---------------------------------------
+from pathlib import Path
+_FLASH_SAVE = Path(__file__).resolve().parents[1] / "presets" / "setsave"
+
+
+def _flash_ready(history=False):
+    if (_FLASH_SAVE / "flash_pet_unlocked.flag").is_file():
+        return True
+    if history:
+        try:
+            data = json.loads((_FLASH_SAVE / "ace_music_exports.json").read_text(encoding="utf-8-sig"))
+            return isinstance(data, dict) and any(
+                name.lower().endswith((".wav", ".mp3", ".ogg", ".flac"))
+                and isinstance(info, dict) and info.get("session")
+                for name, info in data.items())
+        except (OSError, ValueError):
+            pass
+    return False
+
+
+def _show_flash_pet(parent=None):
+    from helpers.desktop_pets import show_pet
+    show_pet(QtWidgets.QApplication.instance()._flash_main)
+
+
+def bind_flash_pets(main):
+    app = QtWidgets.QApplication.instance()
+    app._flash_main = main
+    def start():
+        if app._flash_main is not main:
+            return
+        ensure_usage_tracker()
+        if not _egg_unlocked("flash_pets") and _flash_ready(history=True):
+            _unlock_flash_pets()
+        if _egg_unlocked("flash_pets") and _usage_settings().value("flash_pet_visible", False, type=bool):
+            _show_flash_pet()
+    QtCore.QTimer.singleShot(1800, start)
+
+
+def _unlock_flash_pets():
+    _mark_egg_unlocked("flash_pets")
+    _unlock_popup_once("flash_pets", "Your first ACE Flash track hatched DJ Grizzly and friends!\nOpen Settings > Easter Eggs > Flash Pets. Right-click a pet to change DJs.")
+
+
 EASTER_EGGS: List[Dict] = [
     {
         "id": "huggingface_newspaper",
@@ -910,6 +953,12 @@ EASTER_EGGS: List[Dict] = [
         "message": "Another easter egg unlocked,\nNow you are never bored again while waiting for that movie to finish upscaling",
     },
     {
+        "id": "flash_pets",
+        "label": "Flash Pets",
+        "icon_fn": lambda: QtGui.QIcon.fromTheme("audio-headphones"),
+        "callback": _show_flash_pet,
+    },
+    {
         "id": "framelemmings",
         "label": "FrameLemmings",
         "icon_fn": _make_framelemmings_icon,
@@ -935,6 +984,10 @@ def _check_for_unlocks(total_seconds: Optional[int] = None) -> None:
     try:
         for egg in EASTER_EGGS:
             if _egg_unlocked(egg["id"]):
+                continue
+            if egg["id"] == "flash_pets":
+                if _flash_ready():
+                    _unlock_flash_pets()
                 continue
             if total_seconds >= int(egg.get("unlock_seconds", 0)):
                 _mark_egg_unlocked(egg["id"])

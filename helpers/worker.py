@@ -8608,8 +8608,30 @@ else:
     import queue_benchmarks as _bench
 _queue_image_pixel_metadata = _bench._queue_image_pixel_metadata
 
+def _record_flash_pet_unlock(job, code):
+    if code != 0 or job.get("type") != "ace_music_flash_generate":
+        return
+    if (job.get("args") or {}).get("action") in ("benchmark", "load", "plan", "setup_encoder"):
+        return
+    flag = BASE / "presets" / "setsave" / "flash_pet_unlocked.flag"
+    if flag.exists():
+        return
+    for name in [job.get("produced")] + list(job.get("files") or []):
+        if not isinstance(name, str):
+            continue
+        path = BASE / name
+        if path.suffix.lower() in (".wav", ".mp3", ".ogg", ".flac") and path.is_file() and path.stat().st_size:
+            flag.parent.mkdir(parents=True, exist_ok=True)
+            flag.touch()
+            break
+
+
 def _queue_terminal_event(job, code, current_running=None):
     # Called only after terminal JSON is committed; never modify job state.
+    try:
+        _record_flash_pet_unlock(job, code)
+    except Exception as exc:
+        print("[ACE FLASH] Pet unlock skipped:", exc)
     try:
         key, delta = _bench.measure(job, code)
         _bench.merge(_QUEUE_SESSION, delta)
