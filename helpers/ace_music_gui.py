@@ -1130,7 +1130,7 @@ _ACTION_HELP = {
     "Play file": "Listen to the selected reference in the player below. With a song JSON, the player opens its linked audio.",
     "Retake from": "Queue a new version that keeps the opening up to the selected second and rewrites the rest. The original stays intact. Requires the original ACE library session.",
     "Use playhead": "Copy the player’s current position into the retake cut point. Play your reference first. This does not start a retake.",
-    "Make cover": "Queue a new arrangement using the reference melody and chords with your Create description. Recordings without a score require SheetSage2.",
+    "Make cover": "Use the Create description and lyrics. ACE 0.4.4 also uses Instrumental and the BPM field, falling back to BPM in the description. Unscored recordings need SheetSage2.",
     "Open": "Load an ABC notation file into the score editor, replacing the current text. Save any edits first.",
     "Save": "Save the score editor’s contents as an .abc file. This saves notation only.",
     "Render score": "Queue audio using the notes and chords in the editor and the description and lyrics on Create.",
@@ -1540,6 +1540,13 @@ class AceMusicWindow(QMainWindow):
         )
         self.go.setToolTip("Queue Create settings, or the selected edit on Edit & Extend. Queued settings are fixed.")
         self.go.setMinimumHeight(36)
+        def action_label(*_):
+            remix = self.tabs.currentWidget() is self.remix_tab
+            self.go.setText("Queue remix" if remix else "Add to Queue")
+            self.go.setToolTip("Queue a remix using the reference and Remix settings." if remix else
+                               "Queue Create settings, or the selected edit on Edit & Extend.")
+        self.tabs.currentChanged.connect(action_label)
+        action_label()
         self.status.setTextFormat(Qt.PlainText)
         layout.addWidget(
             row(
@@ -1651,7 +1658,7 @@ class AceMusicWindow(QMainWindow):
         self.fields[k] = w
         setattr(self, k, w)
         self.put(k, self.data.get(k, d))
-        w.setToolTip(_field_tip(k, d, w))
+        w.setToolTip(_help_text(tip) if k.startswith(("ref44_", "mix44_")) else _field_tip(k, d, w))
         w.installEventFilter(self)
         sig.connect(lambda *_: self.timer.start(500))
         return w
@@ -1802,6 +1809,92 @@ class AceMusicWindow(QMainWindow):
         self.seed.setDisabled(self.random_seed.isChecked())
         self.random_seed.toggled.connect(self.seed.setDisabled)
 
+        self.audio_reference_ui(v)
+
+    def audio_reference_ui(self, layout):
+        enabled = self.check("ref44_enabled", False, "Audio references  •  ACE 0.4.4+",
+                             "Enable singer and style references for new audio takes. Uncheck to keep the files without using them.")
+        layout.addWidget(enabled)
+        panel = QWidget()
+        box = QVBoxLayout(panel)
+        box.setContentsMargins(8, 0, 0, 0)
+        note = QLabel("Whole-song render • no streaming. Requires the audio encoder. Singer needs new lyrics, Audio mode and separated vocals.")
+        note.setWordWrap(True)
+        box.addWidget(note)
+        for kind, title in (("voice", "Singer"), ("style", "Style")):
+            key = "ref44_" + kind
+            pick = self.picker(key, "", "Choose audio for the " + title.lower() + " reference.",
+                               "Audio (*.wav *.mp3 *.flac *.ogg *.m4a *.aac *.opus)")
+            box.addWidget(row(title, pick,
+                              button("Clear", lambda k=key: self.put(k, ""), "Remove this reference.")))
+            start = self.field(key+"_start", -1.0, "Start in seconds. Auto lets ACE select the passage during generation.",
+                               limits=(-1, 86400, 1))
+            start.setSpecialValueText("Auto")
+            start.setSuffix(" s")
+            start.setMinimumWidth(96)
+            preview = button("Preview 20 s", lambda k=key: self.preview_passage(k),
+                             "Hear the original mix at this offset. Auto previews the first 20 seconds, since ACE chooses its passage during generation.")
+            auto = button("Auto", lambda k=key: self.put(k+"_start", -1), "Let ACE choose the passage.")
+            def update_preview(*_, spin=start, play=preview):
+                play.setText("Play first 20 s" if spin.value() < 0 else "Preview 20 s")
+            start.valueChanged.connect(update_preview)
+            update_preview()
+            box.addWidget(row("Start", start, auto, preview, None))
+        self.field("ref44_words", "", "Optional exact words sung in the singer passage. Otherwise ACE uses speech recognition.")
+        self.ref44_words.setPlaceholderText("Optional singer passage lyrics • leave empty for recognition")
+        box.addWidget(self.ref44_words)
+        def reset_singer(*_):
+            self.put("ref44_voice_start", -1)
+            self.put("ref44_words", "")
+        self.ref44_voice.textChanged.connect(reset_singer)
+        self.ref44_style.textChanged.connect(lambda *_: self.put("ref44_style_start", -1))
+        self.ref44_words.setEnabled(bool(self.val("ref44_voice")))
+        self.ref44_voice.textChanged.connect(lambda text: self.ref44_words.setEnabled(bool(text.strip())))
+        box.addWidget(row("Style conditioning", self.field("ref44_slot", "slot",
+            "Slot is the default. Turn uses earlier context. Both may cause Flash to skip some lyrics.",
+            [("Slot", "slot"), ("Turn", "turn"), ("Both", "both")]), None))
+        layout.addWidget(panel)
+        enabled.toggled.connect(panel.setVisible)
+        panel.setVisible(enabled.isChecked())
+
+    def preview_passage(self, key):
+        try:
+            path = project_path(self.val(key))
+            source_stamp(path)
+            if not M:
+                raise ValueError("Qt audio playback unavailable.")
+            if self.live and not self.live.get("finished"):
+                raise ValueError("Finish the live song preview first.")
+            self.final_audio(str(path), 0, True, passage=max(0., self.val(key+"_start")))
+        except (ValueError, OSError) as exc:
+            self.state(str(exc), 8)
+
+    def reference_options(self, v, mode, opts):
+        if mode == "score":
+            raise ValueError("Audio references require audio output. Disable references to write only a score.")
+        refs = {}
+        for role in ("voice", "style"):
+            key = "ref44_" + role
+            if not v[key]:
+                continue
+            path, data = self.ref(v[key])
+            refs[role] = dict(path=str(path), session=data.get("session"),
+                              stamp=source_stamp(path), start=v[key+"_start"])
+        if not refs:
+            raise ValueError("Select a singer or style file, or turn off Audio references.")
+        if "voice" in refs:
+            if mode != "song" or not opts["lyrics"].strip():
+                raise ValueError("Singer requires Audio mode and new song lyrics. Turn off Instrumental.")
+            words = v["ref44_words"].strip()
+            if words:
+                if refs["voice"]["start"] < 0:
+                    raise ValueError("Set the singer start time for your passage lyrics, or clear them to use Auto.")
+                refs["voice"]["words"] = words
+        if "style" in refs:
+            opts.update(style_slot=v["ref44_slot"] != "turn", style_turn=v["ref44_slot"] != "slot")
+        opts["streaming"] = False
+        return refs
+
     def plan_ui(self):
         v = self.page("Song plan")
         f = QFormLayout()
@@ -1895,8 +1988,65 @@ class AceMusicWindow(QMainWindow):
                 pass
             self.put(k, p)
 
+    def remix_controls(self, layout):
+        group = QtWidgets.QGroupBox("Remix  •  ACE 0.4.4+")
+        box = QVBoxLayout(group)
+        style = self.field("mix44_prompt", "", "Describe the new arrangement. Leave empty to use Create.")
+        style.setPlaceholderText("New style • empty uses the Create description")
+        box.addWidget(style)
+        tempo = self.field("mix44_tempo", "original", "Use the source tempo, enter BPM or multiply the original speed.",
+                           [("Original tempo","original"),("Custom BPM","bpm"),("Speed","speed")])
+        bpm = self.field("mix44_bpm", 124, "Target tempo in beats per minute.", limits=(30,300))
+        bpm.setSuffix(" BPM")
+        speed = self.field("mix44_speed", 1.0, "Multiplier relative to original tempo.", limits=(.5,2.,.05))
+        speed.setSuffix(" ×")
+        chords = self.check("mix44_chords", True, "Keep chords", "Uncheck for melody only. Flash will choose new chords.")
+        box.addWidget(row(tempo,bpm,speed,chords,None))
+        words = self.field("mix44_vocals", "original", "Original uses the saved song lyrics. For an outside recording, enter replacement lyrics or select Instrumental.",
+                           [("Original lyrics","original"),("Replace lyrics","replace"),("Instrumental","instrumental")])
+        box.addWidget(row(words, None, button("Queue remix",lambda: self.submit("remix"),
+                            "Use the reference above. Songs without scores need SheetSage2.")))
+        lyrics = self.field("mix44_lyrics", "", "Full replacement lyrics for this remix.", multi=True)
+        lyrics.setPlaceholderText("Replacement lyrics for this remix")
+        lyrics.setMaximumHeight(130)
+        box.addWidget(lyrics)
+        note = QLabel("Uses Reference above. Unscored audio needs SheetSage2. Original lyrics require a song with saved words.")
+        note.setWordWrap(True)
+        box.addWidget(note)
+        def sync(*_):
+            bpm.setVisible(tempo.currentData()=="bpm")
+            speed.setVisible(tempo.currentData()=="speed")
+            lyrics.setVisible(words.currentData()=="replace")
+        tempo.currentIndexChanged.connect(sync)
+        words.currentIndexChanged.connect(sync)
+        sync()
+        layout.addWidget(group)
+
+    def remix_options(self, v, opts, args, data):
+        if Path(args["reference"]).suffix.lower() == ".json" and not args.get("source"):
+            raise ValueError("Select the source audio or a JSON with a saved session.")
+        for key in ("bpm","duration","max_duration","plan_caption","plan_caption_prompt","keyscale","timesignature","language"):
+            opts.pop(key, None)
+        opts.update(abc=True, score_chords=v["mix44_chords"])
+        if v["mix44_tempo"] in ("bpm","speed"):
+            opts["score_"+v["mix44_tempo"]] = v["mix44_"+v["mix44_tempo"]]
+        vocal_mode = v["mix44_vocals"]
+        args["remix_vocals"] = vocal_mode
+        opts["lyrics"] = ""
+        if vocal_mode == "instrumental":
+            opts["score_instrumental"] = True
+        elif vocal_mode == "replace":
+            opts["lyrics"] = v["mix44_lyrics"].strip()
+            if not opts["lyrics"]:
+                raise ValueError("Enter replacement lyrics or choose Instrumental.")
+        else:
+            opts["lyrics"] = (data.get("options") or {}).get("lyrics") or data.get("lyrics") or ""
+            if not opts["lyrics"] and not args.get("source") and Path(args["reference"]).suffix.lower()==".abc":
+                raise ValueError("Select Replace lyrics or Instrumental for an ABC score without lyrics.")
+
     def remix(self):
         v = self.page("Remix & score")
+        self.remix_tab = self.tabs.widget(self.tabs.count()-1)
         v.addWidget(
             row(
                 "Reference",
@@ -1926,6 +2076,7 @@ class AceMusicWindow(QMainWindow):
                 button("Use playhead", lambda: self.put("cut", self.position())),
             )
         )
+        self.remix_controls(v)
         v.addWidget(
             row(
                 "Octaves",
@@ -2264,7 +2415,10 @@ class AceMusicWindow(QMainWindow):
         self.submit("setup_encoder")
 
     def submit_current(self):
-        self.submit("edit" if self.tabs.currentWidget() is self.edit_tab else self.mode.currentData())
+        if self.tabs.currentWidget() is self.remix_tab:
+            self.submit("remix")
+        else:
+            self.submit("edit" if self.tabs.currentWidget() is self.edit_tab else self.mode.currentData())
 
     def edit_args(self, v, seed):
         snapshot = self._edit_snapshot
@@ -2982,8 +3136,8 @@ class AceMusicWindow(QMainWindow):
         self.put("random_seed", False)
         self.state("Plan loaded • seed locked")
 
-    def ref(self):
-        p = project_path(self.val("reference"))
+    def ref(self, selected=None):
+        p = project_path(self.val("reference") if selected is None else selected)
         j = read_json(p.with_suffix(".json")) if p.is_file() else {}
         if not j.get("session"):
             match = re.search(r"_sid-([A-Za-z0-9_-]+)$", p.stem)
@@ -3088,12 +3242,18 @@ class AceMusicWindow(QMainWindow):
             self.save_settings()
             v = self.values()
             o = self.options()
+            with_refs = mode in ("song","score","both") and v["ref44_enabled"]
+            if mode == "remix" or with_refs:
+                if self._ace_version is not None and self._ace_version < (0,4,4):
+                    raise ValueError("Update ACE Music Flash to 0.4.4 or newer for references and remixes.")
+            if mode == "remix":
+                o["caption"] = v["mix44_prompt"].strip() or o["caption"]
             if (mode in ("edit", "setup_encoder") or v["dit_lora"] or v["hissyfilter"] > 0 or v["format"] == "ogg") and (
                 self._ace_version is not None and self._ace_version < (0, 4, 1)):
                 raise ValueError("Update ACE Music to 0.4.1 or later first.")
             if mode not in ("load", "benchmark", "retake", "edit", "setup_encoder") and not o["caption"]:
                 raise ValueError("Enter a song description.")
-            if mode not in ("edit", "setup_encoder", "load", "benchmark") and o.get("plan_caption_prompt") and not o.get("plan_caption"):
+            if mode not in ("edit", "setup_encoder", "load", "benchmark", "remix") and o.get("plan_caption_prompt") and not o.get("plan_caption"):
                 raise ValueError("Enter a plan description or disable its override.")
             if not v["output"] or not v["models"]:
                 raise ValueError("Select models and output folders.")
@@ -3124,11 +3284,15 @@ class AceMusicWindow(QMainWindow):
                 a.update(self.edit_args(v, o["seed"]))
                 o = dict(seed=o["seed"], caption=v["edit_caption"].strip() or Path(a["reference"]).stem,
                          lyrics="", abc=False)
-            if mode in ("retake", "cover"):
+            if with_refs:
+                a["flash_references"] = self.reference_options(v,mode,o)
+            if mode in ("retake", "cover", "remix"):
                 p, d = self.ref()
                 if not p.is_file():
                     raise ValueError("Select a reference song.")
                 a.update(source=d.get("session"), reference=str(p), cut=v["cut"])
+                if mode == "remix":
+                    self.remix_options(v,o,a,d)
                 if mode == "retake":
                     a["output_genre"] = d.get("output_genre", "")
                 if mode == "retake" and not a["source"]:
@@ -3137,6 +3301,18 @@ class AceMusicWindow(QMainWindow):
                     )
                 if mode == "cover" and not o.get("lyrics") and not v["instrumental"]:
                     o["lyrics"] = d.get("options", {}).get("lyrics", "")
+            if mode == "cover" and self._ace_version is not None and self._ace_version >= (0,4,4):
+                if v["instrumental"]:
+                    o["score_instrumental"] = True
+                bpm = v["bpm"]
+                if not bpm:
+                    tempo_match = re.search(r"(?<![.\d])(\d{2,3})\s*bpm\b", o["caption"], re.I)
+                    bpm = int(tempo_match.group(1)) if tempo_match else 0
+                if bpm:
+                    if not 30 <= bpm <= 300:
+                        raise ValueError("ACE cover tempo must be between 30 and 300 BPM.")
+                    o.pop("bpm", None)
+                    o["score_bpm"] = bpm
             if mode in ("abc", "cover"):
                 o.update(
                     score_octaves=v["score_octaves"],
@@ -3346,7 +3522,7 @@ class AceMusicWindow(QMainWindow):
         )
         return min(len(self.pcm) / 384000, self._position_floor)
 
-    def final_audio(self, p, pos, play, preserve=False):
+    def final_audio(self, p, pos, play, preserve=False, passage=None):
         if not M or self._closing:
             return
         # Final audio uses the very same PCM output as live preview.
@@ -3376,7 +3552,9 @@ class AceMusicWindow(QMainWindow):
         self._decode = proc
         proc.setProgram(ffmpeg)
         proc.setArguments([
-            "-nostdin", "-v", "error", "-i", str(p), "-map", "0:a:0",
+            "-nostdin", "-v", "error",
+            *(["-ss", str(passage)] if passage is not None else []),
+            "-i", str(p), *(["-t", "20"] if passage is not None else []), "-map", "0:a:0",
             "-vn", "-ac", "2", "-ar", "48000", "-f", "f32le", "pipe:1",
         ])
         # Read in chunks from Qt's process notifications; no filesystem scans
@@ -3401,7 +3579,7 @@ class AceMusicWindow(QMainWindow):
             data, self._decoded_pcm = self._decoded_pcm, bytearray()
             proc.deleteLater()
             if code or status != QProcess.ExitStatus.NormalExit or not data:
-                self.state("Could not decode the finished audio for preview.", 10)
+                self.state("Check the passage start and audio file." if passage is not None else "Could not decode the finished audio for preview.", 10)
                 return
             # Preserve the write cursor, including any samples already queued
             # in the audio device. No seek back to an older playback timestamp.

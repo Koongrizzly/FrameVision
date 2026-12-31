@@ -4679,9 +4679,52 @@ def _flash_session(a, env, out, token, update, cli, diagnostic=None):
             return [str(p)]
         if opts.get("hissyfilter", 0) > 0 and info.get("hissyfilter") is not True:
             raise RuntimeError("Hissyfilter unavailable. Install Audio encoder & Hissyfilter in ACE Settings.")
-        if mode == "cover":
+        # Prepare references inside the same warm service used for generation.
+        # The CLI handles separation and recognition before encoding the voice.
+        refs = a.get("flash_references") or {}
+        if refs:
+            if mode not in ("song","both") or set(refs) - {"voice","style"}:
+                raise ValueError("Invalid ACE reference job.")
+            if "voice" in refs and (mode != "song" or not opts.get("lyrics","").strip() or opts.get("score")):
+                raise ValueError("Singer requires Audio mode with lyrics and no score.")
+            try:
+                from helpers.ace_flash_edit import source_stamp
+            except ModuleNotFoundError:
+                from ace_flash_edit import source_stamp
+            imported = {}
+            opts["streaming"] = False
+            for role, spec in refs.items():
+                check()
+                recording = path(spec["path"])
+                if source_stamp(recording) != spec.get("stamp"):
+                    raise ValueError(f"{role.title()} recording changed after queueing. Select it again.")
+                key = str(recording.resolve())
+                ref_id = spec.get("session") or imported.get(key)
+                if not ref_id:
+                    report("Importing " + role + " reference", 7)
+                    upload = call(base, "library/upload", recording.read_bytes(), 180, recording.name)
+                    ref_id = upload.get("id") or upload.get("session", {}).get("id") or upload["song"]["id"]
+                if not isinstance(ref_id,str) or not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_-]*",ref_id):
+                    raise ValueError("Invalid ACE reference session ID.")
+                imported[key] = ref_id
+                cmd = ["reference",ref_id,"--as",role]
+                start = float(spec.get("start",-1))
+                if start >= 0:
+                    cmd += ["--start",format(start,".2f").rstrip("0").rstrip(".")]
+                if role == "voice" and spec.get("words"):
+                    cmd += ["--lyrics",spec["words"]]
+                check()
+                report("Preparing " + role + " passage", 9)
+                cli(cmd, 3600)
+                opts[role] = ref_id
+            check()
+        if mode in ("cover", "remix"):
             src = path(a["reference"])
+            sid_source = a.get("source")
+            original_words = mode == "remix" and a.get("remix_vocals") == "original"
             if src.suffix.lower() == ".abc":
+                if original_words and not opts.get("lyrics"):
+                    raise ValueError("No saved words for this score. Choose Replace lyrics or Instrumental.")
                 opts.update(score=src.read_text(encoding="utf-8-sig"), abc=True)
             else:
                 report("Reading reference score", 7)
@@ -4693,6 +4736,14 @@ def _flash_session(a, env, out, token, update, cli, diagnostic=None):
                         raise ValueError("Reference exceeds 300 MB")
                     upload = call(base, "library/upload", src.read_bytes(), 180, src.name)
                     sid = upload.get("id") or upload.get("session", {}).get("id") or upload["song"]["id"]
+                sid_source = sid
+                if original_words and not opts.get("lyrics"):
+                    original = call(base,"sessions/" + quote(sid,safe=""))
+                    opts["lyrics"] = ((original.get("options") or {}).get("lyrics")
+                                      or (original.get("song") or {}).get("lyrics") or "")
+                    if not opts["lyrics"].strip():
+                        raise ValueError("This source has no saved lyrics. Choose Replace lyrics or Instrumental.")
+                check()
                 score = call(base, "sessions/" + quote(sid, safe="") + "/score", {}, 1200)
                 opts.update(score=score["abc"], abc=True, duration=score["seconds"])
                 opts.pop("max_duration", None)
@@ -4885,6 +4936,12 @@ def _flash_session(a, env, out, token, update, cli, diagnostic=None):
                 cut=a.get("cut"),
                 output_genre=genre,
             )
+            if mode == "remix":
+                details["reference"] = a["reference"]
+                details["source"] = sid_source
+                details["remix_vocals"] = a.get("remix_vocals")
+            if refs:
+                details["flash_references"] = refs
             if mode == "edit":
                 details["edit"] = a["edit"]
                 details["reference"] = a["reference"]
@@ -4988,21 +5045,24 @@ def ace_music_flash_generate(job, cfg, mani):
         duration, seed = int(args["duration"]), int(args["seed"])
         fmt = str(args["audio_format"]).lower()
         if studio:
-            if args["action"] not in ("song","score","both","plan","load","benchmark","cover","abc","retake","edit","setup_encoder"):
+            if args["action"] not in ("song","score","both","plan","load","benchmark","cover","remix","abc","retake","edit","setup_encoder"):
                 raise ValueError("Unknown ACE Flash action")
             launch_args = _flash_launch(launch,env)
         else:
             launch_args = ["--models", str(models), "--out", str(library)]
         if (not studio and (not prompt or not 15 <= duration <= 600)) or not 0 <= seed <= 2147483647 or fmt not in (("flac", "wav", "mp3", "ogg") if studio else ("flac", "wav", "mp3")):
             raise ValueError("Invalid Flash job settings")
-        if studio and (args["action"] in ("edit", "setup_encoder") or launch.get("dit_lora")
+        needs_044 = studio and (args["action"] == "remix" or bool(args.get("flash_references"))
+                                or "score_instrumental" in options or "score_bpm" in options)
+        if studio and (needs_044 or args["action"] in ("edit", "setup_encoder") or launch.get("dit_lora")
                        or args["options"].get("hissyfilter", 0) > 0 or fmt == "ogg"):
             version_result = subprocess.run([str(binary), "--version"], env=env, cwd=root,
                                             capture_output=True, timeout=10, creationflags=flags)
             version_match = re.search(rb"\b(\d+)\.(\d+)\.(\d+)\b", version_result.stdout)
+            required = (0,4,4) if needs_044 else (0,4,1)
             if (version_result.returncode or not version_match
-                    or tuple(int(x) for x in version_match.groups()) < (0, 4, 1)):
-                raise ValueError("This job needs ACE Music 0.4.1 or later.")
+                    or tuple(int(x) for x in version_match.groups()) < required):
+                raise ValueError("This job needs ACE Music " + ".".join(map(str,required)) + " or later.")
         for folder in (library, requests, out, logs):
             folder.mkdir(parents=True, exist_ok=True)
     except Exception as exc:
@@ -5033,9 +5093,14 @@ def ace_music_flash_generate(job, cfg, mani):
         _progress_set(pct, msg)
 
     def profile(argv, limit):
-        code = run_cli(argv, 10, "ACE benchmark", log, timeout=limit)
+        title = "ACE benchmark"
+        if argv[0] == "reference":
+            title = "ACE " + argv[3] + " reference"
+        code = run_cli(argv, 10, title, log, timeout=limit)
         if cancelled: raise _FlashCancelled()
-        if code: raise RuntimeError(f"ACE benchmark failed (exit {code})")
+        if code:
+            hint = " Check audio encoder, vocal separation and passage lyrics." if argv[0] == "reference" else ""
+            raise RuntimeError(f"{title} failed (exit {code}).{hint}")
 
     def run_cli(argv, progress, message, log, timeout=None, allow_cancel=True):
         nonlocal cancelled
