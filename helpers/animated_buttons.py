@@ -46,7 +46,7 @@ EFFECTS = (
     ('random', 'Random (each hover)', 'Choose one of the thirteen effects on every hover.'),
 )
 MODES = tuple(item[0] for item in EFFECTS)
-DEFAULT_MODE = 'boomerang'
+DEFAULT_MODE = 'random'
 DEFAULT_SPEED = 50
 DEFAULT_INTENSITY = 65
 
@@ -342,7 +342,7 @@ class AnimatedButtonsManager(QtCore.QObject):
     def _apply_from_settings_internal(self):
         self.s.sync()
         try:
-            enabled = self.s.value('animated_buttons_enabled', False, type=bool)
+            enabled = self.s.value('animated_buttons_enabled', True, type=bool)
         except Exception:
             enabled = False
         mode = normalize_mode(self.s.value('animated_buttons_mode', DEFAULT_MODE))

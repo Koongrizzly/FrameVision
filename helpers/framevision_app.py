@@ -436,7 +436,7 @@ def _format_temp_units(celsius_int: int) -> str:
 
 def current_theme_name():
     try:
-        name = config.get("theme", "Auto")
+        name = config.get("theme", "FrameVision")
     except Exception:
         name = "Auto"
     if name == "Auto":
@@ -620,7 +620,7 @@ config = load_json(CONFIG_PATH, {
     "show_toasts": True,
     "planner_last_choice": "",
 
-    "theme": "Auto",
+    "theme": "FrameVision",
     "session_restore": { "last_file": "", "last_position_ms": 0, "active_tab": 0,
                          "win_geometry_b64":"", "splitter_state_b64":"" }
 })
@@ -4136,7 +4136,7 @@ class SettingsPane(QWidget):
         super().__init__(parent); self.main=main
         v=QVBoxLayout(self); row=QHBoxLayout()
         self.cmb=QComboBox(); self.cmb.addItems(["Auto","Day","Evening","Night"]);
-        idx=self.cmb.findText(config.get("theme","Auto"));
+        idx=self.cmb.findText(config.get("theme","FrameVision"));
         if idx>=0: self.cmb.setCurrentIndex(idx)
         btn=QPushButton("Apply theme"); row.addWidget(QLabel("Theme:")); row.addWidget(self.cmb); row.addWidget(btn); row.addStretch(1); v.addLayout(row)
 
@@ -4687,7 +4687,7 @@ class MainWindow(QMainWindow):
 
     def _install_tab_reorder_behavior(self):
         """Wire up movable tabs + persistence."""
-        en = _fv_read_ui_setting("tabs_reorder_enabled", False)
+        en = _fv_read_ui_setting("tabs_reorder_enabled", True)
         try:
             self.set_tabs_reorder_enabled(bool(en))
         except Exception:
@@ -6819,7 +6819,7 @@ def main():
     if icon.isNull():
         _checkpoint(f'FrameVision icon not found or invalid in {assets}')
     _checkpoint("Applying theme")
-    apply_theme(app, config.get("theme","Auto"))
+    apply_theme(app, config.get("theme","FrameVision"))
     _checkpoint("Constructing main window")
     w = MainWindow()
     if not icon.isNull():

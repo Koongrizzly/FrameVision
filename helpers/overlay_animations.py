@@ -315,7 +315,7 @@ def apply_intro_overlay_from_settings(target_widget: QWidget, theme_name: str | 
     try:
         from PySide6.QtCore import QSettings
         s = QSettings("FrameVision","FrameVision")
-        enabled = s.value("intro_overlay_enabled", False, type=bool)
+        enabled = s.value("intro_overlay_enabled", True, type=bool)
         if not enabled:
             stop_overlay(target_widget)
             return None

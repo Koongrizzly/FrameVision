@@ -51,7 +51,7 @@ def _style(name, colors):
 def _apply_saved_state(label):
     # Read the existing banner preferences; never create a new persistence store.
     settings = QSettings('FrameVision', 'FrameVision')
-    enabled = settings.value('banner_enabled', True, type=bool)
+    enabled = settings.value('banner_enabled', False, type=bool)
     colored = settings.value('banner_colored', True, type=bool)
     animated = settings.value('banner_gradient_enabled', False, type=bool)
     label.setVisible(enabled)

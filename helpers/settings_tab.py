@@ -437,7 +437,7 @@ def _theme_row(page: QWidget, main_window: QWidget) -> QWidget:
         pass
 
     try:
-        cur = (config.get("theme") or "Auto")
+        cur = (config.get("theme") or "FrameVision")
 
         # Backwards compatibility: older builds used "Mardi Gras".
         try:
@@ -604,7 +604,7 @@ def _theme_row(page: QWidget, main_window: QWidget) -> QWidget:
 
     _s = QSettings("FrameVision", "FrameVision")
     ov_toggle.setChecked(_s.value("intro_overlay_enabled", True, type=bool))
-    mode = _s.value("intro_overlay_mode", "Fireworks", type=str) or "Random"
+    mode = _s.value("intro_overlay_mode", "Random", type=str) or "Random"
     idx = ov_combo.findText(mode)
     ov_combo.setCurrentIndex(max(0, idx))
     ov_preview.setChecked(_s.value("intro_overlay_preview_enabled", False, type=bool))
@@ -905,7 +905,7 @@ def _options_group(page: QWidget) -> QWidget:
         # -- Fancy banner toggles ------------------------------------------------------
         cb_banner = QCheckBox("Banners")
         cb_banner.setToolTip("Show or hide fancy banner headers, including tools loaded after startup.")
-        banner_default = s.value("banner_enabled", True, type=bool)
+        banner_default = s.value("banner_enabled", False, type=bool)
         cb_banner.setChecked(banner_default)
 
         cb_banner_color = QCheckBox("Colored")
@@ -1152,7 +1152,7 @@ def _options_group(page: QWidget) -> QWidget:
         # -- Animated buttons: same heading + exactly three mode rows -----------------
         cb_animbtn = QCheckBox("Animated buttons")
         cb_animbtn.setToolTip("Animate supported buttons on hover. Changes apply immediately.")
-        animbtn_default = s.value("animated_buttons_enabled", False, type=bool)
+        animbtn_default = s.value("animated_buttons_enabled", True, type=bool)
         cb_animbtn.setChecked(animbtn_default)
         _sync_grey_state(cb_animbtn, bool(animbtn_default))
         mode_default = _normalize_anim_mode(s.value("animated_buttons_mode", ANIM_DEFAULT_MODE))
@@ -1376,7 +1376,7 @@ def _options_group(page: QWidget) -> QWidget:
         cb_emoji = QCheckBox("Emoji labels")
         cb_emoji.setToolTip("Replace feature labels with emoji like 🔍 ⏱️ 📝 📸 🖌️ 🤖 ⏳ ⚙️/⚒️. "
                             "Turn off if your system font renders emoji poorly.")
-        emoji_default = s.value("emoji_labels_enabled", True, type=bool)
+        emoji_default = s.value("emoji_labels_enabled", False, type=bool)
         cb_emoji.setChecked(emoji_default)
         _sync_grey_state(cb_emoji, bool(emoji_default))
 
@@ -1920,7 +1920,7 @@ def _logo_group(page: QWidget) -> QWidget:
             s = QSettings('FrameVision','FrameVision')
             en = s.value('intro_overlay_enabled', True, type=bool)
             prev_ok = s.value('intro_overlay_preview_enabled', False, type=bool)
-            theme = s.value('theme','Auto')
+            theme = s.value('theme','FrameVision')
             mode = s.value('intro_overlay_mode', 'Random', type=str)
             st = getattr(lab, "_fv_overlay_state", None)
             if st is None:
@@ -2197,7 +2197,7 @@ def _banner_apply_from_qsettings(root: QWidget) -> bool:
     """
     try:
         s = QSettings("FrameVision", "FrameVision")
-        enabled = bool(s.value("banner_enabled", True, type=bool))
+        enabled = bool(s.value("banner_enabled", False, type=bool))
         colored = bool(s.value("banner_colored", True, type=bool))
         grad_en = bool(s.value("banner_gradient_enabled", False, type=bool))
         speed = int(s.value("banner_gradient_speed", 20, type=int) or 20)
@@ -2503,7 +2503,7 @@ def restore_emoji_labels_globally(root: QWidget) -> None:
 def _emoji_enabled_qsettings() -> bool:
     try:
         s = QSettings("FrameVision","FrameVision")
-        return bool(s.value("emoji_labels_enabled", True, type=bool))
+        return bool(s.value("emoji_labels_enabled", False, type=bool))
     except Exception:
         return False
 def _emoji_set_enabled_qsettings(val: bool) -> None:
@@ -2649,7 +2649,7 @@ def install_settings_tab(main_window: QWidget) -> None:
         # Respect the saved banner enabled state immediately (avoid a 1-frame flash).
         try:
             _s = QSettings("FrameVision", "FrameVision")
-            en = bool(_s.value("banner_enabled", True, type=bool))
+            en = bool(_s.value("banner_enabled", False, type=bool))
             try:
                 banner.setVisible(en)
             except Exception:
