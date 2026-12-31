@@ -1,4 +1,5 @@
 """FrameVision setup. Run with the isolated interpreter from install_menu.bat."""
+import json
 import os
 import random
 import re
@@ -82,6 +83,220 @@ QPlainTextEdit {background:#031017;color:#c4e0e5;font:10pt Consolas;border:1px s
 """
 
 
+from PySide6.QtCore import QThread
+from PySide6.QtWidgets import QDialog, QTreeWidget, QTreeWidgetItem
+
+# The setup environment and the application environment are independent.
+# Probe package metadata in the latter without loading CUDA or the model weights.
+def inventory():
+    rows = {}
+    models = ROOT / 'models'
+    def add(group,name,detail,found=True,optional=False):
+        rows[name] = (group,str(detail),found,optional)
+
+    def exists(path):
+        try:
+            return path.is_file() and path.stat().st_size > 0
+        except OSError:
+            return False
+
+    def files(group,name,folder,names,optional=False):
+        missing = [item for item in names if not exists(folder/item)]
+        if not missing:
+            detail = ', '.join(names)
+        elif len(missing)==len(names):
+            detail = str(folder.relative_to(ROOT)) if folder!=ROOT else names[0]
+        else:
+            detail = 'Missing ' + ', '.join(missing)
+        add(group,name,detail,not missing,optional)
+
+    def probe(*args):
+        try:
+            result = subprocess.run(args,cwd=ROOT,capture_output=True,timeout=10,
+                                    encoding='utf-8',errors='replace',
+                                    creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+            if result.returncode==0:
+                return result.stdout.strip()
+        except (OSError,subprocess.TimeoutExpired):
+            pass
+        return ''
+
+    sysgroup='System and application'
+    add(sysgroup,'Setup Python',sys.version.split()[0])
+    git=shutil.which('git') or next((p for p in (
+        Path(os.getenv('ProgramFiles','C:/Program Files'))/'Git/cmd/git.exe',
+        Path(os.getenv('LOCALAPPDATA',''))/'Programs/Git/cmd/git.exe') if exists(p)),None)
+    add(sysgroup,'Git',git or 'Git for Windows',bool(git))
+    node=next((str(p) for p in (BIN/'node/node.exe',BIN/'node.exe') if exists(p)),shutil.which('node'))
+    add(sysgroup,'Node.js',node or 'JavaScript runtime',bool(node),True)
+    conda=shutil.which('conda')
+    add(sysgroup,'Conda',conda or 'Additional environments',bool(conda),True)
+    driver=probe('nvidia-smi','--query-gpu=name,driver_version','--format=csv,noheader')
+    add(sysgroup,'NVIDIA driver',driver or 'nvidia-smi unavailable',True if driver else None)
+    files(sysgroup,'FrameVision',ROOT,['framevision_run.py'])
+    py=ROOT/'.venv/Scripts/python.exe'
+    packages=('PySide6','torch','torchvision','torchaudio','transformers','diffusers',
+              'accelerate','safetensors','huggingface-hub','onnxruntime','faster-whisper',
+              'pillow','numpy','psutil','mutagen','pygame','pymunk','miniaudio','PyQt5',
+              'PyQtWebEngine','pyqtgraph','python-mpv','tokenizers','piexif','protobuf','tqdm','pyyaml','packaging')
+    version,versions='',{}
+    if exists(py):
+        raw=probe(str(py),'-B','-c',"""import sys,json,importlib.metadata as md
+items={}
+for name in sys.argv[1:]:
+    try: items[name]=md.version(name)
+    except md.PackageNotFoundError: pass
+print(json.dumps([sys.version.split()[0],items]))""",*packages)
+        try:
+            version,versions=json.loads(raw.splitlines()[-1])
+        except (IndexError,ValueError,TypeError):
+            pass
+    add(sysgroup,'App Python',version or ('Probe failed' if exists(py) else '.venv'),
+        True if version else (None if exists(py) else False))
+    for name in packages:
+        v=versions.get(name)
+        title={'torch':'PyTorch','faster-whisper':'Faster-Whisper library'}.get(name,name)
+        section='AI runtime' if name in ('torch','faster-whisper','transformers') else 'Python packages'
+        add(section,title,v or ('Version unavailable' if not version else 'Not in .venv'),
+            bool(v) if version or not exists(py) else None)
+        if name=='torch':
+            cuda=re.search(r'\+cu(\d+)(\d)\b',v or '')
+            add('AI runtime','CUDA build of PyTorch',
+                '.'.join(cuda.groups()) if cuda else ('CPU build' if '+cpu' in (v or '') else 'No CUDA tag detected'),
+                True if cuda else (False if not exists(py) or '+cpu' in (v or '') else None))
+
+    tools='Portable tools'
+    files(tools,'aria2',BIN,['aria2c.exe'])
+    files(tools,'FFmpeg bundle',BIN,['ffmpeg.exe','ffprobe.exe','ffplay.exe'])
+    files(tools,'stable-diffusion.cpp',BIN,['sd-cli.exe'])
+    files(tools,'llama.cpp',BIN/'llama',['llama-cli.exe','llama-server.exe'])
+    files(tools,'audio.cpp',BIN/'audio',['audiocpp_cli.exe'])
+    group='Models and assets'
+    q=models/'describe/default/qwen3vl2b'
+    weight_ok=any(exists(q/n) for n in ('model.safetensors','pytorch_model.bin'))
+    for index in ('model.safetensors.index.json','pytorch_model.bin.index.json'):
+        if exists(q/index):
+            try:
+                shards=set(json.loads((q/index).read_text(encoding='utf-8'))['weight_map'].values())
+                weight_ok=bool(shards) and all(exists(q/n) for n in shards)
+            except (ValueError,KeyError,AttributeError,TypeError,OSError):
+                weight_ok=False
+            break
+    qcheck={'config':exists(q/'config.json'),'tokenizer':exists(q/'tokenizer.json'),'weights':weight_ok}
+    absent=[k for k,v in qcheck.items() if not v]
+    add(group,'Qwen3-VL 2B','Image descriptions' if not absent else 'Missing '+', '.join(absent),not absent)
+    rife=models/'rife-ncnn-vulkan'
+    sets=[p.parent.name for p in rife.glob('rife*/flownet.param') if exists(p) and exists(p.with_suffix('.bin'))]
+    exe=exists(rife/'rife-ncnn-vulkan.exe')
+    add(group,'RIFE interpolation',('Missing executable' if not exe else
+        (', '.join(sorted(sets)) if sets else 'Missing model files')),exe and bool(sets))
+    for title,patterns in [('MODNet',['modnet*.onnx']),('BiRefNet',['BiRefNet*.onnx'])]:
+        bg=next((p for pat in patterns for p in (models/'bg').glob(pat) if exists(p)),None)
+        generic=title=='MODNet' and not bg and exists(models/'bg/model.onnx')
+        add(group,title,bg.name if bg else ('Unidentified model.onnx' if generic else 'Background removal'),
+            None if generic else bool(bg))
+    count=sum(1 for p in (ROOT/'assets/transitions').rglob('*.png') if exists(p))
+    add(group,'Timeline transitions',f'{count} PNG files',bool(count))
+    files('Optional models','Whisper Medium weights',models/'faster_whisper/medium',
+          ['config.json','model.bin','tokenizer.json','vocabulary.txt'],True)
+    order=['AI runtime','Models and assets','Optional models','Portable tools',sysgroup,'Python packages']
+    return dict(sorted(rows.items(),key=lambda pair:order.index(pair[1][0])))
+
+
+class Scan(QThread):
+    def run(self):
+        self.rows={}
+        self.failure=''
+        try:
+            self.rows=inventory()
+        except Exception as exc:
+            self.failure=str(exc)
+
+
+def overview_rows(before,after):
+    for name,(group,detail,found,optional) in after.items():
+        prev=before.get(name)
+        if found is None:
+            state='Unknown'
+        elif not found:
+            state='Optional' if optional and not detail.startswith('Missing ') else 'Missing'
+        elif not prev or prev[2] is None:
+            state='Present'
+        elif prev[2] is False:
+            state='New'
+        elif prev[1]!=detail:
+            state='Changed'
+        else:
+            state='Already present'
+        yield group,name,state,detail
+
+
+class Overview(QDialog):
+    def __init__(self,parent):
+        super().__init__(parent)
+        self.setWindowTitle('FrameVision  •  Installation overview')
+        self.resize(860,640)
+        self.setStyleSheet("""
+            QDialog {background:#081b25}
+            QTreeWidget {background:#06141e; border:1px solid #335361; border-radius:6px; outline:none}
+            QTreeWidget::item {padding:5px}
+            QTreeWidget::item:selected {background:#154355}
+            QHeaderView::section {background:#143747; color:#e4f6fb; border:0; padding:8px; font-weight:bold}
+        """)
+        layout=QVBoxLayout(self)
+        layout.setContentsMargins(20,18,20,18)
+        layout.setSpacing(12)
+        layout.addWidget(QLabel({'check':'System check','cuda':'Full install','core':'Repair'}[parent.mode]
+                                 +'   /   Overview',objectName='title'))
+        layout.addWidget(QLabel(str(ROOT),objectName='hint'))
+        tree=QTreeWidget()
+        tree.setColumnCount(3)
+        tree.setHeaderLabels(['Component','Status','Version or details'])
+        tree.setRootIsDecorated(False)
+        tree.setWordWrap(True)
+        tree.setIndentation(0)
+        tree.setItemsExpandable(False)
+        tree.setColumnWidth(0,max(235,tree.fontMetrics().horizontalAdvance('CUDA build of PyTorch')+40))
+        tree.setColumnWidth(1,max(150,tree.fontMetrics().horizontalAdvance('Already present')+34))
+        tree.setTextElideMode(Qt.ElideRight)
+        colors={'New':'#56eed0','Changed':'#84d2ff','Missing':'#ffc470',
+                'Optional':'#afbdce','Unknown':'#d8b6ff'}
+        self.tree=tree
+        lines=[self.windowTitle(),str(ROOT),parent.mode,parent.title.text()]
+        groups={}
+        counts={}
+        for group,name,state,detail in overview_rows(parent.before,parent.after):
+            if group not in groups:
+                node=QTreeWidgetItem(tree,[group])
+                node.setFirstColumnSpanned(True)
+                node.setExpanded(True)
+                node.setBackground(0,QColor('#123139'))
+                node.setForeground(0,QColor('#68e8d2'))
+                groups[group]=node
+                lines.append('\n'+group)
+            item=QTreeWidgetItem(groups[group],[name,state,detail])
+            item.setForeground(1,QColor(colors.get(state,'#a9e5d4')))
+            item.setToolTip(2,detail)
+            lines.append(f'{name}  |  {state}  |  {detail}')
+            counts[state]=counts.get(state,0)+1
+        summary='    ·    '.join(f'{k}  {v}' for k,v in counts.items())
+        layout.addWidget(QLabel(summary,wordWrap=True))
+        layout.addWidget(tree,1)
+        note='Based on files and package metadata. No GPU or model inference test.'
+        if parent.before:
+            note+=' New means missing before setup and present afterward.'
+        layout.addWidget(QLabel(note,objectName='hint',wordWrap=True))
+        buttons=QHBoxLayout()
+        copy=QPushButton('Copy overview')
+        copy.clicked.connect(lambda: QApplication.clipboard().setText('\n'.join(lines+[note])))
+        buttons.addWidget(copy)
+        buttons.addStretch()
+        close=QPushButton('Close',objectName='primary')
+        close.clicked.connect(self.accept)
+        buttons.addWidget(close)
+        layout.addLayout(buttons)
+
+
 class Setup(QWidget):
     def __init__(self):
         super().__init__()
@@ -154,8 +369,33 @@ class Setup(QWidget):
         self.launch.clicked.connect(self.open_app)
         self.launch.hide()
         self.details.hide()
-        layout.addWidget(self.details)
-        layout.addWidget(self.launch)
+        self.overview=QPushButton('Overview')
+        self.overview.clicked.connect(self.open_overview)
+        self.overview.hide()
+        actions=QHBoxLayout()
+        for b in (self.details,self.overview,self.launch):
+            actions.addWidget(b,1)
+        layout.addLayout(actions)
+
+    def open_overview(self):
+        Overview(self).exec()
+
+    def scan(self,callback):
+        self.job=Scan(self)
+        self.job.finished.connect(callback)
+        self.job.start()
+
+    def scanned(self):
+        worker=self.job
+        self.job=None
+        if worker.failure:
+            self.log.appendPlainText('Inventory scan failed: '+worker.failure)
+        worker.deleteLater()
+        return worker.rows
+
+    def before_install(self):
+        self.before=self.scanned()
+        self.start_job()
 
     def blend(self,x):
         self.alpha=x
@@ -206,6 +446,9 @@ class Setup(QWidget):
             note+='\n\nClose FrameVision and the worker first. Setup may install Python and Git, download several GB and replace the old default Qwen3-VL describer folder.\n\nContinue?'
             if QMessageBox.question(self,'Confirm setup',note,QMessageBox.Yes|QMessageBox.No,QMessageBox.No)!=QMessageBox.Yes:
                 return
+        self.overview.hide()
+        self.before={}
+        self.after={}
         self.mode=mode
         self.started=time.monotonic()
         self.tick()
@@ -222,6 +465,13 @@ class Setup(QWidget):
         self.warnings=False
         for button in self.buttons:
             button.setEnabled(False)
+        if mode=='check':
+            self.start_job()
+        else:
+            self.scan(self.before_install)
+
+    def start_job(self):
+        mode=self.mode
         proc=self.job=QProcess(self)
         proc.setWorkingDirectory(str(ROOT))
         proc.setProcessChannelMode(QProcess.MergedChannels)
@@ -263,20 +513,31 @@ class Setup(QWidget):
 
     def done(self,code,status):
         self.read(True)
-        self.clock.stop()
+        self.check_summary=self.log.toPlainText().splitlines()[-1] if self.log.toPlainText() else ''
         self.job.deleteLater()
-        self.job=None
+        self.outcome=(code,status)
+        self.hint.setText('Preparing installation overview…')
+        self.scan(self.after_install)
+
+    def after_install(self):
+        self.after=self.scanned()
+        self.clock.stop()
+        code,status=self.outcome
+        self.overview.setVisible(bool(self.after))
         for b in self.buttons:
             b.setEnabled(True)
         if status==QProcess.NormalExit and code==0 and self.bar.maximum() and self.bar.value()==self.bar.maximum()-1:
             self.bar.setValue(self.bar.maximum())
             if self.mode=='check':
                 self.title.setText('Check complete')
-                self.hint.setText(self.log.toPlainText().splitlines()[-1])
+                self.hint.setText(self.check_summary)
                 self.log.verticalScrollBar().setValue(0)
             else:
-                self.title.setText('Finished with warnings' if self.warnings else 'Setup finished')
-                self.hint.setText('Review the log for details. Optional downloads may need attention.')
+                missing=sum(found is False and not optional for _,_,found,optional in self.after.values())
+                self.title.setText('Finished with warnings' if self.warnings or missing else 'Setup finished')
+                self.hint.setText(('Open Overview to see installed components.' if not missing else
+                                  f'Overview lists {missing} missing component(s). See the log for details.')
+                                  if self.after else 'Overview unavailable. See the log for details.')
                 self.showlog(self.warnings)
                 self.launch.show()
         else:
