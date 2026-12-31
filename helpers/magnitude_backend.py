@@ -3,7 +3,7 @@
 No browser, no full model downloads, no additional Python dependencies.
 Optional drafter changes are only initiated by the explicit settings action.
 Only models advertised by the inference API and mapped to an existing GGUF
-in the user's chat folder are eligible. Unknown/ambiguous mappings fail closed.
+in the user's chat folder are eligible. Unknown/ambiguous mappings fail closed..
 """
 from __future__ import annotations
 
@@ -687,7 +687,7 @@ class Runtime:
 
     def load(self, ident, context):
         self.status("Applying Magnitude context…")
-        ctx = f"{context // 1024}k" if context % 1024 == 0 else str(context)
+        ctx = "1m" if context == 1048576 else (f"{context // 1024}k" if context % 1024 == 0 else str(context))
         self.run([self.cli, "models", "context", ident, ctx], timeout=90)
         self.status("Loading Magnitude model…")
         self.run([self.cli, "models", "load", ident], timeout=900)

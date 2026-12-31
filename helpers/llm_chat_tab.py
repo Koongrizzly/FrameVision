@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+# -*- coding: utf-8. -*-
 from __future__ import annotations
 import math
 import threading
@@ -3858,8 +3858,345 @@ class _NanoMixSlider(QtWidgets.QSlider):
         event.ignore()
 
 
+# Magnitude records completed requests in its own local database. No server
+# or inference session is needed. Read one consistent snapshot per refresh.
+def _mag_usage_snapshot(path, model=None, all_time=False, today=None):
+    import sqlite3
+    from datetime import date, timedelta
+    from contextlib import closing
+    today = today or date.today()
+    first = today - timedelta(days=364 + (today.weekday()+1)%7)
+    days = {first + timedelta(days=n): 0 for n in range((today-first).days+1)}
+    midnight = lambda day: int(datetime.combine(day, datetime.min.time()).timestamp()*1000)
+    if not path.is_file():
+        raise FileNotFoundError("No Magnitude history found. Run a request in Magnitude, then refresh.")
+    where, params = (' AND model=?', (model,)) if model else ('', ())
+    with closing(sqlite3.connect(path.resolve().as_uri()+'?mode=ro', uri=True, timeout=1.5)) as db:
+        db.execute('PRAGMA query_only=ON')
+        db.execute('BEGIN')
+        models = [row[0] for row in db.execute('SELECT DISTINCT model FROM usage ORDER BY model')]
+        totals = db.execute("""
+            SELECT count(*), coalesce(sum(input),0), coalesce(sum(cached),0),
+                   coalesce(sum(output),0), avg(first_token_ms),
+                   sum(CASE WHEN generation_ms IS NOT NULL THEN output - 1 END),
+                   sum(CASE WHEN output IS NOT NULL THEN generation_ms END),
+                   count(cached), coalesce(sum(complete=0),0)
+            FROM usage WHERE completed_at>=?""" + where,
+            (0 if all_time else midnight(today), *params)).fetchone()
+        for key, tokens in db.execute("""
+            SELECT date(completed_at/1000.0,'unixepoch','localtime'),
+                   sum(coalesce(input,0)+coalesce(output,0))
+            FROM usage WHERE completed_at>=? AND completed_at<?""" + where + ' GROUP BY 1',
+            (midnight(first), midnight(today+timedelta(days=1)), *params)):
+            day = date.fromisoformat(key)
+            if day in days:
+                days[day] = tokens
+    requests, inputs, cached, outputs, latency, decoded, duration, cache_count, incomplete = totals
+    speed = 1000*decoded/duration if duration and decoded is not None and decoded>=0 else None
+    streak = 0
+    day = today if days[today] else today-timedelta(days=1)
+    while days.get(day):
+        streak += 1
+        day -= timedelta(days=1)
+    return models, days, streak, (inputs, cached, outputs, requests, speed, latency), cache_count, incomplete
+
+
+class _MagnitudeUsageReader(QtCore.QThread):
+    def __init__(self, path, model, all_time, parent):
+        super().__init__(parent)
+        self.args = (path, model, all_time)
+        self.result = None
+        self.error = ''
+
+    def run(self):
+        try:
+            self.result = _mag_usage_snapshot(*self.args)
+        except Exception as exc:
+            self.error = str(exc)
+
+
+class _MagnitudeCalendar(QtWidgets.QWidget):
+    colors = ('#243447','#114e70','#087dae','#0daade','#84dcff')
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.days = {}
+        self.cells = []
+        self.setMouseTracking(True)
+        self.setMinimumHeight(155)
+        self.setMinimumWidth(440)
+        self.setAccessibleName('Daily token activity over the past year')
+
+    def paintEvent(self, event):
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.Antialiasing)
+        self.cells.clear()
+        if not self.days:
+            return
+        fm = p.fontMetrics()
+        left = max(fm.horizontalAdvance(x) for x in ('Mon','Wed','Fri'))+10
+        top = fm.height()+9
+        step = min((self.width()-left)/53, (self.height()-top-fm.height()-12)/7)
+        top += max(0,(self.height()-top-fm.height()-12-7*step)/2)
+        x0 = left+(self.width()-left-step*53)/2
+        peak = max(1,max(self.days.values()))
+        last = -100
+        for i,(day,value) in enumerate(self.days.items()):
+            x,y = x0+(i//7)*step, top+(i%7)*step
+            if i%7==0 and day.day<=7 and x-last>fm.horizontalAdvance('Sep')+8:
+                month = day.strftime('%b')
+                if x+fm.horizontalAdvance(month)<self.width():
+                    p.setPen(QtGui.QColor('#aec2d5'))
+                    p.drawText(QtCore.QPointF(x,fm.ascent()+2),month)
+                    last=x
+            if i in (1,3,5):
+                p.setPen(QtGui.QColor('#aec2d5'))
+                p.drawText(QtCore.QPointF(x0-left,y+(step+fm.ascent())/2-2),('Mon','Wed','Fri')[i//2])
+            rect = QtCore.QRectF(x,y,step-2,step-2)
+            p.setPen(QtCore.Qt.NoPen)
+            p.setBrush(QtGui.QColor(self.colors[math.ceil(4*value/peak)]))
+            p.drawRoundedRect(rect,2,2)
+            self.cells.append((QtCore.QRectF(x,y,step,step),day,value))
+        y = top+7*step+7
+        x = x0+53*step-78-fm.horizontalAdvance('More')
+        p.setPen(QtGui.QColor('#aec2d5'))
+        p.drawText(QtCore.QPointF(x-fm.horizontalAdvance('Less')-9,y+fm.ascent()),'Less')
+        p.drawText(QtCore.QPointF(x+78,y+fm.ascent()),'More')
+        for n,color in enumerate(self.colors):
+            p.fillRect(QtCore.QRectF(x+15*n,y+2,11,11),QtGui.QColor(color))
+        p.end()
+
+    def mouseMoveEvent(self,event):
+        for rect,day,count in self.cells:
+            if rect.contains(event.position()):
+                QtWidgets.QToolTip.showText(event.globalPosition().toPoint(),
+                    f'{day:%a %d %b %Y}  ·  {count:,} tokens',self,rect.toRect())
+                return
+        QtWidgets.QToolTip.hideText()
+
+
+class _MagnitudeUsageDialog(QtWidgets.QDialog):
+    def __init__(self,parent):
+        super().__init__(parent)
+        self.setWindowTitle('Magnitude  •  Usage')
+        self.resize(900,505)
+        self.setWindowFlag(QtCore.Qt.WindowMaximizeButtonHint,True)
+        self.setObjectName('magUsage')
+        self.setStyleSheet("""
+            QDialog#magUsage, QWidget#usageBody {background:#0d1723;}
+            QLabel {background:transparent; color:#aebfd0; padding:0; border:none;}
+            QLabel#heading {color:#edf6ff;font-size:18px;font-weight:600;}
+            QLabel#metric {color:#eff9ff;font-size:23px;font-weight:600;}
+            QFrame#stat {background:#142333;border:1px solid #253b4d;border-radius:10px;}
+            QComboBox,QPushButton {color:#d8edff; background:#192c3e; border:1px solid #31516b;
+                border-radius:7px; padding:7px 12px; min-height:20px;}
+            QPushButton:hover,QPushButton:checked {background:#144865;border-color:#4bc2f4;color:#dbf7ff;}
+            QComboBox QAbstractItemView {background:#142333;color:#edf6ff;selection-background-color:#135072;}
+            QScrollArea {border:0;}
+        """)
+        self.path = Path(getattr(_mag,'CONFIG',Path.home()/'.magnitude/config.json')).parent/'serving-usage.sqlite'
+        self.reader = None
+        self.pending_close = False
+        outer = QtWidgets.QVBoxLayout(self)
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        outer.addWidget(scroll)
+        body = QtWidgets.QWidget()
+        body.setObjectName('usageBody')
+        scroll.setWidget(body)
+        layout = QtWidgets.QVBoxLayout(body)
+        layout.setContentsMargins(18,16,18,16)
+        layout.setSpacing(15)
+        row = QtWidgets.QHBoxLayout()
+        layout.addLayout(row)
+        self.models = _EffortCombo()
+        self.models.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.models.setMinimumContentsLength(12)
+        self.models.addItem('All models',None)
+        row.addWidget(self.models,1)
+        self.group = QtWidgets.QButtonGroup(self)
+        for name in ('Today','All time'):
+            b = QtWidgets.QPushButton(name)
+            b.setCheckable(True)
+            b.setAutoDefault(False)
+            self.group.addButton(b)
+            row.addWidget(b)
+            if name=='Today':
+                b.setChecked(True)
+            else:
+                self.all_time=b
+        self.refresh = QtWidgets.QPushButton('Refresh')
+        self.refresh.setAutoDefault(False)
+        row.addWidget(self.refresh)
+        self.summary = QtWidgets.QLabel('Token activity',objectName='heading')
+        self.summary.setWordWrap(True)
+        layout.addWidget(self.summary)
+        self.calendar = _MagnitudeCalendar(self)
+        layout.addWidget(self.calendar,1)
+        grid = QtWidgets.QGridLayout()
+        grid.setSpacing(10)
+        layout.addLayout(grid)
+        self.values=[]
+        for i,name in enumerate(('Input tokens','Cached input','Output tokens','Requests','Generation speed','Time to first token')):
+            frame = QtWidgets.QFrame(objectName='stat')
+            box = QtWidgets.QVBoxLayout(frame)
+            box.setContentsMargins(14,11,14,11)
+            box.addWidget(QtWidgets.QLabel(name))
+            val = QtWidgets.QLabel('—',objectName='metric')
+            val.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
+            box.addWidget(val)
+            self.values.append(val)
+            grid.addWidget(frame,i//3,i%3)
+            grid.setColumnStretch(i%3,1)
+        self.values[1].setToolTip('Cached tokens are included in input tokens.')
+        self.status = QtWidgets.QLabel()
+        self.status.setTextFormat(QtCore.Qt.PlainText)
+        self.status.setWordWrap(True)
+        self.status.setToolTip(str(self.path))
+        layout.addWidget(self.status)
+        self.models.currentIndexChanged.connect(self.reload)
+        self.group.buttonClicked.connect(self.reload)
+        self.refresh.clicked.connect(self.reload)
+        self.reload()
+
+    def reload(self,*_):
+        if self.reader is not None:
+            return
+        self.status.setText('Reading local Magnitude history…')
+        for w in [self.models,self.refresh,*self.group.buttons()]:
+            w.setEnabled(False)
+        self.reader = _MagnitudeUsageReader(self.path,self.models.currentData(),self.all_time.isChecked(),self)
+        self.reader.finished.connect(self.render_stats)
+        self.reader.start()
+
+    def render_stats(self):
+        task,self.reader = self.reader,None
+        task.deleteLater()
+        if self.pending_close:
+            self.reject()
+            return
+        for w in [self.models,self.refresh,*self.group.buttons()]:
+            w.setEnabled(True)
+        if task.result is None:
+            self.status.setText(f'{task.error}\n{self.path}')
+            self.summary.setText('Usage unavailable')
+            self.calendar.days={}
+            self.calendar.update()
+            for v in self.values:
+                v.setText('—')
+            return
+        names,days,streak,values,cache_count,incomplete=task.result
+        selected=self.models.currentData()
+        with QtCore.QSignalBlocker(self.models):
+            self.models.clear()
+            self.models.addItem('All models',None)
+            for name in names:
+                self.models.addItem(name,name)
+                self.models.setItemData(self.models.count()-1,name,QtCore.Qt.ToolTipRole)
+            if selected and selected not in names:
+                self.models.addItem(selected,selected)
+            self.models.setCurrentIndex(self.models.findData(selected) if selected else 0)
+        self.models.setToolTip(selected or 'All Magnitude requests on this computer')
+        self.calendar.days=days
+        self.calendar.update()
+        self.summary.setText(f'Token activity    ·    {sum(days.values()):,} tokens over the past year    ·    {streak} day{"s" if streak!=1 else ""} in a row')
+        inputs,cached,outputs,requests,speed,ms=values
+        texts=[f'{inputs:,}',f'{cached:,}' if cache_count else '—',f'{outputs:,}',f'{requests:,}',
+               '—' if speed is None else f'{speed:,.1f} tokens/s',
+               '—' if ms is None else (f'{ms:,.0f} ms' if ms<1000 else f'{ms/1000:,.1f} s')]
+        for v,text in zip(self.values,texts):
+            v.setText(text)
+        note = 'All apps using this Magnitude profile. Today and All time change the six totals below the calendar.'
+        if not requests:
+            note='No requests in this period. Try All time or refresh after generating a reply.'
+        elif incomplete:
+            note=f'{incomplete:,} incomplete requests included. '+note
+        self.status.setText(note)
+
+    def reject(self):
+        if self.reader is not None:
+            self.pending_close=True
+            return
+        super().reject()
+
+
 class SettingsDialog(QtWidgets.QDialog):
     settingsChanged = QtCore.Signal()
+
+    _context_presets = tuple(k * 1024 for k in
+                             (4, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024))
+
+    @staticmethod
+    def _token_label(n):
+        if n % 1024:
+            return f"{n:,} tokens"
+        short = "1m" if n == 1048576 else f"{n // 1024}k"
+        return f"{short}  ({n:,} tokens)"
+
+    def _show_token_controls(self, enabled):
+        for spin, combo in ((self.sp_ctx_size, self.cmb_mag_ctx),
+                            (self.sp_max_tokens, self.cmb_mag_reply)):
+            spin.setVisible(not enabled)
+            combo.setVisible(enabled)
+
+    def _set_reply_limit(self, n):
+        box = self.cmb_mag_reply
+        with QtCore.QSignalBlocker(box):
+            idx = box.findData(n)
+            if idx < 0:
+                idx = box.count() - 1
+                box.insertItem(idx, f"{n:,} tokens (custom)", n)
+            box.setCurrentIndex(idx)
+        self._reply_limit = n
+
+    def _reply_changed(self, index):
+        n = self.cmb_mag_reply.itemData(index)
+        if n is None:
+            n, ok = QtWidgets.QInputDialog.getInt(
+                self, "Custom reply limit", "Maximum tokens per reply",
+                self._reply_limit, 1, self.sp_max_tokens.maximum())
+            if not ok:
+                self._set_reply_limit(self._reply_limit)
+                return
+        self._set_reply_limit(n)
+        self.settingsChanged.emit()
+
+    def _restore_tokens(self, data):
+        def number(key, default):
+            try:
+                return int(data.get(key, default))
+            except (TypeError, ValueError, OverflowError):
+                return default
+
+        ctx = number("ctx_size", 8192)
+        reply = number("max_tokens", 4096)
+        self.sp_ctx_size.setValue(number("llama_ctx_size", ctx))
+        self.sp_max_tokens.setValue(number("llama_max_tokens", reply))
+        requested = number("magnitude_ctx_size", ctx)
+        # Migrate decimal entries such as 256000 to the matching binary preset.
+        aliases = {n // 1024 * 1000: n for n in self._context_presets}
+        aliases[1000000] = 1048576
+        target = aliases.get(requested, requested)
+        selected = min(self._context_presets, key=lambda n: abs(n - target))
+        self.cmb_mag_ctx.setCurrentIndex(self.cmb_mag_ctx.findData(selected))
+        self._set_reply_limit(max(1, min(self.sp_max_tokens.maximum(),
+                                         number("magnitude_max_tokens", reply))))
+
+    def context_tokens(self):
+        return self.cmb_mag_ctx.currentData() if self.chk_magnitude.isChecked() else self.sp_ctx_size.value()
+
+    def reply_tokens(self):
+        return self._reply_limit if self.chk_magnitude.isChecked() else self.sp_max_tokens.value()
+
+    def token_settings(self):
+        return dict(ctx_size=self.context_tokens(), max_tokens=self.reply_tokens(),
+                    llama_ctx_size=self.sp_ctx_size.value(), llama_max_tokens=self.sp_max_tokens.value(),
+                    magnitude_ctx_size=self.cmb_mag_ctx.currentData(), magnitude_max_tokens=self._reply_limit)
+
+    def _show_magnitude_usage(self):
+        dlg = _MagnitudeUsageDialog(self)
+        dlg.exec()
+        dlg.deleteLater()
 
     def __init__(self, fv_root: str, parent=None):
         super().__init__(parent)
@@ -3933,6 +4270,21 @@ class SettingsDialog(QtWidgets.QDialog):
         self.sp_max_tokens = QtWidgets.QSpinBox()
         self.sp_max_tokens.setRange(1, 500000)
         self.sp_max_tokens.setValue(4096)
+        self.cmb_mag_ctx = _EffortCombo()
+        self.cmb_mag_reply = _EffortCombo()
+        for n in self._context_presets:
+            self.cmb_mag_ctx.addItem(self._token_label(n), n)
+        for n in (128, 256, 512, 1024, 2048, 3072, *self._context_presets, 500000):
+            if n <= self.sp_max_tokens.maximum():
+                self.cmb_mag_reply.addItem(self._token_label(n), n)
+        self.cmb_mag_reply.addItem("Custom…")
+        self.cmb_mag_ctx.setToolTip("Magnitude context window for chat history, instructions and replies. Available sizes depend on the model.")
+        self.cmb_mag_reply.setToolTip("Maximum reply length. The remaining context can limit the actual reply. Choose Custom for an exact token count.")
+        self._restore_tokens({})
+        self._show_token_controls(self.chk_magnitude.isChecked())
+        self.chk_magnitude.toggled.connect(self._show_token_controls)
+        self.cmb_mag_ctx.currentIndexChanged.connect(self.settingsChanged)
+        self.cmb_mag_reply.currentIndexChanged.connect(self._reply_changed)
 
         self.sp_generation_timeout = QtWidgets.QSpinBox()
         self.sp_generation_timeout.setRange(30, 1800)
@@ -4151,6 +4503,10 @@ class SettingsDialog(QtWidgets.QDialog):
         web_buttons = QtWidgets.QHBoxLayout()
         web_buttons.addWidget(self.btn_mag_web)
         web_buttons.addWidget(self.btn_mag_web_stop)
+        self.btn_mag_usage = QtWidgets.QPushButton("Usage…")
+        self.btn_mag_usage.setToolTip("Show local Magnitude token history and performance. No running server required.")
+        self.btn_mag_usage.clicked.connect(self._show_magnitude_usage)
+        web_buttons.addWidget(self.btn_mag_usage)
         form.addWidget(QtWidgets.QLabel("Magnitude web"), r, 0)
         form.addLayout(web_buttons, r, 1, 1, 2)
         r += 1
@@ -4171,12 +4527,14 @@ class SettingsDialog(QtWidgets.QDialog):
         lbl_ctx_size.setToolTip(ctx_tip)
         form.addWidget(lbl_ctx_size, r, 0)
         form.addWidget(self.sp_ctx_size, r, 1, 1, 2)
+        form.addWidget(self.cmb_mag_ctx, r, 1, 1, 2)
         r += 1
 
         lbl_max_tokens = QtWidgets.QLabel("Max tokens")
         lbl_max_tokens.setToolTip(max_tokens_tip)
         form.addWidget(lbl_max_tokens, r, 0)
         form.addWidget(self.sp_max_tokens, r, 1, 1, 2)
+        form.addWidget(self.cmb_mag_reply, r, 1, 1, 2)
         r += 1
 
         lbl_generation_timeout = QtWidgets.QLabel("Generation timeout")
@@ -7012,14 +7370,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
             if not runner:
                 runner = _find_default_llama_server(self.fv_root)
             self.settings_dialog.ed_runner.setText(runner)
-        try:
-            self.settings_dialog.sp_ctx_size.setValue(int(data.get("ctx_size", 8192)))
-        except Exception:
-            pass
-        try:
-            self.settings_dialog.sp_max_tokens.setValue(int(data.get("max_tokens", 4096)))
-        except Exception:
-            pass
+        self.settings_dialog._restore_tokens(data)
         try:
             self.settings_dialog.sp_generation_timeout.setValue(int(data.get("generation_timeout_seconds", 600)))
         except Exception:
@@ -7164,8 +7515,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
             "model_path": self.current_model_path(),
             "template_kind": self.current_template_choice()[0],
             "template_value": self.current_template_choice()[1],
-            "ctx_size": int(self.settings_dialog.sp_ctx_size.value()),
-            "max_tokens": int(self.settings_dialog.sp_max_tokens.value()),
+            **self.settings_dialog.token_settings(),
             "generation_timeout_seconds": int(self.settings_dialog.sp_generation_timeout.value()),
             "temp": float(self.settings_dialog.sp_temp.value()),
             "top_p": float(self.settings_dialog.sp_top_p.value()),
@@ -8918,6 +9268,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         old = chk.blockSignals(True)
         chk.setChecked(value)
         chk.blockSignals(old)
+        self.settings_dialog._show_token_controls(value)
         self.settings_dialog.btn_magnitude_scan.setEnabled(value)
         self._queue_save()
 
@@ -9139,7 +9490,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         self._mag_cancel_pending = False
         try:
             task = MagnitudeBootThread(self.fv_root, [root], paths, model,
-                                       int(self.settings_dialog.sp_ctx_size.value()),
+                                       int(self.settings_dialog.context_tokens()),
                                        self._mag_consent, self)
         except Exception as exc:
             self._set_status(str(exc), "error")
@@ -9200,7 +9551,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         usable = (not cancelled and not task.error and current and task.model_id
                   and task.runtime.alive() and task.model == self.current_model_path()
                   and task.template == self.current_template_choice()
-                  and task.context == self.settings_dialog.sp_ctx_size.value()
+                  and task.context == self.settings_dialog.context_tokens()
                   and task.model in self._mag_mapping)
         if usable:
             self._mag_runtime = task.runtime
@@ -9253,7 +9604,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
             return bool(self.settings_dialog.chk_magnitude.isChecked()
                         and self.server_ready and self._mag_runtime and self._mag_runtime.alive()
                         and self.loaded_model_path == self.current_model_path()
-                        and self.loaded_ctx_size == self.settings_dialog.sp_ctx_size.value()
+                        and self.loaded_ctx_size == self.settings_dialog.context_tokens()
                         and self.loaded_template == self.current_template_choice()
                         and self.current_template_choice()[0] in ("auto", "smart"))
         if self.settings_dialog.chk_magnitude.isChecked() and self._magnitude_should_try():
@@ -9264,7 +9615,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
             and os.path.normcase(os.path.normpath(self.loaded_model_path))
             == os.path.normcase(os.path.normpath(self.current_model_path() or ""))
             and self.loaded_template == self.current_template_choice()
-            and int(self.loaded_ctx_size or 0) == int(self.settings_dialog.sp_ctx_size.value())
+            and int(self.loaded_ctx_size or 0) == int(self.settings_dialog.context_tokens())
             and bool(getattr(self, "loaded_mtp_enabled", False)) == bool(self._should_use_mtp_for_model(self.current_model_path(), self._resolve_runner_for_feature_check()))
         )
 
@@ -9337,7 +9688,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
             "-m", model_path,
             "--host", "127.0.0.1",
             "--port", str(port),
-            "-c", str(int(self.settings_dialog.sp_ctx_size.value())),
+            "-c", str(int(self.settings_dialog.context_tokens())),
             "--reasoning-budget", "-1" if _is_qwen4_model(model_path) else "0",
         ]
         runner_path = self._resolve_runner_for_feature_check()
@@ -9600,7 +9951,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         if _is_qwen4_model(self.loaded_model_path):
             _QWEN4_CHAT_ENDPOINTS.add(self.server_url.rstrip("/"))
         self.loaded_template = self.current_template_choice()
-        self.loaded_ctx_size = int(self.settings_dialog.sp_ctx_size.value())
+        self.loaded_ctx_size = int(self.settings_dialog.context_tokens())
         self.loaded_mtp_enabled = bool(getattr(self, "_server_mtp_args_active", False))
         self._force_disable_mtp_once = False
         self._mtp_retry_without_mtp_pending = False
@@ -10313,8 +10664,8 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         if not messages:
             return messages
         try:
-            ctx_size = max(256, int(self.settings_dialog.sp_ctx_size.value()))
-            max_output = max(1, int(self.settings_dialog.sp_max_tokens.value()))
+            ctx_size = max(256, int(self.settings_dialog.context_tokens()))
+            max_output = max(1, int(self.settings_dialog.reply_tokens()))
         except Exception:
             ctx_size, max_output = 32768, 4096
 
@@ -10533,7 +10884,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         self.chat_thread = ChatCompletionThread(
             self.server_url,
             api_messages,
-            self.settings_dialog.sp_max_tokens.value(),
+            self.settings_dialog.reply_tokens(),
             self.settings_dialog.sp_temp.value(),
             self.settings_dialog.sp_top_p.value(),
             self.settings_dialog.sp_top_k.value(),
@@ -13459,7 +13810,7 @@ else:
         thread = ChatCompletionThread(
             self.server_url,
             messages,
-            self.settings_dialog.sp_max_tokens.value(),
+            self.settings_dialog.reply_tokens(),
             self.settings_dialog.sp_temp.value(),
             self.settings_dialog.sp_top_p.value(),
             self.settings_dialog.sp_top_k.value(),
@@ -14835,7 +15186,7 @@ else:
         self.lbl_model_info.setToolTip(f"Selected: {self.current_model_path() or 'None'}\nLoaded: {self.loaded_model_path or 'None'}")
         self.lbl_title.setText(s.title if s else "New Chat")
         self.lbl_model_info.setText(
-            f"{speed_part}ctx: {int(self.settings_dialog.sp_ctx_size.value())}   •   max tokens: {int(self.settings_dialog.sp_max_tokens.value())}   •   timeout: {int(self.settings_dialog.sp_generation_timeout.value())}s   •   {state_text}"
+            f"{speed_part}ctx: {int(self.settings_dialog.context_tokens())}   •   max tokens: {int(self.settings_dialog.reply_tokens())}   •   timeout: {int(self.settings_dialog.sp_generation_timeout.value())}s   •   {state_text}"
         )
 
     # ---------- window ----------
