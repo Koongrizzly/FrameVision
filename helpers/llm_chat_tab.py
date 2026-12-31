@@ -3006,17 +3006,29 @@ class MagnitudeBootThread(QtCore.QThread):
                 # available until explicitly stopped, without scanning or loading.
                 self.runtime.check()
                 return
-            self.mapping = self.runtime.scan(self.roots, self.paths)
+            self.mapping = self.runtime.scan(self.roots, self.paths, selected=self.model)
             self.runtime.check()
             if self.model:
                 self.model_id = self.mapping.get(self.model, "")
                 if self.model_id:
-                    self.statusChanged.emit("Loading Magnitude model…")
                     self.runtime.load(self.model_id, self.context)
                     if self.manual_preload:
                         self.runtime.check()
-                        self.statusChanged.emit("Warming up Magnitude…")
-                        self._verify_inference()
+                        self.runtime.status("Waiting for Magnitude’s first token…")
+                        done = threading.Event()
+                        started = time.monotonic()
+                        def report_wait():
+                            while not done.wait(10):
+                                if self.runtime.cancelled.is_set():
+                                    return
+                                self.runtime.status(f"Waiting for Magnitude’s first token… {time.monotonic()-started:.0f}s")
+                        monitor = threading.Thread(target=report_wait, daemon=True)
+                        monitor.start()
+                        try:
+                            self._verify_inference()
+                        finally:
+                            done.set()
+                            monitor.join()
                         self.runtime.check()
                 else:
                     self.runtime.stop()
@@ -9533,7 +9545,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
             # apply llama.cpp's separate projector heuristic to those results.
             self._mag_mapping = dict(task.mapping)
             try:
-                task.runtime.log("Chat GUI accepted Magnitude IDs: " + json.dumps(self._mag_mapping, ensure_ascii=False))
+                task.runtime.log(f"Chat accepted {len(self._mag_mapping)} paths, selected={task.model_id or 'scan only'}")
             except OSError:
                 pass
             self._mag_scanned_root = task.root_key
@@ -14280,6 +14292,11 @@ else:
                     if payload.get("magnitude"):
                         dec = payload.get("decode_tok_s")
                         ttft = payload.get("ttft_s")
+                        if self._mag_runtime and isinstance(ttft, (float, int)):
+                            try:
+                                self._mag_runtime.log(f"Chat first token {ttft:.2f}s, total {elapsed_s:.2f}s")
+                            except OSError:
+                                pass
                         extras = f" • decode ~{dec:.1f} tok/s" if isinstance(dec, (int, float)) else ""
                         extras += f" • first token {ttft:.1f}s" if isinstance(ttft, (int, float)) else ""
                         self._last_llm_speed_text = f"speed: {approximate}{tok_s:.1f} tok/s overall{suffix}{extras}{stat_notes}"

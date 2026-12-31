@@ -475,7 +475,8 @@ def kill_owned(proc):
 class Runtime:
     def __init__(self, root, status, lock=None, unlock=None):
         self.root = Path(root)
-        self.status = status
+        self._started = time.monotonic()
+        self._notify = status
         self._coordinated = lock is not None and unlock is not None
         self.lock = lock or (lambda *args: None)
         self.unlock = unlock or (lambda: None)
@@ -489,9 +490,13 @@ class Runtime:
         self.env = dict(os.environ, MAGNITUDE_PORT=str(PORT), NO_COLOR="1")
         self._owns_lock = False
 
+    def status(self, text):
+        self.log(text)
+        self._notify(text)
+
     def log(self, msg):
         with self.log_path.open("a", encoding="utf-8") as f:
-            f.write(str(msg).rstrip() + "\n")
+            f.write(time.strftime("[%H:%M:%S] ") + f"+{time.monotonic()-self._started:.2f}s " + str(msg).rstrip() + "\n")
 
     def check(self):
         if self.cancelled.is_set():
@@ -499,6 +504,7 @@ class Runtime:
 
     def run(self, args, timeout=90, allow_error=False):
         self.check()
+        started = time.monotonic()
         self.log("RUN: " + subprocess.list2cmdline(args))
         proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 cwd=str(self.root), env=self.env, creationflags=NO_WINDOW,
@@ -516,7 +522,11 @@ class Runtime:
                         raise TimeoutError("Magnitude command timed out: " + " ".join(args[1:]))
             output = out.decode("utf-8", "replace")
             error = err.decode("utf-8", "replace")
-            self.log(output + "\n" + error)
+            summary = f"exit={proc.returncode} in {time.monotonic()-started:.2f}s"
+            if "--json" in args and not proc.returncode:
+                self.log(f"{summary}, JSON {len(out)} bytes " + error.strip()[:400])
+            else:
+                self.log(summary + " " + (output + "\n" + error).strip()[-1500:])
             if proc.returncode and not allow_error:
                 raise RuntimeError((error or output or "Magnitude command failed").strip()[-1500:])
             return proc.returncode, output
@@ -599,7 +609,7 @@ class Runtime:
                 time.sleep(0.5)
         raise TimeoutError("Magnitude server startup timed out.")
 
-    def scan(self, roots, paths):
+    def scan(self, roots, paths, selected=None):
         self.status("Registering the existing LLM folder…")
         for folder in roots:
             self.check()
@@ -616,8 +626,9 @@ class Runtime:
                 except Exception as exc:
                     raise RuntimeError("Could not register " + folder + "; see " + str(self.log_path)) from exc
         self.status("Checking GGUF compatibility…")
-        self.log("Local GGUF package sizes: " + json.dumps(inventory_package_sizes(paths), ensure_ascii=False))
-        self.log("Local GGUF projector companions: " + json.dumps(inventory_projector_sizes(paths), ensure_ascii=False))
+        self.log(f"Checking {len(paths)} local GGUF paths")
+        assessed = False
+        previous = None
         deadline = time.monotonic() + 75
         last = None
         stable = 0
@@ -626,12 +637,13 @@ class Runtime:
         inventory = []
         while time.monotonic() < deadline:
             self.check()
+            if not assessed:
+                try:
+                    inventory = self.cli_json(["models", "list"], timeout=45)
+                except (ValueError, RuntimeError) as exc:
+                    self.log("Inventory JSON unavailable: " + str(exc))
+                    inventory = []
             api = api_models()
-            try:
-                inventory = self.cli_json(["models", "list"], timeout=45)
-            except (ValueError, RuntimeError) as exc:
-                self.log("Inventory JSON unavailable: " + str(exc))
-                inventory = []
             key = tuple(sorted(x["id"] for x in api))
             provisional = match_models(paths, api, inventory)
             stable = stable + 1 if key == last else 0
@@ -639,10 +651,22 @@ class Runtime:
             preparation = inventory.get("preparation", {}) if isinstance(inventory, dict) else {}
             assessed = (preparation.get("discovery", {}).get("complete") is True
                         and preparation.get("assessment", {}).get("complete") is True)
-            advertised = {m.get("modelId") for m in inventory.get("models", []) if isinstance(m, dict)} if isinstance(inventory, dict) else set()
-            if assessed and advertised <= set(key):
-                break
-            if key and (len(provisional) == len(paths) or
+            records_list = inventory.get("models", []) if isinstance(inventory, dict) else []
+            states = {m["modelId"]: (m.get("servingState") or {}).get("_tag")
+                      for m in records_list if isinstance(m, dict) and m.get("modelId")}
+            snapshot = (assessed, len(states), len(key), len(provisional))
+            if snapshot != previous:
+                self.log(f"Assessment complete={assessed}, inventory={len(states)}, "
+                         f"failed={list(states.values()).count('Failed')}, API={len(key)}, matched={len(provisional)}")
+                previous = snapshot
+            if assessed:
+                # The inventory also contains failed entries and remote alternatives.
+                # A local load needs only its uniquely mapped, API-visible GGUF.
+                expected = {i for i, state in states.items() if state != "Failed" and
+                            not (state == "Assessing" and i.startswith("hf:"))}
+                if (selected and states.get(provisional.get(selected)) == "Assessed") or expected <= set(key):
+                    break
+            if key and (assessed or not preparation) and ((not preparation and len(provisional) == len(paths)) or
                         (stable >= 3 and time.monotonic() - scan_started >= 10)):
                 break
             if not key and stable >= 5:
@@ -650,9 +674,15 @@ class Runtime:
                 time.sleep(3)
             else:
                 time.sleep(1.5)
-        self.log("Inference API models: " + json.dumps(api, ensure_ascii=False))
+        if isinstance(inventory, dict):
+            sources = set()
+            for item in inventory.get("models", []) + inventory.get("unsupported", []):
+                source = ((item.get("origin") or {}).get("source") or {}) if isinstance(item, dict) else {}
+                if source.get("_tag") == "Folder" and source.get("path"):
+                    sources.add(source["path"])
+            self.log("Inventory source folders: " + ", ".join(sorted(sources)))
         mapping = match_models(paths, api, inventory)
-        if len(mapping) < len(paths):
+        if len(mapping) < len(paths) and not (selected and selected in mapping):
             details = {}
             already = set(mapping.values())
             for item in api:
@@ -682,18 +712,20 @@ class Runtime:
                     except (RuntimeError, ValueError, TimeoutError) as exc:
                         self.log("Model details text unavailable: " + str(exc))
             mapping = match_models(paths, api, inventory, details)
-        self.log("Compatible GGUF mapping: " + json.dumps(mapping, ensure_ascii=False))
+        self.log(f"Matched {len(mapping)} paths in {time.monotonic()-scan_started:.2f}s")
         return mapping
 
     def load(self, ident, context):
         self.status("Applying Magnitude context…")
         ctx = "1m" if context == 1048576 else (f"{context // 1024}k" if context % 1024 == 0 else str(context))
         self.run([self.cli, "models", "context", ident, ctx], timeout=90)
-        self.status("Loading Magnitude model…")
+        self.status("Requesting Magnitude model load…")
         self.run([self.cli, "models", "load", ident], timeout=900)
         self.check()
         if not any(x["id"] == ident for x in api_models()):
             raise RuntimeError("Magnitude no longer advertises the selected model.")
+
+        self.log("Load requested, model advertised. Inference not yet verified.")
 
     def stop(self):
         self.cancelled.set()

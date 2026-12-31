@@ -658,7 +658,7 @@ def _theme_row(page: QWidget, main_window: QWidget) -> QWidget:
 
     return container
 
-def _options_group(page: QWidget) -> QWidget:
+def _options_group(page: QWidget, main_window=None) -> QWidget:
     """Independent GUI and system sections, sharing the existing settings wiring."""
     s = QSettings("FrameVision", "FrameVision")
     expanded_default = s.value("settings_options_expanded", True, type=bool)
@@ -1149,6 +1149,11 @@ def _options_group(page: QWidget) -> QWidget:
         v.addWidget(row_banner)
         from helpers.living_interface import add_controls
         add_controls(v, root_for_banners)
+        try:
+            from helpers.disco_mode import add_disco_controls
+            add_disco_controls(v, main_window or root_for_banners)
+        except Exception as exc:
+            print("[Disco mode] Settings unavailable:", exc)
         # -- Animated buttons: same heading + exactly three mode rows -----------------
         cb_animbtn = QCheckBox("Animated buttons")
         cb_animbtn.setToolTip("Animate supported buttons on hover. Changes apply immediately.")
@@ -2702,7 +2707,7 @@ def install_settings_tab(main_window: QWidget) -> None:
         footer_layout.addWidget(footer, 0)
 
         lay.addWidget(_theme_row(content, main_window))
-        lay.addWidget(_options_group(content))
+        lay.addWidget(_options_group(content, main_window))
         try:
             from PySide6.QtWidgets import QFrame
             hr = QFrame(content)
