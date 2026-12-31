@@ -682,8 +682,6 @@ def pull_qwen3_vl_2b(base: Path) -> None:
             snapshot_download(
                 repo_id=repo_id,
                 local_dir=str(dest),
-                local_dir_use_symlinks=False,
-                resume_download=True,
                 allow_patterns=[
                     "*.json", "*.jinja", "*.safetensors", "*.bin", "*.model",
                     "*.txt", "*.tiktoken", "*.py", "LICENSE*", "*.md"
@@ -702,7 +700,7 @@ def pull_qwen3_vl_2b(base: Path) -> None:
             log("huggingface-cli not found; skipping Qwen3-VL-2B fetch.")
             return
 
-        cmd = [cli, "download", repo_id, "--local-dir", str(dest), "--resume-download"]
+        cmd = [cli, "download", repo_id, "--local-dir", str(dest)]
         try:
             _sp.run(cmd, check=True)
         except Exception as e:
@@ -1304,4 +1302,8 @@ def _run_embedded_downloadbg() -> int:
 
 
 if __name__ == "__main__":
+    # Send progress and tracebacks through the same stream for the PowerShell log.
+    import sys
+    if "--all" in sys.argv and not sys.stdout.isatty():
+        sys.stderr = sys.stdout
     raise SystemExit(main())
