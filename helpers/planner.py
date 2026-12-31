@@ -10008,7 +10008,11 @@ def _planner_q4_bind(manifest, pool, prompt, shot, log):
     prompt = tag.sub(substitute,prompt)
     headers = []
     for i,k in local.items():
-        if not re.search(fr"(?i)<Subject {k}>\s*[^<>\n]{{0,100}}<Picture {k}>", prompt):
+        if re.search(fr"(?i)<Subject {k}>\s*[^<>\n]{{0,100}}<Picture {k}>", prompt):
+            continue
+        if info.get("subject_mode") == "numbered":
+            headers.append(f"<Subject {k}> is the character from <Picture {k}>. Keep all details consistent.")
+        else:
             headers.append(f"<Subject {k}>: The {labels.get(i,'subject')} shown in <Picture {k}>.")
     if any(' voice' in part for part in pieces):
         headers.append("Only the indicated speaker moves their lips during each line. Keep voices distinct.")
@@ -14540,7 +14544,7 @@ class PipelineWorker(QThread):
                     ok = False
                     try:
                         # Resume uses the project copy even after a source is moved.
-                        if _q4 and _file_ok(dst) and (self.job.encoding.get("planner_resume_run")
+                        if (_q4 or ref_strategy == "minimax_video_refs") and _file_ok(dst) and (self.job.encoding.get("planner_resume_run")
                                 or os.path.abspath(src) == os.path.abspath(dst)):
                             self.signals.log.emit(f"[Qwen4] Using project reference {idx}: {dst}")
                         else:
@@ -14550,7 +14554,7 @@ class PipelineWorker(QThread):
                         ok = False
                     if ok:
                         copied_paths.append(dst)
-                    if not ok and _q4:
+                    if not ok and (_q4 or ref_strategy == "minimax_video_refs"):
                         raise RuntimeError(f"Cannot copy reference {idx}: {src} → {dst}. Check the file and permissions.")
                     copy_map.append({"src": src, "dst": dst if ok else "", "ok": ok})
 
@@ -15462,10 +15466,34 @@ class PipelineWorker(QThread):
             except Exception:
                 _copied_refs = []
 
+            # Older jobs retain their original guidance and Qwen4 resume keys.
+            _mm_numbered = _ref_strategy == "minimax_video_refs" and "mm_describe_subjects" in self.job.encoding
+            _mm_vision = _mm_numbered and bool(self.job.encoding.get("mm_describe_subjects"))
+            if _mm_numbered:
+                _ref_info["subject_mode"] = "vision" if _mm_vision else "numbered"
+
+            def _mm_subject_line(i, details=""):
+                identity = f"<Subject {i}> is the character from <Picture {i}>."
+                if details:
+                    identity = f"<Subject {i}> from <Picture {i}>: {details}"
+                return identity + " Keep all details consistent."
+
+            def _mm_default_guidance():
+                blocks = [f"### REF_{i:02d}: {os.path.basename(p)}\n{_mm_subject_line(i)}"
+                          for i,p in enumerate(_copied_refs, 1)]
+                body = "\n\n".join(blocks) + "\n"
+                _safe_write_text(refs_describe_path, body)
+                _safe_write_text(refs_guidance_path, body)
+                manifest.setdefault("paths", {}).update(refs_describe_txt=refs_describe_path,
+                                                         refs_guidance_txt=refs_guidance_path)
+                _ref_info.update(guidance_file=refs_guidance_path, describe_device="none")
+                manifest["steps"].setdefault("Refs (Qwen3-VL Describe)", {}).pop("fingerprint", None)
+                _safe_write_json(manifest_path, manifest)
+
             # Fingerprint: strategy + copied refs file stats (portable + stable enough)
             try:
                 _ref_fp = _sha1_text(json.dumps({
-                    "strategy": _ref_strategy,
+                    "strategy": "minimax_numbered_v1" if _mm_numbered else _ref_strategy,
                     "refs": [_file_fingerprint(p) for p in _copied_refs],
                 }, sort_keys=True))
             except Exception:
@@ -15482,7 +15510,11 @@ class PipelineWorker(QThread):
                 from PIL import Image  # type: ignore
                 import torch  # type: ignore
                 try:
-                    from transformers import AutoProcessor, AutoModelForVision2Seq  # type: ignore
+                    from transformers import AutoProcessor
+                    try:
+                        from transformers import AutoModelForImageTextToText as AutoModelForVision2Seq
+                    except ImportError:
+                        from transformers import AutoModelForVision2Seq
                 except Exception as e:
                     raise RuntimeError(f"transformers not available for Qwen3-VL Describe: {e}")
 
@@ -15500,16 +15532,19 @@ class PipelineWorker(QThread):
                 except Exception:
                     pass
 
-                prompt = "Describe this image in detail."
+                prompt = ("Describe the main subject in one or two short sentences. Include distinguishing "
+                          "features, clothing, colors and accessories. Treat multiple views of the same "
+                          "character as one subject. Omit background and framing." if _mm_vision else
+                          "Describe this image in detail.")
 
 
                 per_img_blocks: List[str] = []
                 for i, p in enumerate(_copied_refs, start=1):
-                    if not os.path.isfile(p):
-                        continue
                     try:
                         img = Image.open(p).convert("RGB")
                     except Exception:
+                        if _mm_vision:
+                            per_img_blocks.append(f"### REF_{i:02d}: {os.path.basename(p)}\n{_mm_subject_line(i)}")
                         continue
 
                     # Qwen3-VL expects image placeholder tokens in the text input; build a proper chat prompt.
@@ -15544,6 +15579,8 @@ class PipelineWorker(QThread):
                         txt = processor.batch_decode(gen, skip_special_tokens=True)[0].strip()
 
                     header = f"### REF_{i:02d}: {os.path.basename(p)}"
+                    if _mm_vision:
+                        txt = _mm_subject_line(i, " ".join(txt.split())[:380])
                     per_img_blocks.append(header + "\n" + txt)
 
                 if not per_img_blocks:
@@ -15588,7 +15625,10 @@ class PipelineWorker(QThread):
             try:
                 _refs_prev = (manifest.get("steps") or {}).get("Refs (Qwen3-VL Describe)") or {}
                 _need_refs_step = (_ref_strategy in ("qwen3vl_describe", "minimax_video_refs") and bool(_copied_refs))
-                if not _need_refs_step:
+                if _mm_numbered and not _mm_vision and _copied_refs:
+                    _mm_default_guidance()
+                    _skip("Refs (Qwen3-VL Describe)", "Using numbered MiniMax subject links.")
+                elif not _need_refs_step:
                     _skip("Refs (Qwen3-VL Describe)", "No reference strategy A selected (or no refs).")
                 else:
                     up_to_date = (
@@ -15611,6 +15651,10 @@ class PipelineWorker(QThread):
                     _safe_write_json(manifest_path, manifest)
                 except Exception:
                     pass
+
+                if _mm_numbered and _copied_refs:
+                    _mm_default_guidance()
+                    self.signals.log.emit("[MiniMax] Using numbered subject links after description failure.")
 
             # Load guidance excerpt for downstream prompts
             _refs_guidance_excerpt = ""
@@ -29932,10 +29976,25 @@ class PlannerPane(QWidget):
         self.btn_minimax_ref_clear.clicked.connect(self._clear_minimax_video_refs)
         mm_row.addWidget(self.btn_minimax_ref_add); mm_row.addWidget(self.btn_minimax_ref_remove); mm_row.addWidget(self.btn_minimax_ref_clear); mm_row.addStretch(1)
         mm_lay.addLayout(mm_row)
-        self.minimax_video_ref_list = QListWidget(); self.minimax_video_ref_list.setMinimumHeight(85)
-        self.minimax_video_ref_list.setToolTip("References are described for the storyline and are passed directly to MiniMax H3 Ref2VA/hybrid generation.")
+        self.chk_mm_describe = QCheckBox("Create subject description")
+        self.chk_mm_describe.setToolTip(
+            "Use Qwen3-VL Instruct to describe each reference before planning.\n"
+            "When off, each subject is linked directly to its numbered picture.")
+        mm_lay.addWidget(self.chk_mm_describe)
+        view = self.minimax_video_ref_list = QListWidget()
+        view.setViewMode(QListWidget.ViewMode.IconMode)
+        view.setMovement(QListWidget.Movement.Static)
+        view.setWrapping(False)
+        view.setIconSize(QSize(110, 88))
+        view.setGridSize(QSize(128, 120))
+        view.setFixedHeight(148)
+        view.setHorizontalScrollMode(QListWidget.ScrollMode.ScrollPerPixel)
+        view.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
+        view.setToolTip("Use the subject numbers in your story. Hover over a preview for its file path.")
+        view.model().rowsInserted.connect(self._refresh_mm_thumbnails)
+        view.model().rowsRemoved.connect(self._refresh_mm_thumbnails)
         mm_lay.addWidget(self.minimax_video_ref_list)
-        self.lbl_minimax_ref_mode = QLabel("Hybrid model is preferred automatically; Ref2VA is the fallback when hybrid is not installed.")
+        self.lbl_minimax_ref_mode = QLabel("Subject numbers match picture numbers. Qwen4 story mode accepts up to 3 images.")
         self.lbl_minimax_ref_mode.setWordWrap(True); mm_lay.addWidget(self.lbl_minimax_ref_mode)
         self.minimax_video_ref_box.setVisible(False)
         lay.addWidget(self.minimax_video_ref_box)
@@ -31527,6 +31586,8 @@ These prompts override the normal reused Own Storymode prompts for the video sta
         for p in active + ends:
             check(p,"Reference")
         row("References", f"{len(active)} available" + (" · MiniMax video references" if vrefs else " · Image references"))
+        if vrefs:
+            row("Subject descriptions", "Qwen3-VL Instruct" if e.get("mm_describe_subjects", True) else "Numbered picture links")
         row("Story start image", Path(start).name if start else "None selected (optional)")
         if e.get("chain_use_start_image"):
             check(start,"Starting image")
@@ -31668,7 +31729,7 @@ These prompts override the normal reused Own Storymode prompts for the video sta
         return job
 
     # Save the editable form separately from job.json and the recovery queue.
-    _draft_controls = """cmb_video_model cmb_image_model cmb_aspect cmb_gen_quality
+    _draft_controls = """chk_mm_describe cmb_video_model cmb_image_model cmb_aspect cmb_gen_quality
         cmb_videoclip_preset cmb_videoclip_clip_order sld_ltx23_clip_length sld_minimax_h3_clip_length
         prompt_edit negatives_edit extra_info own_storyline_edit own_storyline_i2v_edit
         own_char_1 own_char_2 own_char_1_codeword own_char_2_codeword edit_chain_start_image
@@ -31735,12 +31796,13 @@ These prompts override the normal reused Own Storymode prompts for the video sta
                     continue
                 signal.connect(self._draft_changed)
             self._last_planner_folder = str(data.get("last_folder",""))
+            self._sync_minimax_video_refs_visibility()
             if data:
-                self._sync_minimax_image_model_ui()
                 self._update_minimax_story_genre_button()
                 self._renumber_end_images()
                 self._sync_end_images_ui()
-                self._sync_image_model_lock_for_qwen2511_refs()
+                if not self._is_minimax_h3_video_model_selected():
+                    self._sync_image_model_lock_for_qwen2511_refs()
                 self._sync_track_duration()
                 self._finish_preview()
                 self._refresh_header_actions()
@@ -34750,7 +34812,7 @@ These prompts override the normal reused Own Storymode prompts for the video sta
         try:
             self._sync_minimax_h3_controls_visibility()
             self._refresh_minimax_h3_clip_length_slider()
-            self._sync_minimax_image_model_ui()
+            self._sync_minimax_video_refs_visibility()
             self._sync_minimax_story_genre_visibility()
         except Exception:
             pass
@@ -35516,12 +35578,13 @@ These prompts override the normal reused Own Storymode prompts for the video sta
                     combo.blockSignals(True)
                     combo.setItemText(idx, str(getattr(self, "_minimax_image_model_saved_text", "Auto (Krea 2)")))
                     combo.setCurrentIndex(idx)
-                    combo.setEnabled(True)
+                    combo.setEnabled(not getattr(self, "_img_model_lock_active", False))
                     combo.blockSignals(False)
                     delattr(self, "_minimax_image_model_saved_index")
                     delattr(self, "_minimax_image_model_saved_text")
+                    self._sync_image_model_lock_for_qwen2511_refs()
                 else:
-                    combo.setEnabled(True)
+                    combo.setEnabled(not getattr(self, "_img_model_lock_active", False))
                 if getattr(self, "lbl_image_model", None) is not None:
                     self.lbl_image_model.setEnabled(True)
             except Exception:
@@ -35834,9 +35897,30 @@ These prompts override the normal reused Own Storymode prompts for the video sta
         except Exception:
             return False
 
+    def _refresh_mm_thumbnails(self, *_):
+        from PySide6.QtGui import QImageReader
+        view = self.minimax_video_ref_list
+        for row in range(view.count()):
+            item = view.item(row)
+            path = str((item.data(Qt.UserRole) or {}).get("path") or "")
+            if item.icon().isNull() and path:
+                reader = QImageReader(path)
+                reader.setAutoTransform(True)
+                size = reader.size()
+                if size.isValid():
+                    reader.setScaledSize(size.scaled(view.iconSize(), Qt.KeepAspectRatio))
+                image = reader.read()
+                if not image.isNull():
+                    item.setIcon(QIcon(QPixmap.fromImage(image)))
+            item.setText(f"Subject {row+1}" + (" ⚠" if item.icon().isNull() else ""))
+            item.setToolTip(f"Picture {row+1} · {path}" + ("\nPreview unavailable" if item.icon().isNull() else ""))
+
     def _sync_minimax_video_refs_visibility(self) -> None:
         try:
-            self.minimax_video_ref_box.setVisible(bool(self._is_minimax_h3_video_model_selected()))
+            mm = self._is_minimax_h3_video_model_selected()
+            self.btn_ref_toggle.setVisible(not mm)
+            self.ref_block.setVisible(not mm and self.btn_ref_toggle.isChecked())
+            self.minimax_video_ref_box.setVisible(mm)
         except Exception:
             pass
         try:
@@ -35878,7 +35962,7 @@ These prompts override the normal reused Own Storymode prompts for the video sta
 
     def _toggle_ref_block(self, checked: bool) -> None:
         try:
-            self.ref_block.setVisible(bool(checked))
+            self.ref_block.setVisible(bool(checked) and not self._is_minimax_h3_video_model_selected())
             self.btn_ref_toggle.setArrowType(Qt.DownArrow if checked else Qt.RightArrow)
         except Exception:
             pass
@@ -36720,9 +36804,10 @@ These prompts override the normal reused Own Storymode prompts for the video sta
         # Chunk 4: reference images are stored separately, but keep backward-compat with older "images" key.
         out = {"json": [], "ref_images": [], "minimax_video_refs": [], "images": [], "end_images": [], "videos": [], "music": [], "music_new": [], "text": [], "transcripts": []}
 
-        # Reference images list (if present)
+        # Keep inactive selections in the draft only.
+        mm = self._is_minimax_h3_video_model_selected()
         try:
-            if hasattr(self, "ref_list"):
+            if not mm and hasattr(self, "ref_list"):
                 for i in range(self.ref_list.count()):
                     item = self.ref_list.item(i)
                     data = item.data(Qt.UserRole) or {}
@@ -36734,7 +36819,7 @@ These prompts override the normal reused Own Storymode prompts for the video sta
 
         # Dedicated MiniMax video-model references (do not feed these into image renderers).
         try:
-            if hasattr(self, "minimax_video_ref_list"):
+            if mm and hasattr(self, "minimax_video_ref_list"):
                 for i in range(self.minimax_video_ref_list.count()):
                     item = self.minimax_video_ref_list.item(i); data = item.data(Qt.UserRole) or {}; p = str(data.get("path") or "").strip()
                     if p:
@@ -37298,7 +37383,7 @@ These prompts override the normal reused Own Storymode prompts for the video sta
         except Exception:
             ref_lora = ""
         try:
-            if str(getattr(self, "_ref_strategy", "") or "") == "qwen2511_best":
+            if not self._is_minimax_h3_video_model_selected() and ref_strategy == "qwen2511_best":
                 if _qwen2511_int4_best_installed() is not None:
                     ref_lora = ""
         except Exception:
@@ -37313,10 +37398,12 @@ These prompts override the normal reused Own Storymode prompts for the video sta
             minimax_refs = list((attachments or {}).get("minimax_video_refs") or [])
         except Exception:
             minimax_refs = []
-        if _video_model_key(enc.get("video_model", "")) == "minimax_h3" and minimax_refs:
-            # Describe these for storyline planning, then pass the originals directly to MiniMax at video generation time.
-            ref_strategy = "minimax_video_refs"
-            enc["minimax_video_refs"] = list(minimax_refs[:9])
+        if _video_model_key(enc.get("video_model", "")) == "minimax_h3":
+            ref_lora = ""
+            ref_strategy = "minimax_video_refs" if minimax_refs else ""
+            if minimax_refs:
+                enc["minimax_video_refs"] = list(minimax_refs[:9])
+                enc["mm_describe_subjects"] = self.chk_mm_describe.isChecked()
         elif has_refs and not ref_strategy:
             # Default path when user cancels the popup: lightweight reuse.
             ref_strategy = "qwenvl_reuse"
@@ -37327,7 +37414,7 @@ These prompts override the normal reused Own Storymode prompts for the video sta
             enc["ref_multi_angle_lora"] = ref_lora
 
         try:
-            enc["qwen2511_high_quality"] = bool(getattr(self, "_ref_qwen2511_high_quality", False))
+            enc["qwen2511_high_quality"] = not self._is_minimax_h3_video_model_selected() and bool(getattr(self, "_ref_qwen2511_high_quality", False))
         except Exception:
             enc["qwen2511_high_quality"] = False
 
