@@ -45,6 +45,8 @@ def check():
     print('FVSTEP 3 3 Checking portable tools')
     for exe in ('aria2c','ffmpeg','ffplay','ffprobe','sd-cli','llama/llama-server'):
         report(exe,'Present' if (BIN/(exe+'.exe')).is_file() else None,True)
+    audio = BIN/'audio/audiocpp_cli.exe'
+    report('audio.cpp (YuE2)', 'Present' if audio.is_file() else None, True)
     report('JavaScript (Node)',next((p for p in (BIN/'node/node.exe',BIN/'node.exe') if p.is_file()),shutil.which('node')))
     print('Review: '+', '.join(missing) if missing else 'All listed essentials detected.')
     return 0
@@ -200,6 +202,7 @@ class Setup(QWidget):
         if mode!='check':
             note=('Repair updates core packages and checks the entire tools and models bundle. It skips the CUDA stack.'
                   if mode=='core' else 'Full install includes the CUDA stack, AI packages, tools and bundled models.')
+            note+='\n\nIncludes audio.cpp for music tools (about 1.1 GB if needed). Music models download separately.'
             note+='\n\nClose FrameVision and the worker first. Setup may install Python and Git, download several GB and replace the old default Qwen3-VL describer folder.\n\nContinue?'
             if QMessageBox.question(self,'Confirm setup',note,QMessageBox.Yes|QMessageBox.No,QMessageBox.No)!=QMessageBox.Yes:
                 return

@@ -202,83 +202,6 @@ def _fv_record_ffmpeg_build(root: _P, bin_dir: _P, ffmpeg_url: str, zip_path: Op
 
 # --- end: FFmpeg & RIFE installers (minimal) ---
 
-def move_folders_to_models():
-    """
-    Mirrors these batch commands on Windows (no-ops on non-Windows):
-        if not exist "models" mkdir "models"
-        robocopy ".\externals" ".\models" /E /MOVE /R:2 /W:0 >nul
-        robocopy ".\.cache" ".\models" /E /MOVE /R:2 /W:0 >nul
-        robocopy ".\.dl_cache" ".\models" /E /MOVE /R:2 /W:0 >nul
-        exit /b 0
-    """
-    import sys, subprocess, shutil
-    root = (globals().get("ROOT") or _P(__file__).resolve().parent.parent)
-    models = root / "models"
-    import os
-    VERBOSE = os.environ.get("FV_VERBOSE_MOVES", "").strip() not in ("", "0", "false", "False")
-    models.mkdir(parents=True, exist_ok=True)
-
-    # Only attempt robocopy on Windows
-    if sys.platform.startswith("win"):
-        sources = [root / "externals", root / ".cache", root / ".dl_cache"]
-        for src_dir in sources:
-            if not src_dir.exists():
-                continue
-            try:
-                cmd = ["robocopy", str(src_dir), str(models), "/E", "/MOVE", "/R:2", "/W:0", "/NFL", "/NDL", "/NJH", "/NJS", "/NP"]
-                print("[externals] robocopy:", " ".join(cmd)) if VERBOSE else None
-                # robocopy uses special exit codes: 0-7 indicate success (>=8 failure)
-                import subprocess as _sp
-                completed = _sp.run(cmd, shell=False, stdout=_sp.DEVNULL, stderr=_sp.DEVNULL)
-                code = completed.returncode
-                if code >= 8:
-                    print(f"[externals] robocopy failed ({code}), falling back to Python move for", src_dir) if VERBOSE else None
-                    # Fallback: move the tree manually
-                    for path in src_dir.iterdir():
-                        dst = models / path.name
-                        if path.is_dir():
-                            # merge move
-                            if dst.exists():
-                                # move contents
-                                for child in path.iterdir():
-                                    shutil.move(str(child), str(dst / child.name))
-                                # remove now-empty dir
-                                try: path.rmdir()
-                                except Exception: pass
-                            else:
-                                shutil.move(str(path), str(dst))
-                        else:
-                            shutil.move(str(path), str(dst))
-                    # remove empty src_dir
-                    try: src_dir.rmdir()
-                    except Exception: pass
-            except FileNotFoundError:
-                # robocopy missing; fallback to Python move
-                print("[externals] robocopy not found; falling back to Python move for", src_dir) if VERBOSE else None
-                if src_dir.exists():
-                    for path in src_dir.iterdir():
-                        dst = models / path.name
-                        if path.is_dir():
-                            shutil.move(str(path), str(dst))
-                        else:
-                            shutil.move(str(path), str(dst))
-            except Exception as e:
-                print("[externals] move error:", e) if VERBOSE else None
-    else:
-        print("[externals] move skipped (non-Windows platform)") if VERBOSE else None
-
-
-# Qwen20B local registrar/validator removed: obsolete optional install hook.
-
-
-
-
-
-
-
-
-
-
 try:
     from huggingface_hub import snapshot_download
 except Exception:
@@ -343,7 +266,7 @@ def extract_to_temp(zip_path: Path) -> Path:
     # If single top-level dir, descend
     entries = [p for p in tmp.iterdir()]
     src = entries[0] if len(entries)==1 and entries[0].is_dir() else tmp
-    return src  # caller removes tmp.parent
+    return src  # caller removes only the per-archive extraction directory
 
 def copy_models_anywhere(from_dir: Path, to_dir: Path) -> tuple[int,int]:
     """Copy ANY *.bin/*.param under from_dir to to_dir.
@@ -381,8 +304,8 @@ def copy_models_anywhere(from_dir: Path, to_dir: Path) -> tuple[int,int]:
                     shutil.copy2(p, dst); added += 1
     return added, skipped
 
-def merge_tools_to_externals(from_dir: Path, family: str) -> None:
-    out = EXTERNAL / family
+def merge_upscale_tools(from_dir: Path, family: str) -> None:
+    out = MODELS / family
     out.mkdir(parents=True, exist_ok=True)
     for item in from_dir.iterdir():
         tgt = out / item.name
@@ -464,7 +387,7 @@ def _safe_extract_zip_overwrite(zip_path: Path, target_dir: Path, strip_single_r
             if not rel:
                 continue
             out = (target_dir / rel).resolve()
-            if not str(out).lower().startswith(str(target_root).lower()):
+            if not out.is_relative_to(target_root):
                 raise RuntimeError(f"unsafe zip path blocked: {raw}")
             out.parent.mkdir(parents=True, exist_ok=True)
             with zf.open(raw) as src, open(out, "wb") as dst:
@@ -795,7 +718,7 @@ def install_family(owner: str, repo: str, family: str, fixed_candidates: list[st
         log(f"{family}: using local zip {z.name}")
         try:
             src = extract_to_temp(z); added, skipped = copy_models_anywhere(src, MODELS / family)
-            merge_tools_to_externals(src, family); shutil.rmtree(src.parent, ignore_errors=True)
+            merge_upscale_tools(src, family); shutil.rmtree(CACHE / f"__unpack_{z.stem}", ignore_errors=True)
             if present_any_models(MODELS / family):
                 log(f"{family}: installed from local zip {z.name} (added {added}, kept {skipped})")
                 return True
@@ -822,8 +745,8 @@ def install_family(owner: str, repo: str, family: str, fixed_candidates: list[st
             z = http_fetch(u, CACHE / f"{family}-{Path(u).name}")
             src = extract_to_temp(z)
             added, skipped = copy_models_anywhere(src, MODELS / family)
-            merge_tools_to_externals(src, family)
-            shutil.rmtree(src.parent, ignore_errors=True)
+            merge_upscale_tools(src, family)
+            shutil.rmtree(CACHE / f"__unpack_{z.stem}", ignore_errors=True)
             if present_any_models(MODELS / family):
                 log(f"{family}: installed ({added} added, {skipped} existing) from {u}")
                 return True
@@ -856,8 +779,8 @@ def find_local_zip_candidates(family: str) -> list[Path]:
                 continue
     return found
 
-def pull_realesrgan(manual_url: Optional[str]=None) -> None:
-    install_family(
+def pull_realesrgan(manual_url: Optional[str]=None) -> bool:
+    return install_family(
         "xinntao", "Real-ESRGAN",
         "realesrgan",
         fixed_candidates=[
@@ -866,8 +789,8 @@ def pull_realesrgan(manual_url: Optional[str]=None) -> None:
         manual_url=manual_url
     ) or install_family("xinntao", "Real-ESRGAN-ncnn-vulkan", "realesrgan", manual_url=manual_url)
 
-def pull_waifu2x(manual_url: Optional[str]=None) -> None:
-    install_family("nihui","waifu2x-ncnn-vulkan","waifu2x",
+def pull_waifu2x(manual_url: Optional[str]=None) -> bool:
+    return install_family("nihui","waifu2x-ncnn-vulkan","waifu2x",
         fixed_candidates=[
             "https://github.com/nihui/waifu2x-ncnn-vulkan/releases/download/20220728/waifu2x-ncnn-vulkan-20220728-windows.zip",
             "https://sourceforge.net/projects/waifu2x-ncnn-vulkan.mirror/files/20220728/waifu2x-ncnn-vulkan-20220728-windows.zip/download"
@@ -876,7 +799,7 @@ def pull_waifu2x(manual_url: Optional[str]=None) -> None:
 
 
 
-def pull_realesr_general_v3(param_url: Optional[str]=None, bin_url: Optional[str]=None) -> None:
+def pull_realesr_general_v3(param_url: Optional[str]=None, bin_url: Optional[str]=None) -> bool:
     """
     Download NCNN models for:
       - realesr-general-x4v3.param/bin
@@ -960,15 +883,16 @@ def pull_realesr_general_v3(param_url: Optional[str]=None, bin_url: Optional[str
         log(f"WARNING: realesr-general not fully installed. Missing: {missing}. Supply direct links via .urls or CLI.")
     else:
         log("realesr-general-x4v3: installed")
+    return not missing
 
 
-def pull_upscayl(manual_url: Optional[str]=None) -> None:
+def pull_upscayl(manual_url: Optional[str]=None) -> bool:
     """
     Fetch Upscayl portable ZIP into .dl_cache, extract it, and copy all models (*.param/*.bin)
     under any resources/models subfolder into models/upscayl. Also mirrors the extracted tree
-    to externals/upscayl so the GUI app is available if desired.
+    to models/upscayl so the GUI app is available if desired.
     """
-    install_family(
+    return install_family(
         "upscayl", "upscayl",
         "upscayl",
         fixed_candidates=[],
@@ -976,9 +900,9 @@ def pull_upscayl(manual_url: Optional[str]=None) -> None:
     )
 
 
-# --- FrameVision: Upscayl v2.15.0 portable ZIP fetch to externals/upscayl (no cache kept) ---
+# --- FrameVision: Upscayl v2.15.0 portable ZIP fetch to models/upscayl (no cache kept) ---
 def pull_upscayl_v215(manual_url: str | None = None) -> None:
-    """Download Upscayl portable ZIP and extract to externals/upscayl.
+    """Download Upscayl portable ZIP and extract to models/upscayl.
     Removes the zip afterwards. Also copies model files (resources/models/*.param|.bin)
     into models/upscayl for Real-ESRGAN integration.
     """
@@ -986,26 +910,28 @@ def pull_upscayl_v215(manual_url: str | None = None) -> None:
         ROOT = Path(__file__).resolve().parents[1]
     except Exception:
         ROOT = Path('.').resolve()
-    EXTS = ROOT / 'externals' / 'upscayl'
+    EXTS = ROOT / 'models' / 'upscayl'
     MODELS = ROOT / 'models' / 'upscayl'
     EXTS.mkdir(parents=True, exist_ok=True)
     MODELS.mkdir(parents=True, exist_ok=True)
 
     url = manual_url or 'https://github.com/upscayl/upscayl/releases/download/v2.15.0/upscayl-2.15.0-win.zip'
-    zip_path = ROOT / 'externals' / 'upscayl-portable.zip'
+    zip_path = ROOT / '.dl_cache' / 'upscayl-portable.zip'
     try:
         log(f'upscayl: downloading {url}')
     except Exception:
         print('[externals] upscayl: downloading', url)
     _download_to_file(url, zip_path)
 
-    # Extract to externals/upscayl
+    # Extract to models/upscayl
     added = 0
     import zipfile as _zf
     with _zf.ZipFile(zip_path, 'r') as zf:
         for name in zf.namelist():
             norm = name.replace('\\','/')
             target = EXTS / norm.split('/', 1)[-1] if '/' in norm else EXTS / norm
+            if not target.resolve().is_relative_to(EXTS.resolve()):
+                raise ValueError(f"Unsafe Upscayl path: {name}")
             if name.endswith('/'):
                 target.mkdir(parents=True, exist_ok=True); continue
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -1134,6 +1060,109 @@ def pull_bg_models(dest_folder: str | None = None, pro: bool = False, extra_urls
 # --- end: Background remover models --------------------------------------------------------------
 
 
+# Keep the release and its two official SHA-256 values together. The lib
+# archive is the SDK, not the command-line runtime needed by FrameVision.
+_AUDIO_RELEASE = "v0.9.10-preview"
+_AUDIO_PARTS = (
+    ("bin", "cc7571c5a2181002818d93a47e98d3aa3a99fa69b6f0ac956e8a6ccaa843872d"),
+    ("cudart", "435e6c7b094a3339ba8feedbbed533b62b7108847439b2ff5e011127fff0f55e"),
+)
+
+
+def ensure_audio_cpp():
+    """Use YuE2's downloader and loader probe without starting its GUI or fetching weights."""
+    import tempfile
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from helpers import yue2
+    dest = ROOT / "presets" / "bin" / "audio"
+    cli = "audiocpp_cli.exe"
+    log("audio.cpp: checking YuE2 support...")
+    if yue2._runtime_has_yue2(dest / cli)[0]:
+        log("audio.cpp: keeping working YuE2 runtime")
+        return
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".fv-audio-", dir=dest.parent) as tmp:
+        work = Path(tmp)
+        stage = work / "stage"
+        for kind, expected in _AUDIO_PARTS:
+            name = f"audio-{_AUDIO_RELEASE}-{kind}-windows-x64-cuda12.4.zip"
+            url = f"https://github.com/0xShug0/audio.cpp/releases/download/{_AUDIO_RELEASE}/{name}"
+            archive = work / name
+            log(f"audio.cpp: downloading {name}")
+            yue2._download(url, archive, lambda msg: log(f"audio.cpp: {msg}"))
+            digest = hashlib.sha256()
+            with archive.open("rb") as stream:
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            if digest.hexdigest() != expected:
+                raise RuntimeError(f"SHA-256 mismatch for {name}")
+            _safe_extract_zip_overwrite(archive, stage, strip_single_root=True)
+            archive.unlink()
+        exe = yue2._find_first((cli,), stage)
+        if not exe:
+            raise RuntimeError(f"{cli} missing from release")
+        # Accommodate separate wrapper directories for the CLI and CUDA DLLs.
+        for dll in list(stage.rglob("*.dll")):
+            target = exe.parent / dll.name
+            if not target.exists():
+                shutil.copy2(dll, target)
+        ok, reason = yue2._runtime_has_yue2(exe)
+        if not ok:
+            raise RuntimeError(reason)
+        backup = None
+        if dest.exists():
+            backup = dest.with_name("audio_backup_" + work.name.lstrip("."))
+            dest.rename(backup)
+        try:
+            exe.parent.rename(dest)
+        except Exception:
+            if backup is not None:
+                backup.rename(dest)
+            raise
+        if backup is not None:
+            if any(backup.iterdir()):
+                log(f"audio.cpp: previous folder saved at {backup}")
+            else:
+                backup.rmdir()
+        log(f"audio.cpp: installed {_AUDIO_RELEASE}, CUDA 12.4, YuE2 loader verified")
+
+
+def install_upscale_bundle(args):
+    """Run only the selected legacy families, even if a mirror is unavailable."""
+    failures = []
+
+    def attempt(label, func):
+        log(f"Upscale bundle: {label}")
+        try:
+            if func() is not False:
+                return
+        except Exception as exc:
+            log(f"{label}: {exc}")
+        failures.append(label)
+
+    def upscayl():
+        try:
+            pull_upscayl_v215(args.upscayl_v215_url)
+            if present_any_models(MODELS / "upscayl"):
+                return True
+        except Exception as exc:
+            log(f"Upscayl portable: {exc}. Trying alternate source.")
+        return pull_upscayl(args.upscayl_url)
+
+    attempt("RealESRGAN", lambda: pull_realesrgan(args.realesrgan_url))
+    attempt("RealESR-General", pull_realesr_general_v3)
+    attempt("Waifu2x", lambda: pull_waifu2x(args.waifu2x_url))
+    attempt("Upscayl", upscayl)
+    attempt("RealSR, UltraSharp, SRMD and RealESRGAN extras",
+            lambda: _run_embedded_downloadbg() == 0)
+    if failures:
+        log("[WARN] Incomplete upscale bundle: " + ", ".join(failures))
+        return 1
+    log("Open source upscale bundle installed.")
+    return 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument('--upscayl-v215-only', action='store_true')
@@ -1155,19 +1184,36 @@ def main(argv=None):
     ap.add_argument("--realesrgan-url", type=str)
     ap.add_argument("--waifu2x-url", type=str)
 
-    # New: background remover models
+    # Background remover models
     ap.add_argument("--bg-only", action="store_true", help="Download background-removal models (MODNet ONNX; unzip if needed) into models/bg")
     ap.add_argument("--bg-pro", action="store_true", help="Also fetch BiRefNet ONNX (~900MB)")
     ap.add_argument("--bg-url", action="append", help="Additional BG model URL(s); repeatable. Zips are extracted; zips deleted.")
     ap.add_argument("--bg-dest", type=str, default="bg", help="Destination subfolder under models/ (default: bg)")
 
+    ap.add_argument("--audio-only", action="store_true", help="Install only the audio.cpp CUDA runtime")
+    ap.add_argument("--upscale-bundle", action="store_true", help="Only the optional open source upscalers")
     args = ap.parse_args(argv)
+    if args.upscale_bundle:
+        return install_upscale_bundle(args)
+    if args.audio_only:
+        try:
+            ensure_audio_cpp()
+        except Exception as exc:
+            log(f"[ERROR] audio.cpp: {exc}")
+            return 1
+        return 0
 
     # If no specific flags, behave like --all
     do_all = args.all or not any([
-        args.describe_only, args.realesrgan_only, args.waifu2x_only, args.lapsrn_only, args.upscayl_only,
+        args.describe_only, args.realesrgan_only, args.waifu2x_only, args.lapsrn_only, args.upscayl_only, args.upscayl_v215_only,
         args.bg_only, args.bg_pro, args.sdcli_only, args.llamacpp_only, args.transitions_only
     ])
+
+    if do_all:
+        try:
+            ensure_audio_cpp()
+        except Exception as exc:
+            log(f"[WARN] audio.cpp: {exc}. Retry with --audio-only or the YuE2 installer.")
 
     if do_all or args.transitions_only:
         try:
@@ -1179,22 +1225,22 @@ def main(argv=None):
         try: pull_qwen3_vl_2b(MODELS)
         except Exception as e: log(f"Qwen error: {e}")
 
-    if do_all or args.realesrgan_only:
+    if args.realesrgan_only:
         pull_realesrgan(args.realesrgan_url)
         try:
             pull_realesr_general_v3()
         except Exception as e:
             log(f"realesr-general extra models error: {e}")
-    if do_all or args.waifu2x_only:
+    if args.waifu2x_only:
         pull_waifu2x(args.waifu2x_url)
 
-    if do_all or args.upscayl_v215_only:
+    if args.upscayl_v215_only:
         pull_upscayl_v215(args.upscayl_v215_url)
 
-    if do_all or args.upscayl_only:
+    if args.upscayl_only:
         pull_upscayl(args.upscayl_url)
 
-    # New: background remover models
+    # Background remover models
     if do_all or args.bg_only or args.bg_pro:
         try:
             # --all should repair/install every bundled external model except Whisper.
@@ -1223,27 +1269,18 @@ def main(argv=None):
     except Exception as __e:
         print("[externals] optional installers error:", __e)
 
-    # Move externals/cache into models (Windows)
-    move_folders_to_models()
-
-    # Former scripts/downloadbg.py is embedded below so scripts/ only needs this one downloader.
-    try:
-        _run_embedded_downloadbg()
-    except Exception as e:
-        print("[externals] embedded downloadbg error:", e)
-
-
-# ---------------------------------------------------------------------------
-# Embedded former scripts/downloadbg.py
-# ---------------------------------------------------------------------------
-# Kept in this file so the installer no longer needs to call a second script.
-# Faster-Whisper medium is still opt-in via the embedded downloadbg --fw-medium
-# behavior; the normal/default run skips Faster-Whisper, same as before.
-_DOWNLOADBG_EMBEDDED_SOURCE = '\n#!/usr/bin/env python3\n\n"""\ndownloadbg.py — v3.10\n- Pre-check destination folders BEFORE any download (prevents re-fetching huge files)\n- Reconciliation FIRST: move scripts/models -> project root models/, then clean\n- Adds --force to re-download even if destination already has the file\n- UltraSharp NCNN (Hugging Face) + SRMD (GitHub) upscaler downloads to models/realesrgan\n- Default = ALL models when no flags passed (except Faster-Whisper)\n- Faster-Whisper "medium" model downloader is opt-in via --fw-medium (downloads to models/faster_whisper/medium)\n"""\nimport argparse, hashlib, os, sys, urllib.request, urllib.error, pathlib, shutil, time, math, zipfile, io\n\nVERSION = "v3.10"\n\n# ------------------------------\n# Model registries\n# ------------------------------\n# NOTE:\n# - Zip-based packages live in MODELS and are referenced by --only / --realsr.\n# - File-based extras (UltraSharp / SRMD / RealESRGAN extras / Faster-Whisper) are handled by dedicated functions below.\n\n# Zip-based packages (downloaded into --dest, optionally extracted)\nMODELS = {\n    # RealSR 2x/4x package (nihui/realsr-ncnn-vulkan) — Windows build\n    # The GitHub release page lists this asset as ~61 MB. \n    "realsr_ncnn_zip": {\n        "filename": "realsr-ncnn-vulkan-20220728-windows.zip",\n        "url": "https://github.com/nihui/realsr-ncnn-vulkan/releases/download/20220728/realsr-ncnn-vulkan-20220728-windows.zip",\n        "sha256": None,          # optional; leave None to skip hash check\n        "size_hint": "≈61 MB",\n        # Extract under models/ so the app can keep everything self-contained.\n        "extract_to": "models/realsr_ncnn_vulkan",\n        # Presence check (best-effort; different zips sometimes vary slightly)\n        "exists_path": [\n            "models/realsr_ncnn_vulkan/realsr-ncnn-vulkan.exe",\n            "models/realsr_ncnn_vulkan/realsr-ncnn-vulkan",\n        ],\n    },\n}\n\n# UltraSharp NCNN model files (Kim2091/UltraSharp on Hugging Face) \nULTRASHARP_BASE = "https://huggingface.co/Kim2091/UltraSharp/resolve/main/NCNN"\nULTRASHARP_FILES = [\n    "4x-UltraSharp-fp16.bin",\n    "4x-UltraSharp-fp16.param",\n    "4x-UltraSharp-fp32.bin",\n    "4x-UltraSharp-fp32.param",\n]\n\n\n# ------------------------------\n# Paths and helpers\n# ------------------------------\n\ndef _get_project_root() -> pathlib.Path:\n    this = pathlib.Path(__file__).resolve()\n    scripts_dir = this.parent\n    return scripts_dir.parent if scripts_dir.name.lower() == "scripts" else scripts_dir\n\nROOT = _get_project_root()\nROOT_MODELS = ROOT / "models"\nROOT_REALESRGAN = ROOT_MODELS / "realesrgan"\nROOT_FWHISPER = ROOT_MODELS / "faster_whisper"\nROOT_FWHISPER_MEDIUM = ROOT_FWHISPER / "medium"\nSCRIPTS_MODELS = pathlib.Path(__file__).resolve().parent / "models"\n\ndef _human(n_bytes: int) -> str:\n    units = ["B","KB","MB","GB","TB"]\n    f = float(n_bytes)\n    for u in units:\n        if f < 1024 or u == units[-1]:\n            return f"{f:,.1f} {u}" if u != "B" else f"{int(f)} {u}"\n        f /= 1024\n\ndef _eta_str(seconds: float) -> str:\n    if not math.isfinite(seconds) or seconds <= 0:\n        return "--:--"\n    m, s = divmod(int(seconds), 60)\n    h, m = divmod(m, 60)\n    return f"{h:d}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"\n\ndef sha256sum(path):\n    h = hashlib.sha256()\n    with open(path, "rb") as f:\n        for chunk in iter(lambda: f.read(1024*1024), b""):\n            h.update(chunk)\n    return h.hexdigest()\n\ndef _build_request(url: str, token: str | None):\n    headers = {\n        "User-Agent": f"downloadbg/{VERSION} (python-urllib)",\n        "Accept": "*/*",\n    }\n    if token and "huggingface.co" in url:\n        headers["Authorization"] = f"Bearer {token.strip()}"\n    return urllib.request.Request(url, headers=headers)\n\ndef _print_progress(prefix: str, downloaded: int, total: int | None, t0: float):\n    width = 100\n    try:\n        width = max(40, min((shutil.get_terminal_size().columns or 80), 140))\n    except Exception:\n        pass\n    elapsed = max(1e-6, time.time() - t0)\n    speed = downloaded / elapsed  # bytes/sec\n    if total:\n        pct = downloaded / total\n        eta = (total - downloaded) / max(1e-6, speed)\n        bar_w = max(10, min(30, width - 60))\n        filled = int(bar_w * pct)\n        bar = "#" * filled + "-" * (bar_w - filled)\n        line = f"{prefix} |{bar}| {pct*100:5.1f}%  { _human(downloaded) } / { _human(total) }  { _human(speed) }/s  ETA { _eta_str(eta) }"\n    else:\n        line = f"{prefix} { _human(downloaded) }  { _human(speed) }/s"\n    sys.stdout.write("\\x1b[2K\\r" + line[:width])\n    sys.stdout.flush()\n\ndef _fetch_single(url, dest_path, expected_sha256=None, token: str | None = None):\n    req = _build_request(url, token)\n    tmp = str(dest_path) + ".part"\n    try:\n        with urllib.request.urlopen(req) as r, open(tmp, "wb") as f:\n            total = r.headers.get("Content-Length")\n            total = int(total) if total is not None else None\n            downloaded = 0\n            t0 = time.time()\n            last = 0.0\n            _print_progress("[dl  ]", 0, total, t0)\n            while True:\n                chunk = r.read(1024 * 1024)  # 1 MB\n                if not chunk:\n                    break\n                f.write(chunk)\n                downloaded += len(chunk)\n                now = time.time()\n                if now - last >= 0.25 or (total and downloaded >= total):\n                    last = now\n                    _print_progress("[dl  ]", downloaded, total, t0)\n            _print_progress("[dl  ]", downloaded, total, t0)\n            sys.stdout.write("\\n"); sys.stdout.flush()\n    except Exception:\n        try:\n            if os.path.exists(tmp):\n                os.remove(tmp)\n        except Exception:\n            pass\n        raise\n\n    os.replace(tmp, dest_path)\n    if expected_sha256:\n        got = sha256sum(dest_path)\n        if got.lower() != expected_sha256.lower():\n            raise RuntimeError(f"SHA256 mismatch for {dest_path.name}: {got} != {expected_sha256}")\n\ndef fetch_with_fallback(url_or_list, dest_path, expected_sha256=None, token: str | None = None):\n    urls = url_or_list if isinstance(url_or_list, (list, tuple)) else [url_or_list]\n    last_err = None\n    for i, url in enumerate(urls, 1):\n        try:\n            print(f"[try ] {dest_path.name}  mirror {i}/{len(urls)}")\n            _fetch_single(url, dest_path, expected_sha256, token=token)\n            return\n        except urllib.error.HTTPError as e:\n            last_err = e\n            print(f"[warn] {dest_path.name} from mirror {i}: HTTP {e.code} {e.reason}")\n            if e.code in (401, 403) and "huggingface.co" in url:\n                print("      Requires HF token and license acceptance. Set HF_TOKEN or pass --hf-token.")\n        except Exception as e:\n            last_err = e\n            print(f"[warn] {dest_path.name} from mirror {i}: {e}")\n    if last_err:\n        raise last_err\n\ndef move_all_to(temp_dest: pathlib.Path, final_root: pathlib.Path) -> int:\n    final_root.mkdir(parents=True, exist_ok=True)\n    try:\n        # Safety: if the temp folder is the same as the final folder, there\'s nothing to move.\n        if temp_dest.resolve() == final_root.resolve():\n            # This prevents accidental deletion when source == destination.\n            return 0\n    except Exception:\n        # If resolve() fails for any reason, continue without the guard (best-effort).\n        pass\n    moved = 0\n    for p in temp_dest.glob("*"):\n        if not p.is_file():\n            continue\n        target = final_root / p.name\n        try:\n            if target.exists():\n                try:\n                    target.unlink()\n                except Exception:\n                    os.chmod(target, 0o666)\n                    target.unlink()\n            shutil.move(str(p), str(target))\n            moved += 1\n        except Exception as e:\n            print(f"[warn] Move failed for {p.name}: {e}")\n    return moved\n\ndef cleanup_model_root_zips() -> int:\n    root = ROOT_MODELS\n    if not root.exists():\n        return 0\n    deleted = 0\n    for z in root.glob("*.zip"):\n        try:\n            z.unlink()\n            deleted += 1\n        except Exception as e:\n            print(f"[warn] Could not delete {z.name}: {e}")\n    return deleted\n\ndef reconcile_scripts_models() -> None:\n    legacy = SCRIPTS_MODELS\n    if not legacy.exists():\n        return\n    ROOT_MODELS.mkdir(parents=True, exist_ok=True)\n\n    for p in list(legacy.glob("*")):\n        try:\n            if p.is_dir():\n                dest = ROOT_MODELS / p.name\n                if not dest.exists():\n                    shutil.move(str(p), str(dest))\n                    print(f"[move] {p} -> {dest}")\n                else:\n                    print(f"[skip] {dest} already present")\n                continue\n            if p.suffix.lower() == ".zip":\n                dest = ROOT_MODELS / p.name\n                if not dest.exists():\n                    shutil.move(str(p), str(dest))\n                    print(f"[move] {p} -> {dest}")\n                else:\n                    print(f"[skip] {dest} already present")\n            else:\n                dest = ROOT_MODELS / p.name\n                if not dest.exists():\n                    shutil.move(str(p), str(dest))\n                    print(f"[move] {p} -> {dest}")\n                else:\n                    print(f"[skip] {dest} already present")\n        except Exception as e:\n            print(f"[warn] Could not reconcile {p}: {e}")\n    try:\n        shutil.rmtree(legacy)\n        print(f"[clean] Deleted folder {legacy}")\n    except Exception as e:\n        print(f"[warn] Could not delete {legacy}: {e}")\n\ndef download_ultrasharp_ncnn(temp_dest: pathlib.Path, token: str | None = None) -> tuple[int,int]:\n    temp_dest.mkdir(parents=True, exist_ok=True)\n    ROOT_REALESRGAN.mkdir(parents=True, exist_ok=True)\n    # If ALL files already exist in final folder, skip\n    all_present = all((ROOT_REALESRGAN / f).exists() for f in ULTRASHARP_FILES)\n    if all_present:\n        print(f"[skip] UltraSharp NCNN already present in {ROOT_REALESRGAN}")\n        return (0,0)\n    downloaded = 0\n    for fname in ULTRASHARP_FILES:\n        final_path = ROOT_REALESRGAN / fname\n        if final_path.exists():\n            print(f"[skip] {fname} already exists in {ROOT_REALESRGAN}")\n            continue\n        out = temp_dest / fname\n        if out.exists():\n            print(f"[skip] {out.name} already exists in {temp_dest}")\n        else:\n            url = f"{ULTRASHARP_BASE}/{fname}?download=true"\n            try:\n                print(f"[get ] {fname} (UltraSharp NCNN)")\n                fetch_with_fallback(url, out, expected_sha256=None, token=token)\n                print(f"[ ok ] Saved to {out}")\n                downloaded += 1\n            except Exception as e:\n                print(f"[fail] {fname}: {e}")\n    moved = move_all_to(temp_dest, ROOT_REALESRGAN)\n    if moved:\n        print(f"[move] UltraSharp -> {ROOT_REALESRGAN} ({moved} file(s))")\n    return (downloaded, moved)\n\ndef download_srmd_models(temp_dest: pathlib.Path) -> tuple[int,int]:\n    temp_dest.mkdir(parents=True, exist_ok=True)\n    ROOT_REALESRGAN.mkdir(parents=True, exist_ok=True)\n    zip_name = "srmd-ncnn-vulkan-master.zip"\n    zip_path = temp_dest / zip_name\n    repo_zip_url = "https://github.com/nihui/srmd-ncnn-vulkan/archive/refs/heads/master.zip"\n    try:\n        print(f"[get ] SRMD models (GitHub archive)")\n        fetch_with_fallback(repo_zip_url, zip_path, expected_sha256=None, token=None)\n        print(f"[ ok ] Saved to {zip_path}")\n    except Exception as e:\n        print(f"[fail] SRMD archive: {e}")\n        return (0,0)\n\n    extracted = 0\n    try:\n        with zipfile.ZipFile(zip_path, \'r\') as zf:\n            members = zf.namelist()\n            sub_prefix = "srmd-ncnn-vulkan-master/models/models-srmd/"\n            select = [m for m in members if m.startswith(sub_prefix) and (m.endswith(".bin") or m.endswith(".param")) and not m.endswith("/") ]\n            if not select:\n                print(f"[warn] SRMD archive: no files found in {sub_prefix}")\n            for m in select:\n                fname = os.path.basename(m)\n                final_path = ROOT_REALESRGAN / fname\n                if final_path.exists():\n                    print(f"[skip] {fname} already exists in {ROOT_REALESRGAN}")\n                    continue\n                data = zf.read(m)\n                out = temp_dest / fname\n                with open(out, "wb") as f:\n                    f.write(data)\n                extracted += 1\n        try:\n            zip_path.unlink()\n        except Exception:\n            pass\n    except Exception as e:\n        print(f"[fail] Extract SRMD archive: {e}")\n        return (0,0)\n\n    moved = move_all_to(temp_dest, ROOT_REALESRGAN)\n    if moved:\n        print(f"[move] SRMD -> {ROOT_REALESRGAN} ({moved} file(s))")\n    return (extracted, moved)\n\n# RealESRGAN extra models (Remacri + RealeSR-general-v3)\nREALESR_REM_BASE = "https://huggingface.co/tumuyan2/realsr-models/resolve/main/models-ESRGAN-Remacri"\nREALESR_GEN_BASE = "https://huggingface.co/tumuyan2/realsr-models/resolve/main/models-RealeSR-general-v3"\n\nREALESR_EXTRA_FILES = {\n    "realesr-remacri_x4.bin": f"{REALESR_REM_BASE}/x4.bin?download=true",\n    "realesr-remacri_x4.param": f"{REALESR_REM_BASE}/x4.param?download=true",\n    "realesr-general-v3_x4.bin": f"{REALESR_GEN_BASE}/x4.bin?download=true",\n    "realesr-general-v3_x4.param": f"{REALESR_GEN_BASE}/x4.param?download=true",\n}\n\ndef download_realesr_extra_models(temp_dest: pathlib.Path, token: str | None = None, force: bool = False) -> tuple[int,int]:\n    """\n    Download extra RealESRGAN NCNN models:\n    - realesr-remacri_x4\n    - realesr-general-v3_x4\n\n    Files are fetched from tumuyan2/realsr-models on HuggingFace\n    into a temporary folder and renamed to the expected NCNN filenames\n    before being moved into models/realesrgan.\n    """\n    temp_dest.mkdir(parents=True, exist_ok=True)\n    ROOT_REALESRGAN.mkdir(parents=True, exist_ok=True)\n\n    downloaded = 0\n    for final_name, url in REALESR_EXTRA_FILES.items():\n        final_path = ROOT_REALESRGAN / final_name\n        if final_path.exists() and not force:\n            print(f"[skip] {final_name} already exists in {ROOT_REALESRGAN}")\n            continue\n        out = temp_dest / final_name\n        if out.exists() and not force:\n            print(f"[skip] {out.name} already exists in {temp_dest}")\n        else:\n            try:\n                print(f"[get ] {final_name} (RealESRGAN extra)")\n                fetch_with_fallback(url, out, expected_sha256=None, token=token)\n                print(f"[ ok ] Saved to {out}")\n                downloaded += 1\n            except Exception as e:\n                print(f"[fail] {final_name}: {e}")\n\n    moved = move_all_to(temp_dest, ROOT_REALESRGAN)\n    if moved:\n        print(f"[move] RealESRGAN extras -> {ROOT_REALESRGAN} ({moved} file(s))")\n    return (downloaded, moved)\n\n\n# Faster-Whisper "medium" model (Systran/faster-whisper-medium)\nFWHISPER_MEDIUM_BASE = "https://huggingface.co/Systran/faster-whisper-medium/resolve/main"\nFWHISPER_MEDIUM_FILES = [\n    "config.json",\n    "model.bin",\n    "tokenizer.json",\n    "vocabulary.txt",\n]\n\ndef download_fasterwhisper_medium(temp_dest: pathlib.Path, token: str | None = None, force: bool = False) -> tuple[int,int]:\n    """\n    Download the Faster-Whisper \'medium\' CTranslate2 model from HuggingFace into\n    models/faster_whisper/medium.\n\n    - Uses temp_dest as temporary holder then moves into ROOT_FWHISPER_MEDIUM.\n    - Skips download if all expected files already exist (unless force=True).\n    """\n    temp_dest.mkdir(parents=True, exist_ok=True)\n    ROOT_FWHISPER_MEDIUM.mkdir(parents=True, exist_ok=True)\n\n    # Skip if all target files already exist in final folder\n    if not force and all((ROOT_FWHISPER_MEDIUM / f).exists() for f in FWHISPER_MEDIUM_FILES):\n        print(f"[skip] Faster-Whisper medium already present in {ROOT_FWHISPER_MEDIUM}")\n        return (0,0)\n\n    downloaded = 0\n    for fname in FWHISPER_MEDIUM_FILES:\n        final_path = ROOT_FWHISPER_MEDIUM / fname\n        if final_path.exists() and not force:\n            print(f"[skip] {fname} already exists in {ROOT_FWHISPER_MEDIUM}")\n            continue\n        out = temp_dest / fname\n        if out.exists() and not force:\n            print(f"[skip] {out.name} already exists in {temp_dest}")\n        else:\n            url = f"{FWHISPER_MEDIUM_BASE}/{fname}?download=true"\n            try:\n                print(f"[get ] {fname} (Faster-Whisper medium)")\n                fetch_with_fallback(url, out, expected_sha256=None, token=token)\n                print(f"[ ok ] Saved to {out}")\n                downloaded += 1\n            except Exception as e:\n                print(f"[fail] {fname}: {e}")\n\n    moved = move_all_to(temp_dest, ROOT_FWHISPER_MEDIUM)\n    if moved:\n        print(f"[move] Faster-Whisper medium -> {ROOT_FWHISPER_MEDIUM} ({moved} file(s))")\n    return (downloaded, moved)\n\n# ------------------------------\n# Main\n# ------------------------------\n\ndef main():\n    import shutil as _shutil\n    ap = argparse.ArgumentParser()\n    ap.add_argument("--dest", default="scripts/_tmp_downloads", help="Temporary download folder for zips/files (safe to delete)")\n    ap.add_argument("--realsr", action="store_true", help="Include RealSR 2x/4x (realsr-ncnn-vulkan) zip")\n    ap.add_argument("--ultrasharp", action="store_true", help="Download UltraSharp NCNN files to models/realesrgan")\n    ap.add_argument("--srmd", action="store_true", help="Download SRMD models (nihui) to models/realesrgan")\n    ap.add_argument("--fw-medium", action="store_true", help="Download Faster-Whisper medium model (≈1.6 GB) to models/faster_whisper/medium")\n    ap.add_argument("--all", action="store_true", help="Download ALL supported models (includes UltraSharp+SRMD+RealESRGAN extras; excludes Faster-Whisper unless --fw-medium)")\n    only_choices = list(MODELS.keys()) if isinstance(globals().get("MODELS"), dict) else None\n    ap.add_argument("--only", nargs="+", choices=only_choices, help="Download only these model keys (space-separated)")\n    ap.add_argument("--hf-token", default=None, help="Hugging Face access token (overrides HF_TOKEN/HUGGINGFACE_TOKEN env vars)")\n    ap.add_argument("--ignore-errors", action="store_true", help="Return success even if some downloads fail")\n    ap.add_argument("--force", action="store_true", help="Re-download files even if they seem present already")\n    args = ap.parse_args()\n\n    print(f"[downloadbg] {VERSION}")\n\n    # 1) Reconcile legacy first so presence checks see the files in their final place\n    reconcile_scripts_models()\n\n    dest = pathlib.Path(args.dest)\n    dest.mkdir(parents=True, exist_ok=True)\n\n    token = args.hf_token or os.getenv("HF_TOKEN") or os.getenv("HUGGINGFACE_TOKEN")\n\n    any_fail = False\n\n    # 2) Determine selection for zip-based tools (e.g., RealSR package)\n    all_keys = list(MODELS.keys())\n    selected_default_all = False\n    if args.only:\n        to_get = args.only\n        reason = "--only"\n    elif args.all or (not args.realsr and not args.ultrasharp and not args.srmd and not args.fw_medium):\n        # Default: all supported downloads when no flags are passed\n        to_get = all_keys\n        reason = "--all(default)"\n        selected_default_all = True\n    else:\n        to_get = []\n        reason = "flags"\n        if args.realsr:\n            to_get.append("realsr_ncnn_zip")\n\n    # Ensure realsr is included when explicitly requested\n    if args.realsr and "realsr_ncnn_zip" not in to_get:\n        to_get.append("realsr_ncnn_zip")\n        reason += "+realsr"\n    for key in to_get:\n        m = MODELS.get(key) if isinstance(MODELS, dict) else None\n        if not m:\n            any_fail = True\n            print(f"[fail] Unknown model key: {key}")\n            continue\n        out = dest / m["filename"]\n\n        # Skip logic (unless --force)\n        if not args.force:\n            # temp dest present\n            if out.exists():\n                print(f"[skip] {out.name} already exists in {dest}")\n                continue            # extracted path present (e.g., RealSR extracted folder)\n            exists_path = m.get("exists_path")\n            if exists_path:\n                candidates = exists_path if isinstance(exists_path, (list, tuple)) else [exists_path]\n                exists_found = False\n                for c in candidates:\n                    if not c:\n                        continue\n                    exists_path_p = (ROOT / c) if not pathlib.Path(c).is_absolute() else pathlib.Path(c)\n                    if exists_path_p.exists():\n                        print(f"[skip] {exists_path_p} already present")\n                        exists_found = True\n                        break\n                if exists_found:\n                    continue\n\n        # If we arrive here, proceed with fetching\n        print(f"[get ] {out.name}  {m[\'size_hint\']}")\n        try:\n            fetch_with_fallback(m["url"], out, m["sha256"], token=token)\n        except Exception as e:\n            any_fail = True\n            print(f"[fail] {out.name}: {e}")\n            continue\n        print(f"[ ok ] Saved to {out}")\n\n        # Unzip & delete, if applicable\n        if m.get("extract_to") and out.suffix.lower() == ".zip":\n            try:\n                target_root = (ROOT / m["extract_to"]) if not pathlib.Path(m["extract_to"]).is_absolute() else pathlib.Path(m["extract_to"])\n                _ = 0\n                with zipfile.ZipFile(out, \'r\') as zf:\n                    members = zf.namelist()\n                    print(f"[unzip] {out.name} -> {target_root.resolve()} ({len(members)} entries)")\n                    zf.extractall(target_root)\n                try:\n                    out.unlink()\n                    print(f"[clean] Deleted zip {out.name} after extraction")\n                except Exception as e:\n                    print(f"[warn] Could not delete zip {out.name}: {e}")\n            except Exception as e:\n                any_fail = True\n                print(f"[fail] Extract {out.name}: {e}")\n\n    # 5) Upscaler extras (UltraSharp + SRMD + RealESRGAN extras)\n    include_ultrasharp = args.ultrasharp or selected_default_all or args.all\n    include_srmd = args.srmd or selected_default_all or args.all\n    include_realesr_extras = selected_default_all or args.all or args.ultrasharp or args.srmd\n    realesr_tmp = pathlib.Path("scripts") / "_tmp_realesrgan"\n    try:\n        if include_ultrasharp:\n            dl, mv = download_ultrasharp_ncnn(realesr_tmp, token=token)\n            if dl == 0 and mv == 0:\n                print("[info] UltraSharp NCNN done (nothing to do)")\n        if include_srmd:\n            ex, mv = download_srmd_models(realesr_tmp)\n            if ex == 0 and mv == 0:\n                print("[info] SRMD models done (nothing to do)")\n        if include_realesr_extras:\n            dl2, mv2 = download_realesr_extra_models(realesr_tmp, token=token, force=args.force)\n            if dl2 == 0 and mv2 == 0:\n                print("[info] RealESRGAN extras (Remacri + RealeSR-general-v3) done (nothing to do)")\n    finally:\n        try:\n            if realesr_tmp.exists():\n                import shutil as _shutil2\n                _shutil2.rmtree(realesr_tmp)\n        except Exception:\n            pass\n\n    # 6) Faster-Whisper medium model\n    include_fw_medium = args.fw_medium\n    fw_tmp = pathlib.Path("scripts") / "_tmp_fasterwhisper"\n    try:\n        if include_fw_medium:\n            dl, mv = download_fasterwhisper_medium(fw_tmp, token=token, force=args.force)\n            if dl == 0 and mv == 0:\n                print("[info] Faster-Whisper medium done (nothing to do)")\n    finally:\n        try:\n            if fw_tmp.exists():\n                import shutil as _shutil3\n                _shutil3.rmtree(fw_tmp)\n        except Exception:\n            pass\n\n    if any_fail and not args.ignore_errors:\n        print("[done] Completed with errors.", file=sys.stderr)\n        return 1\n\n    parts = [str(ROOT_MODELS.resolve()), str(ROOT_REALESRGAN.resolve())]\n    if include_fw_medium:\n        parts.append(str(ROOT_FWHISPER_MEDIUM.resolve()))\n        print("[done] Models ready in " + ", ".join(parts))\n    else:\n        print("[done] Models ready in " + ", ".join(parts) + " (Faster-Whisper skipped; use --fw-medium to download)")\n    return 0\n\nif __name__ == "__main__":\n    sys.exit(main())\n'
+# The embedded supplements belong exclusively to --upscale-bundle.
+_DOWNLOADBG_EMBEDDED_SOURCE = '\n#!/usr/bin/env python3\n\n"""\ndownloadbg.py — v3.10\n- Pre-check destination folders BEFORE any download (prevents re-fetching huge files)\n- Reconciliation FIRST: move scripts/models -> project root models/, then clean\n- Adds --force to re-download even if destination already has the file\n- UltraSharp NCNN (Hugging Face) + SRMD (GitHub) upscaler downloads to models/realesrgan\n- Default = ALL models when no flags passed (except Faster-Whisper)\n- Faster-Whisper "medium" model downloader is opt-in via --fw-medium (downloads to models/faster_whisper/medium)\n"""\nimport argparse, hashlib, os, sys, urllib.request, urllib.error, pathlib, shutil, time, math, zipfile, io\n\nVERSION = "v3.10"\n\n# ------------------------------\n# Model registries\n# ------------------------------\n# NOTE:\n# - Zip-based packages live in MODELS and are referenced by --only / --realsr.\n# - File-based extras (UltraSharp / SRMD / RealESRGAN extras / Faster-Whisper) are handled by dedicated functions below.\n\n# Zip-based packages (downloaded into --dest, optionally extracted)\nMODELS = {\n    # RealSR 2x/4x package (nihui/realsr-ncnn-vulkan) — Windows build\n    # The GitHub release page lists this asset as ~61 MB. \n    "realsr_ncnn_zip": {\n        "filename": "realsr-ncnn-vulkan-20220728-windows.zip",\n        "url": "https://github.com/nihui/realsr-ncnn-vulkan/releases/download/20220728/realsr-ncnn-vulkan-20220728-windows.zip",\n        "sha256": None,          # optional; leave None to skip hash check\n        "size_hint": "≈61 MB",\n        # Extract under models/ so the app can keep everything self-contained.\n        "extract_to": "models/realsr_ncnn_vulkan",\n        # Presence check (best-effort; different zips sometimes vary slightly)\n        "exists_path": [\n            "models/realsr_ncnn_vulkan/realsr-ncnn-vulkan.exe",\n            "models/realsr_ncnn_vulkan/realsr-ncnn-vulkan",\n        ],\n    },\n}\n\n# UltraSharp NCNN model files (Kim2091/UltraSharp on Hugging Face) \nULTRASHARP_BASE = "https://huggingface.co/Kim2091/UltraSharp/resolve/main/NCNN"\nULTRASHARP_FILES = [\n    "4x-UltraSharp-fp16.bin",\n    "4x-UltraSharp-fp16.param",\n    "4x-UltraSharp-fp32.bin",\n    "4x-UltraSharp-fp32.param",\n]\n\n\n# ------------------------------\n# Paths and helpers\n# ------------------------------\n\ndef _get_project_root() -> pathlib.Path:\n    this = pathlib.Path(__file__).resolve()\n    scripts_dir = this.parent\n    return scripts_dir.parent if scripts_dir.name.lower() == "scripts" else scripts_dir\n\nROOT = _get_project_root()\nROOT_MODELS = ROOT / "models"\nROOT_REALESRGAN = ROOT_MODELS / "realesrgan"\nROOT_FWHISPER = ROOT_MODELS / "faster_whisper"\nROOT_FWHISPER_MEDIUM = ROOT_FWHISPER / "medium"\nSCRIPTS_MODELS = pathlib.Path(__file__).resolve().parent / "models"\n\ndef _human(n_bytes: int) -> str:\n    units = ["B","KB","MB","GB","TB"]\n    f = float(n_bytes)\n    for u in units:\n        if f < 1024 or u == units[-1]:\n            return f"{f:,.1f} {u}" if u != "B" else f"{int(f)} {u}"\n        f /= 1024\n\ndef _eta_str(seconds: float) -> str:\n    if not math.isfinite(seconds) or seconds <= 0:\n        return "--:--"\n    m, s = divmod(int(seconds), 60)\n    h, m = divmod(m, 60)\n    return f"{h:d}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"\n\ndef sha256sum(path):\n    h = hashlib.sha256()\n    with open(path, "rb") as f:\n        for chunk in iter(lambda: f.read(1024*1024), b""):\n            h.update(chunk)\n    return h.hexdigest()\n\ndef _build_request(url: str, token: str | None):\n    headers = {\n        "User-Agent": f"downloadbg/{VERSION} (python-urllib)",\n        "Accept": "*/*",\n    }\n    if token and "huggingface.co" in url:\n        headers["Authorization"] = f"Bearer {token.strip()}"\n    return urllib.request.Request(url, headers=headers)\n\ndef _print_progress(prefix: str, downloaded: int, total: int | None, t0: float):\n    width = 100\n    try:\n        width = max(40, min((shutil.get_terminal_size().columns or 80), 140))\n    except Exception:\n        pass\n    elapsed = max(1e-6, time.time() - t0)\n    speed = downloaded / elapsed  # bytes/sec\n    if total:\n        pct = downloaded / total\n        eta = (total - downloaded) / max(1e-6, speed)\n        bar_w = max(10, min(30, width - 60))\n        filled = int(bar_w * pct)\n        bar = "#" * filled + "-" * (bar_w - filled)\n        line = f"{prefix} |{bar}| {pct*100:5.1f}%  { _human(downloaded) } / { _human(total) }  { _human(speed) }/s  ETA { _eta_str(eta) }"\n    else:\n        line = f"{prefix} { _human(downloaded) }  { _human(speed) }/s"\n    sys.stdout.write("\\x1b[2K\\r" + line[:width])\n    sys.stdout.flush()\n\ndef _fetch_single(url, dest_path, expected_sha256=None, token: str | None = None):\n    req = _build_request(url, token)\n    tmp = str(dest_path) + ".part"\n    try:\n        with urllib.request.urlopen(req) as r, open(tmp, "wb") as f:\n            total = r.headers.get("Content-Length")\n            total = int(total) if total is not None else None\n            downloaded = 0\n            t0 = time.time()\n            last = 0.0\n            _print_progress("[dl  ]", 0, total, t0)\n            while True:\n                chunk = r.read(1024 * 1024)  # 1 MB\n                if not chunk:\n                    break\n                f.write(chunk)\n                downloaded += len(chunk)\n                now = time.time()\n                if now - last >= 0.25 or (total and downloaded >= total):\n                    last = now\n                    _print_progress("[dl  ]", downloaded, total, t0)\n            _print_progress("[dl  ]", downloaded, total, t0)\n            sys.stdout.write("\\n"); sys.stdout.flush()\n    except Exception:\n        try:\n            if os.path.exists(tmp):\n                os.remove(tmp)\n        except Exception:\n            pass\n        raise\n\n    os.replace(tmp, dest_path)\n    if expected_sha256:\n        got = sha256sum(dest_path)\n        if got.lower() != expected_sha256.lower():\n            raise RuntimeError(f"SHA256 mismatch for {dest_path.name}: {got} != {expected_sha256}")\n\ndef fetch_with_fallback(url_or_list, dest_path, expected_sha256=None, token: str | None = None):\n    urls = url_or_list if isinstance(url_or_list, (list, tuple)) else [url_or_list]\n    last_err = None\n    for i, url in enumerate(urls, 1):\n        try:\n            print(f"[try ] {dest_path.name}  mirror {i}/{len(urls)}")\n            _fetch_single(url, dest_path, expected_sha256, token=token)\n            return\n        except urllib.error.HTTPError as e:\n            last_err = e\n            print(f"[warn] {dest_path.name} from mirror {i}: HTTP {e.code} {e.reason}")\n            if e.code in (401, 403) and "huggingface.co" in url:\n                print("      Requires HF token and license acceptance. Set HF_TOKEN or pass --hf-token.")\n        except Exception as e:\n            last_err = e\n            print(f"[warn] {dest_path.name} from mirror {i}: {e}")\n    if last_err:\n        raise last_err\n\ndef move_all_to(temp_dest: pathlib.Path, final_root: pathlib.Path) -> int:\n    final_root.mkdir(parents=True, exist_ok=True)\n    try:\n        # Safety: if the temp folder is the same as the final folder, there\'s nothing to move.\n        if temp_dest.resolve() == final_root.resolve():\n            # This prevents accidental deletion when source == destination.\n            return 0\n    except Exception:\n        # If resolve() fails for any reason, continue without the guard (best-effort).\n        pass\n    moved = 0\n    for p in temp_dest.glob("*"):\n        if not p.is_file():\n            continue\n        target = final_root / p.name\n        try:\n            if target.exists():\n                try:\n                    target.unlink()\n                except Exception:\n                    os.chmod(target, 0o666)\n                    target.unlink()\n            shutil.move(str(p), str(target))\n            moved += 1\n        except Exception as e:\n            print(f"[warn] Move failed for {p.name}: {e}")\n    return moved\n\ndef cleanup_model_root_zips() -> int:\n    root = ROOT_MODELS\n    if not root.exists():\n        return 0\n    deleted = 0\n    for z in root.glob("*.zip"):\n        try:\n            z.unlink()\n            deleted += 1\n        except Exception as e:\n            print(f"[warn] Could not delete {z.name}: {e}")\n    return deleted\n\ndef reconcile_scripts_models() -> None:\n    legacy = SCRIPTS_MODELS\n    if not legacy.exists():\n        return\n    ROOT_MODELS.mkdir(parents=True, exist_ok=True)\n\n    for p in list(legacy.glob("*")):\n        try:\n            if p.is_dir():\n                dest = ROOT_MODELS / p.name\n                if not dest.exists():\n                    shutil.move(str(p), str(dest))\n                    print(f"[move] {p} -> {dest}")\n                else:\n                    print(f"[skip] {dest} already present")\n                continue\n            if p.suffix.lower() == ".zip":\n                dest = ROOT_MODELS / p.name\n                if not dest.exists():\n                    shutil.move(str(p), str(dest))\n                    print(f"[move] {p} -> {dest}")\n                else:\n                    print(f"[skip] {dest} already present")\n            else:\n                dest = ROOT_MODELS / p.name\n                if not dest.exists():\n                    shutil.move(str(p), str(dest))\n                    print(f"[move] {p} -> {dest}")\n                else:\n                    print(f"[skip] {dest} already present")\n        except Exception as e:\n            print(f"[warn] Could not reconcile {p}: {e}")\n    try:\n        shutil.rmtree(legacy)\n        print(f"[clean] Deleted folder {legacy}")\n    except Exception as e:\n        print(f"[warn] Could not delete {legacy}: {e}")\n\ndef download_ultrasharp_ncnn(temp_dest: pathlib.Path, token: str | None = None) -> tuple[int,int]:\n    temp_dest.mkdir(parents=True, exist_ok=True)\n    ROOT_REALESRGAN.mkdir(parents=True, exist_ok=True)\n    # If ALL files already exist in final folder, skip\n    all_present = all((ROOT_REALESRGAN / f).exists() for f in ULTRASHARP_FILES)\n    if all_present:\n        print(f"[skip] UltraSharp NCNN already present in {ROOT_REALESRGAN}")\n        return (0,0)\n    downloaded = 0\n    for fname in ULTRASHARP_FILES:\n        final_path = ROOT_REALESRGAN / fname\n        if final_path.exists():\n            print(f"[skip] {fname} already exists in {ROOT_REALESRGAN}")\n            continue\n        out = temp_dest / fname\n        if out.exists():\n            print(f"[skip] {out.name} already exists in {temp_dest}")\n        else:\n            url = f"{ULTRASHARP_BASE}/{fname}?download=true"\n            try:\n                print(f"[get ] {fname} (UltraSharp NCNN)")\n                fetch_with_fallback(url, out, expected_sha256=None, token=token)\n                print(f"[ ok ] Saved to {out}")\n                downloaded += 1\n            except Exception as e:\n                print(f"[fail] {fname}: {e}")\n    moved = move_all_to(temp_dest, ROOT_REALESRGAN)\n    if moved:\n        print(f"[move] UltraSharp -> {ROOT_REALESRGAN} ({moved} file(s))")\n    return (downloaded, moved)\n\ndef download_srmd_models(temp_dest: pathlib.Path) -> tuple[int,int]:\n    temp_dest.mkdir(parents=True, exist_ok=True)\n    ROOT_REALESRGAN.mkdir(parents=True, exist_ok=True)\n    zip_name = "srmd-ncnn-vulkan-master.zip"\n    zip_path = temp_dest / zip_name\n    repo_zip_url = "https://github.com/nihui/srmd-ncnn-vulkan/archive/refs/heads/master.zip"\n    try:\n        print(f"[get ] SRMD models (GitHub archive)")\n        fetch_with_fallback(repo_zip_url, zip_path, expected_sha256=None, token=None)\n        print(f"[ ok ] Saved to {zip_path}")\n    except Exception as e:\n        print(f"[fail] SRMD archive: {e}")\n        return (0,0)\n\n    extracted = 0\n    try:\n        with zipfile.ZipFile(zip_path, \'r\') as zf:\n            members = zf.namelist()\n            sub_prefix = "srmd-ncnn-vulkan-master/models/models-srmd/"\n            select = [m for m in members if m.startswith(sub_prefix) and (m.endswith(".bin") or m.endswith(".param")) and not m.endswith("/") ]\n            if not select:\n                print(f"[warn] SRMD archive: no files found in {sub_prefix}")\n            for m in select:\n                fname = os.path.basename(m)\n                final_path = ROOT_REALESRGAN / fname\n                if final_path.exists():\n                    print(f"[skip] {fname} already exists in {ROOT_REALESRGAN}")\n                    continue\n                data = zf.read(m)\n                out = temp_dest / fname\n                with open(out, "wb") as f:\n                    f.write(data)\n                extracted += 1\n        try:\n            zip_path.unlink()\n        except Exception:\n            pass\n    except Exception as e:\n        print(f"[fail] Extract SRMD archive: {e}")\n        return (0,0)\n\n    moved = move_all_to(temp_dest, ROOT_REALESRGAN)\n    if moved:\n        print(f"[move] SRMD -> {ROOT_REALESRGAN} ({moved} file(s))")\n    return (extracted, moved)\n\n# RealESRGAN extra models (Remacri + RealeSR-general-v3)\nREALESR_REM_BASE = "https://huggingface.co/tumuyan2/realsr-models/resolve/main/models-ESRGAN-Remacri"\nREALESR_GEN_BASE = "https://huggingface.co/tumuyan2/realsr-models/resolve/main/models-RealeSR-general-v3"\n\nREALESR_EXTRA_FILES = {\n    "realesr-remacri_x4.bin": f"{REALESR_REM_BASE}/x4.bin?download=true",\n    "realesr-remacri_x4.param": f"{REALESR_REM_BASE}/x4.param?download=true",\n    "realesr-general-v3_x4.bin": f"{REALESR_GEN_BASE}/x4.bin?download=true",\n    "realesr-general-v3_x4.param": f"{REALESR_GEN_BASE}/x4.param?download=true",\n}\n\ndef download_realesr_extra_models(temp_dest: pathlib.Path, token: str | None = None, force: bool = False) -> tuple[int,int]:\n    """\n    Download extra RealESRGAN NCNN models:\n    - realesr-remacri_x4\n    - realesr-general-v3_x4\n\n    Files are fetched from tumuyan2/realsr-models on HuggingFace\n    into a temporary folder and renamed to the expected NCNN filenames\n    before being moved into models/realesrgan.\n    """\n    temp_dest.mkdir(parents=True, exist_ok=True)\n    ROOT_REALESRGAN.mkdir(parents=True, exist_ok=True)\n\n    downloaded = 0\n    for final_name, url in REALESR_EXTRA_FILES.items():\n        final_path = ROOT_REALESRGAN / final_name\n        if final_path.exists() and not force:\n            print(f"[skip] {final_name} already exists in {ROOT_REALESRGAN}")\n            continue\n        out = temp_dest / final_name\n        if out.exists() and not force:\n            print(f"[skip] {out.name} already exists in {temp_dest}")\n        else:\n            try:\n                print(f"[get ] {final_name} (RealESRGAN extra)")\n                fetch_with_fallback(url, out, expected_sha256=None, token=token)\n                print(f"[ ok ] Saved to {out}")\n                downloaded += 1\n            except Exception as e:\n                print(f"[fail] {final_name}: {e}")\n\n    moved = move_all_to(temp_dest, ROOT_REALESRGAN)\n    if moved:\n        print(f"[move] RealESRGAN extras -> {ROOT_REALESRGAN} ({moved} file(s))")\n    return (downloaded, moved)\n\n\n# Faster-Whisper "medium" model (Systran/faster-whisper-medium)\nFWHISPER_MEDIUM_BASE = "https://huggingface.co/Systran/faster-whisper-medium/resolve/main"\nFWHISPER_MEDIUM_FILES = [\n    "config.json",\n    "model.bin",\n    "tokenizer.json",\n    "vocabulary.txt",\n]\n\ndef download_fasterwhisper_medium(temp_dest: pathlib.Path, token: str | None = None, force: bool = False) -> tuple[int,int]:\n    """\n    Download the Faster-Whisper \'medium\' CTranslate2 model from HuggingFace into\n    models/faster_whisper/medium.\n\n    - Uses temp_dest as temporary holder then moves into ROOT_FWHISPER_MEDIUM.\n    - Skips download if all expected files already exist (unless force=True).\n    """\n    temp_dest.mkdir(parents=True, exist_ok=True)\n    ROOT_FWHISPER_MEDIUM.mkdir(parents=True, exist_ok=True)\n\n    # Skip if all target files already exist in final folder\n    if not force and all((ROOT_FWHISPER_MEDIUM / f).exists() for f in FWHISPER_MEDIUM_FILES):\n        print(f"[skip] Faster-Whisper medium already present in {ROOT_FWHISPER_MEDIUM}")\n        return (0,0)\n\n    downloaded = 0\n    for fname in FWHISPER_MEDIUM_FILES:\n        final_path = ROOT_FWHISPER_MEDIUM / fname\n        if final_path.exists() and not force:\n            print(f"[skip] {fname} already exists in {ROOT_FWHISPER_MEDIUM}")\n            continue\n        out = temp_dest / fname\n        if out.exists() and not force:\n            print(f"[skip] {out.name} already exists in {temp_dest}")\n        else:\n            url = f"{FWHISPER_MEDIUM_BASE}/{fname}?download=true"\n            try:\n                print(f"[get ] {fname} (Faster-Whisper medium)")\n                fetch_with_fallback(url, out, expected_sha256=None, token=token)\n                print(f"[ ok ] Saved to {out}")\n                downloaded += 1\n            except Exception as e:\n                print(f"[fail] {fname}: {e}")\n\n    moved = move_all_to(temp_dest, ROOT_FWHISPER_MEDIUM)\n    if moved:\n        print(f"[move] Faster-Whisper medium -> {ROOT_FWHISPER_MEDIUM} ({moved} file(s))")\n    return (downloaded, moved)\n\n# ------------------------------\n# Main\n# ------------------------------\n\ndef main():\n    import shutil as _shutil\n    ap = argparse.ArgumentParser()\n    ap.add_argument("--dest", default="scripts/_tmp_downloads", help="Temporary download folder for zips/files (safe to delete)")\n    ap.add_argument("--realsr", action="store_true", help="Include RealSR 2x/4x (realsr-ncnn-vulkan) zip")\n    ap.add_argument("--ultrasharp", action="store_true", help="Download UltraSharp NCNN files to models/realesrgan")\n    ap.add_argument("--srmd", action="store_true", help="Download SRMD models (nihui) to models/realesrgan")\n    ap.add_argument("--fw-medium", action="store_true", help="Download Faster-Whisper medium model (≈1.6 GB) to models/faster_whisper/medium")\n    ap.add_argument("--all", action="store_true", help="Download ALL supported models (includes UltraSharp+SRMD+RealESRGAN extras; excludes Faster-Whisper unless --fw-medium)")\n    only_choices = list(MODELS.keys()) if isinstance(globals().get("MODELS"), dict) else None\n    ap.add_argument("--only", nargs="+", choices=only_choices, help="Download only these model keys (space-separated)")\n    ap.add_argument("--hf-token", default=None, help="Hugging Face access token (overrides HF_TOKEN/HUGGINGFACE_TOKEN env vars)")\n    ap.add_argument("--ignore-errors", action="store_true", help="Return success even if some downloads fail")\n    ap.add_argument("--force", action="store_true", help="Re-download files even if they seem present already")\n    args = ap.parse_args()\n\n    print(f"[downloadbg] {VERSION}")\n\n    # An optional model install must not move or delete unrelated user files.\n\n    dest = pathlib.Path(args.dest)\n    dest.mkdir(parents=True, exist_ok=True)\n\n    token = args.hf_token or os.getenv("HF_TOKEN") or os.getenv("HUGGINGFACE_TOKEN")\n\n    any_fail = False\n\n    # 2) Determine selection for zip-based tools (e.g., RealSR package)\n    all_keys = list(MODELS.keys())\n    selected_default_all = False\n    if args.only:\n        to_get = args.only\n        reason = "--only"\n    elif args.all or (not args.realsr and not args.ultrasharp and not args.srmd and not args.fw_medium):\n        # Default: all supported downloads when no flags are passed\n        to_get = all_keys\n        reason = "--all(default)"\n        selected_default_all = True\n    else:\n        to_get = []\n        reason = "flags"\n        if args.realsr:\n            to_get.append("realsr_ncnn_zip")\n\n    # Ensure realsr is included when explicitly requested\n    if args.realsr and "realsr_ncnn_zip" not in to_get:\n        to_get.append("realsr_ncnn_zip")\n        reason += "+realsr"\n    for key in to_get:\n        m = MODELS.get(key) if isinstance(MODELS, dict) else None\n        if not m:\n            any_fail = True\n            print(f"[fail] Unknown model key: {key}")\n            continue\n        out = dest / m["filename"]\n\n        # Skip logic (unless --force)\n        if not args.force:\n            # temp dest present\n            if out.exists():\n                print(f"[skip] {out.name} already exists in {dest}")\n                continue            # extracted path present (e.g., RealSR extracted folder)\n            exists_path = m.get("exists_path")\n            if exists_path:\n                candidates = exists_path if isinstance(exists_path, (list, tuple)) else [exists_path]\n                exists_found = False\n                for c in candidates:\n                    if not c:\n                        continue\n                    exists_path_p = (ROOT / c) if not pathlib.Path(c).is_absolute() else pathlib.Path(c)\n                    if exists_path_p.exists():\n                        print(f"[skip] {exists_path_p} already present")\n                        exists_found = True\n                        break\n                if exists_found:\n                    continue\n\n        # If we arrive here, proceed with fetching\n        print(f"[get ] {out.name}  {m[\'size_hint\']}")\n        try:\n            fetch_with_fallback(m["url"], out, m["sha256"], token=token)\n        except Exception as e:\n            any_fail = True\n            print(f"[fail] {out.name}: {e}")\n            continue\n        print(f"[ ok ] Saved to {out}")\n\n        # Unzip & delete, if applicable\n        if m.get("extract_to") and out.suffix.lower() == ".zip":\n            try:\n                target_root = (ROOT / m["extract_to"]) if not pathlib.Path(m["extract_to"]).is_absolute() else pathlib.Path(m["extract_to"])\n                _ = 0\n                with zipfile.ZipFile(out, \'r\') as zf:\n                    members = zf.namelist()\n                    print(f"[unzip] {out.name} -> {target_root.resolve()} ({len(members)} entries)")\n                    zf.extractall(target_root)\n                try:\n                    out.unlink()\n                    print(f"[clean] Deleted zip {out.name} after extraction")\n                except Exception as e:\n                    print(f"[warn] Could not delete zip {out.name}: {e}")\n            except Exception as e:\n                any_fail = True\n                print(f"[fail] Extract {out.name}: {e}")\n\n    # 5) Upscaler extras (UltraSharp + SRMD + RealESRGAN extras)\n    include_ultrasharp = args.ultrasharp or selected_default_all or args.all\n    include_srmd = args.srmd or selected_default_all or args.all\n    include_realesr_extras = selected_default_all or args.all or args.ultrasharp or args.srmd\n    realesr_tmp = dest / "_tmp_realesrgan"\n    try:\n        if include_ultrasharp:\n            dl, mv = download_ultrasharp_ncnn(realesr_tmp, token=token)\n            if dl == 0 and mv == 0:\n                print("[info] UltraSharp NCNN done (nothing to do)")\n        if include_srmd:\n            ex, mv = download_srmd_models(realesr_tmp)\n            if ex == 0 and mv == 0:\n                print("[info] SRMD models done (nothing to do)")\n        if include_realesr_extras:\n            dl2, mv2 = download_realesr_extra_models(realesr_tmp, token=token, force=args.force)\n            if dl2 == 0 and mv2 == 0:\n                print("[info] RealESRGAN extras (Remacri + RealeSR-general-v3) done (nothing to do)")\n    finally:\n        try:\n            if realesr_tmp.exists():\n                import shutil as _shutil2\n                _shutil2.rmtree(realesr_tmp)\n        except Exception:\n            pass\n\n    # 6) Faster-Whisper medium model\n    include_fw_medium = args.fw_medium\n    fw_tmp = dest / "_tmp_fasterwhisper"\n    try:\n        if include_fw_medium:\n            dl, mv = download_fasterwhisper_medium(fw_tmp, token=token, force=args.force)\n            if dl == 0 and mv == 0:\n                print("[info] Faster-Whisper medium done (nothing to do)")\n    finally:\n        try:\n            if fw_tmp.exists():\n                import shutil as _shutil3\n                _shutil3.rmtree(fw_tmp)\n        except Exception:\n            pass\n\n    if any_fail and not args.ignore_errors:\n        print("[done] Completed with errors.", file=sys.stderr)\n        return 1\n\n    parts = [str(ROOT_MODELS.resolve()), str(ROOT_REALESRGAN.resolve())]\n    if include_fw_medium:\n        parts.append(str(ROOT_FWHISPER_MEDIUM.resolve()))\n        print("[done] Models ready in " + ", ".join(parts))\n    else:\n        print("[done] Models ready in " + ", ".join(parts) + " (Faster-Whisper skipped; use --fw-medium to download)")\n    return 0\n\nif __name__ == "__main__":\n    sys.exit(main())\n'
 
 def _run_embedded_downloadbg() -> int:
     import sys as _sys
+    failures = []
+    def report(*parts, **kwargs):
+        print(*parts, **kwargs)
+        if parts and str(parts[0]).startswith(("[fail]", "[warn] SRMD archive:")):
+            failures.append(str(parts[0]))
     _ns = {
+        "print": report,
         "__name__": "_framevision_embedded_downloadbg",
         "__file__": __file__,
         "__package__": None,
@@ -1257,9 +1294,11 @@ def _run_embedded_downloadbg() -> int:
     try:
         # Download remaining upscaler packs/extras by default, but keep Whisper opt-in only.
         # Embedded downloadbg.py treats no extra args as all supported downloads except Faster-Whisper.
-        _sys.argv = [str(__file__)]
-        rc = _main()
-        return int(rc or 0)
+        import tempfile
+        with tempfile.TemporaryDirectory(dir=CACHE, prefix="upscale-") as work:
+            _sys.argv = [str(__file__), "--dest", work]
+            rc = _main()
+        return int(rc or bool(failures))
     finally:
         _sys.argv = _old_argv
 
