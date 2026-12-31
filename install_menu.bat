@@ -1,5 +1,8 @@
 @echo off
 setlocal EnableExtensions
+set "FV_JOB="
+if /i "%~1"=="--gui-core" set "FV_JOB=core"
+if /i "%~1"=="--gui-cuda" set "FV_JOB=cuda"
 set "ROOT=%~dp0"
 set "FV_INSTALL_ROOT=%ROOT%"
 cd /d "%ROOT%"
@@ -8,7 +11,7 @@ set "FV_INSTALL_LOG=%ROOT%logs\install.log"
 >>"%FV_INSTALL_LOG%" echo ===== Installer entered %DATE% %TIME% =====
 if errorlevel 1 (
   echo ERROR: Cannot write install log: "%FV_INSTALL_LOG%"
-  pause
+  if not defined FV_JOB pause
   exit /b 1
 )
 >>"%FV_INSTALL_LOG%" echo Root: "%ROOT%"
@@ -16,6 +19,25 @@ set "PIP_LOG=%FV_INSTALL_LOG%"
 set "PYTHONUNBUFFERED=1"
 if /I "%~1"=="--full-upgrade" set "FV_FULL_UPGRADE=1"
 
+if defined FV_JOB goto menu
+if defined FV_FULL_UPGRADE goto menu
+if /I "%~1"=="--console" goto menu
+if not exist "scripts\installer_gui.py" goto menu
+set "FV_GUI=environments\installer\Scripts\python.exe"
+if exist "%FV_GUI%" (
+  "%FV_GUI%" -c "from PySide6 import QtWidgets" >nul 2>nul
+  if not errorlevel 1 goto launch_gui
+)
+echo Preparing the FrameVision setup window for first use...
+call :ensure_python || goto gui_fallback
+%PYTHON% -m venv environments\installer || goto gui_fallback
+"%FV_GUI%" -m pip install --only-binary=:all: PySide6-Essentials==6.7.2 || goto gui_fallback
+:launch_gui
+"%FV_GUI%" -u scripts\installer_gui.py
+if not errorlevel 1 exit /b 0
+:gui_fallback
+echo Graphical setup unavailable. Opening the original console installer.
+pause
 goto menu
 
 :logged_externals
@@ -70,6 +92,18 @@ set "PURPLE=%ESC%[38;5;141m"
 set "TEAL=%ESC%[38;5;37m"
 set "LIME=%ESC%[38;5;154m"
 
+if defined FV_JOB (
+  if not exist framevision_run.py (echo Missing required file: framevision_run.py & goto pip_fail)
+  if not exist requirements-core.txt (echo Missing required file: requirements-core.txt & goto pip_fail)
+  if not exist scripts\download_externals.py (echo Missing required file: scripts\download_externals.py & goto pip_fail)
+  if "%FV_JOB%"=="cuda" (
+    if not exist requirements-gpu.txt (echo Missing required file: requirements-gpu.txt & goto pip_fail)
+    if not exist presets\extra_env\release_upgrade.py (echo Missing required file: presets\extra_env\release_upgrade.py & goto pip_fail)
+    if not exist runtime\sdcli_tools.py (echo Missing required file: runtime\sdcli_tools.py & goto pip_fail)
+    goto cuda
+  )
+  goto core
+)
 if defined FV_FULL_UPGRADE (
   set "FV_FULL_UPGRADE="
   >>"%FV_INSTALL_LOG%" echo Automatic option 3 selected for v2.6 upgrade.
@@ -369,6 +403,7 @@ if exist ".venv\Scripts\python.exe" (
 rem If the folder exists already, leave it alone. This avoids repair/reset
 rem failing because Python tries to recreate an existing/locked environment.
 if exist ".venv" (
+  if defined FV_JOB (echo Incomplete .venv - missing Scripts\python.exe & exit /b 1)
   echo .venv folder already exists; skipping venv creation.
   exit /b 0
 )
@@ -385,16 +420,16 @@ exit /b 1
 
 :pip_upgrade
 if exist ".venv\Scripts\python.exe" call ".venv\Scripts\python.exe" -m pip install --upgrade pip
-if exist ".venv\Scripts\python.exe" call ".venv\Scripts\python.exe" -m pip install --prefer-binary pygame==2.6.* || goto pip_fail
-if exist ".venv\Scripts\python.exe" call ".venv\Scripts\python.exe" -m pip install --prefer-binary pymunk==6.10.* || goto pip_fail
+if exist ".venv\Scripts\python.exe" call ".venv\Scripts\python.exe" -m pip install --prefer-binary pygame==2.6.* || exit /b 1
+if exist ".venv\Scripts\python.exe" call ".venv\Scripts\python.exe" -m pip install --prefer-binary pymunk==6.10.* || exit /b 1
 rem if exist ".venv\Scripts\python.exe" call ".venv\Scripts\python.exe" -m pip install --no-cache-dir --upgrade mutagen
 REM --- Audio engine (for realtime mixing/crossfade) ---
-if exist ".venv\Scripts\python.exe" call ".venv\Scripts\python.exe" -m pip install --prefer-binary --no-cache-dir --upgrade miniaudio || goto pip_fail
+if exist ".venv\Scripts\python.exe" call ".venv\Scripts\python.exe" -m pip install --prefer-binary --no-cache-dir --upgrade miniaudio || exit /b 1
 REM --- Qt/graph/MPV bindings ---
-if exist ".venv\Scripts\python.exe" call ".venv\Scripts\python.exe" -m pip install --prefer-binary "PyQt5==5.15.*" || goto pip_fail
-if exist ".venv\Scripts\python.exe" call ".venv\Scripts\python.exe" -m pip install --prefer-binary "pyqtgraph>=0.13,<1.0" || goto pip_fail
-if exist ".venv\Scripts\python.exe" call ".venv\Scripts\python.exe" -m pip install --prefer-binary "python-mpv>=1.0.6" || goto pip_fail
-if exist ".venv\Scripts\python.exe" call ".venv\Scripts\python.exe" -m pip install --prefer-binary "PyQtWebEngine==5.15.*" || goto pip_fail
+if exist ".venv\Scripts\python.exe" call ".venv\Scripts\python.exe" -m pip install --prefer-binary "PyQt5==5.15.*" || exit /b 1
+if exist ".venv\Scripts\python.exe" call ".venv\Scripts\python.exe" -m pip install --prefer-binary "pyqtgraph>=0.13,<1.0" || exit /b 1
+if exist ".venv\Scripts\python.exe" call ".venv\Scripts\python.exe" -m pip install --prefer-binary "python-mpv>=1.0.6" || exit /b 1
+if exist ".venv\Scripts\python.exe" call ".venv\Scripts\python.exe" -m pip install --prefer-binary "PyQtWebEngine==5.15.*" || exit /b 1
 
 rem ignore failures
 exit /b 0
@@ -1506,9 +1541,15 @@ exit /b 0
 
 :core
 >>"%FV_INSTALL_LOG%" echo [%DATE% %TIME%] core
-call :ensure_python || (echo.& echo %BRIGHT_RED%Python setup failed.%RST%& pause & goto menu)
-call :ensure_venv   || (echo.& echo %BRIGHT_RED%Venv creation failed.%RST%& pause & goto menu)
-call :ensure_git   || (echo.& echo %BRIGHT_RED%Git setup failed.%RST%& pause & goto menu)
+if defined FV_JOB echo FVSTEP 1 7 Checking Python and portable downloader
+call :ensure_python || (echo.& echo %BRIGHT_RED%Python setup failed.%RST%& if defined FV_JOB exit /b 1
+ pause & goto menu)
+if defined FV_JOB echo FVSTEP 2 7 Preparing the application environment
+call :ensure_venv   || (echo.& echo %BRIGHT_RED%Venv creation failed.%RST%& if defined FV_JOB exit /b 1
+ pause & goto menu)
+if defined FV_JOB echo FVSTEP 3 7 Checking Git
+call :ensure_git   || (echo.& echo %BRIGHT_RED%Git setup failed.%RST%& if defined FV_JOB exit /b 1
+ pause & goto menu)
 rem Optional installs were moved inside the FrameVision app. (Installer extras disabled.)
 set "WAN22_EXTRA=0"
 set "COMFUI_EXTRA=0"
@@ -1564,8 +1605,10 @@ if "%SDXLJUGG_EXTRA%"=="1" (
     echo %NOTE%[WARN] SDXL Juggernaut extra selected, but "%ROOT%scripts\download_sd_models.py" was not found.%RST%
   )
 )
-call :pip_upgrade
+if defined FV_JOB echo FVSTEP 4 7 Installing shared libraries
+call :pip_upgrade || goto pip_fail
 echo Installing core requirements...
+if defined FV_JOB echo FVSTEP 5 7 Installing FrameVision core
 if exist requirements-core.txt (
 if exist ".venv\Scripts\python.exe"   call ".venv\Scripts\python.exe" -m pip install --no-cache-dir --upgrade -r requirements-core.txt
   if errorlevel 1 goto pip_fail
@@ -1578,7 +1621,9 @@ rem Keep this directly before the app launch so option 2 also restores the defau
 if exist "scripts\download_externals.py" (
   if exist ".venv\Scripts\python.exe" (
     echo Running download_externals.py for Core repair/reset...
-    call :logged_externals
+    if defined FV_JOB echo FVSTEP 6 7 Checking external tools and models
+call :logged_externals
+    if errorlevel 1 if defined FV_JOB exit /b 1
     if errorlevel 1 echo %BRIGHT_YELLOW%[WARN] download_externals.py had issues; continuing to launch FrameVision.%RST%
   ) else (
     echo %BRIGHT_YELLOW%[WARN] .venv Python was not found, so download_externals.py could not run.%RST%
@@ -1587,9 +1632,12 @@ if exist "scripts\download_externals.py" (
   echo %BRIGHT_YELLOW%[WARN] scripts\download_externals.py was not found; skipping external downloads.%RST%
 )
 
+if defined FV_JOB echo FVSTEP 7 7 Finishing setup
 echo > ".installed_core"
+if errorlevel 1 goto pip_fail
 >>"%FV_INSTALL_LOG%" echo Core install complete.
 echo Core install complete.
+if defined FV_JOB exit /b 0
 if exist "framevision_run.py" (
   echo Launching FrameVision...
   start "" "start.bat"
@@ -1653,9 +1701,15 @@ if exist "framevision_run.py" (
 
 :cuda
 >>"%FV_INSTALL_LOG%" echo [%DATE% %TIME%] cuda
-call :ensure_python || (echo.& echo %BRIGHT_RED%Python setup failed.%RST%& pause & goto menu)
-call :ensure_venv   || (echo.& echo %BRIGHT_RED%Venv creation failed.%RST%& pause & goto menu)
-call :ensure_git   || (echo.& echo %BRIGHT_RED%Git setup failed.%RST%& pause & goto menu)
+if defined FV_JOB echo FVSTEP 1 10 Checking Python and portable downloader
+call :ensure_python || (echo.& echo %BRIGHT_RED%Python setup failed.%RST%& if defined FV_JOB exit /b 1
+ pause & goto menu)
+if defined FV_JOB echo FVSTEP 2 10 Preparing the application environment
+call :ensure_venv   || (echo.& echo %BRIGHT_RED%Venv creation failed.%RST%& if defined FV_JOB exit /b 1
+ pause & goto menu)
+if defined FV_JOB echo FVSTEP 3 10 Checking Git
+call :ensure_git   || (echo.& echo %BRIGHT_RED%Git setup failed.%RST%& if defined FV_JOB exit /b 1
+ pause & goto menu)
 rem Optional installs were moved inside the FrameVision app. (Installer extras disabled.)
 set "WAN22_EXTRA=0"
 set "COMFUI_EXTRA=0"
@@ -1711,24 +1765,29 @@ if "%SDXLJUGG_EXTRA%"=="1" (
     echo %NOTE%[WARN] SDXL Juggernaut extra selected, but "%ROOT%scripts\download_sd_models.py" was not found.%RST%
   )
 )
+if defined FV_JOB echo FVSTEP 4 10 Checking sd-cli and FFmpeg
 call :ensure_core_tools
-for %%F in (sd-cli.exe ffmpeg.exe ffprobe.exe ffplay.exe) do if not exist "presets\bin\%%F" goto pip_fail
+for %%F in (sd-cli.exe ffmpeg.exe ffprobe.exe ffplay.exe) do if not exist "presets\bin\%%F" (echo Missing required file: "presets\bin\%%F" & goto pip_fail)
+if defined FV_JOB echo FVSTEP 5 10 Installing shared libraries
 call :pip_upgrade || goto pip_fail
 if exist scripts\external_downloader.py (
   call ".venv\Scripts\python.exe" scripts\external_downloader.py >>"%FV_INSTALL_LOG%" 2>&1
   if errorlevel 1 goto pip_fail
 )
+if defined FV_JOB echo FVSTEP 6 10 Installing PyTorch and CUDA libraries
 echo Installing CUDA stack...
 if exist ".venv\Scripts\python.exe" call ".venv\Scripts\python.exe" -m pip install --no-cache-dir --force-reinstall torch==2.3.1+cu121 --index-url https://download.pytorch.org/whl/cu121
 if errorlevel 1 goto pip_fail
 call ".venv\Scripts\python.exe" -m pip install --no-cache-dir --upgrade torchvision==0.18.1+cu121 torchaudio==2.3.1+cu121 --index-url https://download.pytorch.org/whl/cu121
 if errorlevel 1 goto pip_fail
+if defined FV_JOB echo FVSTEP 7 10 Installing FrameVision core
 if exist requirements-core.txt (
 if exist ".venv\Scripts\python.exe"   call ".venv\Scripts\python.exe" -m pip install --no-cache-dir --upgrade -r requirements-core.txt
   if errorlevel 1 goto pip_fail
 )
 echo Installing Diffusers for TXT->IMG...
 if errorlevel 1 goto pip_fail
+if defined FV_JOB echo FVSTEP 8 10 Installing AI dependencies
 if exist requirements-gpu.txt (
 if exist ".venv\Scripts\python.exe"   call ".venv\Scripts\python.exe" -m pip install --no-cache-dir --upgrade "diffusers>=0.30.0"
   if errorlevel 1 goto pip_fail
@@ -1739,19 +1798,22 @@ if exist ".venv\Scripts\python.exe"   call ".venv\Scripts\python.exe" -m pip ins
 )
 rem === Download tools & models for GPU (CUDA) ===
 rem Ensure Transformers for Qwen
+if defined FV_JOB echo FVSTEP 9 10 Checking external tools and models
 call :logged_externals
 if errorlevel 1 goto pip_fail
 
 
+if defined FV_JOB echo FVSTEP 10 10 Finishing setup
 call ".venv\Scripts\python.exe" -m pip install --no-cache-dir --upgrade mutagen
 if errorlevel 1 goto pip_fail
-if not exist "framevision_run.py" goto pip_fail
+if not exist "framevision_run.py" (echo Missing required file: "framevision_run.py" & goto pip_fail)
 rem Record date only after option 3 reaches completion.
 rem install_date.txt is portable and never copied by the updater.
 echo > ".installed_gpu"
 if errorlevel 1 goto pip_fail
 ".venv\Scripts\python.exe" "presets\extra_env\release_upgrade.py" --stamp >>"%FV_INSTALL_LOG%" 2>&1
 if errorlevel 1 goto pip_fail
+if defined FV_JOB exit /b 0
 if exist "framevision_run.py" (
   >>"%FV_INSTALL_LOG%" echo CUDA install complete. Launching FrameVision...
 echo CUDA install complete. Launching FrameVision...
@@ -1767,6 +1829,7 @@ echo CUDA install complete. Launching FrameVision...
 )
 
 :pip_fail
+if defined FV_JOB (echo Setup step failed. See logs\install.log for details. & exit /b 1)
 >>"%FV_INSTALL_LOG%" echo [%DATE% %TIME%] pip_fail
 echo.
 >>"%FV_INSTALL_LOG%" echo One or more install steps failed.
