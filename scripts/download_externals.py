@@ -33,7 +33,7 @@ def ensure_ffmpeg_bins():
     cache.mkdir(parents=True, exist_ok=True)
 
     # Keep this as "latest" if you prefer always-up-to-date builds.
-    # Note: the installer records the exact build info (ffmpeg -version + sha256) into presets/info/
+    # Note: the installer records the exact build info (ffmpeg -version + sha256) into presets/setsave/
     url = "https://github.com/BtbN/FFmpeg-Builds/releases/latest/download/ffmpeg-master-latest-win64-gpl.zip"
     zpath = cache / Path(url).name
 
@@ -53,7 +53,7 @@ def ensure_ffmpeg_bins():
     else:
         print("[externals] ffmpeg bins already present")
 
-    # Always record build info + update license metadata
+    # Keep machine-specific build details separate from release licences
     _fv_record_ffmpeg_build(root=root, bin_dir=bin_dir, ffmpeg_url=url, zip_path=zpath if zpath.exists() else None)
 
 def ensure_rife_pack():
@@ -103,19 +103,15 @@ def _fv_sha256(p: _P) -> str:
     return h.hexdigest()
 
 def _fv_record_ffmpeg_build(root: _P, bin_dir: _P, ffmpeg_url: str, zip_path: Optional[_P] = None) -> None:
-    """
-    Writes presets/info/ffmpeg_build_info.txt and updates presets/info/3rd_party_licenses.json
-    with the exact installed FFmpeg build info (version + sha256).
-    Safe to call repeatedly.
-    """
+    """Record the local build without changing release licence files."""
     try:
         ffmpeg_exe = bin_dir / "ffmpeg.exe"
         if not ffmpeg_exe.exists():
             return
 
-        info_dir = root / "presets" / "info"
-        info_dir.mkdir(parents=True, exist_ok=True)
-        build_info_path = info_dir / "ffmpeg_build_info.txt"
+        save_dir = root / "presets" / "setsave"
+        save_dir.mkdir(parents=True, exist_ok=True)
+        build_info_path = save_dir / "ffmpeg_build_info.txt"
 
         # Capture "ffmpeg -version" output
         try:
@@ -139,64 +135,7 @@ def _fv_record_ffmpeg_build(root: _P, bin_dir: _P, ffmpeg_url: str, zip_path: Op
         header += f"ffmpeg.exe SHA256: {_fv_sha256(ffmpeg_exe)}\n\n"
         build_info_path.write_text(header + out, encoding="utf-8", errors="replace")
 
-        # Parse the version token from first line
-        version_token = ""
-        first_line = (out.splitlines()[0] if out else "").strip()
-        m = re.search(r"ffmpeg\\s+version\\s+(\\S+)", first_line, flags=re.IGNORECASE)
-        if m:
-            version_token = m.group(1)
-
-        # Update 3rd_party_licenses.json if present
-        candidates = [
-            root / "presets" / "info" / "3rd_party_licenses.json",
-            root / "presets" / "info" / "3rd_party_licences.json",
-            root / "3rd_party_licenses.json",
-            root / "3rd_party_licences.json",
-        ]
-        lic_path = next((p for p in candidates if p.exists()), None)
-        if not lic_path:
-            print("[externals] (info) no 3rd_party_licenses.json found to update")
-            return
-
-        try:
-            data = json.loads(lic_path.read_text(encoding="utf-8", errors="replace"))
-        except Exception as e:
-            print("[externals] (warn) failed to parse licenses json:", e)
-            return
-
-        items = data.get("items") if isinstance(data, dict) else None
-        if not isinstance(items, list):
-            print("[externals] (warn) licenses json missing 'items' list:", lic_path)
-            return
-
-        # Locate FFmpeg entry (by id/name)
-        entry = None
-        for it in items:
-            if not isinstance(it, dict):
-                continue
-            _id = str(it.get("id", "")).lower()
-            _name = str(it.get("name", "")).lower()
-            if "ffmpeg" in _id or _name.startswith("ffmpeg"):
-                entry = it
-                break
-        if not entry:
-            print("[externals] (warn) no FFmpeg entry found in licenses json:", lic_path)
-            return
-
-        entry["download_url"] = ffmpeg_url
-        entry["source_url"] = ffmpeg_url
-        if version_token:
-            entry["installed_version"] = version_token
-        entry["installed_at_utc"] = stamp
-        entry["installed_ffmpeg_sha256"] = _fv_sha256(ffmpeg_exe)
-        entry["build_info_path"] = str(build_info_path.relative_to(root)).replace("\\\\", "/")
-
-        # Touch generator timestamp if present
-        if isinstance(data, dict):
-            data["generated_at_utc"] = stamp
-
-        lic_path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        print("[externals] updated license info:", lic_path)
+        print("[externals] FFmpeg build details:", build_info_path)
     except Exception as e:
         print("[externals] (warn) failed recording FFmpeg build info:", e)
 
@@ -1250,7 +1189,12 @@ def main(argv=None):
     # Stable-diffusion.cpp sd-cli + llama.cpp CUDA builds (overwrite-safe; zips removed after extraction)
     if do_all or args.sdcli_only:
         try:
-            ensure_sd_cli_cuda(args.sdcli_url)
+            if (not args.sdcli_only and not args.sdcli_url
+                    and os.environ.get("FV_SETUP_SDCLI_READY") == "1"
+                    and (ROOT / "presets" / "bin" / "sd-cli.exe").is_file()):
+                log("sd-cli already installed by setup, keeping selected backend")
+            else:
+                ensure_sd_cli_cuda(args.sdcli_url)
         except Exception as e:
             log(f"stable-diffusion.cpp sd-cli error: {e}")
 
