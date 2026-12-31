@@ -297,6 +297,87 @@ class Overview(QDialog):
         layout.addLayout(buttons)
 
 
+class SetupConfirmation(QDialog):
+    def __init__(self,parent,mode):
+        super().__init__(parent)
+        installed=any((ROOT/name).is_file() for name in
+                      ('.installed_core','.installed_cpu','.installed_gpu','presets/setsave/install_date.txt'))
+        repair=mode=='core'
+        if repair:
+            title, action='Repair FrameVision', 'Start repair'
+            message='Setup will update the core software and check the tools and starter models. Repair skips the NVIDIA packages.'
+            if not installed:
+                message+=' For a first installation, go back and choose Full install.'
+        elif installed:
+            title, action='Reinstall FrameVision', 'Reinstall'
+            message='Setup will reinstall the NVIDIA packages and check the tools and starter models in this folder.'
+        else:
+            title, action='Welcome to FrameVision', 'Install FrameVision'
+            message='Setup will download the tools and starter models for working with images, video and audio, including support for your NVIDIA graphics card.'
+        self.setWindowTitle(title)
+        self.setStyleSheet("""
+            QDialog {background:#081b25;}
+            QLabel {background:transparent; color:#e4eff3;}
+            QLabel#heading {font:bold 17pt "Segoe UI"; color:#ffffff;}
+            QLabel#destination {background:#031219; color:#78ead6; padding:10px; border-radius:6px;}
+            QLabel#notice {color:#ffd18d;}
+        """)
+        width=min(round(self.fontMetrics().averageCharWidth()*79),int(self.screen().availableGeometry().width()*.9))
+        self.setFixedWidth(width)
+        layout=QVBoxLayout(self)
+        layout.setContentsMargins(23,21,23,21)
+        layout.setSpacing(13)
+
+        def label(text,kind=''):
+            item=QLabel(objectName=kind)
+            item.setTextFormat(Qt.PlainText)
+            item.setWordWrap(True)
+            item.setText(text)
+            item.setFixedWidth(width-46)
+            layout.addWidget(item)
+            return item
+
+        label(title,'heading')
+        label(message)
+        label('Installation folder\n'+str(ROOT),'destination').setTextInteractionFlags(Qt.TextSelectableByMouse)
+        if not repair:
+            info='About 15 GB on disk'
+            try:
+                space=shutil.disk_usage(ROOT).free/1e9
+            except OSError:
+                space=None
+            if space is not None:
+                info+=f'   ·   {space:.1f} GB free on this drive'
+            label(info)
+            if space is not None and space<15 and not installed:
+                label('Space may be tight. Downloads and extraction can require extra room.','notice')
+        if installed:
+            label('If this copy is open, finish any running jobs and close FrameVision and its background worker first.')
+        label('Setup may download several GB and install Git if needed. You can add more AI models later from Optional installs.')
+        # Match pull_qwen3_vl_2b in download_externals.py.
+        folder=ROOT/'models/describe/default/qwen3vl2b'
+        try:
+            replace=(folder.is_dir() and any(folder.iterdir()) and
+                     not any((folder/f).exists() for f in ('added_tokens.json','chat_template.jinja')))
+        except OSError:
+            replace=True
+        if replace:
+            label('Setup may clear the folder below before downloading the model that describes images. '
+                  'Back up any files you want to keep first.\nmodels/describe/default/qwen3vl2b','notice')
+        buttons=QHBoxLayout()
+        back=QPushButton('Back')
+        back.clicked.connect(self.reject)
+        back.setDefault(True)
+        buttons.addWidget(back)
+        buttons.addStretch()
+        self.confirm=QPushButton(action,objectName='primary')
+        self.confirm.setAutoDefault(False)
+        self.confirm.clicked.connect(self.accept)
+        buttons.addWidget(self.confirm)
+        layout.addLayout(buttons)
+        back.setFocus()
+
+
 class Setup(QWidget):
     def __init__(self):
         super().__init__()
@@ -439,13 +520,8 @@ class Setup(QWidget):
     def begin(self,mode):
         if self.job:
             return
-        if mode!='check':
-            note=('Repair updates core packages and checks the entire tools and models bundle. It skips the CUDA stack.'
-                  if mode=='core' else 'Full install includes the CUDA stack, AI packages, tools and bundled models.')
-            note+='\n\nIncludes audio.cpp for music tools (about 1.1 GB if needed). Music models download separately.'
-            note+='\n\nClose FrameVision and the worker first. Setup may install Python and Git, download several GB and replace the old default Qwen3-VL describer folder.\n\nContinue?'
-            if QMessageBox.question(self,'Confirm setup',note,QMessageBox.Yes|QMessageBox.No,QMessageBox.No)!=QMessageBox.Yes:
-                return
+        if mode!='check' and SetupConfirmation(self,mode).exec()!=QDialog.Accepted:
+            return
         self.overview.hide()
         self.before={}
         self.after={}
