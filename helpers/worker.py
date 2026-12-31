@@ -2398,6 +2398,15 @@ def tools_ffmpeg(job, cfg, mani):
         except Exception:
             pass
 
+        warm_chroma = False
+        if job.get("type") in _CHROMA_KINDS:
+            warm_chroma = (len(cmd) >= 3 and str(cmd[2]) == "--generate"
+                           and pathlib.Path(cmd[1]).resolve() == (BASE / "helpers" / "chroma.py").resolve()
+                           and _chroma_enabled())
+            if not warm_chroma:
+                _chroma_release("one-shot job")
+        lf = None
+        chroma_result = None
         try:
             lf = open(log_file, "w", encoding="utf-8") if log_file else None
             if lf:
@@ -2421,22 +2430,25 @@ def tools_ffmpeg(job, cfg, mani):
                 except Exception:
                     pass
 
-            p = _sp.Popen(
-                [str(x) for x in cmd],
-                cwd=cwd,
-                stdout=_sp.PIPE,
-                stderr=_sp.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                env=env,
-            )
-            try:
-                _patch_running_json({'active_pid': int(getattr(p,'pid',0) or 0), 'active_cmd': ' '.join([str(x) for x in cmd])})
-            except Exception:
-                pass
+            if warm_chroma:
+                p, q, result_prefix = _chroma_request(job, list(map(str, cmd)), cwd, env, lf)
+            else:
+                p = _sp.Popen(
+                    [str(x) for x in cmd],
+                    cwd=cwd,
+                    stdout=_sp.PIPE,
+                    stderr=_sp.STDOUT,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    env=env,
+                )
+                try:
+                    _patch_running_json({'active_pid': int(getattr(p,'pid',0) or 0), 'active_cmd': ' '.join([str(x) for x in cmd])})
+                except Exception:
+                    pass
 
-            q, _t = _start_proc_reader(p)
+                q, _t = _start_proc_reader(p)
             was_cancel = False
             while True:
                 if _cancel_requested():
@@ -2458,6 +2470,9 @@ def tools_ffmpeg(job, cfg, mani):
                     _time.sleep(0.35)
                     continue
                 if item is _EOF:
+                    break
+                if warm_chroma and item.startswith(result_prefix):
+                    chroma_result = json.loads(item[len(result_prefix):])
                     break
                 line = item
                 if not line:
@@ -2548,7 +2563,22 @@ def tools_ffmpeg(job, cfg, mani):
 
                 _idle_tick()
 
-            code = p.wait()
+            if warm_chroma:
+                if was_cancel:
+                    code = 130
+                elif not chroma_result or chroma_result.get("error"):
+                    job["error"] = (chroma_result or {}).get("error") or "Chroma process exited without a result"
+                    code = 1
+                else:
+                    outfile = chroma_result["output"]
+                    if not pathlib.Path(outfile).is_file():
+                        raise RuntimeError(f"Chroma output missing: {outfile}")
+                    args["outfile"] = outfile
+                    code = 0
+                if code or not _chroma_enabled():
+                    _chroma_release("job ended or disabled")
+            else:
+                code = p.wait()
             if was_cancel: code = 130
             try:
                 if lf:
@@ -2558,7 +2588,11 @@ def tools_ffmpeg(job, cfg, mani):
                 pass
 
         except Exception as exc:
-            if native_tela:
+            if warm_chroma:
+                job["error"] = "Chroma queue error: " + str(exc)
+                code = 1
+                _chroma_release("queue error")
+            elif native_tela:
                 # Do not relaunch a native render with a different environment on an I/O failure.
                 try:
                     if p.poll() is None: _kill_process_tree(p.pid)
@@ -2568,6 +2602,12 @@ def tools_ffmpeg(job, cfg, mani):
             else:
                 # Fallback to old behavior without streaming/progress.
                 code = run([str(x) for x in cmd])
+
+        finally:
+            if warm_chroma:
+                _patch_running_json({"active_pid": 0, "active_cmd": ""})
+                if lf and not lf.closed:
+                    lf.close()
 
         # Finalize progress
         try:
@@ -2585,7 +2625,7 @@ def tools_ffmpeg(job, cfg, mani):
         # For queue UX, it's more useful to mark these as DONE (with a warning) than FAILED.
         salvaged = False
         try:
-            if not native_tela and code_i not in (0, 130) and outfile:
+            if not native_tela and not warm_chroma and code_i not in (0, 130) and outfile:
                 op = pathlib.Path(str(outfile))
                 if op.exists():
                     try:
@@ -2677,7 +2717,7 @@ def tools_ffmpeg(job, cfg, mani):
             try:
                 scan_dir = args.get("scan_dir") or args.get("out_scan_dir")
                 scan_ext = args.get("scan_ext") or args.get("out_scan_ext") or ".mp4"
-                if scan_dir:
+                if scan_dir and not warm_chroma:
                     sd = pathlib.Path(str(scan_dir))
                     if sd.exists() and sd.is_dir():
                         ext = str(scan_ext).lower()
@@ -4339,6 +4379,77 @@ def _flash_idle_tick():
         print("[ACE FLASH] Idle check deferred:", exc, flush=True)
 
 
+_CHROMA_KINDS = ("chroma_generate", "chroma", "spark_chroma")
+_chroma_child = None
+
+
+def _chroma_enabled():
+    try:
+        path = BASE / "presets" / "setsave" / "chroma.json"
+        return json.loads(path.read_text(encoding="utf-8-sig")).get("keep_warm", True) is True
+    except FileNotFoundError:
+        return True
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def _chroma_release(reason):
+    global _chroma_child
+    if _chroma_child is None:
+        return
+    proc, lines, signature = _chroma_child
+    if proc.poll() is None:
+        print(f"[Chroma] Releasing PID {proc.pid} ({reason})", flush=True)
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=4)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=10)
+    _chroma_child = None
+
+
+def _chroma_idle_tick():
+    if _chroma_child is None:
+        return
+    if _chroma_child[0].poll() is not None or not _chroma_enabled():
+        _chroma_release("disabled or stopped")
+    elif LLM_LOCK_PATH.exists() and _active_llm_lock_info():
+        _chroma_release("LLM Chat active")
+
+
+def _chroma_request(job, cmd, cwd, env, log):
+    global _chroma_child
+    # Keep only one private helper. No socket, launcher, or GPU imports in worker.
+    signature = (cmd[0], cmd[1], cwd, Path(cmd[1]).stat().st_mtime_ns)
+    if _chroma_child and (_chroma_child[0].poll() is not None or _chroma_child[2] != signature):
+        _chroma_release("runtime changed")
+    if _chroma_child is None:
+        proc = subprocess.Popen([cmd[0], "-u", cmd[1], "--serve-queue"], cwd=cwd,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, encoding="utf-8", errors="replace",
+                env=dict(env, PYTHONIOENCODING="utf-8", PYTHONUTF8="1"))
+        lines, reader = _start_proc_reader(proc)
+        _chroma_child = (proc, lines, signature)
+        mode = "Started"
+    else:
+        proc, lines, _ = _chroma_child
+        mode = "Reusing"
+    msg = f"[Chroma] {mode} queue process PID {proc.pid}"
+    print(msg, flush=True)
+    if log:
+        log.write(msg + "\n")
+        log.flush()
+    token = uuid.uuid4().hex
+    _patch_running_json({"active_pid": proc.pid, "active_cmd": " ".join(cmd)})
+    proc.stdin.write(json.dumps({"token": token, "argv": cmd[2:]}) + "\n")
+    proc.stdin.flush()
+    return proc, lines, "FV_CHROMA_" + token + "="
+
+
 def _llm_startup_handoff_tick():
     """The worker acknowledges only between jobs; never touches pause flags."""
     request = _gpu_handoff.active_request(BASE)
@@ -4350,6 +4461,7 @@ def _llm_startup_handoff_tick():
     if ack.get("token") != request["token"]:
         error = ""
         try:
+            _chroma_release("LLM Chat startup")
             _flash_release_if_safe()
         except Exception as exc:
             error = str(exc)
@@ -4362,7 +4474,9 @@ def _llm_startup_handoff_tick():
 
 
 def _resident_before_job(kind):
-    """Central extension point: add other persistent engines here later."""
+    """Give the next engine exclusive use of resident model memory."""
+    if kind not in _CHROMA_KINDS:
+        _chroma_release(str(kind))
     marker = _flash_marker()
     if not marker.exists(): return
     try:
@@ -8606,8 +8720,7 @@ def handle_job(jpath: Path):
         elif t in ('lens_turbo_u4','lens_turbo','lens'):
             code = lens_turbo_u4_generate(job, cfg, mani)
         elif t in ('chroma_generate','chroma','spark_chroma'):
-            # SPARK.Chroma is queued as an isolated helper command using
-            # environments/.images_models, so reuse the generic streaming runner.
+            # Reuse the normal command, log, progress and cancellation path.
             code = tools_ffmpeg(job, cfg, mani)
         elif t in ('ideogram46_generate','ideogram46','ideogram46_gguf'):
             code = ideogram46_generate(job, cfg, mani)
@@ -8804,6 +8917,7 @@ def main():
         if _llm_startup_handoff_tick():
             time.sleep(0.25)
             continue
+        _chroma_idle_tick()
         _flash_idle_tick()
         if (BASE / "presets" / "setsave" / "queue_processing_paused.flag").is_file():
             time.sleep(1.0)
@@ -9127,6 +9241,8 @@ if __name__ == "__main__":
         except Exception:
             pass
     finally:
+        try: _chroma_release("worker shutdown")
+        except Exception as exc: print("[Chroma] Shutdown error:", exc, flush=True)
         if _flash_marker().exists():
             try: _flash_stop_resident()
             except Exception as exc: print("[ACE FLASH] Shutdown verification failed:", exc, flush=True)

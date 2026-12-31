@@ -339,7 +339,7 @@ def _fv_first_existing_python(env_dir: Path) -> Path | None:
     return None
 def enqueue_chroma_generate(settings: dict, priority: int = 610):
     """Queue one SPARK.Chroma image generation job.
-    Chroma must run inside FrameVision's shared image-model environment,
+    Chroma uses the shared image environment or its dedicated environment,
     not the main app environment.  The queued job is executed by worker.py via
     the generic tools_ffmpeg runner so it gets normal queue progress/log/cancel
     behavior while still calling helpers/chroma.py --generate.
@@ -347,11 +347,12 @@ def enqueue_chroma_generate(settings: dict, priority: int = 610):
     root = _base_root()
     out_dir = root / "output" / "images" / "chroma"
     out_dir.mkdir(parents=True, exist_ok=True)
-    env_dir = root / "environments" / ".images_models"
-    py = _fv_first_existing_python(env_dir)
+    # Match the Chroma installer and helper when creating the job command.
+    py = _fv_first_existing_python(root / "environments" / ".images_models")
     if py is None:
-        # Keep the expected portable path in the job for clearer queue errors.
-        py = env_dir / ("python.exe" if os.name == "nt" else "bin/python")
+        py = _fv_first_existing_python(root / "environments" / ".chroma")
+    if py is None:
+        raise FileNotFoundError("Chroma needs Python in environments/.images_models or environments/.chroma. Run the Chroma optional install.")
     helper = root / "helpers" / "chroma.py"
     data = dict(settings or {})
     def _text(key: str, default: str = "") -> str:
@@ -393,6 +394,17 @@ def enqueue_chroma_generate(settings: dict, priority: int = 610):
         "--max-sequence-length", str(max_sequence_length),
         "--offload-cpu" if offload_cpu else "--no-offload-cpu",
     ]
+    memory_mode = _text("memory_mode", "offload" if offload_cpu else "gpu")
+    if memory_mode not in ("balanced", "offload", "gpu"):
+        memory_mode = "offload"
+    gpu_merge = bool(data.get("gpu_merge", True))
+    cmd.extend(["--memory-mode", memory_mode])
+    if not gpu_merge:
+        cmd.append("--no-gpu-merge")
+    lora_path = _text("lora_path")
+    lora_strength = _float("lora_strength", 1.0)
+    if lora_path:
+        cmd.extend(["--lora", lora_path, "--lora-strength", str(lora_strength)])
     label_prompt = prompt.replace("\n", " ").strip()
     if len(label_prompt) > 70:
         label_prompt = label_prompt[:67].rstrip() + "..."
@@ -400,6 +412,10 @@ def enqueue_chroma_generate(settings: dict, priority: int = 610):
     args = {
         "label": label,
         "engine": "chroma",
+        "memory_mode": memory_mode,
+        "gpu_merge": gpu_merge,
+        "lora_path": lora_path,
+        "lora_strength": lora_strength,
         "ffmpeg_cmd": cmd,
         "cwd": str(root),
         "scan_dir": str(out_dir),
