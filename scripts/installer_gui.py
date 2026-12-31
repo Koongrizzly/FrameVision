@@ -60,6 +60,11 @@ from PySide6.QtWidgets import (QApplication, QWidget, QLabel, QPushButton, QVBox
 
 STYLE = """
 QWidget {color:#ebf6f7; font: 10pt "Segoe UI"; }
+QMessageBox, QMessageBox QLabel, QMessageBox QDialogButtonBox {
+    background-color:#081b25; color:#f4fafb;
+}
+QMessageBox QPushButton {color:#ffffff;background-color:#143747;border:2px solid #477182;min-width:65px}
+QMessageBox QPushButton:hover, QMessageBox QPushButton:focus {border-color:#54e2c6;background-color:#155054}
 QFrame#panel {background:rgba(4,17,25,235);border:1px solid #285057;border-radius:18px}
 QLabel#brand {color:#62ead5;font:bold 10pt "Segoe UI";letter-spacing:2px}
 QLabel#title {font:bold 23pt "Segoe UI"}
