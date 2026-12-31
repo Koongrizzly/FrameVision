@@ -228,6 +228,11 @@ def overview_rows(before,after):
             state='Changed'
         else:
             state='Already present'
+        # The library ships with setup. Individual tools can supply their own weights.
+        if name=='Whisper Medium weights' and state=='Optional':
+            continue
+        if name=='Faster-Whisper library' and found:
+            detail += '  ·  Some models download their own version of Whisper.'
         yield group,name,state,detail
 
 
