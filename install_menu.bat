@@ -1,6 +1,7 @@
 @echo off
 setlocal EnableExtensions
 set "FV_JOB="
+set "FV_SETUP_SDCLI_READY="
 if /i "%~1"=="--gui-core" set "FV_JOB=core"
 if /i "%~1"=="--gui-cuda" set "FV_JOB=cuda"
 set "ROOT=%~dp0"
@@ -446,7 +447,9 @@ if not exist "%FV_BIN%" mkdir "%FV_BIN%" >nul 2>nul
 echo(
 echo %TITLE% Tool check: presets\bin %RST%
 
+set "FV_SETUP_SDCLI_READY="
 call :download_sd_cli
+if not errorlevel 1 if exist "%FV_BIN%\sd-cli.exe" set "FV_SETUP_SDCLI_READY=1"
 
 set "FV_FFMPEG_MISSING="
 for %%F in (ffmpeg.exe ffprobe.exe ffplay.exe) do if not exist "%FV_BIN%\%%F" set "FV_FFMPEG_MISSING=1"
@@ -1779,6 +1782,9 @@ if defined FV_JOB echo FVSTEP 8 10 Installing AI dependencies
 if not exist requirements-gpu.txt (echo Missing required file: requirements-gpu.txt & goto pip_fail)
 ".venv\Scripts\python.exe" -m pip install -c constraints.txt --prefer-binary --upgrade -r requirements-gpu.txt
 if errorlevel 1 goto pip_fail
+rem Optional Hugging Face acceleration. HTTP works without this wheel.
+".venv\Scripts\python.exe" -m pip install --only-binary=:all: --retries 1 --timeout 10 hf-xet==1.8.2
+if errorlevel 1 echo [WARN] Optional hf-xet unavailable. Continuing with HTTP.
 rem === Download tools & models for GPU (CUDA) ===
 rem Ensure Transformers for Qwen
 if defined FV_JOB echo FVSTEP 9 10 Checking external tools and models
