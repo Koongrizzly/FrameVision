@@ -5,3 +5,4 @@ pillow>=10.4.0
 huggingface_hub>=0.34,<1.0
 
 packaging>=23.2
+mutagen

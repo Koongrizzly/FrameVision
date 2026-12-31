@@ -1,0 +1,5 @@
+# Shared FrameVision application environment. Keep in sync with the GPU stack.
+numpy==1.26.4
+pillow==10.4.0
+huggingface_hub==0.34.6
+diffusers==0.30.0

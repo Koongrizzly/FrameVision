@@ -94,6 +94,7 @@ set "LIME=%ESC%[38;5;154m"
 
 if defined FV_JOB (
   if not exist framevision_run.py (echo Missing required file: framevision_run.py & goto pip_fail)
+  if not exist constraints.txt (echo Missing required file: constraints.txt & goto pip_fail)
   if not exist requirements-core.txt (echo Missing required file: requirements-core.txt & goto pip_fail)
   if not exist scripts\download_externals.py (echo Missing required file: scripts\download_externals.py & goto pip_fail)
   if "%FV_JOB%"=="cuda" (
@@ -419,30 +420,21 @@ echo Failed to create virtual environment.
 exit /b 1
 
 :pip_upgrade
-if exist ".venv\Scripts\python.exe" call ".venv\Scripts\python.exe" -m pip install --upgrade pip
-if exist ".venv\Scripts\python.exe" call ".venv\Scripts\python.exe" -m pip install --prefer-binary pygame==2.6.* || exit /b 1
-if exist ".venv\Scripts\python.exe" call ".venv\Scripts\python.exe" -m pip install --prefer-binary pymunk==6.10.* || exit /b 1
-rem if exist ".venv\Scripts\python.exe" call ".venv\Scripts\python.exe" -m pip install --no-cache-dir --upgrade mutagen
-REM --- Audio engine (for realtime mixing/crossfade) ---
-if exist ".venv\Scripts\python.exe" call ".venv\Scripts\python.exe" -m pip install --prefer-binary --no-cache-dir --upgrade miniaudio || exit /b 1
-REM --- Qt/graph/MPV bindings ---
-if exist ".venv\Scripts\python.exe" call ".venv\Scripts\python.exe" -m pip install --prefer-binary "PyQt5==5.15.*" || exit /b 1
-if exist ".venv\Scripts\python.exe" call ".venv\Scripts\python.exe" -m pip install --prefer-binary "pyqtgraph>=0.13,<1.0" || exit /b 1
-if exist ".venv\Scripts\python.exe" call ".venv\Scripts\python.exe" -m pip install --prefer-binary "python-mpv>=1.0.6" || exit /b 1
-if exist ".venv\Scripts\python.exe" call ".venv\Scripts\python.exe" -m pip install --prefer-binary "PyQtWebEngine==5.15.*" || exit /b 1
+if not exist constraints.txt (echo Missing required file: constraints.txt & exit /b 1)
+".venv\Scripts\python.exe" -m pip install --upgrade pip || exit /b 1
+rem Resolve shared packages together, including Pillow before the PyTorch-only index.
+".venv\Scripts\python.exe" -m pip install -c constraints.txt --prefer-binary numpy pillow pygame==2.6.* pymunk==6.10.* miniaudio "PyQt5==5.15.*" "pyqtgraph>=0.13,<1.0" "python-mpv>=1.0.6" "PyQtWebEngine==5.15.*" || exit /b 1
+exit /b 0
 
-rem ignore failures
+:check_dependencies
+echo Checking installed dependencies...
+".venv\Scripts\python.exe" -m pip check
+if errorlevel 1 (echo Dependency check failed. Review the package conflicts above. & exit /b 1)
 exit /b 0
 
 :install_psutil
 if exist ".venv\Scripts\python.exe" call ".venv\Scripts\python.exe" -m pip install --no-cache-dir --upgrade "psutil>=5.9"
 rem ignore failures
-exit /b 0
-:install_mutagen
-if exist ".venv\Scripts\python.exe" call ".venv\Scripts\python.exe" -m pip install --no-cache-dir --upgrade mutagen
-rem ignore failures
-echo installing some extra packages
-
 exit /b 0
 
 :ensure_core_tools
@@ -1610,7 +1602,7 @@ call :pip_upgrade || goto pip_fail
 echo Installing core requirements...
 if defined FV_JOB echo FVSTEP 5 7 Installing FrameVision core
 if exist requirements-core.txt (
-if exist ".venv\Scripts\python.exe"   call ".venv\Scripts\python.exe" -m pip install --no-cache-dir --upgrade -r requirements-core.txt
+".venv\Scripts\python.exe" -m pip install -c constraints.txt --prefer-binary --upgrade -r requirements-core.txt
   if errorlevel 1 goto pip_fail
 )
 call :install_psutil
@@ -1632,7 +1624,8 @@ call :logged_externals
   echo %BRIGHT_YELLOW%[WARN] scripts\download_externals.py was not found; skipping external downloads.%RST%
 )
 
-if defined FV_JOB echo FVSTEP 7 7 Finishing setup
+if defined FV_JOB echo FVSTEP 7 7 Checking installed dependencies
+call :check_dependencies || goto pip_fail
 echo > ".installed_core"
 if errorlevel 1 goto pip_fail
 >>"%FV_INSTALL_LOG%" echo Core install complete.
@@ -1655,17 +1648,16 @@ if exist "framevision_run.py" (
 call :ensure_python || (echo.& echo %BRIGHT_RED%Python setup failed.%RST%& pause & goto menu)
 call :ensure_venv   || (echo.& echo %BRIGHT_RED%Venv creation failed.%RST%& pause & goto menu)
 call :ensure_git   || (echo.& echo %BRIGHT_RED%Git setup failed.%RST%& pause & goto menu)
-call :pip_upgrade
+call :pip_upgrade || goto pip_fail
 echo Installing CPU stack...
 if exist requirements-core.txt (
-if exist ".venv\Scripts\python.exe"   call ".venv\Scripts\python.exe" -m pip install --no-cache-dir --upgrade -r requirements-core.txt
+".venv\Scripts\python.exe" -m pip install -c constraints.txt --prefer-binary --upgrade -r requirements-core.txt
   if errorlevel 1 goto pip_fail
 )
-if exist ".venv\Scripts\python.exe" call ".venv\Scripts\python.exe" -m pip install --no-cache-dir --force-reinstall torch==2.3.1+cpu --index-url https://download.pytorch.org/whl/cpu
-call ".venv\Scripts\python.exe" -m pip install --no-cache-dir --upgrade torchvision==0.18.1+cpu torchaudio==2.3.1+cpu --index-url https://download.pytorch.org/whl/cpu
+".venv\Scripts\python.exe" -m pip install -c constraints.txt --prefer-binary torch==2.3.1+cpu torchvision==0.18.1+cpu torchaudio==2.3.1+cpu --index-url https://download.pytorch.org/whl/cpu
 if errorlevel 1 goto pip_fail
 if exist requirements-cpu.txt (
-if exist ".venv\Scripts\python.exe"   call ".venv\Scripts\python.exe" -m pip install --no-cache-dir --upgrade -r requirements-cpu.txt
+".venv\Scripts\python.exe" -m pip install -c constraints.txt --prefer-binary --upgrade -r requirements-cpu.txt
   if errorlevel 1 goto pip_fail
 )
 rem === Download tools & models for CPU (non-CUDA) ===
@@ -1683,8 +1675,8 @@ call ".venv\Scripts\python.exe" -c "import sys;import pkgutil;import importlib;m
 if errorlevel 1 echo( (warning) model download had issues; continuing...
 
 call :install_psutil
-call :install_mutagen
 
+call :check_dependencies || goto pip_fail
 echo > ".installed_cpu"
 if exist "framevision_run.py" (
   echo CPU install complete. Launching FrameVision...
@@ -1776,26 +1768,17 @@ if exist scripts\external_downloader.py (
 )
 if defined FV_JOB echo FVSTEP 6 10 Installing PyTorch and CUDA libraries
 echo Installing CUDA stack...
-if exist ".venv\Scripts\python.exe" call ".venv\Scripts\python.exe" -m pip install --no-cache-dir --force-reinstall torch==2.3.1+cu121 --index-url https://download.pytorch.org/whl/cu121
-if errorlevel 1 goto pip_fail
-call ".venv\Scripts\python.exe" -m pip install --no-cache-dir --upgrade torchvision==0.18.1+cu121 torchaudio==2.3.1+cu121 --index-url https://download.pytorch.org/whl/cu121
+".venv\Scripts\python.exe" -m pip install -c constraints.txt --prefer-binary torch==2.3.1+cu121 torchvision==0.18.1+cu121 torchaudio==2.3.1+cu121 --index-url https://download.pytorch.org/whl/cu121
 if errorlevel 1 goto pip_fail
 if defined FV_JOB echo FVSTEP 7 10 Installing FrameVision core
 if exist requirements-core.txt (
-if exist ".venv\Scripts\python.exe"   call ".venv\Scripts\python.exe" -m pip install --no-cache-dir --upgrade -r requirements-core.txt
+".venv\Scripts\python.exe" -m pip install -c constraints.txt --prefer-binary --upgrade -r requirements-core.txt
   if errorlevel 1 goto pip_fail
 )
-echo Installing Diffusers for TXT->IMG...
-if errorlevel 1 goto pip_fail
 if defined FV_JOB echo FVSTEP 8 10 Installing AI dependencies
-if exist requirements-gpu.txt (
-if exist ".venv\Scripts\python.exe"   call ".venv\Scripts\python.exe" -m pip install --no-cache-dir --upgrade "diffusers>=0.30.0"
-  if errorlevel 1 goto pip_fail
-rem call :maybe_install_qwen_t2i
-
-if exist ".venv\Scripts\python.exe"   call ".venv\Scripts\python.exe" -m pip install --no-cache-dir --upgrade -r requirements-gpu.txt
-  if errorlevel 1 goto pip_fail
-)
+if not exist requirements-gpu.txt (echo Missing required file: requirements-gpu.txt & goto pip_fail)
+".venv\Scripts\python.exe" -m pip install -c constraints.txt --prefer-binary --upgrade -r requirements-gpu.txt
+if errorlevel 1 goto pip_fail
 rem === Download tools & models for GPU (CUDA) ===
 rem Ensure Transformers for Qwen
 if defined FV_JOB echo FVSTEP 9 10 Checking external tools and models
@@ -1803,9 +1786,8 @@ call :logged_externals
 if errorlevel 1 goto pip_fail
 
 
-if defined FV_JOB echo FVSTEP 10 10 Finishing setup
-call ".venv\Scripts\python.exe" -m pip install --no-cache-dir --upgrade mutagen
-if errorlevel 1 goto pip_fail
+if defined FV_JOB echo FVSTEP 10 10 Checking installed dependencies
+call :check_dependencies || goto pip_fail
 if not exist "framevision_run.py" (echo Missing required file: "framevision_run.py" & goto pip_fail)
 rem Record date only after option 3 reaches completion.
 rem install_date.txt is portable and never copied by the updater.
@@ -1855,7 +1837,6 @@ if exist ".venv\Scripts\python.exe" (
   echo( [skip] .venv not found; skipping TeaCache / SageAttention install
 )
 
-call :install_mutagen
 echo > ".installed_gpu"
 if exist "framevision_run.py" (
   >>"%FV_INSTALL_LOG%" echo CUDA install complete. Launching FrameVision...
