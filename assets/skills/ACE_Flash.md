@@ -1,0 +1,4 @@
+# ACE Flash — original music
+Use for one new recording. Preserve the requested genre, arrangement, language, tempo, duration and vocal direction. If unspecified choose a suitable genre and length from the brief. Translate minutes to whole seconds. The host accepts 15–600 seconds. Do not silently clamp.
+For instrumental music include instrumental and no vocals in caption, set instrumental true and leave lyrics empty. For a vocal song preserve supplied words verbatim or write original lyrics in the requested language, sized for the duration. Put sections on separate lines. Describe the musical sound in caption. Do not put instructions in the sung text.
+Queue arguments are caption (string), genre (string), duration (integer seconds), instrumental (boolean), lyrics (string). Optional bpm (integer), language, keyscale, timesignature and seed. Omit unspecified optional parameters. Extensions, covers, edits, installation and other engines are outside this action.
