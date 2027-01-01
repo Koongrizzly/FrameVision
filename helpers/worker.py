@@ -8655,12 +8655,48 @@ _QUEUE_SESSION = {"started_at": time.strftime("%Y-%m-%d %H:%M:%S"), "worker_pid"
                   "output_videos": 0, "output_frames": 0, "estimated_output_frames": 0, "output_frames_known": 0, "output_frames_estimated": 0, "output_seconds": 0.0, "output_duration_known": 0}
 
 
+_pet_events = []
+_pet_serial = 0
+
+
+def _pet_note(name, *events):
+    global _pet_serial
+    _pet_serial += 1
+    _pet_events.append((_pet_serial, name, events))
+    del _pet_events[:-128]
+
+
+def _pet_finish(job, key, running):
+    if key != "completed":
+        _pet_note(running.name, "cancel" if key in ("cancelled", "canceled") else "failed")
+        return
+    events = []
+    try:
+        if job.get("type") == "ace_music_flash_generate" and (job.get("args") or {}).get("action") not in ("benchmark","load","plan","setup_encoder"):
+            for name in [job.get("produced"), *(job.get("files") or [])]:
+                if isinstance(name, str):
+                    path = BASE / name
+                    if path.suffix.lower() in (".mp3",".wav",".flac",".ogg",".m4a",".opus") and path.is_file() and path.stat().st_size:
+                        events.append("ace")
+                        break
+    except (OSError, TypeError, ValueError, AttributeError):
+        pass
+    events.append("done")
+    try:
+        if not any(p != running and not _is_queue_sidecar(p) and p.is_file()
+                   for k in ("pending","running") for p in JOBS[k].glob("*.json")):
+            events.append("victory")
+    except OSError:
+        pass
+    _pet_note(running.name, *events)
+
+
 def _queue_session_write():
     path = BASE / 'presets' / 'setsave' / 'queue_worker_session.json'
     tmp = path.with_suffix('.tmp')
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp.write_text(json.dumps(_QUEUE_SESSION), encoding='utf-8')
+        tmp.write_text(json.dumps(dict(_QUEUE_SESSION, pet_events=_pet_events)), encoding='utf-8')
         tmp.replace(path)
     except OSError:
         pass
@@ -8700,6 +8736,7 @@ def _queue_terminal_event(job, code, current_running=None):
     try:
         key, delta = _bench.measure(job, code)
         _bench.merge(_QUEUE_SESSION, delta)
+        _pet_finish(job, key, current_running)
         try:
             _bench.record(BASE, job, delta)
         except Exception as exc:
@@ -8737,6 +8774,9 @@ def handle_job(jpath: Path):
         running = JOBS["running"] / jpath.name; jpath.rename(running)
     except FileNotFoundError:
         return
+
+    _pet_note(running.name, "start")
+    _queue_session_write()
 
     # progress sidecar path
     try:

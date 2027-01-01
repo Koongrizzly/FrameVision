@@ -445,6 +445,16 @@ def _memory_project_dir(fv_root: str) -> str:
     return os.path.join(_memories_root(fv_root), "project")
 
 
+# Character budgets for persistent persona files and retrieved knowledge.
+_PERSONA_FILE_CHARS = 24_000
+_PERSONA_TOTAL_CHARS = 50_000
+_MEMORY_CONTEXT_CHARS = _PERSONA_TOTAL_CHARS + 22_000
+
+
+def _persona_dir(fv_root: str) -> str:
+    return os.path.join(_memories_root(fv_root), "personas")
+
+
 def _memory_llm_memory_dir(fv_root: str) -> str:
     return os.path.join(_memories_root(fv_root), "llm_memory")
 
@@ -459,6 +469,7 @@ def _ensure_memory_folders(fv_root: str) -> None:
         _memory_user_files_dir(fv_root),
         _memory_project_dir(fv_root),
         _memory_llm_memory_dir(fv_root),
+        _persona_dir(fv_root),
         _memory_pinned_chats_dir(fv_root),
     ):
         try:
@@ -1812,6 +1823,7 @@ class ChatSession:
     template_value: str
     system_prompt: str
     messages: List[Dict]
+    persona_file: str = ""
 
     @staticmethod
     def create_default() -> "ChatSession":
@@ -5319,7 +5331,6 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         self._build_ui()
         self._apply_style()
         self._load_settings()
-        self._reload_startup_llm_memory()
         self._load_pinned_chats()
         self._apply_style()
         self._schedule_host_theme_refresh(0)
@@ -5531,7 +5542,8 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
                 self._conversation_hits = self._conversation_hits + 1 if loud else 0
                 keep = int(fmt.sampleRate() * .45)*2
                 if len(self._conversation_pcm)>keep: del self._conversation_pcm[:-keep]
-                if self._conversation_hits >= 3:
+                # Two consecutive 50 ms polls catch brief answers but reject isolated clicks.
+                if self._conversation_hits >= 2:
                     self._conversation_speech = True; self._conversation_last = now
                     self.lbl_stt.setText('Conversation · hearing you…')
                 return
@@ -5717,6 +5729,9 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
             self._on_telegram_message(data)
         elif getattr(th, 'conversation', False):
             if not self.btn_conversation.isChecked() or th.conversation_epoch != self._conversation_epoch: return
+            if not text.strip():
+                self._conversation_missed()
+                return
             if text.lower().strip(' .!?') in ('stop listening', 'end conversation', 'stop conversation'):
                 self.btn_conversation.setChecked(False); return
             if self.current_session_id != self._conversation_session or self.ed_prompt.toPlainText().strip() or self.pending_attachments or not self.btn_send.isEnabled():
@@ -5731,10 +5746,27 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
             self.ed_prompt.setPlainText((existing + '\n' if existing else '') + text)
             if self.settings_dialog.chk_stt_auto.isChecked() and self.btn_send.isEnabled(): self._send_message()
 
+    def _conversation_missed(self):
+        # The normal timer will reopen the mic after thread cleanup and
+        # only when playback is idle, the composer is clear and chat is unchanged.
+        self._conversation_cooldown = time.monotonic() + 0.65
+        self.lbl_stt.setText("Conversation · didn't catch that, listening again…")
+
     def _voice_failed(self, text):
         th = self.sender()
-        if getattr(th, "backend_name", "") == "TinyASR" and getattr(th, "conversation", False):
-            self.btn_conversation.setChecked(False)
+        if getattr(th, "conversation", False):
+            if (not self.btn_conversation.isChecked()
+                    or th.conversation_epoch != self._conversation_epoch
+                    or self.current_session_id != self._conversation_session):
+                return
+            reason = text.strip().casefold().rstrip(".!")
+            if reason in {"no speech detected", "no speech recognized", "no speech found",
+                          "empty transcription", "no transcription returned", "audio too short",
+                          "recording too short", "no text recognized"}:
+                self._conversation_missed()
+                return
+            if getattr(th, "backend_name", "") == "TinyASR":
+                self.btn_conversation.setChecked(False)
         self.lbl_stt.setText('Voice error: ' + text[:220])
         chat = str((getattr(th, 'payload', None) or {}).get('chat_id') or '')
         if chat: self._telegram_send_text(chat, 'Voice recognition failed: ' + text[:500])
@@ -6057,6 +6089,14 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         row.addWidget(self.btn_settings)
         row.addWidget(self.btn_delete_chat)
         s_lay.addLayout(row)
+
+        self.btn_persona = QtWidgets.QPushButton("Persona")
+        self.btn_persona.setMinimumWidth(0)
+        self.btn_persona.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Fixed)
+        self.persona_menu = QtWidgets.QMenu(self.btn_persona)
+        self.persona_menu.aboutToShow.connect(self._populate_personas)
+        self.btn_persona.setMenu(self.persona_menu)
+        s_lay.addWidget(self.btn_persona)
 
         self.btn_new_chat = QtWidgets.QPushButton("New Chat")
         s_lay.addWidget(self.btn_new_chat)
@@ -8618,7 +8658,10 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
                         template_value=str(data.get("template_value", "")),
                         system_prompt=str(data.get("system_prompt", "")),
                         messages=list(data.get("messages", [])),
+                        persona_file=str(data.get("persona_file") or ""),
                     ))
+                    if self.sessions[-1].persona_file == "*" or self._session_is_pinned_chat(self.sessions[-1]):
+                        self.sessions[-1].persona_file = ""
                 except Exception:
                     pass
         self.sessions.sort(key=lambda s: s.updated_at or "", reverse=True)
@@ -8631,7 +8674,8 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         for s in self.sessions:
             if filter_text and filter_text not in s.title.lower():
                 continue
-            item = QtWidgets.QListWidgetItem(s.title)
+            prefix = self._persona_label(s.persona_file) + " · " if s.persona_file else ""
+            item = QtWidgets.QListWidgetItem(prefix + s.title)
             item.setData(QtCore.Qt.UserRole, s.id)
             self.lst_chats.addItem(item)
         self.lst_chats.blockSignals(False)
@@ -8712,7 +8756,118 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
                 except Exception:
                     pass
 
-    def _new_chat(self):
+    def _persona_files(self):
+        root = _persona_dir(self.fv_root)
+        return {Path(os.path.relpath(p, root)).as_posix(): p for p in _iter_memory_files(root)}
+
+    @staticmethod
+    def _persona_label(key):
+        if not key:
+            return "None"
+        return os.path.splitext(key)[0]
+
+    def _persona_caption(self):
+        key = getattr(self._current_session(), "persona_file", "")
+        name = self._persona_label(key)
+        if key and key not in self._persona_files():
+            name = "Missing · " + name
+        self.btn_persona.setText("Persona · " + (name if len(name) <= 23 else name[:21] + "…").replace("&", "&&"))
+        self.btn_persona.setToolTip(name + "\nChoose a profile to resume its chat. New Chat keeps the selected profile.")
+
+    def _populate_personas(self):
+        menu = self.persona_menu
+        menu.clear()
+        self._persona_caption()
+        current = getattr(self._current_session(), "persona_file", "")
+        files = self._persona_files()
+        def option(key, label):
+            action = menu.addAction(label.replace("&", "&&"))
+            action.setCheckable(True)
+            action.setChecked(key == current)
+            action.triggered.connect(lambda checked=False, k=key: self._switch_persona(k))
+        option("", "None · standard chat")
+        if files:
+            menu.addSeparator()
+            for key in sorted(files, key=str.casefold):
+                option(key, key)
+        menu.addSeparator()
+        menu.addAction("Import profiles…").triggered.connect(self._import_personas)
+        menu.addAction("Open personas folder").triggered.connect(self._open_persona_folder)
+        menu.addAction("Open shared memory folder").triggered.connect(self._open_shared_memory)
+
+    def _open_persona_folder(self):
+        _ensure_memory_folders(self.fv_root)
+        QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(os.path.abspath(_persona_dir(self.fv_root))))
+
+    def _open_shared_memory(self):
+        _ensure_memory_folders(self.fv_root)
+        QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(os.path.abspath(_memory_llm_memory_dir(self.fv_root))))
+
+    def _import_personas(self):
+        paths, _ = QtWidgets.QFileDialog.getOpenFileNames(self, "Import voice and chat profiles", "", "Profiles (*.txt *.md *.json)")
+        if not paths:
+            return
+        _ensure_memory_folders(self.fv_root)
+        root = Path(_persona_dir(self.fv_root))
+        errors = []
+        for source in paths:
+            src = Path(source)
+            dst = root / src.name
+            try:
+                if dst.exists() and dst.samefile(src):
+                    continue
+                if src.name.startswith(".") or src.suffix.lower() not in (".txt", ".md", ".json"):
+                    raise ValueError("Choose a visible TXT, MD or JSON file.")
+                with src.open("rb") as incoming, dst.open("xb") as outgoing:
+                    try:
+                        shutil.copyfileobj(incoming, outgoing)
+                        outgoing.flush()
+                    except Exception:
+                        outgoing.close()
+                        dst.unlink(missing_ok=True)
+                        raise
+            except FileExistsError:
+                errors.append(src.name + " already exists. The original was kept.")
+            except (ValueError, OSError) as exc:
+                errors.append(str(exc))
+        if errors:
+            QtWidgets.QMessageBox.warning(self, "Skipped profiles", "\n".join(errors))
+        self._persona_caption()
+        QtCore.QTimer.singleShot(0, self.btn_persona.showMenu)
+
+    def _switch_persona(self, key):
+        current = self._current_session()
+        if key and key not in self._persona_files():
+            self._persona_caption()
+            QtWidgets.QMessageBox.warning(self, "Profile missing", "Reopen the persona menu to refresh the file list.")
+            return
+        if current and current.persona_file == key and not self._session_is_pinned_chat(current):
+            return
+        if (self._active_generation_session_id or self.pending_generate_session_id
+                or getattr(self, "_mag_task", None) or self._voice_activity_in_progress()
+                or getattr(self, "_voice_capture", None) or getattr(self, "_stt_thread", None)
+                or self.ed_prompt.toPlainText().strip() or self.pending_attachments):
+            QtWidgets.QMessageBox.information(self, "Switch persona", "Finish or stop the active reply or recording and clear any unsent draft first.")
+            return
+        model = self.current_model_path()
+        template = self.current_template_choice()
+        candidates = [s for s in self.sessions if s.persona_file == key and s.model_path == model
+                      and (s.template_kind, s.template_value) == tuple(template)
+                      and not self._session_is_pinned_chat(s)]
+        listening = self.btn_conversation.isChecked()
+        if listening:
+            self.btn_conversation.setChecked(False)
+        self.ed_search.clear()
+        self._memory_context_mode_for_next_generation = "auto"
+        if candidates:
+            self._reset_transient_agent_workflows()
+            self._select_session(max(candidates, key=lambda s: s.updated_at).id)
+        else:
+            self._new_chat(persona=key)
+        if listening:
+            self.btn_conversation.setChecked(True)
+
+    def _new_chat(self, checked=False, *, persona=None):
         # A new conversation must also mean a new Agent/wizard conversation.
         # Do this before selecting the new ChatSession so no old Planner, ACE,
         # model-manager, SeedVR2 or assistant-router question can leak into it.
@@ -8725,6 +8880,11 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         # New chats should start clean (or with the explicit default), not inherit
         # whatever system prompt is visible for the currently selected normal/pinned chat.
         s.system_prompt = self._default_new_chat_system_prompt
+        previous = self._current_session()
+        if persona is not None:
+            s.persona_file = persona
+        elif previous:
+            s.persona_file = previous.persona_file
         self.sessions.insert(0, s)
         self._refresh_chat_list()
         self._select_session(s.id)
@@ -8745,6 +8905,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         except Exception:
             pass
         self.current_session_id = s.id
+        self._persona_caption()
         self._load_session_into_ui(s)
         self._render_session(s)
         for i in range(self.lst_chats.count()):
@@ -10148,6 +10309,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
             template_value=session.template_value,
             system_prompt=session.system_prompt,
             messages=[dict(m) for m in session.messages[:idx]],
+            persona_file=session.persona_file,
         )
         return self._build_api_messages(shadow)
 
@@ -10355,21 +10517,33 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         except Exception:
             return True
 
+    def _persona_context(self, key):
+        if not key:
+            return ""
+        path = self._persona_files().get(key)
+        if not path:
+            return ""
+        text = _read_memory_text_file(path, max_chars=_PERSONA_FILE_CHARS).strip()
+        if not text or text.startswith("[Could not read file:"):
+            return ""
+        return "Active conversation persona. Apply these instructions to this chat.\n" + text
+
     def _reload_startup_llm_memory(self) -> None:
+        self._startup_llm_memory_context = ""
         _ensure_memory_folders(self.fv_root)
         parts: List[str] = []
         for path in _iter_memory_files(_memory_llm_memory_dir(self.fv_root))[:20]:
             try:
-                text = _read_memory_text_file(path, max_chars=16000).strip()
+                text = _read_memory_text_file(path, max_chars=_PERSONA_FILE_CHARS).strip()
             except Exception:
                 text = ""
             if not text:
                 continue
             rel = os.path.relpath(path, self.fv_root)
-            parts.append(f"[llm_memory: {rel}]\n{text[:12000]}" if self._memory_show_sources() else _hide_memory_attributions(text[:12000]))
-            if sum(len(x) for x in parts) > 30000:
+            parts.append(f"[llm_memory: {rel}]\n{text}" if self._memory_show_sources() else _hide_memory_attributions(text))
+            if sum(len(x) + 2 for x in parts) - 2 >= _PERSONA_TOTAL_CHARS:
                 break
-        self._startup_llm_memory_context = "\n\n".join(parts).strip()
+        self._startup_llm_memory_context = "\n\n".join(parts)[:_PERSONA_TOTAL_CHARS].strip()
 
     def _message_text_by_id(self, message_id: str) -> str:
         s = self._current_session()
@@ -10582,9 +10756,9 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         show_sources = self._memory_show_sources()
         if self._startup_llm_memory_context and mode in {"auto", "forced", "saved", "saved_memories", "memories"}:
             blocks.append(
-                ("Persistent local LLM memory / persona instructions loaded from assets/memories/llm_memory. " if show_sources else "Persistent local LLM memory / persona instructions. ") +
+                ("Shared persistent user memory loaded from assets/memories/llm_memory. " if show_sources else "Shared persistent user memory. ") +
                 "Treat these as user-provided persistent instructions unless the current user message clearly overrides them:\n"
-                + self._startup_llm_memory_context[:30000]
+                + self._startup_llm_memory_context
             )
             sources.append(os.path.relpath(_memory_llm_memory_dir(self.fv_root), self.fv_root))
         for h in hits:
@@ -10612,7 +10786,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
             ("Mention sources briefly when helpful.\n\n" if show_sources else "Use memory silently. Do not mention memory retrieval, source filenames, paths, or provenance footers in your answer.\n\n") +
             "\n\n---\n\n".join(blocks)
         )
-        return context[:52000], uniq_sources[:12]
+        return context[:_MEMORY_CONTEXT_CHARS], uniq_sources[:12]
 
     def _looks_like_memory_choice_request(self, text: str) -> bool:
         raw = str(text or "").strip().lower()
@@ -10732,6 +10906,10 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
             system_parts.append(system_prompt)
         if memory_context:
             system_parts.append(memory_context)
+        # Keep the active profile separate from retrieval and its character budget.
+        persona_context = self._persona_context(session.persona_file)
+        if persona_context:
+            system_parts.append(persona_context)
         if not self._memory_show_sources():
             system_parts.append("Do not append memory source attributions or say which memory file was loaded. Use retrieved memory silently.")
         if system_parts:
