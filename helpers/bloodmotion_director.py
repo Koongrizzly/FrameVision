@@ -7,7 +7,17 @@ ROOT=Path(__file__).resolve().parents[1]
 OUT=ROOT/'output/bloodmotion/director'
 BIN=ROOT/'presets/bin'
 ENGINE=BIN/'bloodmotion/bloodmotion.exe'
-SKILLS=ROOT/'assets/skills'
+SKILL=ROOT/'assets/skills/bloodmotion.md'
+
+def skill_sections(*titles):
+    data=SKILL.read_text(encoding='utf-8-sig')
+    parts=re.split(r'^##[ \t]+(.+?)[ \t]*$',data,flags=re.M)
+    blocks=dict(zip(parts[1::2],parts[2::2]))
+    for title in titles:
+        if parts[1::2].count(title)!=1 or not blocks[title].strip():
+            raise ValueError(f'Check {SKILL.name} for missing or duplicate section "{title}".')
+    return '\n'.join(blocks[t].strip().replace('`','') for t in titles)+'\n'
+
 PREF=ROOT/'presets/setsave/bloodmotion_director.json'
 LOG=logging.getLogger('fv.bloodmotion')
 MODES=['Music Reactive','Continuous Visualizer','Animated Story','Explainer','Advertisement','Custom']
@@ -302,7 +312,7 @@ class DirectorJob(C.QThread):
                    f"Maximum {c['length']}s. Minimum {min(2,c['length']/2)}s. "
                    "Null means unavailable. Rows follow.\n"+json.dumps([rows[t] for t in window],separators=(',',':')))
             for attempt in range(2):
-                reply=self.ask(self.skill('bloodmotion_timing'),query)
+                reply=self.ask(skill_sections('Scene timing'),query)
                 try:
                     values=json.loads(reply[reply.index('['):reply.rindex(']')+1])
                     if not isinstance(values,list) or len(values)>len(window):raise ValueError()
@@ -338,7 +348,7 @@ class DirectorJob(C.QThread):
             if c.get('adaptive'):
                 details=[line+' · starts on '+shot.get('cue','') for line,shot in zip(details,group)]
             query=f"{c['mode']}. {c['prompt']}\nTotal shots {len(scenes)}. Return {len(group)} strings. Previous shot: "+(scenes[i-1]['brief'] if i else 'none')+'\n'+'\n'.join(details)
-            raw=self.ask(self.skill('bloodmotion_plan'),query)
+            raw=self.ask(skill_sections('Shot planning'),query)
             try:
                 briefs=json.loads(raw[raw.index('['):raw.rindex(']')+1])
                 if len(briefs)!=len(group) or not all(isinstance(s,str) and s.strip() for s in briefs):raise ValueError()
@@ -348,11 +358,10 @@ class DirectorJob(C.QThread):
             for x,b in zip(group,briefs):
                 if not x['brief']:x['brief']=b
             self.checkpoint()
-    def skill(self,name):return (SKILLS/(name+'.md')).read_text(encoding='utf8')+'\n'
     def vision(self,text,image):
         import base64
         uri='data:image/jpeg;base64,'+base64.b64encode(image).decode('ascii')
-        return self.ask(self.skill('bloodmotion_review') if text.startswith('Shot ') else 'Read the image and follow the user request.',
+        return self.ask(skill_sections('Visual review') if text.startswith('Shot ') else 'Read the image and follow the user request.',
                         [{'type':'text','text':text+'\n/no_think'},{'type':'image_url','image_url':{'url':uri}}])
     def probe_vision(self):
         import secrets
@@ -507,8 +516,9 @@ class DirectorJob(C.QThread):
         if scene['done'] and final.is_file() and final.stat().st_size:return
         self.tell(f"Scene {index+1}/{len(self.data['scenes'])} · {duration:.2f}s")
         from helpers.bloodmotion import prepare
-        skill=self.skill('bloodmotion')+self.skill('bloodmotion_director')
-        if a['energy']:skill+=self.skill('bloodmotion_reactive')
+        sections=['Animation source','Director shots']
+        if a['energy']:sections.append('Music reactive motion')
+        skill=skill_sections(*sections)
         levels=a['energy'][int(scene['start']/fps):math.ceil(scene['end']/fps)]
         stride=max(1,math.ceil(len(levels)/24))
         cue=[round(statistics.mean(levels[i:i+stride]),2) for i in range(0,len(levels),stride)]

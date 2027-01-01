@@ -14,7 +14,7 @@ BIN=ROOT/'presets/bin'
 ENGINE=BIN/'bloodmotion/bloodmotion.exe'
 OUTPUT=ROOT/'output/bloodmotion'
 SETTINGS=ROOT/'presets/setsave/bloodmotion.json'
-SKILL=ROOT/'assets/skills/bloodmotion.md'
+from helpers.bloodmotion_director import skill_sections
 LOG=ROOT/'logs/bloodmotion.log'
 for folder in (LOG.parent,OUTPUT,SETTINGS.parent):folder.mkdir(parents=True,exist_ok=True)
 logger=logging.getLogger('fv.bloodmotion')
@@ -110,6 +110,18 @@ class MotionWindow(W.QWidget):
         self.tune=button(modelrow,'Settings',self.options)
         self.loadbtn=button(modelrow,'Load',lambda:self.start_task('load'))
         self.unloadbtn=button(modelrow,'Unload',lambda:self.start_task('unload'))
+        self.recoverbtn=button(modelrow,'Recover…',self.recover_model)
+        self.recoverbtn.setToolTip('Check a stuck model, expired lock or busy Magnitude port')
+        self.alert=W.QWidget()
+        box=W.QVBoxLayout(self.alert)
+        box.setContentsMargins(0,0,0,0)
+        self.reason=W.QLabel()
+        self.reason.setTextFormat(C.Qt.PlainText)
+        self.reason.setWordWrap(True)
+        box.addWidget(self.reason)
+        self.retry_recovery=button(box,'Recover model…',self.recover_model)
+        outer.addWidget(self.alert)
+        self.alert.hide()
         from helpers.bloodmotion_director import DirectorPanel
         self.workflows=W.QTabBar()
         self.workflows.addTab('Animation Studio')
@@ -210,7 +222,35 @@ class MotionWindow(W.QWidget):
         return super().eventFilter(obj,event)
     def show_path(self,path):
         G.QDesktopServices.openUrl(C.QUrl.fromLocalFile(str(path)))
+    def scroll_to_recovery(self):
+        if self.alert.isVisible():self.scroll.ensureWidgetVisible(self.retry_recovery,10,35)
+    def recover_model(self):
+        if self.busy:return
+        if self.session.alive():
+            shared=self.session.shared
+            action='Disconnect' if shared else 'Unload'
+            detail='The shared server will keep running until you explicitly stop it.' if shared else 'This stops your current BloodMotion model.'
+            if W.QMessageBox.question(self,'Model recovery',action+' before checking? '+detail,
+                    W.QMessageBox.Yes|W.QMessageBox.No,W.QMessageBox.No)==W.QMessageBox.Yes:
+                self.start_task('unload',recover=True)
+            return
+        from helpers.bloodmotion_recovery import Recovery
+        dialog=Recovery(self)
+        dialog.start()
+        dialog.exec()
+        result=dialog.report.toPlainText().strip()
+        dialog.deleteLater()
+        if result:
+            self.log.appendPlainText(result)
+            self.alert.hide()
+            self.note('Recovery report saved in the Log tab.')
+        self.tick()
     def note(self,msg):
+        if re.search(r'port 10100|recover_bloodmotion|reserved by|model lock|magnitude is running|magnitude is still stopping|shared magnitude session ended',str(msg),re.I):
+            self.reason.setText(str(msg)[:350])
+            self.alert.show()
+            C.QTimer.singleShot(0,self.scroll_to_recovery)
+
         if hasattr(self,'director') and self.workflows.currentIndex() and not self.director.job:
             self.director.status.setText(str(msg))
         logger.info('%s',msg);self.log.appendPlainText(str(msg));self.status.setText(str(msg)[:350])
@@ -317,7 +357,10 @@ class MotionWindow(W.QWidget):
         write(PREF,self.cfg)
     def tick(self):
         alive=self.session.alive()
-        self.model.setText('Loaded' if alive else 'Idle')
+        self.model.setText(('Shared' if self.session.shared else 'Loaded') if alive else 'Idle')
+        self.unloadbtn.setText('Disconnect' if self.session.shared else 'Unload')
+        self.unloadbtn.setToolTip('Leave Magnitude running for other clients' if self.session.shared else 'Unload this model')
+        for b in (self.recoverbtn,self.retry_recovery):b.setEnabled(not self.busy)
         self.model.setToolTip(self.session.model)
         for widget in [self.backend,self.path,self.pick,self.tune,self.loadbtn]:
             widget.setEnabled(not self.busy and not alive)
@@ -334,13 +377,15 @@ class MotionWindow(W.QWidget):
         self.source.setReadOnly(flag);self.stop_btn.setEnabled(flag)
         self.tick()
         if flag:self.note(activity)
-    def start_task(self,mode,messages=None):
+    def start_task(self,mode,messages=None,recover=False):
         if self.busy:return
         try:
             self.save_config()
             self.cancelled=False
             if messages:self.stats={};self.summary.clear()
             self.job=Task(self.session,dict(self.cfg),mode,messages,self)
+            self.job.recover=recover
+            self.job.shared=self.session.shared
             self.job.stage.connect(self.stage_changed)
             self.job.finished.connect(self.finished_job)
             activity='Unloading' if mode=='unload' else ('Writing animation' if self.session.alive() else 'Loading model')
@@ -371,7 +416,7 @@ class MotionWindow(W.QWidget):
             w,h,d=self.dims()
             msg=f'Canvas {w}x{h}, duration {d} seconds. '+prompt
             if rev:msg+='\nRevise this source:\n'+source
-            messages=[dict(role='system',content=SKILL.read_text(encoding='utf8')),dict(role='user',content=msg+'\n/no_think')]
+            messages=[dict(role='system',content=skill_sections('Animation source')),dict(role='user',content=msg+'\n/no_think')]
             self.start_task('generate',messages)
         except Exception as e:self.fail(str(e))
     def finished_job(self):
@@ -379,6 +424,7 @@ class MotionWindow(W.QWidget):
         self.set_busy(False)
         if self.cancelled:self.note('Cancelled.');return
         if job.error:self.fail(job.error);return
+        self.alert.hide()
         result=job.result
         if 'load' in result:self.stats={'Load':result['load']}
         if 'content' in result:
@@ -387,7 +433,9 @@ class MotionWindow(W.QWidget):
             self.generated(result)
         else:
             if 'load' in result:self.timings()
-            self.note('Model unloaded.' if job.mode=='unload' else 'Ready · '+self.session.model)
+            message='Disconnected. Magnitude is still running. Use Recover to check it.' if job.shared else 'Model unloaded.'
+            self.note(message if job.mode=='unload' else 'Ready · '+self.session.model)
+            if job.recover:C.QTimer.singleShot(0,self.recover_model)
     def generated(self,data):
         if self.cancelled:return
         self.set_busy(False)
