@@ -6180,6 +6180,32 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         tb_lay.addWidget(self.btn_load)
         tb_lay.addWidget(self.btn_unload)
         tb_lay.addWidget(self.btn_stop)
+        # FV_BLOODMOTION_BEGIN
+        self.btn_bloodmotion = QtWidgets.QPushButton("BloodMotion")
+        self.btn_bloodmotion.setToolTip("Create animation with the selected chat model")
+        def _open_bloodmotion(*_):
+            try:
+                import importlib.util
+                from pathlib import Path
+                if not getattr(self, "_fv_motion", None):
+                    spec = importlib.util.spec_from_file_location("fv_bloodmotion", Path(__file__).with_name("bloodmotion.py"))
+                    mod = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(mod)
+                    self._fv_motion = mod.MotionWindow(self, ChatCompletionThread)
+                self._fv_motion.showNormal()
+                self._fv_motion.raise_()
+                self._fv_motion.activateWindow()
+            except Exception:
+                import traceback
+                msg = traceback.format_exc()
+                from pathlib import Path
+                log = Path(__file__).resolve().parents[1] / "logs" / "bloodmotion.log"
+                with log.open("a", encoding="utf-8") as out:
+                    out.write(msg)
+                QtWidgets.QMessageBox.warning(self, "BloodMotion", msg)
+        self.btn_bloodmotion.clicked.connect(_open_bloodmotion)
+        tb_lay.addWidget(self.btn_bloodmotion)
+        # FV_BLOODMOTION_END
 
         self.chat_view = ChatScrollArea()
         self._history_pending = None

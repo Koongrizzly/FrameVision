@@ -12,6 +12,7 @@ SETTINGS_PATH = ROOT / 'presets' / 'setsave' / 'production.json'
 TOOLS = (
     ('beat_synced_visuals', 'Beat-synced Visuals', ''),
     ('beatsyncfx', 'BeatSyncFX', 'Effects & Lyric studio for finished video'),
+    ('bloodmotion', 'BloodMotion', 'Create and revise animations with a local model'),
     ('music_clip', 'Music Clip Creator', '3 music video creation tools'),
     ('planner', 'Planner', 'Automated long story creation'),
     ('timeline_director', 'Timeline Director', 'MiniMax H3 movie creation tool'),
@@ -104,6 +105,8 @@ class ProductionPane(QWidget):
     def _display(self, page):
         if self._active_page is not page:
             self._pause_beatsyncfx()
+            if self._active_key == 'bloodmotion':
+                self._active_page.pause_preview()
             self._active_page.hide()
             self._body_layout.removeWidget(self._active_page)
             self._active_page = page
@@ -129,7 +132,11 @@ class ProductionPane(QWidget):
             except Exception:
                 scroll.deleteLater()
                 raise
-        if key == 'planner':
+        if key == 'bloodmotion':
+            from helpers.bloodmotion import MotionWindow
+            widget = MotionWindow(self.app_window)
+            widget.setObjectName('tab_bloodmotion')
+        elif key == 'planner':
             from helpers.planner import PlannerPane
             widget = PlannerPane(self.app_window)
             widget.setObjectName('tab_planner')
@@ -245,6 +252,8 @@ class ProductionPane(QWidget):
             self._restore_splitter(splitter, restore_sizes=False)
 
     def on_main_tab_changed(self, *_):
+        if self._active_key == 'bloodmotion' and not self._is_current_tab():
+            self._active_page.pause_preview()
         if not self._is_current_tab():
             self._pause_beatsyncfx()
             self.set_fullscreen(False)
