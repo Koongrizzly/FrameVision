@@ -1,6 +1,10 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
 import math
+try:
+    from helpers import fv_agent_awareness as _aware
+except ImportError:
+    import fv_agent_awareness as _aware
 import threading
 import queue
 import wave
@@ -3489,7 +3493,8 @@ class ChatCompletionThread(QtCore.QThread):
         voice_checkpoint = 0
         first_token_at = None
         try:
-            with urllib.request.urlopen(req, timeout=float(self.timeout_s)) as resp:
+            open_request = _aware.local_open if hasattr(self, "awareness_task") else urllib.request.urlopen
+            with open_request(req, timeout=float(self.timeout_s)) as resp:
                 for raw_line in resp:
                     line = raw_line.decode("utf-8", errors="replace").strip()
                     if not line or line.startswith(":"):
@@ -3619,6 +3624,17 @@ class ChatCompletionThread(QtCore.QThread):
     def run(self):
         started_at = time.perf_counter()
         try:
+            if hasattr(self, "awareness_task"):
+                root, query, history, ctx = self.awareness_task
+                local = _aware.Local(root, self.isInterruptionRequested)
+                if _aware.is_report(query):
+                    self.succeeded.emit({"content":local.report(query)})
+                    return
+                self.messages, self.max_tokens, self.awareness_label = _aware.prepare(
+                    local, query, history, ctx, self.max_tokens)
+                if self.isInterruptionRequested():
+                    raise InterruptedError("Stopped")
+                started_at = time.perf_counter()
             # Stream internally so a repetition loop can be stopped immediately.
             # The UI still receives one completed answer, avoiding per-token redraw cost.
             self._run_streaming(started_at)
@@ -3707,6 +3723,7 @@ class NanoStreamingVoiceThread(QtCore.QThread):
         self.parts = queue.Queue()
         self.muted = threading.Event()
         self.resume_at = -1.0
+        self.played_part = False
 
     def add_part(self, text):
         if text:
@@ -3779,6 +3796,10 @@ class NanoStreamingVoiceThread(QtCore.QThread):
                         proc = None
                         if code and not self.muted.is_set() and not self.isInterruptionRequested():
                             raise RuntimeError(f"Voice playback failed (exit {code})")
+                        if not code and not self.muted.is_set() and not self.isInterruptionRequested():
+                            if not self.played_part:
+                                _nano_voice_log(self.fv_root, "Streaming first segment played")
+                            self.played_part = True
                     total += frames
                     if self.isInterruptionRequested():
                         return
@@ -5270,6 +5291,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         # Chat mode is the safe/default conversational mode. FrameVision workflow
         # triggers are only active when Agent mode is explicitly enabled.
         self._agent_mode_enabled: bool = False
+        self._awareness_enabled = False
         self._framevision_fullscreen_active = False
         try:
             from helpers.fv_assistant_router import FrameVisionAssistantRouter
@@ -6151,7 +6173,9 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         # messages to the LLM without launching those workflows.
         self.btn_mode_chat = QtWidgets.QPushButton("Chat")
         self.btn_mode_agent = QtWidgets.QPushButton("Agent")
-        for _btn in (self.btn_mode_chat, self.btn_mode_agent):
+        self.btn_mode_auto = QtWidgets.QPushButton("Autonomous")
+        self.btn_mode_auto.setToolTip(_aware.HELP)
+        for _btn in (self.btn_mode_chat, self.btn_mode_agent, self.btn_mode_auto):
             _btn.setCheckable(True)
             _btn.setMinimumWidth(68)
             _btn.setObjectName("ModeToggleButton")
@@ -6161,6 +6185,8 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         self._mode_button_group.setExclusive(True)
         self._mode_button_group.addButton(self.btn_mode_chat)
         self._mode_button_group.addButton(self.btn_mode_agent)
+        self._mode_button_group.addButton(self.btn_mode_auto)
+        self.btn_mode_auto.clicked.connect(lambda checked=False: self._set_agent_mode(False, autonomous=True))
         self.btn_mode_chat.setChecked(True)
         self.btn_mode_chat.clicked.connect(lambda checked=False: self._set_agent_mode(False, save=True))
         self.btn_mode_agent.clicked.connect(lambda checked=False: self._set_agent_mode(True, save=True))
@@ -6174,6 +6200,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         tb_lay.addWidget(self.lbl_title, 1)
         tb_lay.addWidget(self.btn_mode_chat, 0)
         tb_lay.addWidget(self.btn_mode_agent, 0)
+        tb_lay.addWidget(self.btn_mode_auto, 0)
         tb_lay.addSpacing(4)
         tb_lay.addWidget(self.cmb_model_quick, 2)
         tb_lay.addWidget(self.lbl_status, 0)
@@ -6269,7 +6296,8 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         self.btn_attach.setFixedWidth(42)
         self.chk_answer_voice = QtWidgets.QPushButton("Voice")
         self.chk_answer_voice.setCheckable(True)
-        self.chk_answer_voice.setToolTip("Use Nano Edge TTS (CPU) to read only the final assistant answer. Thinking/reasoning text is never spoken.")
+        self.chk_answer_voice.setToolTip("Voice v2 · Read assistant answers aloud. Manual activation says 'Voice replies enabled.'")
+        _nano_voice_log(self.fv_root, "FV Voice v2 loaded")
         self.btn_stop_talking = QtWidgets.QPushButton("Stop talking")
         self.btn_stop_talking.setToolTip("Stop the current voice answer without stopping the LLM chat.")
         self.btn_stop_talking.setVisible(False)
@@ -7384,14 +7412,18 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         }}
         """)
 
-    def _set_agent_mode(self, enabled: bool, save: bool = True) -> None:
+    def _set_agent_mode(self, enabled: bool, save: bool = True, autonomous: bool = False) -> None:
         """Switch between normal chat and FrameVision Agent trigger routing."""
         enabled = bool(enabled)
+        self._awareness_enabled = bool(autonomous)
+        enabled = enabled and not autonomous
         self._agent_mode_enabled = enabled
+        self.btn_mode_auto.setChecked(autonomous)
+        self.btn_mode_auto.setText("✓ Autonomous" if autonomous else "Autonomous")
         try:
             self.btn_mode_chat.blockSignals(True)
             self.btn_mode_agent.blockSignals(True)
-            self.btn_mode_chat.setChecked(not enabled)
+            self.btn_mode_chat.setChecked(not enabled and not autonomous)
             self.btn_mode_agent.setChecked(enabled)
         finally:
             try:
@@ -7402,12 +7434,13 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         # Make the selected mode unmistakable even on themes where the
         # checked-button background is subtle.
         try:
-            self.btn_mode_chat.setText("✓ Chat" if not enabled else "Chat")
+            self.btn_mode_chat.setText("✓ Chat" if not enabled and not autonomous else "Chat")
             self.btn_mode_agent.setText("✓ Agent" if enabled else "Agent")
         except Exception:
             pass
         try:
             self.ed_prompt.setPlaceholderText(
+                "Read-only · /help · /skills · /inventory · /projects · Ask for a plan…" if autonomous else
                 "Tell the agent what you want FrameVision to do…" if enabled
                 else "Send a message to the model…"
             )
@@ -7564,7 +7597,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
             QtCore.QTimer.singleShot(0, lambda: self._warm_nano() if self.voice_answer_enabled else None)
         # Default older settings files to Chat mode so adding this feature cannot
         # unexpectedly launch a FrameVision workflow from ordinary conversation.
-        self._set_agent_mode(bool(data.get("agent_mode_enabled", False)), save=False)
+        self._set_agent_mode(bool(data.get("agent_mode_enabled", False)), save=False, autonomous=bool(data.get("awareness_enabled",False)))
         self.current_session_id = data.get("last_session_id") if isinstance(data.get("last_session_id"), str) else None
         self._saved_model_path = data.get("model_path", "") if isinstance(data.get("model_path"), str) else ""
         self._saved_template = (data.get("template_kind", "auto"), data.get("template_value", ""))
@@ -7633,6 +7666,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
             "nano_stream_voice": self.settings_dialog.chk_nano_stream.isChecked(),
             "answer_with_voice": bool(getattr(self, "chk_answer_voice", None).isChecked()) if getattr(self, "chk_answer_voice", None) is not None else bool(getattr(self, "voice_answer_enabled", False)),
             "agent_mode_enabled": bool(getattr(self, "_agent_mode_enabled", False)),
+            "awareness_enabled": self._awareness_enabled,
             "last_session_id": self.current_session_id or "",
             "chat_composer_splitter_sizes": list(getattr(self, "main_vertical_splitter", None).sizes()) if getattr(self, "main_vertical_splitter", None) is not None else [760, 150],
             "save_selection_folder": str(old_settings.get("save_selection_folder", "") or ""),
@@ -10362,6 +10396,9 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         self._start_reply_request_for_current_session()
 
     def _on_chat_message_retry_requested(self, message_id: str):
+        if self._awareness_enabled:
+            self._set_status("Read-only mode · send a new question instead.", "ready")
+            return
         if self._assistant_jobs_active() or (self.chat_thread and self.chat_thread.isRunning()):
             self._apply_send_button_guard()
             self._set_status("Busy — retry is disabled until the current job is finished", "loading")
@@ -10382,6 +10419,9 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         self._start_generation_for_message_update(str(msg.get("id") or ""))
 
     def _on_chat_message_edit_saved(self, message_id: str, new_text: str):
+        if self._awareness_enabled:
+            self._set_status("Read-only mode · send a new question instead.", "ready")
+            return
         if self._assistant_jobs_active() or (self.chat_thread and self.chat_thread.isRunning()):
             self._apply_send_button_guard()
             self._set_status("Busy — edit/save is disabled until the current job is finished", "loading")
@@ -12388,15 +12428,35 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
             return
         state["final"] = True
         state["key"] = self._voice_message_key(session_id, message_id)
-        self._stream_voice_feed(state, text, final=True)
+        state["reply"] = (text, session_id, message_id)
+        try:
+            self._stream_voice_feed(state, text, final=True)
+        except Exception as exc:
+            _nano_voice_log(self.fv_root, "Stream finalization failed: " + type(exc).__name__)
+            state["failed"] = True
+            if state["worker"] is not None:
+                state["worker"].cancel()
         worker = state["worker"]
         if worker is not None and not state["failed"]:
             worker.finish_input()
         else:
             self._stream_voice_state = None
             self._set_stop_talking_visible(False)
-            if not state["muted"] and not state["queued"]:
-                self._speak_assistant_answer(text, session_id, message_id)
+            self._voice_retry_if_silent(state)
+
+    def _voice_retry_if_silent(self, state):
+        """One normal WAV attempt if the stream ended before any playback."""
+        worker = state.get("worker")
+        if (state.get("muted") or state.get("played") or getattr(worker, "played_part", False)
+                or state.get("retried") or not state.get("reply")
+                or self._voice_stop_requested or not self.chk_answer_voice.isChecked()):
+            return
+        text, sid, mid = state["reply"]
+        if sid != self.current_session_id or self._voice_message_key(sid, mid) != state.get("key"):
+            return
+        state["retried"] = True
+        _nano_voice_log(self.fv_root, "Stream silent: retry through Test Voice WAV path")
+        self._speak_assistant_answer(text, sid, mid)
 
     def _mute_stream_voice(self):
         state = self._stream_voice_state
@@ -12460,9 +12520,12 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         worker = self.sender()
         state = self._stream_voice_state
         if state is not None and worker is state["worker"]:
+            state["played"] = getattr(worker, "played_part", False)
             state["worker"] = None
             if state["final"]:
                 self._stream_voice_state = None
+                if state["failed"]:
+                    self._voice_retry_if_silent(state)
             else:
                 state["failed"] = True
         self._forget_retired_nano_thread(worker)
@@ -12854,10 +12917,15 @@ else:
             self._on_nano_tts_failed(msg, job)
 
     def _answer_voice_toggled(self, checked):
+        _nano_voice_log(self.fv_root, f"FV Voice v2 toggle={checked}")
         if checked:
             if self._ensure_nano_available():
                 self._set_voice_enabled(True)
-                self._warm_nano()
+                if self.chat_thread or self._stream_voice_state is not None:
+                    self._set_status("Voice enabled for replies", "ready")
+                else:
+                    # Manual activation gives immediate audible confirmation. Startup stays silent.
+                    self._speak_assistant_answer("Voice replies enabled.", force=True)
         else:
             self._set_voice_enabled(False)
             self._stop_talking()
@@ -12878,6 +12946,7 @@ else:
                 return
             spoken = _strip_text_for_tts(text if self._memory_show_sources() else _hide_memory_attributions(text), max_chars=None)
             if not spoken:
+                _nano_voice_log(self.fv_root, "Voice skipped: no speakable text")
                 return
             if not _nano_ready(self.fv_root):
                 self._set_voice_enabled(False)
@@ -12914,6 +12983,7 @@ else:
         except Exception as e:
             self._set_stop_talking_visible(False)
             try:
+                _nano_voice_log(self.fv_root, f"Voice skipped: {type(e).__name__}")
                 self._set_status(f"Voice skipped: {e}", "error")
             except Exception:
                 pass
@@ -14259,6 +14329,46 @@ else:
             except Exception:
                 pass
 
+    def _send_awareness(self, text, attachments):
+        if not self._apply_send_button_guard():
+            return
+        if not text or attachments:
+            self._set_status("Read-only mode accepts text. Use Chat for media attachments.", "error")
+            return
+        if not _aware.is_report(text) and (not self.server_ready or not self._same_loaded_config()):
+            self._set_status("Load the selected model and settings first, or type /help for offline reports.", "error")
+            return
+        self.btn_send.setEnabled(False)
+        s = self._append_user_message_to_current_session(text, [])
+        if not s:
+            self._apply_send_button_guard()
+            return
+        s.messages[-1]["fv_read_only"] = True
+        prior = [dict(role=m["role"], content=str(m.get("content") or ""))
+                 for m in s.messages[:-1][-6:] if m.get("fv_read_only")
+                 and m.get("role") in ("user","assistant")]
+        cfg = self.settings_dialog
+        self._active_generation_session_id = s.id
+        self._auto_retry_templates = []
+        self._last_memory_sources = []
+        job = ChatCompletionThread(self.server_url or "", [], cfg.reply_tokens(),
+            cfg.sp_temp.value(), cfg.sp_top_p.value(), cfg.sp_top_k.value(),
+            cfg.sp_repeat_penalty.value(), cfg.sp_generation_timeout.value(), self,
+            reasoning_effort=self._selected_reasoning_effort() if _is_qwen4_model(self.loaded_model_path or "") else None)
+        job.awareness_task = (self.fv_root, text, prior, int(cfg.context_tokens() or 4096))
+        job.target_session_id = s.id
+        job.succeeded.connect(self._on_chat_succeeded)
+        job.failed.connect(self._on_chat_failed)
+        job.finished.connect(self._on_chat_finished)
+        job.speedUpdated.connect(self._on_chat_speed_updated)
+        self.chat_thread = job
+        self._prepare_stream_voice(job)
+        if self.voice_answer_enabled:
+            _nano_voice_log(self.fv_root, f"Autonomous reply started: streaming={job.stream_voice}")
+        self._set_status("Read-only · inspecting FrameVision…", "loading")
+        self.btn_stop.setEnabled(not _aware.is_report(text))
+        job.start()
+
     def _send_message(self):
         try:
             self._show_chat_view()
@@ -14274,6 +14384,9 @@ else:
             self._set_status("Queue job running — sending is disabled until the job is finished", "loading")
             return
 
+        if self._awareness_enabled:
+            self._send_awareness(text, attachments)
+            return
         save_mem, mem_title, mem_body = self._extract_memory_save_text(text)
         if save_mem and mem_body:
             s = self._append_user_message_to_current_session(text, attachments)
@@ -14516,7 +14629,15 @@ else:
             self._current_llm_speed_text = ""
         if not self._memory_show_sources():
             reply = _hide_memory_attributions(reply)
-        if self._try_auto_retry_after_bad_reply(reply, s.id):
+        inspecting = hasattr(self.chat_thread, "awareness_task")
+        _nano_voice_log(self.fv_root, f"Reply dispatch: autonomous={inspecting} enabled={self.voice_answer_enabled} checked={self.chk_answer_voice.isChecked()} chars={len(reply)}")
+        if inspecting:
+            spoken_reply = reply
+            images_payload = []
+            label = getattr(self.chat_thread, "awareness_label", "")
+            if label:
+                reply += "\n\n" + label
+        if not inspecting and self._try_auto_retry_after_bad_reply(reply, s.id):
             self._cancel_stream_voice()
             return
         self._auto_retry_templates = []
@@ -14529,7 +14650,7 @@ else:
                     reply = (reply + "\n\n" if reply else "") + f"Saved image{'s' if len(saved_attachments) != 1 else ''} to output/images"
             except Exception as e:
                 reply = (reply + "\n\n" if reply else "") + f"[Image save failed: {e}]"
-        elif re.search(r"\b(?:here is|i generated|generated|creating|rendered)\b", reply or "", re.IGNORECASE) and re.search(r"\bimage\b", reply or "", re.IGNORECASE):
+        elif not inspecting and re.search(r"\b(?:here is|i generated|generated|creating|rendered)\b", reply or "", re.IGNORECASE) and re.search(r"\bimage\b", reply or "", re.IGNORECASE):
             reply = (reply + "\n\n" if reply else "") + "[No real image data was returned by the model/backend, so nothing could be saved. This reply is text only.]"
         try:
             sources = list(getattr(self, "_last_memory_sources", []) or [])
@@ -14538,7 +14659,7 @@ else:
                 reply = (reply + "\n\n" if reply else "") + "Memory/knowledge used:\n" + shown
         except Exception:
             pass
-        if self._complete_pending_generation_update(reply, thinking, saved_attachments):
+        if not inspecting and self._complete_pending_generation_update(reply, thinking, saved_attachments):
             self._auto_retry_templates = []
             return
         now = datetime.now().isoformat(timespec="seconds")
@@ -14560,7 +14681,12 @@ else:
         self._update_header()
         self._queue_save()
         self._set_status("Ready", "ready")
-        self._finish_stream_or_speak(reply, s.id, mid)
+        if inspecting:
+            s.messages[-1]["fv_read_only"] = True
+            if self.voice_answer_enabled:
+                _nano_voice_log(self.fv_root, f"Autonomous reply ready: {len(spoken_reply)} characters")
+        # Dispatch the final answer independently of any diagnostic footer.
+        self._finish_stream_or_speak(spoken_reply if inspecting else reply, s.id, mid)
 
     def _on_chat_failed(self, message: str):
         self._cancel_stream_voice()
