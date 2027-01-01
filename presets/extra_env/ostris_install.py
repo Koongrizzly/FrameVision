@@ -50,6 +50,28 @@ LOG_ROOT = APP_ROOT / "logs"
 SETTINGS_PATH = APP_ROOT / "presets" / "setsave" / "ostris_installer.json"
 
 
+def find_npm() -> Optional[str]:
+    # npm lifecycle scripts need node on the inherited PATH.
+    bin_dir = APP_ROOT / 'presets' / 'bin'
+    folders = [bin_dir, bin_dir / 'node']
+    if not shutil.which('node'):
+        for folder in folders:
+            if (folder / 'node.exe').is_file():
+                os.environ['PATH'] = str(folder) + os.pathsep + os.environ.get('PATH', '')
+                break
+        else:
+            return None
+
+    npm = shutil.which('npm')
+    if npm:
+        return npm
+    for folder in folders:
+        launcher = folder / 'npm.cmd'
+        if launcher.is_file():
+            return str(launcher)
+    return None
+
+
 def conda_executable() -> Optional[str]:
     candidates = [
         shutil.which("conda"),
@@ -115,11 +137,11 @@ def auto_install(update_repo: bool = True, install_ui_deps: bool = False) -> int
     ])
 
     if install_ui_deps:
-        npm = shutil.which("npm")
+        npm = find_npm()
         if npm:
             commands.append(("Install original web UI packages", [npm, "install"], REPO_ROOT / "ui"))
         else:
-            print("[WARN] npm was not found; original web UI dependencies will be skipped.", flush=True)
+            print("[WARN] Node.js or npm was missing; original web UI dependencies will be skipped.", flush=True)
 
     print("=== Ostris AI Toolkit / LoRA Trainer installation started ===", flush=True)
     print(f"Repository: {REPO_ROOT}", flush=True)
@@ -205,7 +227,7 @@ class OstrisInstaller(QMainWindow):
         self.install_ui_deps = QCheckBox("Install original web UI dependencies")
         self.install_ui_deps.setChecked(False)
         self.install_ui_deps.setToolTip(
-            "Optional. Requires Node.js 20 or newer. The helper does not need Node."
+            "Optional. Requires Node.js 20 or newer with npm. The helper does not need Node."
         )
         options.addWidget(self.install_ui_deps)
         options.addStretch(1)
@@ -353,12 +375,12 @@ class OstrisInstaller(QMainWindow):
         ])
 
         if self.install_ui_deps.isChecked():
-            npm = shutil.which("npm")
+            npm = find_npm()
             if not npm:
                 QMessageBox.warning(
-                    self, "Node.js not found",
+                    self, "Node.js or npm missing",
                     "The backend will be installed, but original web UI dependencies are skipped "
-                    "because npm was not found."
+                    "because Node.js or npm was missing."
                 )
             else:
                 self.queue.append(("Install original web UI packages", [npm, "install"], REPO_ROOT / "ui"))
@@ -456,9 +478,9 @@ class OstrisInstaller(QMainWindow):
         subprocess.Popen([str(env_python()), str(helper)], cwd=APP_ROOT)
 
     def launch_web_ui(self) -> None:
-        npm = shutil.which("npm")
+        npm = find_npm()
         if not npm:
-            QMessageBox.warning(self, "Node.js not found", "Install Node.js 20 or newer to use the original web UI.")
+            QMessageBox.warning(self, "Node.js or npm missing", "Install Node.js 20 or newer with npm to use the original web UI.")
             return
         subprocess.Popen(
             [npm, "run", "build_and_start"],
