@@ -3310,6 +3310,7 @@ class ChatCompletionThread(QtCore.QThread):
     failed = QtCore.Signal(str)
     speedUpdated = QtCore.Signal(str)
     voiceSnapshot = QtCore.Signal(str)
+    taskProgress = QtCore.Signal(str)
 
     def __init__(self, base_url: str, messages: List[Dict], max_tokens: int, temperature: float, top_p: float, top_k: int = 40, repeat_penalty: float = 1.05, timeout_s: int = 600, parent=None, enable_thinking: Optional[bool] = None, response_format: Optional[Dict[str, Any]] = None, reasoning_effort: Optional[str] = None):
         super().__init__(parent)
@@ -3496,6 +3497,8 @@ class ChatCompletionThread(QtCore.QThread):
             open_request = _aware.local_open if hasattr(self, "awareness_task") else urllib.request.urlopen
             with open_request(req, timeout=float(self.timeout_s)) as resp:
                 for raw_line in resp:
+                    if hasattr(self, "production_task") and self.isInterruptionRequested():
+                        raise InterruptedError()
                     line = raw_line.decode("utf-8", errors="replace").strip()
                     if not line or line.startswith(":"):
                         continue
@@ -3572,6 +3575,8 @@ class ChatCompletionThread(QtCore.QThread):
                 self._run_streaming(started_at, grammar_fallback_reason=msg_text)
                 return
 
+            if hasattr(self, "production_task"):
+                raise RuntimeError("Local model request failed: " + msg_text[:180])
             self.failed.emit(msg_text)
             return
 
@@ -3599,6 +3604,11 @@ class ChatCompletionThread(QtCore.QThread):
         # Keep the end-to-end denominator for comparable complete requests.
         # A partial/estimated count is not an authoritative decode measurement.
         tokens_per_second = float(completion_tokens) / elapsed_s if completion_tokens > 0 else 0.0
+        if hasattr(self, "production_task"):
+            if loop_reason or finish_reason=="length":
+                raise RuntimeError("Incomplete model response. Check context and reply limits, then resume.")
+            self.taskProgress.emit(f"Local model · {tokens_per_second:.1f} tok/s")
+            return content
         self.succeeded.emit({
             "content": content,
             "thinking": reasoning,
@@ -3627,6 +3637,19 @@ class ChatCompletionThread(QtCore.QThread):
             if hasattr(self, "awareness_task"):
                 root, query, history, ctx = self.awareness_task
                 local = _aware.Local(root, self.isInterruptionRequested)
+                if hasattr(self,"production_task"):
+                    from runtime import fv_agent_tasks as tasks
+                    def request_step(system, user):
+                        self.messages = [dict(role="system",content=system),dict(role="user",content=user)]
+                        self.max_tokens = min(int(self.max_tokens),int(ctx)//3,16384)
+                        self.reasoning_effort = "off" if self.is_qwen4 else None
+                        self.enable_thinking = False
+                        return self._run_streaming(time.perf_counter())
+                    result = tasks.run(local, self.target_session_id, query,
+                        self.production_task, request_step, self.taskProgress.emit,
+                        local.catalog()[0], _aware.choose, _aware.excerpt, ctx)
+                    self.succeeded.emit({"content":result})
+                    return
                 if _aware.is_report(query):
                     self.succeeded.emit({"content":local.report(query)})
                     return
@@ -6174,7 +6197,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         self.btn_mode_chat = QtWidgets.QPushButton("Chat")
         self.btn_mode_agent = QtWidgets.QPushButton("Agent")
         self.btn_mode_auto = QtWidgets.QPushButton("Autonomous")
-        self.btn_mode_auto.setToolTip(_aware.HELP)
+        self.btn_mode_auto.setToolTip("Ask to plan · /run to create local files · /help")
         for _btn in (self.btn_mode_chat, self.btn_mode_agent, self.btn_mode_auto):
             _btn.setCheckable(True)
             _btn.setMinimumWidth(68)
@@ -7440,7 +7463,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
             pass
         try:
             self.ed_prompt.setPlaceholderText(
-                "Read-only · /help · /skills · /inventory · /projects · Ask for a plan…" if autonomous else
+                "Ask a question or type /run followed by a task · /help" if autonomous else
                 "Tell the agent what you want FrameVision to do…" if enabled
                 else "Send a message to the model…"
             )
@@ -14332,18 +14355,21 @@ else:
     def _send_awareness(self, text, attachments):
         if not self._apply_send_button_guard():
             return
-        if not text or attachments:
-            self._set_status("Read-only mode accepts text. Use Chat for media attachments.", "error")
+        command = (text.split() or [""])[0].lower()
+        task = command in ("/run","/resume","/tasks","/cancel","/status")
+        if not text or (attachments and (command not in ("/run","/resume") or len(attachments)!=1
+                or attachments[0].get("kind")!="audio" or not attachments[0].get("path"))):
+            self._set_status("Attach one song with /run, or use Chat for other media.", "error")
             return
-        if not _aware.is_report(text) and (not self.server_ready or not self._same_loaded_config()):
+        if (command in ("/run","/resume") or not _aware.is_report(text)) and (not self.server_ready or not self._same_loaded_config()):
             self._set_status("Load the selected model and settings first, or type /help for offline reports.", "error")
             return
         self.btn_send.setEnabled(False)
-        s = self._append_user_message_to_current_session(text, [])
+        s = self._append_user_message_to_current_session(text, attachments)
         if not s:
             self._apply_send_button_guard()
             return
-        s.messages[-1]["fv_read_only"] = True
+        s.messages[-1]["fv_task" if task else "fv_read_only"] = True
         prior = [dict(role=m["role"], content=str(m.get("content") or ""))
                  for m in s.messages[:-1][-6:] if m.get("fv_read_only")
                  and m.get("role") in ("user","assistant")]
@@ -14362,12 +14388,25 @@ else:
         job.finished.connect(self._on_chat_finished)
         job.speedUpdated.connect(self._on_chat_speed_updated)
         self.chat_thread = job
-        self._prepare_stream_voice(job)
+        if task:
+            job.production_task = str(attachments[0]["path"]) if attachments else ""
+            job.taskProgress.connect(self._agent_task_progress)
+            self._cancel_stream_voice()
+        else:
+            self._prepare_stream_voice(job)
         if self.voice_answer_enabled:
             _nano_voice_log(self.fv_root, f"Autonomous reply started: streaming={job.stream_voice}")
-        self._set_status("Read-only · inspecting FrameVision…", "loading")
-        self.btn_stop.setEnabled(not _aware.is_report(text))
+        self._set_status("Local task…" if task else "Read-only · inspecting FrameVision…", "loading")
+        self.btn_stop.setEnabled(command in ("/run","/resume") or not _aware.is_report(text))
         job.start()
+
+    @QtCore.Slot(str)
+    def _agent_task_progress(self, message):
+        job=self.sender()
+        if job is not self.chat_thread or job is None:return
+        self._set_status(message,"loading")
+        if message.startswith(("Plan ·","Verified ")):
+            self._append_info_message_to_session(job.target_session_id, message)
 
     def _send_message(self):
         try:
@@ -14633,6 +14672,8 @@ else:
         _nano_voice_log(self.fv_root, f"Reply dispatch: autonomous={inspecting} enabled={self.voice_answer_enabled} checked={self.chk_answer_voice.isChecked()} chars={len(reply)}")
         if inspecting:
             spoken_reply = reply
+            if hasattr(self.chat_thread,"production_task"):
+                spoken_reply = reply.splitlines()[0] if reply else ""
             images_payload = []
             label = getattr(self.chat_thread, "awareness_label", "")
             if label:
@@ -14682,7 +14723,7 @@ else:
         self._queue_save()
         self._set_status("Ready", "ready")
         if inspecting:
-            s.messages[-1]["fv_read_only"] = True
+            s.messages[-1]["fv_task" if hasattr(self.chat_thread,"production_task") else "fv_read_only"] = True
             if self.voice_answer_enabled:
                 _nano_voice_log(self.fv_root, f"Autonomous reply ready: {len(spoken_reply)} characters")
         # Dispatch the final answer independently of any diagnostic footer.
@@ -14732,6 +14773,11 @@ else:
         self.btn_stop.setEnabled(False)
 
     def _stop_generation(self):
+        if self.chat_thread and hasattr(self.chat_thread, "production_task"):
+            self.chat_thread.requestInterruption()
+            self.btn_stop.setEnabled(False)
+            self._set_status("Pausing task at the next checkpoint…", "loading")
+            return
         if self._mag_task is not None:
             self._unload_model()
             self._set_status("Stopping Magnitude setup…", "loading")

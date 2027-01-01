@@ -41,7 +41,13 @@ SOURCES={'music':'helpers/minimax_music_clip.py','timeline':'helpers/minimax_tim
          'queue':'helpers/job_helper.py'}
 OPTIONS={'beatsync':('beatsyncfx_settings.json',('whisper_device','whisper_backend','fps','encoder','crf','lyric_style','beat_style')),
          'bloodmotion':('bloodmotion_director.json',('fps','w','h','quality','duration','length','strength','sensitivity','adaptive','bpm','mode','review','max_seconds'))}
-HELP="""Autonomous · Phase 1 · read-only
+HELP="""Autonomous · Stage 2
+/run <goal> — create a brief, shot list, prompt sheet or BeatSyncFX template
+Optional: attach one local song with /run for timing (2 seconds to 15 minutes).
+/tasks — list saved tasks in this chat
+/status ID · /resume ID · /cancel ID
+Stop pauses a running task. Files are saved under output/agent/.
+Normal questions and the commands below are read-only.
 /skills — guides, duplicates and conflicts
 /ffmpeg — exact sizes at the FrameVision and BeatSyncFX bundle locations
 /problems — only path discrepancies, no model required
@@ -52,8 +58,8 @@ HELP="""Autonomous · Phase 1 · read-only
 /settings beatsync|bloodmotion — selected saved values
 /ask music Your question — choose a guide by ID
 Ask normally for automatic guide selection. Load a local model for questions.
-Only text and file names are used here. No rendering, installs or model changes."""
-POLICY="""FrameVision Autonomous Phase 1. Read-only text planning. You cannot execute actions.
+Only /run and /resume can analyze an attached song. No rendering, installs or model changes."""
+POLICY="""FrameVision Autonomous Stage 2, read-only question. The user can explicitly start /run to create local briefs, prompts, shot lists and BeatSyncFX templates. You cannot execute actions.
 Answer the user in their language. Never claim jobs, edits, installs, review or media analysis.
 Only cite fresh host checks. Never infer sizes, architecture, absent tools or readiness from history,
 registry entries or missing paths. Say when unverified. Suggest /problems or /ffmpeg.
