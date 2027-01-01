@@ -188,7 +188,7 @@ def _chat_runner_alive(pid):
 
 def _chat_load_conflict(root):
     if _mag.port_open():
-        return 'Port 10100 is already in use. Check the Unload button before loading another copy.'
+        return 'Port 10100 busy. Click Unload.'
     try:
         record=json.loads(Path(_llm_gpu_lock_path(root)).read_bytes())
         pid=int(record['pid'])
@@ -3785,6 +3785,15 @@ class ChatCompletionThread(QtCore.QThread):
             if hasattr(self, "awareness_task"):
                 root, query, history, ctx = self.awareness_task
                 local = _aware.Local(root, self.isInterruptionRequested)
+                local.model_ready = getattr(self,'report_model_ready',False)
+                local.context = ctx
+                def history_check(scope):
+                    try:
+                        from runtime.fv_agent_tasks import verified_outputs
+                    except ImportError:
+                        return []
+                    return verified_outputs(local,self.target_session_id,scope)
+                local.history_check = history_check
                 if hasattr(self,"production_task"):
                     from runtime import fv_agent_tasks as tasks
                     def request_step(system, user):
@@ -5474,7 +5483,59 @@ def _inference_candidates(report):
     return sorted({int(pid) for mib,pid in rows if int(mib)>=128 and 4<int(pid)<2**32})
 
 
-def _inference_process(pid, approved=None):
+def _port10100_process():
+    """Identify the actual listening process independently from the chat lock."""
+    query = r"""
+$ErrorActionPreference='Stop'
+[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
+$ids=@(Get-NetTCPConnection -LocalPort 10100 -State Listen -ErrorAction SilentlyContinue |
+ Where-Object { $_.LocalAddress -in @('127.0.0.1','0.0.0.0','::','::1') } |
+ Select-Object -ExpandProperty OwningProcess -Unique)
+foreach ($num in $ids) {
+ $p=Get-CimInstance Win32_Process -Filter "ProcessId=$num"
+ if ($p) {
+  $parent=Get-Process -Id $p.ParentProcessId -ErrorAction SilentlyContinue
+  [pscustomobject]@{pid=$p.ProcessId;name=$p.Name;exe=$p.ExecutablePath;command=$p.CommandLine;
+   parent=$parent.ProcessName;parentPid=$p.ParentProcessId} | ConvertTo-Json -Compress
+ }
+}
+"""
+    exe=Path(os.environ['SystemRoot'])/'System32/WindowsPowerShell/v1.0/powershell.exe'
+    proc=subprocess.run([str(exe),'-NoProfile','-NonInteractive','-Command',query],
+                        capture_output=True,timeout=12,creationflags=subprocess.CREATE_NO_WINDOW)
+    if proc.returncode:
+        raise RuntimeError('Windows could not query TCP listeners.')
+    rows=[json.loads(line) for line in proc.stdout.decode('utf-8-sig').splitlines() if line.strip()]
+    if not rows:
+        raise RuntimeError('No listener found on port 10100 at the time of this check.')
+    if len(rows)!=1:
+        raise RuntimeError('Multiple listeners on port 10100. '+', '.join(str(x['name'])+' PID '+str(x['pid']) for x in rows))
+    return rows[0]
+
+
+def _verify_port10100(row):
+    import ntpath
+    pid, exe = int(row['pid']), row.get('exe') or ''
+    name = ntpath.basename(exe).casefold()
+    cli = _mag.find_cli()
+    # Magnitude can use a versioned executable instead of its launcher.
+    folder = ntpath.normcase(ntpath.dirname(exe))
+    versions = ntpath.normcase(ntpath.join(str(Path.home()),'.magnitude','cli'))
+    known = bool(cli and ntpath.normcase(exe)==ntpath.normcase(cli))
+    versioned = (ntpath.dirname(folder)==versions and ntpath.basename(folder) not in ('','.','..'))
+    if (not 4<pid<2**32 or name!='magnitude.exe' or not (known or versioned)
+            or not re.search(r'(?i)(?:^|[\\/])magnitude\.exe"?\s+serve(?:\s|$)',(row.get('command') or '').strip())):
+        raise RuntimeError('Not verified as an installed Magnitude serve process. No automatic shutdown.')
+    return _inference_process(pid,server_path=exe)
+
+
+def _port_status():
+    if _mag.port_open():
+        return 'Port 10100 is still busy. Click Unload again to inspect the listener.'
+    return 'Port 10100 is available.'
+
+
+def _inference_process(pid, approved=None, server_path=None):
     """Check identity on the same Windows handle used to stop the selected worker."""
     import ctypes as c
     import ntpath
@@ -5501,7 +5562,12 @@ def _inference_process(pid, approved=None):
         if not api('GetProcessTimes',w.BOOL,w.HANDLE,*([c.POINTER(w.FILETIME)]*4))(
                 handle,*(c.byref(t) for t in times)):
             raise c.WinError(c.get_last_error())
-        if ntpath.basename(path.value).casefold()!='magnitude-inference.exe' or wait(handle,0)!=258:
+        if server_path is not None:
+            valid = (ntpath.basename(path.value).casefold()=='magnitude.exe' and
+                     ntpath.normcase(path.value)==ntpath.normcase(server_path))
+        else:
+            valid = ntpath.basename(path.value).casefold()=='magnitude-inference.exe'
+        if not valid or wait(handle,0)!=258:
             raise RuntimeError('The worker exited or Windows reported a different executable.')
         identity = (pid,path.value,(times[0].dwHighDateTime<<32)|times[0].dwLowDateTime)
         if approved is None:
@@ -5521,6 +5587,7 @@ class _ChatGpuProbe(QtCore.QThread):
         super().__init__(parent)
         self.root, self.match, self.error, self.report = root,None,'',''
 
+        self.listener = None
         self.worker = None
         self.report_only = False
 
@@ -5532,6 +5599,15 @@ class _ChatGpuProbe(QtCore.QThread):
             self.match = _probe_chat_orphan(self.root)
         except Exception as exc:
             self.error = str(exc)
+        if not self.match and not self.report_only and _mag.port_open():
+            try:
+                row = _port10100_process()
+                self.report += f"\n\nPort 10100 • {row['name']} • PID {row['pid']}\n{row.get('exe') or 'Path unavailable'}"
+                if row.get('parent'):
+                    self.report += f"\nParent: {row['parent']} (PID {row['parentPid']})"
+                self.listener = _verify_port10100(row)
+            except Exception as exc:
+                self.error = 'Port 10100: '+str(exc)
         if not self.match:
             candidates = _inference_candidates(self.report)
             if len(candidates)==1:
@@ -7745,7 +7821,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         self.chat_mode.setCurrentIndex(2 if autonomous else 1 if enabled else 0)
         try:
             self.ed_prompt.setPlaceholderText(
-                "Ask a question or type /run followed by a task · /help" if autonomous else
+                "Ask · /run <task> · /render ID preview · /help" if autonomous else
                 "Tell the agent what you want FrameVision to do…" if enabled
                 else "Send a message to the model…"
             )
@@ -9784,6 +9860,21 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
                 probe.deleteLater()
                 return probe
             probe = inspect_gpu()
+            if probe.listener and not probe.worker:
+                pid,exe,_ = probe.listener
+                answer=QtWidgets.QMessageBox.question(self,title,
+                    probe.report+"\n\nStop this Magnitude server only? Its owner is unknown. "
+                    "This disconnects all clients. Choose Yes only if no other app or job needs it.",
+                    QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,QtWidgets.QMessageBox.No)
+                if answer != QtWidgets.QMessageBox.Yes:
+                    return
+                if busy() or _verify_port10100(_port10100_process())!=probe.listener:
+                    raise RuntimeError('The listener or chat state changed. No process stopped.')
+                _inference_process(pid,probe.listener,server_path=exe)
+                note=_port_status()
+                self._set_status(note, "idle")
+                QtWidgets.QMessageBox.information(self,title,f'Windows confirmed server PID {pid} exited.\n'+note)
+                return
             if not probe.match and probe.worker:
                 pid,exe,_ = probe.worker
                 answer = QtWidgets.QMessageBox.question(self,title,
@@ -9800,7 +9891,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
                 remaining = _inference_candidates(after)
                 note = ('Magnitude inference is still listed. Its server may have restarted it. Check again before loading.'
                         if remaining else 'Check the updated memory readings before reloading.')
-                QtWidgets.QMessageBox.information(self,title,f'Windows confirmed PID {pid} exited.\n\n{after}\n\n{note}')
+                QtWidgets.QMessageBox.information(self,title,f'Windows confirmed PID {pid} exited.\n\n{after}\n\n{note}\n{_port_status()}')
                 return
             if not probe.match:
                 QtWidgets.QMessageBox.information(self,title,probe.report+"\n\n"+probe.error+"\nNo process stopped.")
@@ -9823,7 +9914,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
             lock = Path(_llm_gpu_lock_path(self.fv_root))
             if snapshot and lock.is_file() and lock.read_bytes()==snapshot and json.loads(snapshot).get('pid')==pid:
                 lock.unlink()
-            QtWidgets.QMessageBox.information(dlg,title,'Server stopped. Load the model again and use /tasks in the original Autonomous chat.')
+            QtWidgets.QMessageBox.information(dlg,title,'Server stopped. '+_port_status())
         except Exception as exc:
             QtWidgets.QMessageBox.warning(dlg,title,str(exc))
 
@@ -14726,14 +14817,25 @@ else:
         if not self._apply_send_button_guard():
             return
         command = (text.split() or [""])[0].lower()
-        task = command in ("/run","/resume","/tasks","/cancel","/status")
-        if not text or (attachments and (command not in ("/run","/resume") or len(attachments)!=1
+        task = command in ("/render","/run","/resume","/tasks","/cancel","/status")
+        if not text or (attachments and (command not in ("/render","/run","/resume") or len(attachments)!=1
                 or attachments[0].get("kind")!="audio" or not attachments[0].get("path"))):
-            self._set_status("Attach one song with /run, or use Chat for other media.", "error")
+            self._set_status("Attach one song with /run, /resume or /render ID preview|full.", "error")
             return
-        if (command in ("/run","/resume") or not _aware.is_report(text)) and (not self.server_ready or not self._same_loaded_config()):
+        if (command in ("/render","/run","/resume") or not _aware.is_report(text)) and (not self.server_ready or not self._same_loaded_config()):
             self._set_status("Load the selected model and settings first, or type /help for offline reports.", "error")
             return
+        if command=="/render":
+            if not re.fullmatch(r"/render [a-f0-9]{12} (preview|full)",text) or not attachments:
+                self._set_status("Attach the same song and use /render ID preview or /render ID full.", "error")
+                return
+            scope = "the first shot in draft quality" if text.endswith("preview") else "ALL shots in high quality"
+            if QtWidgets.QMessageBox.question(self,"Submit local render?",
+                    f"Prepare {scope} at 1280×720, 24 fps with the loaded chat model and submit to Queue?\n"
+                    "The attached song is copied locally as WAV. For old tasks without a file hash, confirm this is the original track. "
+                    "Lyric plans run local Whisper. Unload the model after submission if the queue waits.",
+                    QtWidgets.QMessageBox.Yes|QtWidgets.QMessageBox.No,QtWidgets.QMessageBox.No)!=QtWidgets.QMessageBox.Yes:
+                return
         self.btn_send.setEnabled(False)
         s = self._append_user_message_to_current_session(text, attachments)
         if not s:
@@ -14752,6 +14854,7 @@ else:
             cfg.sp_repeat_penalty.value(), cfg.sp_generation_timeout.value(), self,
             reasoning_effort=self._selected_reasoning_effort() if _is_qwen4_model(self.loaded_model_path or "") else None)
         job.awareness_task = (self.fv_root, text, prior, int(cfg.context_tokens() or 4096))
+        job.report_model_ready = bool(self.server_ready and self._same_loaded_config())
         job.target_session_id = s.id
         job.succeeded.connect(self._on_chat_succeeded)
         job.failed.connect(self._on_chat_failed)
@@ -14767,7 +14870,7 @@ else:
         if self.voice_answer_enabled:
             _nano_voice_log(self.fv_root, f"Autonomous reply started: streaming={job.stream_voice}")
         self._set_status("Local task…" if task else "Read-only · inspecting FrameVision…", "loading")
-        self.btn_stop.setEnabled(command in ("/run","/resume") or not _aware.is_report(text))
+        self.btn_stop.setEnabled(command in ("/render","/run","/resume") or not _aware.is_report(text))
         job.start()
 
     @QtCore.Slot(str)
