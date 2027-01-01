@@ -1104,6 +1104,13 @@ class ZImageSelectiveEditWidget(QWidget):
             use_queue = True
 
         if use_queue:
+            try:
+                from helpers.txt2img import _confirm_txt2img_install
+            except ImportError:
+                from txt2img import _confirm_txt2img_install
+            if not _confirm_txt2img_install(self, _app_root(), job):
+                self._set_status("Model not ready — request cancelled")
+                return
             if self._enqueue_framevision(job):
                 return
             self._append_log("Queue failed; falling back to local run")

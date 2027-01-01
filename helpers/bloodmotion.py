@@ -251,7 +251,7 @@ class MotionWindow(W.QWidget):
             self.alert.show()
             C.QTimer.singleShot(0,self.scroll_to_recovery)
 
-        if hasattr(self,'director') and self.workflows.currentIndex() and not self.director.job:
+        if hasattr(self,'director') and self.workflows.currentIndex() and not self.director.job and not self.director.queue_active:
             self.director.status.setText(str(msg))
         logger.info('%s',msg);self.log.appendPlainText(str(msg));self.status.setText(str(msg)[:350])
     def values(self):
@@ -364,6 +364,12 @@ class MotionWindow(W.QWidget):
         self.model.setToolTip(self.session.model)
         for widget in [self.backend,self.path,self.pick,self.tune,self.loadbtn]:
             widget.setEnabled(not self.busy and not alive)
+        # Director is queue-owned. The Studio keeps its manual model controls.
+        if self.workflows.currentIndex():
+            self.loadbtn.setEnabled(False)
+            self.loadbtn.setToolTip('The queue worker loads the Director model when its job starts.')
+        else:
+            self.loadbtn.setToolTip('Load the model for Animation Studio.')
         self.unloadbtn.setEnabled(not self.busy and alive)
         if self.busy and self.workflows.currentIndex() and not self.director.job:
             self.director.status.setText(f'{self.activity}   {int(time.monotonic()-self.started)} s')

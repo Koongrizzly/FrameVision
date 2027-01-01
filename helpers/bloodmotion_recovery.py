@@ -1,5 +1,6 @@
 """Nonblocking Windows diagnostics with explicit in-app consent."""
 from pathlib import Path
+import shutil
 import os, re
 from PySide6 import QtCore as C, QtWidgets as W
 
@@ -40,10 +41,35 @@ class Recovery(W.QDialog):
         self.failed = False
 
     def start(self):
-        shell = Path(os.environ.get('SystemRoot','C:/Windows'))/'System32/WindowsPowerShell/v1.0/powershell.exe'
+        shell = (shutil.which('powershell.exe') or shutil.which('pwsh.exe') or ROOT / 'presets/bin/PowerShell/pwsh.exe')
         script = ROOT/'presets/extra_env/Recover_BloodMotion.ps1'
+        if not Path(shell).is_file():
+            self.title.setText('Installing portable PowerShell for recovery...')
+            self.setup_cancelled = False
+            self.setup = C.QProcess(self)
+            self.setup.setWorkingDirectory(str(script.parent))
+            self.setup.setProcessChannelMode(C.QProcess.MergedChannels)
+            self.setup.readyReadStandardOutput.connect(self.read_setup)
+            self.setup.finished.connect(self.setup_finished)
+            self.setup.errorOccurred.connect(lambda _: self.report.appendPlainText(self.setup.errorString()))
+            self.setup.start(os.environ.get('ComSpec', 'cmd.exe'), ['/d', '/c', 'resolve_powershell.cmd'])
+            return
         self.timer.start(45000)
         self.proc.start(str(shell), ['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',str(script),'-Gui'])
+
+    def read_setup(self):
+        self.report.insertPlainText(bytes(self.setup.readAllStandardOutput()).decode('utf8', 'replace'))
+
+    def setup_finished(self, code, status):
+        self.read_setup()
+        if self.setup_cancelled:
+            super().reject()
+            return
+        if code or status != C.QProcess.NormalExit or not (ROOT / 'presets/bin/PowerShell/pwsh.exe').is_file():
+            self.title.setText('PowerShell setup failed. Retry recovery.')
+            return
+        self.title.setText('Checking the model lock and Magnitude port 10100...')
+        self.start()
 
     def read(self):
         self.buffer += bytes(self.proc.readAllStandardOutput())
@@ -94,6 +120,10 @@ class Recovery(W.QDialog):
         self.title.setText('Check incomplete. See details below.' if code or self.failed else 'Recovery check finished. See the result below.')
 
     def reject(self):
+        if hasattr(self, 'setup') and self.setup.state() != C.QProcess.NotRunning:
+            self.setup_cancelled = True
+            self.title.setText("Closing when PowerShell setup finishes...")
+            return
         if self.pending:
             self.answer(False)
             return

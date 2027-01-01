@@ -2918,9 +2918,9 @@ class AceMusicWindow(QMainWindow):
                     if not backend.is_file():
                         raise OSError("ACE updater script is missing.")
                     subprocess.Popen(
-                        ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
-                         "-File", str(backend), "-ConfirmedVersion", str(confirmed_version)],
-                        cwd=str(ROOT), creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0),
+                        [os.environ.get("ComSpec", "cmd.exe"), "/d", "/c", INSTALLER.name],
+                        env=dict(os.environ, FV_ACE_VERSION=str(confirmed_version)),
+                        cwd=str(INSTALLER.parent), creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0),
                     )
                 else:
                     os.startfile(str(INSTALLER))

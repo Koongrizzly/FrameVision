@@ -35,23 +35,54 @@ ASPECTS = {
     "1:6 Vertical Strip": (1, 6),
 }
 
-RESOLUTION_PRESETS = {
-    "Custom": None,
-    "1:1 — 1024 × 1024": (1024, 1024),
-    "1:1 — 2048 × 2048": (2048, 2048),
-    "16:9 — 1280 × 720": (1280, 720),
-    "16:9 — 1920 × 1080": (1920, 1080),
-    "16:9 — 3840 × 2160": (3840, 2160),
-    "9:16 — 720 × 1280": (720, 1280),
-    "9:16 — 1080 × 1920": (1080, 1920),
-    "9:16 — 1440 × 2560": (1440, 2560),
-    "4:3 — 1024 × 768": (1024, 768),
-    "4:3 — 1600 × 1200": (1600, 1200),
-    "3:4 — 768 × 1024": (768, 1024),
-    "3:2 — 1536 × 1024": (1536, 1024),
-    "2:3 — 1024 × 1536": (1024, 1536),
-    "21:9 — 2560 × 1080": (2560, 1080),
+# Grouped by aspect; new presets use CLI-compatible multiples of 16.
+# Retain the original presets and labels for existing saved settings.
+_PRESET_SIZES = {
+    "1:1": [(1024, 1024), (1536, 1536), (2048, 2048), (3072, 3072), (4096, 4096)],
+    "16:9": [(1280, 720), (1920, 1080), (2560, 1440), (3072, 1728), (3840, 2160), (4096, 2304)],
+    "9:16": [(720, 1280), (1080, 1920), (1440, 2560), (1728, 3072), (2160, 3840), (2304, 4096)],
+    "4:3": [(1024, 768), (1600, 1200), (2048, 1536), (3072, 2304), (3840, 2880), (4096, 3072)],
+    "3:4": [(768, 1024), (1200, 1600), (1536, 2048), (2304, 3072), (2880, 3840), (3072, 4096)],
+    "3:2": [(1536, 1024), (2304, 1536), (3072, 2048), (3840, 2560), (4080, 2720)],
+    "2:3": [(1024, 1536), (1536, 2304), (2048, 3072), (2560, 3840), (2720, 4080)],
+    "21:9": [(1792, 768), (2560, 1080), (3136, 1344), (4032, 1728)],
+    "9:21": [(768, 1792), (1152, 2688), (1344, 3136), (1728, 4032)],
+    "6:1": [(1536, 256), (2304, 384), (3072, 512), (4032, 672)],
+    "1:6": [(256, 1536), (384, 2304), (512, 3072), (672, 4032)],
 }
+RESOLUTION_PRESETS = {"Custom": None}
+for _ratio, _sizes in _PRESET_SIZES.items():
+    for _w, _h in _sizes:
+        RESOLUTION_PRESETS[f"{_ratio} — {_w} × {_h}"] = (_w, _h)
+
+
+def matching_aspect(w, h):
+    # The legacy 1080p and ultrawide presets are nominal aspect ratios.
+    for prefix, sizes in _PRESET_SIZES.items():
+        if (w, h) in sizes:
+            return next(label for label in ASPECTS if label.startswith(prefix + " "))
+    for label, ratio in ASPECTS.items():
+        if ratio and w * ratio[1] == h * ratio[0]:
+            return label
+    # Keep the correct orientation label when swapping a legacy nominal preset.
+    for prefix, sizes in _PRESET_SIZES.items():
+        if (h, w) in sizes:
+            a, b = prefix.split(":")
+            reverse = b + ":" + a + " "
+            return next(label for label in ASPECTS if label.startswith(reverse))
+    return "Custom"
+
+
+def aspect_dimensions(ratio, long_side):
+    """Keep the long side close to the current size while respecting CLI alignment."""
+    from math import gcd
+    rw, rh = ratio
+    divisor = gcd(rw, rh)
+    rw, rh = rw // divisor, rh // divisor
+    lo = (256 + 16 * min(rw, rh) - 1) // (16 * min(rw, rh))
+    hi = 4096 // (16 * max(rw, rh))
+    units = max(lo, min(hi, round(long_side / (16 * max(rw, rh)))))
+    return rw * units * 16, rh * units * 16
 
 
 def valid(path,minimum,gguf=False):
@@ -243,6 +274,39 @@ class Ideogram46Widget(W.QWidget):
         self.original.setChecked(True)
         self.gen.addWidget(self.original)
 
+        self.original.setToolTip("When checked, edits use the first reference image's resolution. Selecting or manually changing an output size turns this override off.")
+        generation_form = W.QFormLayout()
+        generation_form.setFieldGrowthPolicy(W.QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+        self.gen.addLayout(generation_form)
+
+        self.aspect_preset = NoWheelCombo(self)
+        self.aspect_preset.addItems(list(ASPECTS))
+        self.aspect_preset.setToolTip("Selecting an aspect immediately updates width and height, keeping the long side as close as possible.")
+        generation_form.addRow("Aspect preset", self.aspect_preset)
+
+        self.resolution_preset = NoWheelCombo(self)
+        self.resolution_preset.addItems(list(RESOLUTION_PRESETS))
+        self.resolution_preset.setMaxVisibleItems(24)
+        self.resolution_preset.setToolTip("Selecting a resolution updates width, height and aspect immediately. Large images may use substantially more VRAM.")
+        generation_form.addRow("Resolution preset", self.resolution_preset)
+
+        self.width = self.spin(256, 4096, 1024, 16)
+        self.height = self.spin(256, 4096, 1024, 16)
+        generation_form.addRow("Width", self.width)
+        generation_form.addRow("Height", self.height)
+
+        size_buttons = W.QHBoxLayout()
+        self.swap_wh = W.QPushButton("Swap W/H", self)
+        self.apply_aspect = W.QPushButton("Apply aspect", self)
+        self.apply_preset = W.QPushButton("Apply resolution", self)
+        size_buttons.addWidget(self.swap_wh)
+        size_buttons.addWidget(self.apply_aspect)
+        size_buttons.addWidget(self.apply_preset)
+        generation_form.addRow("", self._wrap_layout(size_buttons))
+
+        self.steps = self.spin(1, 100, 12)
+        generation_form.addRow("Sampling steps", self.steps)
+
         self.preview = ClickableLabel("Output preview", self)
         self.preview.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
         self.preview.setMinimumHeight(220)
@@ -261,31 +325,6 @@ class Ideogram46Widget(W.QWidget):
         self.quant = NoWheelCombo(self)
         self.quant.addItems(list(QUANTS))
         form.addRow("Checkpoint", self.quant)
-
-        self.aspect_preset = NoWheelCombo(self)
-        self.aspect_preset.addItems(list(ASPECTS))
-        form.addRow("Aspect preset", self.aspect_preset)
-
-        self.resolution_preset = NoWheelCombo(self)
-        self.resolution_preset.addItems(list(RESOLUTION_PRESETS))
-        form.addRow("Resolution preset", self.resolution_preset)
-
-        self.width = self.spin(256, 4096, 1024, 64)
-        self.height = self.spin(256, 4096, 1024, 64)
-        form.addRow("Width", self.width)
-        form.addRow("Height", self.height)
-
-        size_buttons = W.QHBoxLayout()
-        self.swap_wh = W.QPushButton("Swap W/H", self)
-        self.apply_aspect = W.QPushButton("Apply aspect", self)
-        self.apply_preset = W.QPushButton("Apply resolution", self)
-        size_buttons.addWidget(self.swap_wh)
-        size_buttons.addWidget(self.apply_aspect)
-        size_buttons.addWidget(self.apply_preset)
-        form.addRow("", self._wrap_layout(size_buttons))
-
-        self.steps = self.spin(1, 100, 12)
-        form.addRow("Sampling steps", self.steps)
 
         self.cfg = NoWheelDouble(self)
         self.cfg.setRange(1.0, 20.0)
@@ -389,8 +428,8 @@ class Ideogram46Widget(W.QWidget):
         self.prompt.textChanged.connect(self.defer_save)
         self.refs.model().rowsInserted.connect(self.defer_save)
         self.refs.model().rowsRemoved.connect(self.defer_save)
-        self.width.valueChanged.connect(self.sync_preset_labels_from_size)
-        self.height.valueChanged.connect(self.sync_preset_labels_from_size)
+        self.width.valueChanged.connect(self.on_manual_size_changed)
+        self.height.valueChanged.connect(self.on_manual_size_changed)
         self.update_mode()
         self.update_seed_enabled()
         self.refresh()
@@ -580,25 +619,40 @@ class Ideogram46Widget(W.QWidget):
         self.seed.setValue(random.randint(0, 2_147_483_647))
         self.save()
 
-    def swap_dimensions(self):
-        w, h = self.width.value(), self.height.value()
-        self.width.setValue(h)
-        self.height.setValue(w)
+    def _use_explicit_resolution(self):
+        # Explicit output size takes precedence over a previously selected reference-size override.
+        if self.mode.currentIndex() == 1 and self.original.isChecked():
+            self.original.setChecked(False)
+
+    def _set_dimensions(self, w, h):
+        # Change the pair atomically: a width-only signal must not reset the
+        # selected aspect or trigger another preset before height is updated.
+        previous = self._ignore_setting_updates
+        self._ignore_setting_updates = True
+        try:
+            self._use_explicit_resolution()
+            self.width.setValue(int(w))
+            self.height.setValue(int(h))
+        finally:
+            self._ignore_setting_updates = previous
         self.sync_preset_labels_from_size()
         self.save()
+
+    def swap_dimensions(self):
+        self._set_dimensions(self.height.value(), self.width.value())
 
     def on_aspect_changed(self, *args):
         if self._ignore_setting_updates:
             return
-        # Just save selection; actual size changes are done by button or when a matching resolution preset is chosen.
-        self.defer_save()
+        if ASPECTS.get(self.aspect_preset.currentText()):
+            self.apply_aspect_preset()
+        else:
+            self.defer_save()
 
     def on_resolution_preset_changed(self, *args):
         if self._ignore_setting_updates:
             return
-        label = self.resolution_preset.currentText()
-        dims = RESOLUTION_PRESETS.get(label)
-        if dims:
+        if RESOLUTION_PRESETS.get(self.resolution_preset.currentText()):
             self.apply_resolution_preset()
         else:
             self.defer_save()
@@ -606,67 +660,39 @@ class Ideogram46Widget(W.QWidget):
     def apply_aspect_preset(self):
         label = self.aspect_preset.currentText()
         ratio = ASPECTS.get(label)
-        if not ratio:
-            return
-        rw, rh = ratio
-        w, h = self.width.value(), self.height.value()
-        long_side = max(w, h)
-        if rw >= rh:
-            new_w = long_side
-            new_h = max(64, round(new_w * rh / rw))
-        else:
-            new_h = long_side
-            new_w = max(64, round(new_h * rw / rh))
-        self.width.setValue(int(new_w))
-        self.height.setValue(int(new_h))
-        self._set_matching_resolution_preset()
-        self.save()
+        if ratio:
+            long_side = max(self.width.value(), self.height.value())
+            prefix = label.split(" ", 1)[0]
+            # Keep familiar preset sizes (e.g. 1920×1080 -> 1080×1920)
+            # whenever the chosen aspect has a preset with the same long side.
+            dims = next((size for size in _PRESET_SIZES[prefix] if max(size) == long_side), None)
+            self._set_dimensions(*(dims or aspect_dimensions(ratio, long_side)))
 
     def apply_resolution_preset(self):
-        label = self.resolution_preset.currentText()
-        dims = RESOLUTION_PRESETS.get(label)
-        if not dims:
+        dims = RESOLUTION_PRESETS.get(self.resolution_preset.currentText())
+        if dims:
+            self._set_dimensions(*dims)
+
+    def on_manual_size_changed(self, *args):
+        if self._ignore_setting_updates:
             return
-        self.width.setValue(int(dims[0]))
-        self.height.setValue(int(dims[1]))
-        self._set_matching_aspect_preset()
-        self.save()
-
-    def _set_matching_aspect_preset(self):
-        w = max(1, self.width.value())
-        h = max(1, self.height.value())
-        current = None
-        for label, ratio in ASPECTS.items():
-            if ratio is None:
-                continue
-            rw, rh = ratio
-            if w * rh == h * rw:
-                current = label
-                break
-        self._ignore_setting_updates = True
-        try:
-            self.aspect_preset.setCurrentText(current or "Custom")
-        finally:
-            self._ignore_setting_updates = False
-
-    def _set_matching_resolution_preset(self):
-        dims = (self.width.value(), self.height.value())
-        current = None
-        for label, preset_dims in RESOLUTION_PRESETS.items():
-            if preset_dims == dims:
-                current = label
-                break
-        self._ignore_setting_updates = True
-        try:
-            self.resolution_preset.setCurrentText(current or "Custom")
-        finally:
-            self._ignore_setting_updates = False
+        self._use_explicit_resolution()
+        self.sync_preset_labels_from_size()
 
     def sync_preset_labels_from_size(self, *args):
         if self._ignore_setting_updates:
             return
-        self._set_matching_aspect_preset()
-        self._set_matching_resolution_preset()
+        dims = (self.width.value(), self.height.value())
+        previous = self._ignore_setting_updates
+        self._ignore_setting_updates = True
+        try:
+            self.aspect_preset.setCurrentText(matching_aspect(*dims))
+            self.resolution_preset.setCurrentText(next(
+                (label for label, size in RESOLUTION_PRESETS.items() if size == dims),
+                "Custom",
+            ))
+        finally:
+            self._ignore_setting_updates = previous
         self.defer_save()
 
     def refresh(self):

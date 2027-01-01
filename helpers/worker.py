@@ -684,7 +684,13 @@ def _clear_job_waiting_for_llm_patch(job_path: Path) -> None:
         pass
 
 def _can_start_job_under_llm_safety(job_path: Path, cfg: dict) -> bool:
-    if _llm_safety_override_enabled(cfg):
+    # BloodMotion will load its own LLM; never let the generic override start it
+    # alongside an already-resident GPU LLM.
+    try:
+        bloodmotion = json.loads(job_path.read_text(encoding="utf-8")).get("type") == "bloodmotion_director"
+    except Exception:
+        bloodmotion = False
+    if _llm_safety_override_enabled(cfg) and not bloodmotion:
         try:
             _clear_job_waiting_for_llm_patch(job_path)
         except Exception:
@@ -7418,6 +7424,166 @@ def planner_generate(job: dict, cfg: dict, mani: dict):
     _append_log('Planner queue job finished.' + (f' Final: {final_video}' if final_video else ''))
     return 0
 
+def bloodmotion_director(job, cfg, mani):
+    """Run one complete BloodMotion Director operation in the real queue worker."""
+    import copy
+    import threading
+    import traceback
+    import atexit
+    args=job.get('args') or {}
+    payload=args.get('bloodmotion_job') or {}
+    project_text=args.get('project') or job.get('out_dir')
+    action=payload.get('action')
+    token=str(payload.get('token') or '')
+    label=str(args.get('label') or 'BloodMotion')
+    session=None
+    runner=None
+    watcher=None
+    finished=threading.Event()
+    cancellation=threading.Event()
+    result_error=None
+    log_file=None
+    progress=0
+    stage='Starting BloodMotion Director'
+
+    def log(message):
+        line=str(message)
+        print('[BloodMotion queue] '+line,flush=True)
+        if log_file:
+            try:
+                with log_file.open('a',encoding='utf-8',errors='replace') as f:f.write(time.strftime('%Y-%m-%d %H:%M:%S')+' '+line+'\n')
+            except OSError:pass
+
+    def update_stage(message):
+        nonlocal stage
+        stage=str(message)
+        log(stage)
+        _patch_running_json({'stage':stage,'last_log':stage[-1000:]})
+        _progress_set(progress,stage)
+
+    def update_speed(message):
+        _patch_running_json({'bloodmotion_speed':str(message)})
+
+    def snapshot(packet):
+        nonlocal progress
+        _,data=packet
+        scenes=data.get('scenes') or []
+        n=len(scenes)
+        planned=sum(bool(s.get('brief')) for s in scenes)
+        rendered=sum(bool(s.get('done')) for s in scenes)
+        reviewed=sum(bool((s.get('review') or {}).get('selected')) for s in scenes)
+        if action=='analyze':
+            estimate=95
+        elif action=='plan':
+            estimate=10+int(85*planned/max(1,n))
+        else:
+            effective=rendered
+            if payload.get('review') and runner is not None and runner.review:
+                effective=.60*rendered+.40*reviewed
+            estimate=5+int(15*planned/max(1,n))+int(74*effective/max(1,n))
+        progress=max(progress,min(96,estimate))
+        _patch_running_json({'bloodmotion_scenes':n,'bloodmotion_planned':planned,
+                            'bloodmotion_rendered':rendered,'bloodmotion_reviewed':reviewed})
+        _progress_set(progress,stage)
+
+    def cancel_watch():
+        while not finished.wait(.25):
+            if not _cancel_requested():continue
+            cancellation.set()
+            # Break model startup waits and owned inference requests, but never
+            # terminate another app's shared model or process.
+            try:
+                if session and session.runtime:
+                    event=getattr(session.runtime,'cancelled',None)
+                    if event is not None:event.set()
+                if session and not session.shared and session.proc and session.proc.poll() is None:
+                    session.proc.terminate()
+            except Exception:
+                pass
+            return
+
+    try:
+        if action not in ('new','analyze','plan','resume','redo','rerender') or not project_text or not re.fullmatch(r'[0-9a-f]{32}',token):
+            raise ValueError('BloodMotion queue payload is invalid.')
+        director_cfg=copy.deepcopy(payload.get('config'))
+        model=copy.deepcopy(payload.get('model'))
+        if not isinstance(director_cfg,dict) or not isinstance(model,dict):
+            raise ValueError('BloodMotion queue job is missing its production/model settings.')
+        project=Path(project_text).resolve()
+        project.mkdir(parents=True,exist_ok=True)
+        log_file=project/'queue.log'
+        root=Path(__file__).resolve().parents[1]
+        if str(root) not in sys.path:sys.path.insert(0,str(root))
+        from helpers.bloodmotion_model import Session,owned_queue_reservation
+        from helpers.bloodmotion_director import DirectorJob
+        if not owned_queue_reservation(RUNNING_JSON_FILE):
+            raise RuntimeError('BloodMotion does not own the active queue reservation.')
+        job['backend']='bloodmotion'
+        job['model']=Path(str(model.get('path') or 'Qwen')).name
+        _patch_running_json({'title':label,'label':label,'backend':'bloodmotion','model':job['model'],'stage':stage})
+        _progress_set(0,stage)
+        if _cancel_requested():raise InterruptedError('Cancelled before BloodMotion started.')
+        session=Session(queue_job=RUNNING_JSON_FILE)
+        runner=DirectorJob(None,action,director_cfg,project,int(payload.get('selected',-1)),
+                           session=session,model=model,token=token,
+                           project_digest=str(payload.get('project_digest') or ''),
+                           cancelled=cancellation.is_set,on_progress=update_stage,
+                           on_snapshot=snapshot,on_speed=update_speed)
+        runner.review=bool(payload.get('review'))
+        watcher=threading.Thread(target=cancel_watch,daemon=True,name='BloodMotionCancel')
+        watcher.start()
+        log('Starting real worker-owned Director job: '+action)
+        runner.run()
+        if runner.error:raise RuntimeError(runner.error)
+        if cancellation.is_set() or _cancel_requested():raise InterruptedError('Cancelled by user.')
+        if action in ('analyze','plan'):
+            output=project/'director.json'
+        else:
+            output=runner.movie
+        if output is None or not Path(output).is_file() or not Path(output).stat().st_size:
+            raise RuntimeError('BloodMotion did not produce the expected final output.')
+        output=str(Path(output).resolve())
+    except BaseException as exc:
+        result_error=str(exc) or type(exc).__name__
+        log(traceback.format_exc())
+    finally:
+        finished.set()
+        if watcher:watcher.join(timeout=2)
+        if session:
+            try:
+                update_stage('Releasing BloodMotion model')
+                session.stop()
+                atexit.unregister(session.stop)
+                log('BloodMotion model released.')
+            except Exception as exc:
+                result_error=(result_error+' / ' if result_error else '')+'Model cleanup failed: '+str(exc)
+                log(result_error)
+    if cancellation.is_set() or _cancel_requested():
+        msg='Cancelled by user. Saved Director scenes can be resumed.'
+        if result_error and 'Model cleanup failed:' in result_error:msg+=' '+result_error
+        _note_cancel(msg)
+        _mark_error(job,msg)
+        return 130
+    if result_error:
+        _mark_error(job,result_error)
+        _patch_running_json({'error':result_error,'stage':'BloodMotion failed','status':'Failed'})
+        log(result_error)
+        return 2
+    files=[str((project/'director.json').resolve())]
+    if output not in files:files.append(output)
+    job['produced']=output;job['files']=files
+    warning=str(getattr(runner,'warning','') or '')
+    flagged=[str(i) for i,s in enumerate(runner.data.get('scenes',[]),1) if s.get('review',{}).get('verdict')=='FLAG']
+    if flagged:warning+=(' · ' if warning else '')+'Review flagged scenes: '+', '.join(flagged)
+    patch={'stage':'Done','status':'Done','produced':output,'files':files}
+    if warning:
+        job['warning']=warning;patch['warning']=warning
+    _progress_set(100,'BloodMotion complete')
+    _patch_running_json(patch)
+    log('BloodMotion queue job finished: '+output)
+    return 0
+
+
 def hiar_generate(job, cfg, mani):
     """Run a queued HiAR (Wan 2.1 based) video generation job."""
     import os
@@ -8891,6 +9057,8 @@ def handle_job(jpath: Path):
             code = qwentts_generate(job, cfg, mani)
         elif t in ("hidream_generate","hidream","hidream_bf16"):
             code = hidream_generate(job, cfg, mani)
+        elif t == 'bloodmotion_director':
+            code = bloodmotion_director(job, cfg, mani)
         elif t in ('planner_generate','planner','planner_pipeline'):
             code = planner_generate(job, cfg, mani)
         elif t in ('planner_lock',):

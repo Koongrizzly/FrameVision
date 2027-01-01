@@ -888,6 +888,655 @@ class Toast(QWidget):
 # --- Video Pane with classic controls
 IMAGE_EXTS = {'.png','.jpg','.jpeg','.bmp','.webp','.tif','.tiff','.gif'}
 
+# --- Visual media playlist (independent of helpers.music) ---
+_VISUAL_VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v", ".wmv",
+                      ".mpg", ".mpeg", ".ts", ".mts", ".m2ts", ".flv", ".3gp", ".ogv"}
+_VISUAL_FILTER = ("Images and videos (*.png *.jpg *.jpeg *.bmp *.webp *.tif *.tiff *.gif "
+                  "*.mp4 *.mov *.mkv *.avi *.webm *.m4v *.wmv *.mpg *.mpeg *.ts *.mts *.m2ts *.flv *.3gp *.ogv);;"
+                  "Images (*.png *.jpg *.jpeg *.bmp *.webp *.tif *.tiff *.gif);;"
+                  "Videos (*.mp4 *.mov *.mkv *.avi *.webm *.m4v *.wmv *.mpg *.mpeg *.ts *.mts *.m2ts *.flv *.3gp *.ogv)")
+_MEDIA_FILTER = (_VISUAL_FILTER + ";;Audio files (*.mp3 *.wav *.flac *.m4a *.aac *.ogg *.opus *.wma *.aif *.aiff);;All files (*.*)")
+
+
+class _VisualPlaylistOrder:
+    """Pure ordering state: indices, shuffle bag, random draws, navigation history."""
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.history = []
+        self.bag = []
+        self.draws = 0
+
+    def start(self, index, count, order):
+        import random
+        self.history = [index]
+        self.draws = 1
+        self.bag = [i for i in range(count) if i != index]
+        if order == "shuffle":
+            random.shuffle(self.bag)
+
+    def next(self, current, count, order, repeat, manual=False):
+        import random
+        if not count:
+            return None
+        if repeat == "one" and not manual:
+            return current
+        if order == "sequential":
+            result = current + 1
+            if result >= count:
+                if repeat == "all" or manual:
+                    result = 0
+                else:
+                    return None
+        elif order == "shuffle":
+            if not self.bag:
+                if repeat != "all" and not manual:
+                    return None
+                self.bag = list(range(count))
+                random.shuffle(self.bag)
+                if count > 1 and self.bag[0] == current:
+                    self.bag[0], self.bag[1] = self.bag[1], self.bag[0]
+            result = self.bag.pop(0)
+        else:
+            if self.draws >= count and repeat != "all" and not manual:
+                return None
+            choices = [i for i in range(count) if i != current] or [current]
+            result = random.choice(choices)
+        self.draws += 1
+        self.history.append(result)
+        # Prevent unbounded history during long-running slideshows.
+        if len(self.history) > 2000:
+            self.history = self.history[-1000:]
+        return result
+
+    def previous(self, current, count, order):
+        if not count:
+            return None
+        if len(self.history) > 1:
+            self.history.pop()
+            result = self.history[-1]
+            if order == "shuffle" and current != result and current not in self.bag:
+                self.bag.insert(0, current)
+            self.draws = max(1, self.draws - 1)
+            return result
+        result = (current - 1) % count
+        self.start(result, count, order)
+        return result
+
+
+class _VisualPlaylist:
+    """Owns visual playlist playback, not the audio/music playlist.
+
+    Existing VideoPane.open() stays the single media rendering path. Only explicit
+    picker/drop/playlist actions enter this controller; tool previews detach it.
+    """
+    def __init__(self, pane):
+        self.pane = pane
+        raw = config.get("visual_playlist", {})
+        raw = raw if isinstance(raw, dict) else {}
+        self.enabled = bool(raw.get("enabled", False))
+        self.order = raw.get("order", "sequential")
+        if self.order not in ("sequential", "shuffle", "random"):
+            self.order = "sequential"
+        self.repeat = raw.get("repeat", "all")
+        if self.repeat not in ("none", "all", "one"):
+            self.repeat = "all"
+        try:
+            self.seconds = max(1, min(3600, float(raw.get("image_seconds", 5))))
+        except (ValueError, TypeError):
+            self.seconds = 5.0
+        self.fade = bool(raw.get("fade", False))
+        self.items = []
+        self.index = -1
+        self.sequence = _VisualPlaylistOrder()
+        self.owned = False
+        self.running = False
+        self.loading = False
+        self.stopped = False
+        self.epoch = 0
+        self.remaining = 0
+        self.advance_pending = False
+        self.message = ""
+        self.dialog = None
+        self._fade_overlay = None
+        self._fade_anim = None
+        self._fade_snapshot = None
+        self.timer = QTimer(pane)
+        self.timer.setSingleShot(True)
+        self.timer.timeout.connect(self._image_finished)
+        self.load_timeout = QTimer(pane)
+        self.load_timeout.setSingleShot(True)
+        self.load_timeout.timeout.connect(self._load_timed_out)
+        self.button = QPushButton("☷")
+        self.button.setObjectName("btn_visual_playlist")
+        self.button.setFixedSize(38, 48)
+        self.button.setFlat(True)
+        self.button.setStyleSheet("font-size: 24px; padding: 0;")
+        self.button.clicked.connect(self.popup)
+        pane._controls_bar_layout.insertWidget(1, self.button)
+        self.refresh()
+
+    @staticmethod
+    def kind(path):
+        ext = Path(str(path)).suffix.lower()
+        if ext in IMAGE_EXTS:
+            return "image"
+        if ext in AUDIO_EXTS:
+            return "audio"
+        if ext in _VISUAL_VIDEO_EXTS:
+            return "video"
+        return None
+
+    @staticmethod
+    def key(path):
+        return os.path.normcase(os.path.abspath(str(path)))
+
+    def current(self):
+        return self.items[self.index] if 0 <= self.index < len(self.items) else None
+
+    def is_image(self):
+        return self.owned and self.current() is not None and self.kind(self.current()) == "image"
+
+    def images_only(self):
+        return bool(self.items) and all(self.kind(p) == "image" for p in self.items)
+
+    def save_options(self):
+        config["visual_playlist"] = {
+            "enabled": self.enabled, "order": self.order, "repeat": self.repeat,
+            "image_seconds": self.seconds, "fade": self.fade,
+        }
+        try:
+            save_config()
+        except OSError:
+            pass
+
+    def _cancel_work(self):
+        self.epoch += 1
+        self.timer.stop()
+        self.load_timeout.stop()
+        self.advance_pending = False
+        self._fade_snapshot = None
+        self._clear_fade()
+
+    def detach(self):
+        """External preview/compare/audio takes over the existing media pane."""
+        self._cancel_work()
+        self.owned = self.running = self.loading = self.stopped = False
+        self.remaining = 0
+        self.refresh()
+
+    def set_enabled(self, enabled):
+        self.enabled = bool(enabled)
+        if not self.enabled:
+            # Let the currently open video/image remain a normal single file.
+            self.detach()
+        self.save_options()
+        self.refresh()
+
+    def set_order(self, order):
+        self.order = order
+        self._reset_order()
+        self.save_options()
+        self.refresh()
+
+    def set_repeat(self, repeat):
+        self.repeat = repeat
+        self.save_options()
+        self.refresh()
+
+    def set_duration(self, seconds):
+        self.seconds = float(seconds)
+        if self.is_image():
+            self.remaining = round(self.seconds * 1000)
+            if self.running and not self.loading:
+                self.timer.start(self.remaining)
+        self.save_options()
+
+    def set_fade(self, enabled):
+        self.fade = bool(enabled)
+        if not self.fade:
+            self._clear_fade()
+        self.save_options()
+
+    def _reset_order(self):
+        if self.current() is not None:
+            self.sequence.start(self.index, len(self.items), self.order)
+        else:
+            self.sequence.reset()
+
+    def _accept_paths(self, paths):
+        result, seen = [], set()
+        for raw in paths:
+            p = Path(str(raw))
+            if self.kind(p) not in ("image", "video") or not p.is_file():
+                continue
+            key = self.key(p)
+            if key not in seen:
+                result.append(p.absolute())
+                seen.add(key)
+        return result
+
+    def replace(self, paths):
+        files = self._accept_paths(paths)
+        if not self.enabled or not files:
+            return False
+        self.detach()
+        self.items = files
+        self.message = ""
+        import random
+        self.start_at(random.randrange(len(files)) if self.order != "sequential" else 0)
+        return True
+
+    def append(self, paths):
+        if not self.enabled:
+            return False
+        files = self._accept_paths(paths)
+        if not files:
+            return False
+        existing = {self.key(p) for p in self.items}
+        self.items.extend(p for p in files if self.key(p) not in existing)
+        self._reset_order()
+        if not self.owned:
+            self.start_at(self.items.index(files[0]) if files[0] in self.items else 0)
+        else:
+            self.refresh()
+        return True
+
+    def _clear_fade(self):
+        anim, overlay = self._fade_anim, self._fade_overlay
+        self._fade_anim = self._fade_overlay = None
+        if anim is not None:
+            anim.stop()
+            anim.deleteLater()
+        if overlay is not None:
+            overlay.hide()
+            overlay.deleteLater()
+
+    def _show_fade(self):
+        snapshot, self._fade_snapshot = self._fade_snapshot, None
+        if snapshot is None or snapshot.isNull() or not (self.fade and self.images_only()):
+            return
+        from PySide6.QtWidgets import QGraphicsOpacityEffect
+        self._clear_fade()
+        label = self.pane.label
+        overlay = QLabel(label)
+        overlay.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        overlay.setGeometry(label.rect())
+        overlay.setScaledContents(True)
+        overlay.setPixmap(snapshot)
+        effect = QGraphicsOpacityEffect(overlay)
+        effect.setOpacity(1.0)
+        overlay.setGraphicsEffect(effect)
+        anim = QPropertyAnimation(effect, b"opacity", overlay)
+        anim.setDuration(min(500, round(self.seconds * 300)))
+        anim.setStartValue(1.0)
+        anim.setEndValue(0.0)
+        self._fade_overlay, self._fade_anim = overlay, anim
+        anim.finished.connect(self._clear_fade)
+        overlay.show()
+        overlay.raise_()
+        anim.start()
+
+    def start_at(self, index, reset=True):
+        if not self.enabled or not 0 <= index < len(self.items):
+            return
+        previous_image = self.is_image() and not self.stopped and not self.loading
+        self._cancel_work()
+        if previous_image and self.fade and self.images_only():
+            self._fade_snapshot = self.pane.label.grab()
+        self.index = index
+        if reset:
+            self._reset_order()
+        self.owned = self.running = self.loading = True
+        self.stopped = False
+        self.remaining = round(self.seconds * 1000)
+        self.message = ""
+        token = self.epoch
+        p = self.current()
+        if not p.is_file():
+            self.fail(f"Missing file: {p.name}")
+            return
+        # The compare decoder must unwind before a new visual source.
+        if getattr(self.pane, "_compare_active", False) or getattr(self.pane, "_compare_pending", False):
+            self.pane.close_compare()
+            self.pane.player.stop()
+            QTimer.singleShot(220, lambda: self._dispatch(token, p))
+        else:
+            self._dispatch(token, p)
+        self.refresh()
+
+    def _dispatch(self, token, p):
+        if token != self.epoch or not self.owned or not self.enabled:
+            return
+        self.pane._fv_stop_intent = False
+        if getattr(self.pane, "_video_output_override", None):
+            self.pane.clear_video_output_override()
+        self.load_timeout.start(30000)
+        try:
+            self.pane.open(p)
+        except Exception as exc:
+            self.fail(f"Cannot open {p.name}: {exc}")
+
+    def accepts_open(self, path):
+        return bool(self.enabled and self.owned and self.loading and self.current() is not None
+                    and self.key(path) == self.key(self.current()))
+
+    def opened(self, path):
+        if not self.accepts_open(path):
+            return
+        self.loading = False
+        self.load_timeout.stop()
+        if self.is_image():
+            self.pane._update_time_label()
+            self._show_fade()
+            if self.running:
+                self.timer.start(max(1, self.remaining))
+            else:
+                self._pause_gif(True)
+        elif not self.running:
+            self.pane.player.pause()
+        self.refresh()
+
+    def _load_timed_out(self):
+        if self.owned and self.loading:
+            self.fail("Media did not finish opening. Choose Next or try again.")
+
+    def _pause_gif(self, paused):
+        try:
+            movie = getattr(self.pane, "_gif_movie", None)
+            if movie is not None:
+                movie.setPaused(paused)
+        except Exception:
+            pass
+
+    def pause(self):
+        if not self.owned:
+            return False
+        self.running = False
+        if self.is_image():
+            if self.timer.isActive():
+                self.remaining = max(1, self.timer.remainingTime())
+            self.timer.stop()
+            self._pause_gif(True)
+        else:
+            self.pane.player.pause()
+            if self.pane.currentFrame is not None:
+                self.pane.frameCaptured.emit(self.pane.currentFrame)
+        self.refresh()
+        return True
+
+    def play(self):
+        if not self.owned or not self.enabled:
+            return False
+        if self.stopped:
+            self.start_at(self.index, reset=False)
+            return True
+        self.running = True
+        if not self.loading:
+            if self.is_image():
+                self._pause_gif(False)
+                if not self.timer.isActive():
+                    self.timer.start(max(1, self.remaining or round(self.seconds * 1000)))
+            else:
+                if self.pane.player.mediaStatus() == QMediaPlayer.EndOfMedia:
+                    self.pane.player.setPosition(0)
+                self.pane.player.play()
+        self.refresh()
+        return True
+
+    def stop(self):
+        if not self.owned:
+            return
+        self._cancel_work()
+        self.running = self.loading = False
+        self.stopped = True
+        self.remaining = round(self.seconds * 1000)
+        self._pause_gif(True)
+        self.refresh()
+
+    def fail(self, message):
+        self.stop()
+        self.message = str(message)
+        self.refresh()
+
+    def _image_finished(self):
+        if self.is_image() and self.running and not self.loading:
+            self._advance()
+
+    def media_status(self, status, sender):
+        if not self.owned or not self.enabled:
+            return False
+        if sender is not None and sender is not self.pane.player:
+            return True
+        if status not in (QMediaPlayer.EndOfMedia, QMediaPlayer.InvalidMedia):
+            return False
+        if self.is_image() or self.stopped:
+            return True
+        p = self.current()
+        try:
+            source = self.pane.player.source().toLocalFile()
+            if not p or not source or self.key(source) != self.key(p):
+                return True
+        except Exception:
+            return True
+        if status == QMediaPlayer.EndOfMedia and self.loading:
+            return True
+        if status == QMediaPlayer.InvalidMedia:
+            self.fail(f"Cannot play {p.name}. Choose Next to continue.")
+            return True
+        if self.running and not self.advance_pending:
+            self.advance_pending = True
+            token = self.epoch
+            # Never rebuild a QMediaPlayer inside its own status signal.
+            QTimer.singleShot(0, lambda: self._advance_if_current(token))
+        return True
+
+    def _advance_if_current(self, token):
+        if token != self.epoch:
+            return
+        self.advance_pending = False
+        if self.owned and self.running:
+            self._advance()
+
+    def _advance(self, manual=False):
+        if not self.owned or not self.enabled:
+            return
+        index = self.sequence.next(self.index, len(self.items), self.order, self.repeat, manual)
+        if index is None:
+            self.stop()
+            self.message = "Playlist finished."
+            self.refresh()
+        else:
+            self.start_at(index, reset=False)
+
+    def next(self):
+        if not self.enabled or not self.items:
+            return
+        if not self.owned:
+            self.start_at(max(0, self.index))
+        else:
+            self._advance(manual=True)
+
+    def previous(self):
+        if not self.enabled or not self.items:
+            return
+        if not self.owned:
+            self.start_at(max(0, self.index))
+        else:
+            index = self.sequence.previous(self.index, len(self.items), self.order)
+            if index is not None:
+                self.start_at(index, reset=False)
+
+    def remove_selected(self):
+        rows = sorted({self.list_widget.row(i) for i in self.list_widget.selectedItems()}, reverse=True)
+        if not rows:
+            return
+        p = self.current()
+        removed_current = self.index in rows
+        for row in rows:
+            del self.items[row]
+        if removed_current:
+            was_owned, was_running = self.owned, self.running
+            if was_owned and not self.items:
+                self.pane._handle_stop()
+            self.detach()
+            self.index = min(min(rows), len(self.items) - 1)
+            if was_owned and self.items and was_running:
+                self.start_at(self.index)
+        else:
+            self.index = self.items.index(p) if p in self.items else -1
+            self._reset_order()
+        self.refresh()
+
+    def clear(self):
+        if self.owned:
+            self.pane._handle_stop()
+        self.detach()
+        self.items.clear()
+        self.index = -1
+        self.sequence.reset()
+        self.message = ""
+        self.refresh()
+
+    def move_selected(self, direction):
+        row = self.list_widget.currentRow()
+        target = row + direction
+        if not (0 <= row < len(self.items) and 0 <= target < len(self.items)):
+            return
+        current = self.current()
+        self.items[row], self.items[target] = self.items[target], self.items[row]
+        self.index = self.items.index(current) if current in self.items else -1
+        self._reset_order()
+        self.refresh(select=target)
+
+    def add_dialog(self):
+        if not self.enabled:
+            return
+        files, _ = QFileDialog.getOpenFileNames(self.dialog, "Add images or videos", config.get("last_open_dir", str(ROOT)), _VISUAL_FILTER)
+        if files:
+            config["last_open_dir"] = str(Path(files[0]).parent)
+            self.save_options()
+            self.append(files)
+
+    def play_selected(self, *_):
+        row = self.list_widget.currentRow()
+        if row >= 0:
+            self.start_at(row)
+        elif self.items:
+            self.start_at(max(0, self.index))
+
+    def popup(self):
+        from PySide6.QtWidgets import QDialog, QAbstractItemView
+        if self.dialog is None:
+            d = QDialog(self.pane)
+            self.dialog = d
+            d.setWindowTitle("Visual media playlist")
+            d.resize(580, 510)
+            v = QVBoxLayout(d)
+            self.enable_box = QCheckBox("Playlist enabled (images and videos)", d)
+            self.enable_box.setChecked(self.enabled)
+            self.enable_box.toggled.connect(self.set_enabled)
+            v.addWidget(self.enable_box)
+            opts = QFormLayout()
+            self.order_box = QComboBox(d)
+            for title, val in (("In list order", "sequential"), ("Shuffle (each file once per cycle)", "shuffle"), ("Random (may revisit files)", "random")):
+                self.order_box.addItem(title, val)
+            self.order_box.setCurrentIndex(self.order_box.findData(self.order))
+            self.order_box.currentIndexChanged.connect(lambda _: self.set_order(self.order_box.currentData()))
+            opts.addRow("Order", self.order_box)
+            self.repeat_box = QComboBox(d)
+            for title, val in (("Play once", "none"), ("Repeat all", "all"), ("Repeat one", "one")):
+                self.repeat_box.addItem(title, val)
+            self.repeat_box.setCurrentIndex(self.repeat_box.findData(self.repeat))
+            self.repeat_box.setToolTip("Repeat one loops the current file. Play once stops after one pass (random: one draw per list entry).")
+            self.repeat_box.currentIndexChanged.connect(lambda _: self.set_repeat(self.repeat_box.currentData()))
+            opts.addRow("Repeat", self.repeat_box)
+            self.duration_box = QDoubleSpinBox(d)
+            self.duration_box.setRange(1, 3600)
+            self.duration_box.setDecimals(1)
+            self.duration_box.setSingleStep(1)
+            self.duration_box.setSuffix(" s")
+            self.duration_box.setValue(self.seconds)
+            self.duration_box.valueChanged.connect(self.set_duration)
+            opts.addRow("Image duration", self.duration_box)
+            self.fade_box = QCheckBox("Fade between images", d)
+            self.fade_box.setChecked(self.fade)
+            self.fade_box.toggled.connect(self.set_fade)
+            opts.addRow("", self.fade_box)
+            v.addLayout(opts)
+            self.list_widget = QListWidget(d)
+            self.list_widget.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+            self.list_widget.itemDoubleClicked.connect(self.play_selected)
+            v.addWidget(self.list_widget, 1)
+            self.edit_buttons = []
+            for actions in (
+                (("Add files", self.add_dialog), ("Remove", self.remove_selected), ("Clear", self.clear),
+                 ("↑", lambda: self.move_selected(-1)), ("↓", lambda: self.move_selected(1))),
+                (("Previous", self.previous), ("Play selected", self.play_selected),
+                 ("Pause / Resume", lambda: self.pause() if self.running else self.play()), ("Next", self.next)),
+            ):
+                row = QHBoxLayout()
+                for title, fn in actions:
+                    b = QPushButton(title, d)
+                    b.clicked.connect(fn)
+                    row.addWidget(b)
+                    self.edit_buttons.append(b)
+                v.addLayout(row)
+            self.status_label = QLabel(d)
+            self.status_label.setWordWrap(True)
+            v.addWidget(self.status_label)
+            close = QPushButton("Close", d)
+            close.clicked.connect(d.hide)
+            v.addWidget(close)
+        self.refresh()
+        self.dialog.show()
+        self.dialog.raise_()
+        self.dialog.activateWindow()
+
+    def refresh(self, select=None):
+        self.button.setToolTip(f"Visual playlist — {'ON' if self.enabled else 'OFF'} ({len(self.items)} files)" +
+                               (f"\n{self.message}" if self.message else ""))
+        self.button.setStyleSheet("font-size: 24px; padding: 0;" + (" color: #22b8a7; font-weight: bold;" if self.enabled else ""))
+        try:
+            self.pane._sync_play_button()
+            # Single-media Repeat must not compete with playlist Repeat.
+            if hasattr(self.pane, "btn_repeat"):
+                current = getattr(self.pane.window(), "current_path", None)
+                self.pane._set_repeat_available(current is not None and self.kind(current) == "video")
+        except Exception:
+            pass
+        if self.dialog is None:
+            return
+        selected = self.list_widget.currentRow() if select is None else select
+        selected_rows = {self.list_widget.row(item) for item in self.list_widget.selectedItems()}
+        signature = (tuple(self.items), self.index if self.owned else -1)
+        if signature != getattr(self, "_list_signature", None):
+            self._list_signature = signature
+            self.list_widget.clear()
+            for i, p in enumerate(self.items):
+                marker = "▶ " if self.owned and i == self.index else ""
+                item = QListWidgetItem(f"{marker}{i + 1}. {p.name}")
+                item.setToolTip(str(p))
+                self.list_widget.addItem(item)
+            if selected < 0:
+                selected = self.index
+            if 0 <= selected < len(self.items):
+                self.list_widget.setCurrentRow(selected)
+            if select is None:
+                for row in selected_rows:
+                    if 0 <= row < self.list_widget.count():
+                        self.list_widget.item(row).setSelected(True)
+        elif select is not None and 0 <= select < len(self.items):
+            self.list_widget.setCurrentRow(select)
+        for w in [self.order_box, self.repeat_box, self.duration_box, self.fade_box, self.list_widget, *self.edit_buttons]:
+            w.setEnabled(self.enabled)
+        self.fade_box.setVisible(self.images_only())
+        self.duration_box.setEnabled(self.enabled and (not self.items or any(self.kind(p) == "image" for p in self.items)))
+        state = "Playing" if self.running else ("Stopped" if self.stopped else "Paused") if self.owned else "Ready"
+        self.status_label.setText(self.message or (f"{state} • {len(self.items)} files" if self.enabled else "Playlist off — Open loads one media file."))
+
+
 class VideoPane(QWidget):
 
     # Emitted when the player is paused and we have a captured frame (used by Describer / pause-capture).
@@ -1035,7 +1684,8 @@ class VideoPane(QWidget):
     def _set_repeat_available(self, is_video: bool):
         try:
             if hasattr(self, 'btn_repeat'):
-                self.btn_repeat.setVisible(bool(is_video))
+                playlist = getattr(self, "_visual_playlist", None)
+                self.btn_repeat.setVisible(bool(is_video) and not (playlist is not None and playlist.owned))
                 try:
                     from PySide6.QtCore import QTimer as _QTimer
                     _QTimer.singleShot(0, self._update_compact_button_labels)
@@ -1423,6 +2073,9 @@ class VideoPane(QWidget):
     # --- Tool video output override (for temporary UI takeovers) ---
     def set_video_output_override(self, mode: str, target) -> None:
         """mode='sink' uses QVideoSink. mode='output' uses Qt's video output (e.g., QGraphicsVideoItem)."""
+        playlist = getattr(self, "_visual_playlist", None)
+        if playlist is not None and playlist.owned:
+            playlist.detach()
         try:
             self._video_output_override = (str(mode or ""), target)
         except Exception:
@@ -1739,6 +2392,7 @@ class VideoPane(QWidget):
         self._compare_dragging = False
         # Accept drops on the entire pane
         self.setAcceptDrops(True)
+        self._visual_playlist = _VisualPlaylist(self)
 
     
     def _on_frame(self, frame):
@@ -1917,6 +2571,9 @@ class VideoPane(QWidget):
             pass
 
     def _handle_stop(self):
+        playlist = getattr(self, "_visual_playlist", None)
+        if playlist is not None:
+            playlist.stop()
         # Guard against EndOfMedia callbacks triggering Repeat while we are intentionally stopping/unloading.
         try:
             self._fv_stop_intent = True
@@ -1958,6 +2615,9 @@ class VideoPane(QWidget):
             pass
 
     def _on_media_status(self, status):
+        playlist = getattr(self, "_visual_playlist", None)
+        if playlist is not None and playlist.media_status(status, self.sender()):
+            return
         try:
             from PySide6.QtMultimedia import QMediaPlayer as _QMediaPlayer
             if status == _QMediaPlayer.EndOfMedia:
@@ -2097,6 +2757,8 @@ class VideoPane(QWidget):
         try:
             pm_left = None
             if getattr(self, '_mode', 'video') == 'image':
+                if getattr(self, "_gif_movie", None) is not None and self.label.movie() is not None:
+                    return
                 pm_left = getattr(self, '_image_pm_orig', None)
             else:
                 if getattr(self, 'currentFrame', None) is not None and not self.currentFrame.isNull():
@@ -2283,6 +2945,9 @@ class VideoPane(QWidget):
                 if getattr(self, '_mode', None) == 'image':
                     try:
                         self.time_label.setText("")
+                        fs_label = getattr(self, "_fs_time_lbl", None)
+                        if fs_label is not None:
+                            fs_label.setText("")
                     except Exception:
                         pass
                     return
@@ -2305,12 +2970,33 @@ class VideoPane(QWidget):
                     if not self._fs_slider.isSliderDown():
                         self._fs_slider.setValue(pos)
                 if getattr(self, '_fs_btn_pp', None) is not None:
-                    self._fs_btn_pp.setText("⏸" if self.player.playbackState()==QMediaPlayer.PlayingState else "▶")
+                    self._fs_btn_pp.setText("⏸" if self._visual_is_playing() else "▶")
             except Exception:
                 pass
         except Exception:
             pass
 
+
+    def _route_visual_selection(self, paths, append=False):
+        """Return True when the visual playlist handled this explicit user selection."""
+        playlist = getattr(self, "_visual_playlist", None)
+        if playlist is None or not playlist.enabled or not paths:
+            return False
+        kinds = [playlist.kind(p) for p in paths]
+        if len(paths) == 1 and kinds[0] == "audio":
+            return False  # Existing helpers.music route
+        if any(k not in ("image", "video") for k in kinds):
+            if len(paths) == 1:
+                return False
+            QMessageBox.information(self, "Visual playlist",
+                "Select images and videos together. Open music separately and use its own playlist.")
+            return True
+        config["last_open_dir"] = str(Path(paths[0]).parent)
+        playlist.save_options()
+        ok = playlist.append(paths) if append else playlist.replace(paths)
+        if not ok:
+            QMessageBox.information(self, "Visual playlist", "No readable image or video file was selected.")
+        return True
 
     def _open_via_dialog(self):
             """Open File dialog via MainWindow (robust to layout changes)."""
@@ -2354,7 +3040,14 @@ class VideoPane(QWidget):
                        "Images (*.png *.jpg *.jpeg *.bmp *.webp);;"
                        "Audio files (*.mp3 *.wav *.flac *.m4a *.aac *.ogg *.opus *.wma *.aif *.aiff);;"
                        "All files (*.*)")
-                fn, _ = QFileDialog.getOpenFileName(self, "Open media", d, flt)
+                playlist = getattr(self, "_visual_playlist", None)
+                if playlist is not None and playlist.enabled:
+                    paths, _ = QFileDialog.getOpenFileNames(self, "Open media", d, _MEDIA_FILTER)
+                    if not paths or self._route_visual_selection(paths):
+                        return
+                    fn = paths[0]
+                else:
+                    fn, _ = QFileDialog.getOpenFileName(self, "Open media", d, flt)
                 if fn:
                     p = Path(fn)
                     config["last_open_dir"] = str(p.parent)
@@ -2437,17 +3130,30 @@ class VideoPane(QWidget):
                 except Exception: pass
         except Exception: pass
 
+        # For image-to-image playlist transitions, the preceding still has already
+        # released the multimedia source. Avoid repeatedly rebuilding idle native decoders.
+        playlist = getattr(self, "_visual_playlist", None)
+        reuse_idle_still_player = False
+        if playlist is not None and playlist.accepts_open(p) and ext in IMAGE_EXTS:
+            try:
+                reuse_idle_still_player = (getattr(self, "_mode", None) == "image"
+                                           and self.player.source().isEmpty())
+            except Exception:
+                pass
+
         # Animated GIF -> QMovie on label
         if ext == '.gif':
+            self._image_pm_orig = None
             try: self._autoplay_request = False; self._mode = 'image'; self.currentFrame = None
             except Exception: pass
             try: self.player.stop()
             except Exception: pass
             # --- HARD REBUILD to fully release multimedia threads before switching to stills ---
-            try:
-                self._rebuild_player()
-            except Exception:
-                pass
+            if not reuse_idle_still_player:
+                try:
+                    self._rebuild_player()
+                except Exception:
+                    pass
             # Clear any lingering GIF/movie overlay
             try:
                 self.label.setMovie(None)
@@ -2483,6 +3189,7 @@ class VideoPane(QWidget):
                 # Fallback: first frame as still image
                 pm = load_pixmap(p)
                 if pm and not pm.isNull():
+                    self._image_pm_orig = pm
                     self.label.setMovie(None)
                     self.label.setPixmap(pm)
                     try: self._refresh_label_pixmap()
@@ -2493,19 +3200,24 @@ class VideoPane(QWidget):
             except Exception: pass
             try: self.sink.blockSignals(False)
             except Exception: pass
+            playlist = getattr(self, "_visual_playlist", None)
+            if playlist is not None:
+                playlist.opened(p)
             return
 
         # Still images (non-animated)
         if ext in IMAGE_EXTS:
+            self._image_pm_orig = None
             try: self._autoplay_request = False; self._mode = 'image'; self.currentFrame = None
             except Exception: pass
             try: self.player.stop()
             except Exception: pass
             # --- HARD REBUILD to fully release multimedia threads before switching to stills ---
-            try:
-                self._rebuild_player()
-            except Exception:
-                pass
+            if not reuse_idle_still_player:
+                try:
+                    self._rebuild_player()
+                except Exception:
+                    pass
             # Clear any lingering GIF/movie overlay
             try:
                 self.label.setMovie(None)
@@ -2543,6 +3255,9 @@ class VideoPane(QWidget):
             except Exception: pass
             try: self.sink.blockSignals(False)
             except Exception: pass
+            playlist = getattr(self, "_visual_playlist", None)
+            if playlist is not None:
+                playlist.opened(p)
             return
 
         # Audio
@@ -2577,6 +3292,8 @@ class VideoPane(QWidget):
             return
 
         # Video
+        if playlist is not None and playlist.accepts_open(p):
+            self.currentFrame = None
         try: self.slider.setEnabled(True)
         except Exception: pass
         try:
@@ -2654,8 +3371,14 @@ class VideoPane(QWidget):
         self.player.setSource(QUrl.fromLocalFile(str(p)))
         try: self.player.play()
         except Exception: pass
+        playlist = getattr(self, "_visual_playlist", None)
+        if playlist is not None:
+            playlist.opened(p)
     def play(self):
         """Play the main media; if compare-video is active, keep the right player in lockstep."""
+        playlist = getattr(self, "_visual_playlist", None)
+        if playlist is not None and playlist.play():
+            return
         try:
             self.player.play()
         except Exception:
@@ -2704,6 +3427,9 @@ class VideoPane(QWidget):
 
 
     def pause(self):
+        playlist = getattr(self, "_visual_playlist", None)
+        if playlist is not None and playlist.pause():
+            return
         self.player.pause()
         # pause compare-right video too (muted)
         try:
@@ -2736,19 +3462,36 @@ class VideoPane(QWidget):
         except Exception:
             pass
     
+    def _visual_is_playing(self):
+        playlist = getattr(self, "_visual_playlist", None)
+        if playlist is not None and playlist.owned:
+            return playlist.running
+        return self.player.playbackState() == QMediaPlayer.PlayingState
+
     def _sync_play_button(self):
         try:
-            icon_play = "▶"
-            icon_pause = "▮▮"
-            if self.player.playbackState() == QMediaPlayer.PlayingState:
-                self.btn_play.setText(icon_pause)
-            else:
-                self.btn_play.setText(icon_play)
+            playing = self._visual_is_playing()
+            self.btn_play.setText("▮▮" if playing else "▶")
+            fs_button = getattr(self, "_fs_btn_pp", None)
+            if fs_button is not None:
+                fs_button.setText("⏸" if playing else "▶")
+            fs_slider = getattr(self, "_fs_slider", None)
+            if fs_slider is not None:
+                fs_slider.setEnabled(getattr(self, "_mode", None) != "image")
         except Exception:
             pass
 
     def _toggle_play_pause(self):
         try:
+            playlist = getattr(self, "_visual_playlist", None)
+            if playlist is not None and playlist.owned:
+                if playlist.running:
+                    playlist.pause()
+                else:
+                    playlist.play()
+                return
+            if getattr(self, "_mode", None) == "image":
+                return
             if self.player.playbackState() == QMediaPlayer.PlayingState:
                 self.pause()
             else:
@@ -2943,23 +3686,20 @@ class VideoPane(QWidget):
             # --- FS play/pause button ---
             try:
                 from PySide6.QtWidgets import QPushButton
-                pp = QPushButton("⏸" if self.player.playbackState()==QMediaPlayer.PlayingState else "▶", bar)
+                pp = QPushButton("⏸" if self._visual_is_playing() else "▶", bar)
                 pp.setToolTip("")
                 h.insertWidget(0, pp, 0)
                 self._fs_btn_pp = pp
                 def _fs_sync_pp():
                     try:
                         if getattr(self, '_fs_btn_pp', None) is not None:
-                            self._fs_btn_pp.setText("⏸" if self.player.playbackState()==QMediaPlayer.PlayingState else "▶")
+                            self._fs_btn_pp.setText("⏸" if self._visual_is_playing() else "▶")
                     except Exception:
                         pass
                 def _fs_toggle():
                     _fs_bump_activity()
                     try:
-                        if self.player.playbackState()==QMediaPlayer.PlayingState:
-                            self.pause()
-                        else:
-                            self.play()
+                        self._toggle_play_pause()
                         _fs_sync_pp()
                     except Exception:
                         pass
@@ -3086,10 +3826,7 @@ class VideoPane(QWidget):
                         self.toggle_fullscreen()
                         return
                     if e.key() == Qt.Key_Space:
-                        if self.player.playbackState()==QMediaPlayer.PlayingState:
-                            self.pause()
-                        else:
-                            self.play()
+                        self._toggle_play_pause()
                         return
                 except Exception:
                     pass
@@ -3134,6 +3871,7 @@ class VideoPane(QWidget):
             # Sync initial state
             try:
                 self._update_time_label()
+                self._sync_play_button()
                 if self._fs_slider is not None:
                     self._fs_slider.setRange(0, self.player.duration() or 0)
                     self._fs_slider.setValue(self.player.position() or 0)
@@ -3350,6 +4088,9 @@ class VideoPane(QWidget):
                     if ln:
                         paths.append(ln)
             if paths:
+                if self._route_visual_selection(paths, append=True):
+                    e.acceptProposedAction()
+                    return
                 from pathlib import Path as _P
                 p = _P(paths[0])
                 try:
@@ -3625,6 +4366,9 @@ class VideoPane(QWidget):
 
     def open_compare(self, left_path: str, right_path: str, kind: str, scale_mode: str = None):
         """Replace a comparison only after the previous Qt video backend has unwound."""
+        playlist = getattr(self, "_visual_playlist", None)
+        if playlist is not None and playlist.owned:
+            playlist.detach()
         self.close_compare()
         self._compare_pending = True
         session = int(getattr(self, "_compare_session", 0))
@@ -4156,6 +4900,18 @@ from tools.media_handoff_fix import wire as _fv_wire_handoff
 _fv_wire_handoff(VideoPane)
 _fv_wire_diag(VideoPane)
 _fv_wire_music(VideoPane)
+
+# Outermost open wrapper preserves music and handoff behavior. Tool-generated
+# previews and audio loads suspend visual playlist timers rather than joining it.
+_fv_open_before_visual_playlist = VideoPane.open
+def _fv_open_with_visual_playlist(self, path):
+    playlist = getattr(self, "_visual_playlist", None)
+    if playlist is not None and playlist.owned:
+        if not playlist.accepts_open(path):
+            playlist.detach()
+    return _fv_open_before_visual_playlist(self, path)
+VideoPane.open = _fv_open_with_visual_playlist
+
 
 # --- Background Pane (new tab) ------------------------------------------------
 class BackgroundPane(QWidget):
@@ -6730,6 +7486,9 @@ class MainWindow(QMainWindow):
     def closeEvent(self, ev):
         _checkpoint("Main window close entered")
         try:
+            playlist = getattr(getattr(self, "video", None), "_visual_playlist", None)
+            if playlist is not None:
+                playlist.detach()
             queue = getattr(self, "queue", None)
             if queue is not None:
                 try:
@@ -6781,7 +7540,14 @@ class MainWindow(QMainWindow):
 
     def open_file(self):
         d = config.get("last_open_dir", str(ROOT))
-        fn, _ = QFileDialog.getOpenFileName(self, "Open media", d, "Media files (*.mp4 *.mov *.mkv *.avi *.webm *.png *.jpg *.jpeg *.bmp *.webp *.mp3 *.wav *.flac *.m4a *.aac *.ogg *.opus *.wma *.aif *.aiff);;Video files (*.mp4 *.mov *.mkv *.avi *.webm);;Images (*.png *.jpg *.jpeg *.bmp *.webp);;Audio files (*.mp3 *.wav *.flac *.m4a *.aac *.ogg *.opus *.wma *.aif *.aiff);;All files (*.*)")
+        playlist = getattr(self.video, "_visual_playlist", None)
+        if playlist is not None and playlist.enabled:
+            paths, _ = QFileDialog.getOpenFileNames(self, "Open media", d, _MEDIA_FILTER)
+            if not paths or self.video._route_visual_selection(paths):
+                return
+            fn = paths[0]
+        else:
+            fn, _ = QFileDialog.getOpenFileName(self, "Open media", d, "Media files (*.mp4 *.mov *.mkv *.avi *.webm *.png *.jpg *.jpeg *.bmp *.webp *.mp3 *.wav *.flac *.m4a *.aac *.ogg *.opus *.wma *.aif *.aiff);;Video files (*.mp4 *.mov *.mkv *.avi *.webm);;Images (*.png *.jpg *.jpeg *.bmp *.webp);;Audio files (*.mp3 *.wav *.flac *.m4a *.aac *.ogg *.opus *.wma *.aif *.aiff);;All files (*.*)")
         if fn:
             p = Path(fn)
             config["last_open_dir"] = str(p.parent); save_config()

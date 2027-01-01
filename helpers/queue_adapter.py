@@ -1762,6 +1762,92 @@ def enqueue_planner_generate(job: dict, out_dir: str = '', title: str = '', slug
         except Exception:
             pass
         return False
+
+def enqueue_bloodmotion_director(payload, project, priority=120):
+    """One real queue job per Animation Director operation, never a UI queue lock."""
+    import copy
+    import json
+    import uuid
+    import hashlib
+    try:
+        from helpers.job_helper import make_job_json
+    except ImportError:
+        from job_helper import make_job_json
+    project=Path(project).resolve()
+    project.mkdir(parents=True,exist_ok=True)
+    data=copy.deepcopy(payload)
+    action=data.get('action')
+    if action not in ('new','analyze','plan','resume','redo','rerender'):
+        raise ValueError('Invalid BloodMotion Director action.')
+    if bloodmotion_queue_record(project,active_only=True):
+        raise RuntimeError('This Director project already has a pending or running queue job.')
+    token=uuid.uuid4().hex
+    data['token']=token
+    state=project/'director.json'
+    if action in ('resume','redo','rerender'):
+        if not state.is_file():raise ValueError('Director project not found.')
+        data['project_digest']=hashlib.sha256(state.read_bytes()).hexdigest()
+    marker=project/'_bloodmotion_queue.json'
+    label='BloodMotion: '+str(data.get('config',{}).get('prompt') or data.get('config',{}).get('mode') or action).replace('\n',' ').strip()[:90]
+    args={'bloodmotion_job':data,'project':str(project),'out_dir':str(project),
+          'engine':'bloodmotion','label':label,'title':label,'worker_mode':'real_bloodmotion_director'}
+    # The marker is written before submission so the UI can always recover the token.
+    reference={'token':token,'action':action,'label':label}
+    previous=marker.read_bytes() if marker.is_file() else None
+    def write_marker(value):
+        tmp=marker.with_suffix('.tmp')
+        tmp.write_text(json.dumps(value,ensure_ascii=False,indent=2),encoding='utf-8')
+        tmp.replace(marker)
+    write_marker(reference)
+    try:
+        d=jobs_dirs()
+        qid=make_job_json('bloodmotion_director',str(marker),str(project),args,str(d['pending']),priority=int(priority))
+        if not qid:raise RuntimeError('FrameVision queue did not accept the Director job.')
+    except Exception:
+        if previous is None:marker.unlink(missing_ok=True)
+        else:
+            tmp=marker.with_suffix('.tmp');tmp.write_bytes(previous);tmp.replace(marker)
+        raise
+    reference['queue_id']=str(qid)
+    try:
+        found=bloodmotion_queue_record(project,token=token)
+        if found:reference['filename']=found[1].name
+        write_marker(reference)
+    except OSError:
+        pass
+    return reference
+
+
+def bloodmotion_queue_record(project,token=None,active_only=False,filename=None):
+    """Find a BloodMotion record by its immutable submission token/project.
+    Pending/running rows are cheap; callers may pass filename for terminal lookup.
+    """
+    import json
+    target=Path(project).resolve()
+    d=jobs_dirs()
+    states=('running','pending') if active_only else ('running','pending','done','failed')
+    def inspect(path,state):
+        try:
+            job=json.loads(path.read_text(encoding='utf-8'))
+            a=job.get('args') or {}
+            if job.get('type')!='bloodmotion_director' or Path(a.get('project','')).resolve()!=target:
+                return None
+            if token and (a.get('bloodmotion_job') or {}).get('token')!=token:return None
+            return state,path,job
+        except (OSError,ValueError,TypeError,AttributeError):return None
+    for state in states:
+        if filename and Path(filename).name==filename:
+            result=inspect(d[state]/filename,state)
+            if result:return result
+        # If the name is known, the same filename follows the job through the queue.
+        if filename and token:continue
+        for path in d[state].glob('*.json'):
+            if path.name.startswith('_') or path.name.endswith(('.progress.json','.meta.json')):continue
+            result=inspect(path,state)
+            if result:return result
+    return None
+
+
 # -----------------------------------------------------------------------------
 def enqueue_resize_job(input_path: str, out_dir: str, cmd, outfile: str = '', label: str = 'Resize') -> bool:
     """Enqueue a resize/convert FFmpeg job using the generic external runner.

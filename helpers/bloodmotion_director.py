@@ -1,7 +1,7 @@
 """FrameVision Animation Director. No separate inference server or audio dependencies."""
 from pathlib import Path
 from datetime import datetime
-import array, json, math, os, re, subprocess, time, logging, statistics, tempfile, shutil
+import array, json, math, os, re, subprocess, time, logging, statistics, tempfile, shutil, hashlib
 from PySide6 import QtCore as C, QtWidgets as W, QtGui as G
 ROOT=Path(__file__).resolve().parents[1]
 OUT=ROOT/'output/bloodmotion/director'
@@ -236,21 +236,32 @@ class DirectorJob(C.QThread):
     speed=C.Signal(str)
     progress=C.Signal(str)
     snapshot=C.Signal(object)
-    def __init__(self,parent,action,cfg,project,selected):
+    def __init__(self,parent,action,cfg,project,selected,*,session=None,model=None,token='',project_digest='',cancelled=None,on_progress=None,on_snapshot=None,on_speed=None):
         super().__init__(parent)
-        self.host=parent;self.session=parent.session;self.model=dict(parent.cfg)
-        self.action=action;self.c=cfg;self.project=project;self.selected=selected
+        self.host=parent
+        self.session=session if session is not None else parent.session
+        self.model=dict(model if model is not None else parent.cfg)
+        self.action=action;self.c=dict(cfg);self.project=Path(project) if project else None;self.selected=selected
+        self.token=token;self.project_digest=project_digest
+        self.cancelled_cb=cancelled;self.on_progress=on_progress;self.on_snapshot=on_snapshot;self.on_speed=on_speed
         self.error='';self.movie=None;self.loading=False;self.started=0
         self.counted_tokens=0;self.counted_seconds=0.0
         self.review=self.verified=False;self.warning=""
         self.ff=next((x for x in (BIN/'ffmpeg.exe',ROOT/'bin/ffmpeg.exe') if x.is_file()),BIN/'ffmpeg.exe')
+    def cancelled(self):
+        return self.isInterruptionRequested() or bool(self.cancelled_cb and self.cancelled_cb())
     def check(self):
-        if self.isInterruptionRequested():raise InterruptedError('Stopped. Open the saved project to resume.')
+        if self.cancelled():raise InterruptedError('Cancelled. Open the saved project to resume.')
     def tell(self,s):
-        LOG.info('[Director] %s',s);self.progress.emit(s)
+        LOG.info('[Director] %s',s)
+        if self.on_progress:self.on_progress(s)
+        else:self.progress.emit(s)
     def checkpoint(self):
+        if self.token:self.data['queue_token']=self.token
         save(self.project/'director.json',self.data)
-        self.snapshot.emit((str(self.project),json.loads(json.dumps(self.data))))
+        packet=(str(self.project),json.loads(json.dumps(self.data)))
+        if self.on_snapshot:self.on_snapshot(packet)
+        else:self.snapshot.emit(packet)
     def run_cmd(self,args,folder):
         self.check()
         flags=getattr(subprocess,'CREATE_NO_WINDOW',0)
@@ -258,7 +269,7 @@ class DirectorJob(C.QThread):
         with tempfile.TemporaryFile() as logs:
             p=subprocess.Popen([str(x) for x in args],cwd=folder,env=env,stdout=logs,stderr=subprocess.STDOUT,stdin=subprocess.DEVNULL,creationflags=flags)
             while p.poll() is None:
-                if self.isInterruptionRequested():
+                if self.cancelled():
                     if os.name=='nt':subprocess.run(['taskkill.exe','/PID',str(p.pid),'/T','/F'],creationflags=flags,check=False)
                     else:p.kill()
                     p.wait();self.check()
@@ -294,7 +305,9 @@ class DirectorJob(C.QThread):
             detail='speed unavailable (no token count)'
         average=(f' · run avg {self.counted_tokens/self.counted_seconds:.1f} tok/s'
                  if self.counted_seconds else '')
-        self.speed.emit(f'Qwen · last {phase} {rate}{average}')
+        speed=f'Qwen · last {phase} {rate}{average}'
+        if self.on_speed:self.on_speed(speed)
+        else:self.speed.emit(speed)
         self.tell(f'Qwen {phase} {elapsed:.1f}s · {detail}{average}')
     def choose_timing(self):
         a=self.data['analysis'];c=self.c;fps=c['fps']
@@ -569,12 +582,33 @@ Energy every {stride}s (0 to 1): {cue}. Tempo: {bpm or 'unknown'} BPM. Seconds p
     def run(self):
         self.started=time.monotonic()
         try:
+            self.check()
             if not self.ff.is_file():raise RuntimeError('FFmpeg missing from presets/bin.')
             c=self.c
-            if self.action in ('new','analyze','plan'):
+            new_action=self.action in ('new','analyze','plan')
+            if self.project is None:
+                self.project=OUT/datetime.now().strftime('%Y%m%d_%H%M%S_%f')
+            self.project.mkdir(parents=True,exist_ok=True)
+            state=self.project/'director.json'
+            prior=None
+            if state.is_file():
+                raw=state.read_bytes()
+                prior=json.loads(raw.decode('utf8'))
+                # A resubmitted queue row continues its own checkpoints, but a
+                # different project revision must not silently overwrite a queued snapshot.
+                same_job=bool(self.token and prior.get('queue_token')==self.token)
+                if new_action and not same_job:
+                    raise ValueError('This new Director job already has unrelated project data.')
+                if not new_action and self.project_digest and not same_job and hashlib.sha256(raw).hexdigest()!=self.project_digest:
+                    raise ValueError('Director project was edited after submission. Reopen it and submit again.')
+            if c.get('audio'):
+                audio=Path(c['audio'])
+                if not audio.is_file():raise ValueError('Choose an existing track.')
+                st=audio.stat()
+                signature=[st.st_size,st.st_mtime_ns]
+                if c.get('signature') and c['signature']!=signature:raise ValueError('Track changed after submission. Start a new analysis.')
+            if new_action and prior is None:
                 if c['audio']:
-                    audio=Path(c['audio'])
-                    if not audio.is_file():raise ValueError('Choose an existing track.')
                     self.tell('Measuring transients, tempo and energy')
                     with tempfile.TemporaryDirectory() as tmp:
                         pcm=Path(tmp)/'track.pcm'
@@ -583,31 +617,44 @@ Energy every {stride}s (0 to 1): {cue}. Tempo: {bpm or 'unknown'} BPM. Seconds p
                         if c.get('adaptive'):
                             self.tell('Measuring bass and tonal changes')
                             if not structure(pcm,a,self.check):self.tell('NumPy unavailable · using beats and energy only')
-                    c['signature']=[audio.stat().st_size,audio.stat().st_mtime_ns]
+                    st=audio.stat()
+                    if [st.st_size,st.st_mtime_ns]!=signature:raise ValueError('Track changed during analysis.')
+                    c['signature']=signature
                 else:a=dict(duration=c['duration'],beats=[],hits=[],energy=[],labels=[],bpm=0)
                 self.data=dict(config=c,analysis=a,scenes=timeline(a,c))
-                self.project=OUT/datetime.now().strftime('%Y%m%d_%H%M%S_%f')
                 self.checkpoint()
-                if self.action=='analyze':return
             else:
-                self.data=json.loads((self.project/'director.json').read_text(encoding='utf8'));c=self.c=self.data['config']
-                if c['audio']:
-                    st=Path(c['audio']).stat()
-                    if c['signature']!=[st.st_size,st.st_mtime_ns]:raise ValueError('Track changed. Start a new analysis.')
+                if prior is None:raise ValueError('Saved Director project not found.')
+                saved=prior['config']
+                saved.setdefault('adaptive',False)
+                if saved.get('audio'):
+                    from helpers.bloodmotion_model import resolve
+                    saved['audio']=str(resolve(saved['audio']).resolve())
+                if any(saved.get(k,False if k=='adaptive' else None)!=v for k,v in c.items() if k!='signature'):
+                    raise ValueError('Queued settings do not match the saved Director project. Reopen and submit again.')
+                self.data=prior;c=self.c=saved
+                if c['audio'] and c.get('signature')!=signature:raise ValueError('Track changed. Start a new analysis.')
+                self.checkpoint()
+            if self.action=='analyze':return
+            self.check()
             if not ENGINE.is_file():raise RuntimeError('BloodMotion engine missing. Run the existing installer.')
             if c.get('adaptive') and 'timing' not in self.data:self.choose_timing()
             scenes=self.data['scenes']
-            if self.action in ('redo','rerender'):
+            if self.action in ('redo','rerender') and (not self.token or self.data.get('queue_action_token')!=self.token):
+                if not 0<=self.selected<len(scenes):raise ValueError('Select a valid scene first.')
                 scene=scenes[self.selected];folder=self.project/f'scene_{self.selected+1:03d}'
                 raw=folder/'source.html'
                 if self.action=='redo' and raw.is_file():raw.rename(folder/('old_'+datetime.now().strftime('%Y%m%d_%H%M%S_%f')+'.html'))
-                scene['done']=False;self.checkpoint()
+                scene['done']=False
+                if self.token:self.data['queue_action_token']=self.token
+                self.checkpoint()
             self.plan()
             if self.action=='plan':return
             for i,scene in enumerate(scenes):
                 self.check();self.scene(i,scene)
                 if self.review:self.review_scene(i,scene)
             self.check();self.assemble()
+            self.check()
         except Exception as exc:
             self.error=str(exc) or type(exc).__name__;LOG.exception('Director interrupted')
 
@@ -652,6 +699,8 @@ class DirectorPanel(W.QWidget):
     def __init__(self,host):
         super().__init__()
         self.host=host;self.project=None;self.data=None;self.job=None
+        self.queue_ref=None;self.queue_active=False;self.queue_state='';self.queue_filename=None
+        self.queue_missing=0;self.queue_snapshot_stamp=None;self.queue_last_message='' 
         self.setProperty('_fv_skip_restore',True)
         outer=W.QVBoxLayout(self);outer.setContentsMargins(2,6,2,6)
         outer.setSizeConstraint(W.QLayout.SetMinimumSize)
@@ -687,11 +736,12 @@ class DirectorPanel(W.QWidget):
         self.audio.textChanged.connect(self.toggle)
         self.mode.currentTextChanged.connect(self.mode_changed)
         r=row()
-        button(r,'Analyze',lambda:self.go('analyze'))
-        button(r,'Plan only',lambda:self.go('plan'))
+        button(r,'Queue analysis',lambda:self.go('analyze'))
+        button(r,'Queue plan only',lambda:self.go('plan'))
         r=row()
-        button(r,'Create full video',lambda:self.go('new'))
-        self.resume=button(r,'Resume',lambda:self.go('resume'))
+        self.create=button(r,'Add full video to queue',lambda:self.go('new'))
+        self.create.setToolTip('One complete production: analysis, timing, planning, scenes, optional review and final assembly. The worker loads the model only when this job starts.')
+        self.resume=button(r,'Queue resume',lambda:self.go('resume'))
         self.review=W.QCheckBox('Automatic Qwen review · 2 fps · up to 3 takes')
         self.review.setToolTip('Off keeps each render as is. On checks two frames per second (minimum six when available), retries weak scenes twice at most and assembles the best takes. Requires vision.')
         body.addWidget(self.review)
@@ -703,8 +753,8 @@ class DirectorPanel(W.QWidget):
         self.list.itemDoubleClicked.connect(lambda *_:self.open_scene())
         r=row()
         self.edit=button(r,'Edit scene',self.edit_scene)
-        self.redo=button(r,'Regenerate',lambda:self.go('redo'))
-        self.rerender=button(r,'Re-render',lambda:self.go('rerender'))
+        self.redo=button(r,'Queue regenerate',lambda:self.go('redo'))
+        self.rerender=button(r,'Queue re-render',lambda:self.go('rerender'))
         self.verdict=W.QLabel();self.verdict.setWordWrap(True);self.verdict.setTextFormat(C.Qt.PlainText);body.addWidget(self.verdict)
         self.chart.picked.connect(self.list.setCurrentRow)
         self.list.currentRowChanged.connect(self.chart.mark)
@@ -716,9 +766,9 @@ class DirectorPanel(W.QWidget):
         r=row(outer)
         self.stop=button(r,'Stop',self.cancel);self.stop.setEnabled(False)
         self.play=button(r,'Play film',self.play_film)
-        button(r,'Open log',lambda:host.show_path(ROOT/'logs/bloodmotion.log'))
+        button(r,'Open log',lambda:host.show_path((self.project/'queue.log') if self.project and (self.project/'queue.log').exists() else ROOT/'logs/bloodmotion.log'))
         self.live=W.QPlainTextEdit();self.live.setReadOnly(True);self.live.setMaximumBlockCount(300);self.live.setFixedHeight(125);outer.addWidget(self.live)
-        self.clock=C.QTimer(self);self.clock.timeout.connect(self.update_time)
+        self.clock=C.QTimer(self);self.clock.timeout.connect(self.poll_queue)
         self.stage='Ready'
         for field in self.findChildren(W.QComboBox)+self.findChildren(W.QAbstractSpinBox):
             field.setFocusPolicy(C.Qt.StrongFocus);field.installEventFilter(self)
@@ -726,9 +776,14 @@ class DirectorPanel(W.QWidget):
         try:
             last=json.loads(PREF.read_text(encoding='utf8'))
             self.restore(last['config']);self.review.setChecked(bool(last.get('auto_review',False)))
-            if last.get('project') and (Path(last['project'])/'director.json').exists():
-                p=Path(last['project']);self.populate((str(p),json.loads((p/'director.json').read_text(encoding='utf8'))))
+            if last.get('project'):
+                p=Path(last['project'])
+                if (p/'director.json').exists():
+                    self.populate((str(p),json.loads((p/'director.json').read_text(encoding='utf8'))))
+                if (p/'_bloodmotion_queue.json').exists():
+                    self.project=p;self.watch_project()
         except (OSError,ValueError,TypeError,KeyError):pass
+        self.clock.start(1200)
     def eventFilter(self,obj,event):
         if event.type()==C.QEvent.Wheel and isinstance(obj,(W.QComboBox,W.QAbstractSpinBox)):
             event.ignore();return True
@@ -761,10 +816,16 @@ class DirectorPanel(W.QWidget):
     def remember(self):
         save(PREF,dict(config=self.config(),auto_review=self.review.isChecked(),project=str(self.project or '')))
     def open_project(self):
-        name,_=W.QFileDialog.getOpenFileName(self,'Select director.json',str(OUT),'Director (director.json)')
+        name,_=W.QFileDialog.getOpenFileName(self,'Select Director project or queued project',str(OUT),'Director projects (director.json _bloodmotion_queue.json)')
         if not name:return
         try:
-            d=json.loads(Path(name).read_text(encoding='utf8'));self.restore(d['config']);self.populate((str(Path(name).parent),d));self.remember()
+            p=Path(name).parent
+            self.project=p;self.data=None;self.list.clear();self.chart.data=None;self.chart.update()
+            state=p/'director.json'
+            if state.is_file():
+                d=json.loads(state.read_text(encoding='utf8'));self.restore(d['config']);self.populate((str(p),d))
+            self.watch_project()
+            self.remember()
         except Exception as e:self.report(str(e))
     def populate(self,packet):
         path,data=packet;old=self.list.currentRow() if str(self.project)==path else 0
@@ -794,9 +855,9 @@ class DirectorPanel(W.QWidget):
         if r.get('selected'):
             ratings='  ·  '.join(f"T{t['take']} {t['score'] if t['score']>=0 else 'failed'}" for t in r['takes'])
             self.verdict.setText(f"{ratings}  ·  Selected T{r['selected']}  ·  {r['reason']}")
-        self.resume.setEnabled(bool(self.project))
+        self.resume.setEnabled(bool(self.project and self.data) and not self.queue_active)
         provisional=self.data and self.data['config'].get('adaptive') and 'timing' not in self.data
-        for b in (self.edit,self.redo,self.rerender):b.setEnabled(self.list.currentRow()>=0 and not provisional)
+        for b in (self.edit,self.redo,self.rerender):b.setEnabled(self.list.currentRow()>=0 and not provisional and not self.queue_active)
         self.play.setEnabled(bool(self.data and self.data.get('movie')))
     def current(self):return self.project/f'scene_{self.list.currentRow()+1:03d}'
     def open_scene(self):
@@ -806,6 +867,10 @@ class DirectorPanel(W.QWidget):
         p=self.project/Path(self.data['movie']).name
         if p.is_file() and p.suffix.lower()=='.mp4':self.host.show_path(p)
     def edit_scene(self):
+        from helpers.queue_adapter import bloodmotion_queue_record
+        if self.queue_active or bloodmotion_queue_record(self.project,active_only=True):
+            self.report('This project is queued or running. Edit after it finishes.')
+            return
         s=self.data['scenes'][self.list.currentRow()]
         raw=self.current()/'source.html'
         dialog=W.QDialog(self);dialog.setWindowTitle('Edit scene');dialog.resize(720,550);layout=W.QVBoxLayout(dialog)
@@ -826,44 +891,127 @@ class DirectorPanel(W.QWidget):
             save(self.project/'director.json',self.data);self.populate((str(self.project),self.data))
     def report(self,s):
         self.stage=s;self.live.appendPlainText(s);self.status.setText(s);self.host.note(s)
-    def update_time(self):
-        if self.job:self.status.setText(f'{self.stage}  ·  {time.monotonic()-self.begin:.0f} s')
+    def watch_project(self):
+        self.queue_ref=None;self.queue_filename=None;self.queue_active=False;self.queue_state=''
+        self.queue_snapshot_stamp=None;self.queue_missing=0;self.queue_last_message=''
+        if self.project:
+            try:
+                self.queue_ref=json.loads((self.project/'_bloodmotion_queue.json').read_text(encoding='utf8'))
+                self.queue_filename=self.queue_ref.get('filename')
+            except (OSError,ValueError,TypeError,AttributeError):self.queue_ref=None
+        self.poll_queue()
+        self.enable()
+
+    def poll_queue(self):
+        if not self.project or not self.queue_ref:return
+        from helpers.queue_adapter import bloodmotion_queue_record
+        token=self.queue_ref.get('token')
+        # Poll only the active job; terminal rows are read once and then detached.
+        found=bloodmotion_queue_record(self.project,token=token,filename=self.queue_filename)
+        if not found:
+            self.queue_missing+=1
+            if self.queue_missing>=3:
+                self.queue_active=False;self.queue_ref=None;self.stop.setEnabled(False);self.enable()
+                self.report('Queue job no longer present. Saved scenes can be resumed.')
+            return
+        self.queue_missing=0
+        state,path,job=found
+        self.queue_filename=path.name
+        self.queue_active=state in ('pending','running')
+        self.queue_state=state
+        payload=(job.get('args') or {}).get('bloodmotion_job') or {}
+        # A queued project without any analysis yet can still be reopened.
+        if self.data is None and isinstance(payload.get('config'),dict) and not getattr(self,'_restored_queue_token',None)==token:
+            self.restore(payload['config'])
+            self.review.setChecked(bool(payload.get('review')))
+            self._restored_queue_token=token
+        snapshot=self.project/'director.json'
+        try:
+            stamp=snapshot.stat().st_mtime_ns
+            if stamp!=self.queue_snapshot_stamp:
+                data=json.loads(snapshot.read_text(encoding='utf8'))
+                self.populate((str(self.project),data))
+                self.queue_snapshot_stamp=stamp
+        except (OSError,ValueError,KeyError):pass
+        p=int(job.get('pct') or 0)
+        self.progress.setRange(0,100);self.progress.setValue(max(0,min(100,p if state!='done' else 100)))
+        if job.get('bloodmotion_speed'):self.rate.setText(str(job['bloodmotion_speed']))
+        if state=='pending':
+            message=str(job.get('waiting_reason') or 'Queued · waiting for the FrameVision worker')
+            if self.host.session.alive():message+=' · Unload the manually loaded BloodMotion model.'
+        elif state=='running':
+            message=str(job.get('stage') or 'Worker running BloodMotion')+f' · {p}%'
+        elif state=='done':
+            message='Completed · '+str(job.get('produced') or self.project)
+            if job.get('warning'):message+=' · '+str(job['warning'])
+        else:
+            message=str(job.get('error') or 'Queue job failed or was cancelled')+' · Resume uses saved scenes.'
+        if self.status.text()!=message:self.status.setText(message)
+        if message!=self.queue_last_message:
+            self.live.appendPlainText(message);self.queue_last_message=message
+        self.stop.setEnabled(state=='running')
+        self.enable()
+        if not self.queue_active:self.queue_ref=None
+
     def cancel(self):
-        if not self.job:
+        if not self.queue_active or self.queue_state!='running':
             if self.host.busy:self.host.stop()
             return
-        self.job.requestInterruption()
-        if self.job.loading and self.host.session.runtime:self.host.session.runtime.cancelled.set()
-        self.report('Stopping after current backend call')
+        from helpers.queue_adapter import bloodmotion_queue_record
+        record=bloodmotion_queue_record(self.project,token=self.queue_ref.get('token'),active_only=True,filename=self.queue_filename)
+        if record and record[0]=='running':
+            try:
+                record[1].with_suffix(record[1].suffix+'.cancel').touch()
+                self.report('Cancellation requested. The worker will keep completed scenes.')
+            except OSError as exc:self.report(str(exc))
+
     def go(self,action):
         if self.host.busy:return
         try:
+            from helpers.queue_adapter import enqueue_bloodmotion_director,bloodmotion_queue_record
+            from helpers.bloodmotion_model import resolve,first
             c=self.config()
-            if c['audio'] and 0<c['bpm']<30:raise ValueError('Use Auto or a tempo of at least 30 BPM.')
+            if c['audio']:
+                audio=resolve(c['audio'])
+                if not audio.is_file():raise ValueError('Choose an existing audio track.')
+                c['audio']=str(audio.resolve())
+                if 0<c['bpm']<30:raise ValueError('Use Auto or a tempo of at least 30 BPM.')
             if action not in ('new','analyze','plan'):
+                if not self.project or not self.data:raise ValueError('Open a saved Director project first.')
+                if bloodmotion_queue_record(self.project,active_only=True):raise ValueError('This project already has a pending or running queue job.')
                 saved=self.data['config']
                 saved.setdefault('adaptive',False)
-                if any(saved[k]!=v for k,v in c.items()):
-                    if not any(s['brief'] for s in self.data['scenes']) and all(c[k]==saved[k] for k in c if k!='prompt'):
+                if saved.get('audio'):saved['audio']=str(resolve(saved['audio']).resolve())
+                if any(saved.get(k)!=v for k,v in c.items()):
+                    if not any(s['brief'] for s in self.data['scenes']) and all(c[k]==saved.get(k) for k in c if k!='prompt'):
                         saved['prompt']=c['prompt'];save(self.project/'director.json',self.data)
-                    else:raise ValueError('Resume uses saved settings. Reopen director.json or use Create full video for a new run.')
+                    else:raise ValueError('Resume uses saved settings. Reopen director.json or queue a new full video.')
+                project=self.project
+                c=dict(saved)
+            else:
+                project=OUT/datetime.now().strftime('%Y%m%d_%H%M%S_%f')
             if action!='analyze' and not c['prompt']:raise ValueError('Enter your direction first.')
-            self.host.save_config();self.remember()
-            self.job=DirectorJob(self.host,action,c,self.project,self.list.currentRow())
-            self.job.review=self.review.isChecked()
-            self.rate.clear();self.job.speed.connect(self.rate.setText)
-            self.job.progress.connect(self.report);self.job.snapshot.connect(self.populate);self.job.finished.connect(self.finished)
-            self.form.setEnabled(False);self.stop.setEnabled(True);self.host.set_busy(True,'Animation Director')
-            self.begin=time.monotonic();self.clock.start(500);self.progress.setRange(0,0)
-            self.report('Starting Director');self.job.start();C.QTimer.singleShot(0,lambda:self.host.scroll.ensureWidgetVisible(self.stop,10,75))
+            if c['audio']:
+                st=Path(c['audio']).stat();signature=[st.st_size,st.st_mtime_ns]
+                if c.get('signature') and c['signature']!=signature:raise ValueError('Track changed. Start a new analysis.')
+                c['signature']=signature
+            self.host.save_config()
+            model=dict(self.host.cfg)
+            if model.get('path'):model['path']=first(resolve(model['path']))
+            if not model.get('path') and action!='analyze':raise ValueError('Select the GGUF model in BloodMotion settings.')
+            if model.get('runner'):model['runner']=str(resolve(model['runner']))
+            payload=dict(action=action,config=c,model=model,review=self.review.isChecked(),selected=self.list.currentRow())
+            reference=enqueue_bloodmotion_director(payload,project)
+            if project!=self.project:
+                self.data=None;self.list.clear();self.chart.data=None;self.chart.update()
+                self.analysis.setText('Queued · analysis will be measured by the worker.')
+            self.project=project
+            self.queue_ref=reference;self.queue_filename=reference.get('filename')
+            self.queue_active=True;self.queue_state='pending';self.queue_missing=0;self.queue_snapshot_stamp=None
+            self.queue_last_message='';self.rate.clear();self.progress.setRange(0,100);self.progress.setValue(0)
+            self.remember();self.enable()
+            self.report('Added one BloodMotion job to the FrameVision queue.')
+            if self.host.session.alive():
+                self.report('Queued. Unload the manually loaded BloodMotion model so the worker can start.')
+            self.poll_queue()
         except Exception as e:self.report(str(e))
-    def finished(self):
-        j=self.job;self.job=None;self.clock.stop();self.host.set_busy(False)
-        self.form.setEnabled(True);self.stop.setEnabled(False);self.enable()
-        if not self.progress.maximum():self.progress.setRange(0,1)
-        self.report((j.error or ('Saved '+str(j.movie) if j.movie else ('Plan ready. Edit any scene, then Resume.' if j.action=='plan' else 'Analysis ready. Resume to generate.')))+f' · {time.monotonic()-self.begin:.1f} s')
-        if j.movie and getattr(j,'data',None):
-            flagged=[str(n) for n,s in enumerate(j.data['scenes'],1) if s.get('review',{}).get('verdict')=='FLAG']
-            if flagged:self.report(self.status.text()+' · Check scenes '+', '.join(flagged))
-        if j.warning:self.report(j.warning+' · '+self.status.text())
-        j.deleteLater()

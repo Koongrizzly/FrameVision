@@ -1,5 +1,6 @@
 """Private, local inference session owned by the BloodMotion tool."""
 import json, os, re, socket, subprocess, time, urllib.error, urllib.request, uuid
+from contextlib import contextmanager, nullcontext
 from datetime import datetime
 from pathlib import Path
 from PySide6 import QtCore as C
@@ -135,8 +136,64 @@ def attach_magnitude(mag,path,notify,check):
     notify('Connected to existing Magnitude · '+ident+' · Unload disconnects only. Use Recover_BloodMotion.cmd to stop the server.')
     return ident
 
+def running_queue_jobs():
+    """Real job records only; progress and other queue sidecars are not jobs."""
+    for path in (ROOT/'jobs/running').glob('*.json'):
+        if path.name.startswith('_') or path.name.endswith(('.progress.json','.meta.json','.json.progress')):
+            continue
+        if path.is_file():
+            yield path
+
+def owned_queue_reservation(path):
+    if not path:
+        return False
+    p=Path(path).resolve()
+    if p.parent != (ROOT/'jobs/running').resolve() or p.suffix.lower()!='.json':
+        return False
+    record=read(p)
+    return (record.get('type')=='bloodmotion_director' and record.get('worker_pid')==os.getpid()
+            and str(record.get('status','')).lower()=='running'
+            and all(other.resolve()==p for other in running_queue_jobs()))
+
+@contextmanager
+def worker_startup_handoff(path):
+    """The dispatching worker already performed its between-jobs GPU handoff.
+
+    Magnitude may call the same startup handshake internally. Scope its bypass
+    to this verified BloodMotion worker reservation; never change the UI process,
+    the real lock claim, or subsequent jobs.
+    """
+    if not owned_queue_reservation(path):
+        raise RuntimeError('BloodMotion queue reservation is missing or not owned by this worker.')
+    from helpers import fv_gpu_handoff as handoff
+    original=handoff.startup_handoff
+    import sys
+    aliases=[]
+    def reserved(root,*args,**kwargs):
+        if Path(root).resolve()!=ROOT.resolve() or not owned_queue_reservation(path):
+            raise RuntimeError('BloodMotion lost its exclusive queue reservation.')
+        return nullcontext()
+    handoff.startup_handoff=reserved
+    # Cover adapters that imported the helper by name before this job.
+    for name in ('helpers.magnitude_backend','magnitude_backend','fv_gpu_handoff'):
+        module=sys.modules.get(name)
+        if module is not None and getattr(module,'startup_handoff',None) is original:
+            aliases.append(module);module.startup_handoff=reserved
+    try:
+        yield
+    finally:
+        handoff.startup_handoff=original
+        for module in aliases:
+            if getattr(module,'startup_handoff',None) is reserved:module.startup_handoff=original
+        # The adapter might have been imported during the scoped reservation.
+        for name in ('helpers.magnitude_backend','magnitude_backend','fv_gpu_handoff'):
+            module=sys.modules.get(name)
+            if module is not None and getattr(module,'startup_handoff',None) is reserved:
+                module.startup_handoff=original
+
 class Session:
-    def __init__(self):
+    def __init__(self,queue_job=None):
+        self.queue_job=Path(queue_job).resolve() if queue_job else None
         self.shared=False
         self.runtime=self.proc=None
         self.url=self.ident=self.model=''
@@ -173,6 +230,11 @@ class Session:
         self.release()
         self.url=self.ident=self.model=''
     def load(self,cfg,notify,check):
+        if self.queue_job:
+            with worker_startup_handoff(self.queue_job):
+                return self._load(cfg,notify,check)
+        return self._load(cfg,notify,check)
+    def _load(self,cfg,notify,check):
         if self.alive():return
         self.stop()
         path=resolve(first(cfg['path']))
@@ -185,7 +247,10 @@ class Session:
                 file=path.with_name(path.name.replace('-00001-of-',f'-{i:05d}-of-'))
                 if not file.is_file():raise ValueError('Missing model shard '+file.name)
         verify_available()
-        if any(p.is_file() and p.stat().st_size>1536 for p in (ROOT/'jobs/running').glob('*')):
+        if self.queue_job:
+            if not owned_queue_reservation(self.queue_job):
+                raise RuntimeError('BloodMotion does not own the active queue job.')
+        elif any(running_queue_jobs()):
             raise RuntimeError('Wait for the running queue job before loading a model.')
         check()
         if cfg['backend']=='Magnitude':
@@ -194,6 +259,8 @@ class Session:
                 if not mag.port_open():break
                 check();time.sleep(.2)
             if mag.port_open():
+                if self.queue_job:
+                    raise RuntimeError('Magnitude port 10100 is already in use. Unload the other model/server before retrying this queued job. BloodMotion will not take over a shared server.')
                 ident=attach_magnitude(mag,path,notify,check)
                 verify_available()
                 self.claim(os.getpid(),path,'BloodMotion shared Magnitude client')

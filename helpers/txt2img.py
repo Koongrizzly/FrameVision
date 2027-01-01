@@ -393,6 +393,181 @@ class _Disclosure(QWidget):
         self.toggled.emit(checked)
 
 # --- helper: rounded pixmap for nicer thumbnails ---
+def _find_zimage_python(root_dir: Path):
+    # Locate the shared image-model Python first.
+    # Z-Image now shares the image-model environment with HiDream/Lens:
+    #     <root>/environments/.images_models/python.exe
+    # Keep old private Z-Image env paths only as migration fallbacks.
+    env_root = root_dir / "environments"
+    shared_env = env_root / ".images_models"
+    alt_shared_env = env_root / ".image_models"
+    old_zenv_dir = env_root / ".zimage_env"
+    candidates = [
+        # Conda env layout used by the shared image-model environment.
+        shared_env / "python.exe",
+        shared_env / "python",
+        alt_shared_env / "python.exe",
+        alt_shared_env / "python",
+
+        # Fallbacks for venv-style shared envs, in case a user created it that way.
+        shared_env / "Scripts" / "python.exe",
+        shared_env / "scripts" / "python.exe",
+        shared_env / "bin" / "python",
+        shared_env / "bin" / "python3",
+        alt_shared_env / "Scripts" / "python.exe",
+        alt_shared_env / "scripts" / "python.exe",
+        alt_shared_env / "bin" / "python",
+        alt_shared_env / "bin" / "python3",
+
+        # Old private Z-Image env paths: fallback only during migration.
+        old_zenv_dir / "Scripts" / "python.exe",
+        old_zenv_dir / "scripts" / "python.exe",
+        old_zenv_dir / "python.exe",
+        old_zenv_dir / "bin" / "python",
+        old_zenv_dir / "bin" / "python3",
+        root_dir / ".zimage_env" / "Scripts" / "python.exe",
+        root_dir / ".zimage_env" / "scripts" / "python.exe",
+        root_dir / ".zimage_env" / "python.exe",
+        root_dir / ".zimage_env" / "bin" / "python",
+        root_dir / ".zimage_env" / "bin" / "python3",
+    ]
+    pyexe = None
+    for c in candidates:
+        try:
+            if c.exists() and c.is_file():
+                pyexe = c
+                break
+        except Exception:
+            continue
+    return pyexe
+
+
+def _txt2img_missing_install_files(root: Path, job: dict) -> list[str]:
+    """Check local prerequisites without starting a model or installing anything."""
+    engine = str(job.get("engine") or "diffusers").lower()
+    missing = []
+
+    def present(path):
+        return bool(path and Path(path).is_file() and Path(path).stat().st_size > 0)
+
+    def require(path, label):
+        if not present(path):
+            missing.append(f"{label}: {path or 'not found'}")
+
+    def relative(value, base):
+        p = Path(value)
+        return p if p.is_absolute() else base / p
+
+    if engine in ("zimage", "zimage_gguf"):
+        require(_find_zimage_python(root), "Z-Image Python environment")
+        require(root / "helpers" / "zimage_cli.py", "Z-Image helper")
+
+    if engine == "zimage_gguf":
+        folder = root / "models" / "Z-Image-Turbo GGUF"
+        # Same defaults and folder-relative overrides as zimage_cli.py.
+        require(relative(job.get("gguf_model_path") or job.get("lora_path")
+                         or "z_image_turbo-Q5_0.gguf", folder), "Diffusion GGUF")
+        require(relative(job.get("gguf_instruct_path")
+                         or os.environ.get("ZIMAGE_GGUF_INSTRUCT_PATH")
+                         or os.environ.get("ZIMAGE_LLM_PATH") or os.environ.get("LLM_PATH")
+                         or "Qwen3-4B-Instruct-2507-Q4_K_M.gguf", folder), "Text encoder GGUF")
+        require(relative(job.get("gguf_vae_path") or job.get("lora2_path")
+                         or "ae.safetensors", folder), "VAE")
+        explicit = job.get("sd_cli_path")
+        preferred = _preferred_sd_cli_from_presets_bin(root)
+        cli = relative(explicit, root) if explicit else None
+        if not present(cli):
+            cli = preferred
+        if not present(cli):
+            env_cli = os.environ.get("SD_CLI_PATH") or os.environ.get("SD_CLI")
+            cli = next((p for p in ([Path(env_cli)] if env_cli else []) +
+                        [folder / "sd-cli.exe", folder / "bin" / "sd-cli.exe",
+                         root / "presets" / "bin" / "sd-cli.exe"] if present(p)), None)
+        require(cli, "stable-diffusion.cpp executable (sd-cli)")
+
+    elif engine == "zimage":
+        folder = root / "models" / "Z-Image-Turbo"
+        require(folder / "model_index.json", "Diffusers model index")
+        for component, config in (("transformer", "config.json"), ("text_encoder", "config.json"),
+                                  ("vae", "config.json"), ("scheduler", "scheduler_config.json"),
+                                  ("tokenizer", "tokenizer_config.json")):
+            require(folder / component / config, component + " configuration")
+        for component in ("transformer", "text_encoder", "vae"):
+            directory = folder / component
+            weights = list(directory.glob("*.safetensors")) + list(directory.glob("*.bin"))
+            if not any(present(p) for p in weights):
+                missing.append(f"{component} weights: {directory}")
+            # A partially downloaded sharded checkpoint is not an installed model.
+            for index in directory.glob("*.index.json"):
+                try:
+                    files = set(json.loads(index.read_text(encoding="utf-8"))["weight_map"].values())
+                    for filename in sorted(files):
+                        require(directory / filename, component + " weight shard")
+                except (OSError, ValueError, KeyError, TypeError):
+                    missing.append(f"Invalid weight index: {index}")
+
+    elif engine == "qwen2512":
+        # Reuse the backend's own file resolution (including shared model files).
+        try:
+            from helpers import qwen2512 as qwen
+        except ImportError:
+            import qwen2512 as qwen
+        diffusion, llm, vae = qwen._model_paths(root)
+        selected = job.get("qwen_model_path")
+        if selected:
+            require(relative(selected, root), "Selected Qwen diffusion GGUF")
+        require(diffusion, "Qwen diffusion GGUF")
+        require(llm, "Qwen text encoder")
+        require(vae, "Qwen VAE")
+        cli = relative(job["sd_cli_path"], root) if job.get("sd_cli_path") else None
+        if not present(cli):
+            cli = _preferred_sd_cli_from_presets_bin(root) or qwen._find_sd_cli(root)
+        require(cli, "stable-diffusion.cpp executable (sd-cli)")
+
+    elif engine == "diffusers":
+        # Check the selected file, not just whether some other SDXL file exists.
+        selected = job.get("model_path") or os.environ.get("FRAMEVISION_DIFFUSERS_MODEL")
+        if not selected or selected == "auto":
+            selected = root / "models" / "SD15" / "DreamShaper_8_pruned.safetensors"
+        require(relative(selected, root), "SD model checkpoint")
+
+    else:
+        missing.append(f"No txt2img backend for {engine}. Use its own generation panel.")
+
+    return missing
+
+
+def _confirm_txt2img_install(parent, root: Path, job: dict) -> bool:
+    """Fail closed; opening the installer never submits the original request."""
+    try:
+        missing = _txt2img_missing_install_files(root, job)
+    except Exception as exc:
+        missing = [f"Could not verify the installation: {exc}"]
+    if not missing:
+        return True
+    box = QMessageBox(parent)
+    box.setIcon(QMessageBox.Warning)
+    box.setWindowTitle("Image model not ready")
+    box.setText("The selected model is not fully installed. No job was added.")
+    # Keep the popup compact, with full paths available in Show Details.
+    box.setInformativeText("Missing or unavailable prerequisites:\n" +
+                           "\n".join(item.split(": ", 1)[0] for item in missing[:6]))
+    box.setDetailedText("\n".join(missing))
+    go = box.addButton("Go to Optional Installs", QMessageBox.ActionRole)
+    cancel = box.addButton(QMessageBox.Cancel)
+    box.setDefaultButton(cancel)
+    box.setEscapeButton(cancel)
+    box.exec()
+    if box.clickedButton() is go:
+        try:
+            from helpers.opt_installs import show_optional_installs
+            show_optional_installs(parent=parent.window(), root_dir=str(root))
+        except Exception as exc:
+            QMessageBox.warning(parent, "Optional Installs",
+                                f"Could not open Optional Installs: {exc}\nOpen it from FrameVision's settings.")
+    return False
+
+
 class Txt2ImgPane(QWidget):
 
 
@@ -1173,29 +1348,6 @@ class Txt2ImgPane(QWidget):
             from pathlib import Path as _P
             return _P.cwd()
 
-    def _sdxl_models_installed(self) -> bool:
-        """True if root/models/sdxl (or SDXL) contains a real SDXL model file (>=2 GiB)."""
-        try:
-            root = self._app_root()
-            candidates = [root / "models" / "sdxl", root / "models" / "SDXL"]
-            min_bytes = 2 * 1024 * 1024 * 1024
-            for d in candidates:
-                try:
-                    if not (d.exists() and d.is_dir()):
-                        continue
-                    # Some installs place files in subfolders; scan recursively but bail fast.
-                    for p in d.rglob("*"):
-                        try:
-                            if p.is_file() and p.stat().st_size >= min_bytes:
-                                return True
-                        except Exception:
-                            continue
-                except Exception:
-                    continue
-        except Exception:
-            return False
-        return False
-
     def set_managed_engine(self, key: str) -> None:
         """Select a legacy backend from the neutral Images host."""
         if not self._images_managed:
@@ -1255,196 +1407,8 @@ class Txt2ImgPane(QWidget):
 
         return key or "diffusers"
 
-    def _zimage_turbo_models_installed(self) -> bool:
-        """True if root/models/Z-Image-Turbo contains at least one file."""
-        try:
-            root = self._app_root()
-            d = (root / "models" / "Z-Image-Turbo")
-            if not (d.exists() and d.is_dir()):
-                return False
-            for p in d.rglob("*"):
-                try:
-                    if p.is_file():
-                        return True
-                except Exception:
-                    continue
-        except Exception:
-            return False
-        return False
-
-    def _zimage_gguf_models_installed(self) -> bool:
-        """True if root/models/Z-Image-Turbo GGUF contains a .gguf (or any file) >=3 GiB."""
-        try:
-            root = self._app_root()
-            d = (root / "models" / "Z-Image-Turbo GGUF")
-            if not (d.exists() and d.is_dir()):
-                return False
-            min_bytes = 3 * 1024 * 1024 * 1024
-            for p in d.rglob("*"):
-                try:
-                    if p.is_file() and p.stat().st_size >= min_bytes:
-                        return True
-                except Exception:
-                    continue
-        except Exception:
-            return False
-        return False
-
-    
-    def _qwen2512_models_installed(self) -> bool:
-        """True if root/models/Qwen-Image-2512 GGUF contains a .gguf (or any file) >=3 GiB."""
-        try:
-            root = self._app_root()
-            d = (root / "models" / "Qwen-Image-2512 GGUF")
-            if not (d.exists() and d.is_dir()):
-                return False
-            min_bytes = 3 * 1024 * 1024 * 1024
-            for p in d.rglob("*"):
-                try:
-                    if p.is_file() and p.stat().st_size >= min_bytes:
-                        return True
-                except Exception:
-                    continue
-        except Exception:
-            return False
-        return False
-
-    def _is_sdxl_selected(self) -> bool:
-        """Best-effort: detect SDXL selection from model path/label."""
-        try:
-            mp = ""
-            try:
-                if hasattr(self, "model_combo"):
-                    mp = str(self.model_combo.currentData() or "")
-            except Exception:
-                mp = ""
-            txt = ""
-            try:
-                if hasattr(self, "model_combo"):
-                    txt = str(self.model_combo.currentText() or "")
-            except Exception:
-                txt = ""
-            s = (mp + " " + txt).lower()
-            return ("sdxl" in s)
-        except Exception:
-            return False
-
-    def _open_optional_installs_file(self):
-        """Open helpers/opt_installs.py in the user's default editor."""
-        try:
-            from pathlib import Path as _P
-            root = self._app_root()
-            target = root / "helpers" / "opt_installs.py"
-            if not target.exists():
-                target = _P.cwd() / "helpers" / "opt_installs.py"
-            try:
-                from PySide6.QtGui import QDesktopServices
-                from PySide6.QtCore import QUrl
-                QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
-                return
-            except Exception:
-                pass
-            try:
-                import os, sys, subprocess
-                p = str(target)
-                if os.name == "nt":
-                    os.startfile(p)  # type: ignore[attr-defined]
-                elif sys.platform == "darwin":
-                    subprocess.Popen(["open", p])
-                else:
-                    subprocess.Popen(["xdg-open", p])
-            except Exception:
-                pass
-        except Exception:
-            pass
-
-    def _ensure_models_installed(self) -> bool:
-        """Return False if blocked (missing required models), True otherwise."""
-        try:
-            ek = ""
-            try:
-                ek = self._engine_key_selected()
-            except Exception:
-                ek = ""
-            ek = (ek or "").lower()
-
-            # Z-Image Turbo (full) requires at least one file in models/Z-Image-Turbo
-            if ek == "zimage":
-                if self._zimage_turbo_models_installed():
-                    return True
-                msg = (
-                    "Models are not installed yet, please select 'Z-image Turbo Text to Image' from the "
-                    "'optional downloads' menu to download the correct model for this tool"
-                )
-                title = "Z-Image Turbo models missing"
-
-            # Z-Image GGUF requires a >=3 GiB file in models/Z-Image-Turbo GGUF
-            elif ek == "zimage_gguf":
-                if self._zimage_gguf_models_installed():
-                    return True
-                msg = (
-                    "Models are not installed yet, please select 'Z-Image Turbo GGUF' from the "
-                    "'optional downloads' menu to download the correct model for this tool"
-                )
-                title = "Z-Image GGUF models missing"
-
-            # qwen 2.5 12B GGUF requires a >=3 GiB file in models/Qwen-Image-2512 GGUF
-            elif ek == "qwen2512":
-                if self._qwen2512_models_installed():
-                    return True
-                msg = (
-                    "Models are not installed yet, please select 'qwen 2.5 12B GGUF' from the "
-                    "'optional downloads' menu to download the correct model for this tool"
-                )
-                title = "qwen 2.5 12B GGUF models missing"
-
-            # Diffusers SD engine: only block when SDXL is selected and the folder lacks a real model file (>=2 GiB)
-            else:
-                need_sdxl = False
-                try:
-                    need_sdxl = bool(self._is_sdxl_selected())
-                except Exception:
-                    need_sdxl = False
-                # If the SD model list is empty, assume the user is trying to use SDXL and show the installer hint.
-                if not need_sdxl:
-                    try:
-                        if hasattr(self, "model_combo") and self.model_combo is not None:
-                            if int(self.model_combo.count()) <= 0:
-                                need_sdxl = True
-                    except Exception:
-                        pass
-                if not need_sdxl:
-                    return True
-                if self._sdxl_models_installed():
-                    return True
-                msg = (
-                    "Models are not installed yet, please select 'SDXL model' from the 'optional downloads' menu "
-                    "to download the correct model for this tool"
-                )
-                title = "SDXL models missing"
-
-            try:
-                box = QMessageBox(self)
-                box.setIcon(QMessageBox.Information)
-                box.setWindowTitle(title)
-                box.setText(msg)
-                box.setStandardButtons(QMessageBox.Ok)
-                box.setDefaultButton(QMessageBox.Ok)
-                box.exec()
-            except Exception:
-                try:
-                    QMessageBox.information(self, title, msg)
-                except Exception:
-                    pass
-
-            # Open optional installs helper on OK
-            try:
-                self._open_optional_installs_file()
-            except Exception:
-                pass
-            return False
-        except Exception:
-            return True
+    def _ensure_models_installed(self, job: dict) -> bool:
+        return _confirm_txt2img_install(self, self._app_root(), job)
 
     def _build_ui(self):
         outer = QVBoxLayout(self)
@@ -7248,9 +7212,8 @@ class Txt2ImgPane(QWidget):
     def _submit_prompt_batch(self, prompt, source, index, total):
         if self._is_lens_engine_selected():
             raise ValueError("Use the Batch button in the Lens Turbo U4 panel.")
-        if not self._ensure_models_installed(): return False
         job = self._collect_job()
-        if not job: return False
+        if not job or not self._ensure_models_installed(job): return False
         job["prompt"] = prompt
         job["use_queue"] = True
         job["run_now"] = False
@@ -7279,7 +7242,8 @@ class Txt2ImgPane(QWidget):
             if not job or not job.get('prompt'):
                 self.status.setText("Prompt is empty")
                 return
-            pass  # queue decision handled in _on_generate_clicked
+            if not self._ensure_models_installed(job):
+                return
             ok = False
             if enqueue_txt2img:
                 ok = bool(enqueue_txt2img(job | {"run_now": bool(run_now)}))
@@ -7310,12 +7274,8 @@ class Txt2ImgPane(QWidget):
             except Exception: pass
             return
 
-        # SDXL safety: if SDXL is selected but models are missing, guide user to Optional Downloads.
-        try:
-            if not self._ensure_models_installed():
-                return
-        except Exception:
-            pass
+        if not self._ensure_models_installed(job):
+            return
         try:
             use_q = bool(self.use_queue.isChecked())
         except Exception:
@@ -7810,51 +7770,8 @@ def _gen_via_zimage(job: dict, out_dir: Path, progress_cb=None, cancel_event=Non
     except Exception:
         root_dir = Path(".").resolve()
 
-    # Locate the shared image-model Python first.
-    # Z-Image now shares the image-model environment with HiDream/Lens:
-    #     <root>/environments/.images_models/python.exe
-    # Keep old private Z-Image env paths only as migration fallbacks.
-    env_root = root_dir / "environments"
-    shared_env = env_root / ".images_models"
-    alt_shared_env = env_root / ".image_models"
-    old_zenv_dir = env_root / ".zimage_env"
-    candidates = [
-        # Conda env layout used by the shared image-model environment.
-        shared_env / "python.exe",
-        shared_env / "python",
-        alt_shared_env / "python.exe",
-        alt_shared_env / "python",
-
-        # Fallbacks for venv-style shared envs, in case a user created it that way.
-        shared_env / "Scripts" / "python.exe",
-        shared_env / "scripts" / "python.exe",
-        shared_env / "bin" / "python",
-        shared_env / "bin" / "python3",
-        alt_shared_env / "Scripts" / "python.exe",
-        alt_shared_env / "scripts" / "python.exe",
-        alt_shared_env / "bin" / "python",
-        alt_shared_env / "bin" / "python3",
-
-        # Old private Z-Image env paths: fallback only during migration.
-        old_zenv_dir / "Scripts" / "python.exe",
-        old_zenv_dir / "scripts" / "python.exe",
-        old_zenv_dir / "python.exe",
-        old_zenv_dir / "bin" / "python",
-        old_zenv_dir / "bin" / "python3",
-        root_dir / ".zimage_env" / "Scripts" / "python.exe",
-        root_dir / ".zimage_env" / "scripts" / "python.exe",
-        root_dir / ".zimage_env" / "python.exe",
-        root_dir / ".zimage_env" / "bin" / "python",
-        root_dir / ".zimage_env" / "bin" / "python3",
-    ]
-    pyexe = None
-    for c in candidates:
-        try:
-            if c.exists() and c.is_file():
-                pyexe = c
-                break
-        except Exception:
-            continue
+    pyexe = _find_zimage_python(root_dir)
+    shared_env = root_dir / "environments" / ".images_models"
     if pyexe is None:
         try:
             print("[txt2img] Z-Image: python.exe not found. Expected shared env at:", shared_env)
