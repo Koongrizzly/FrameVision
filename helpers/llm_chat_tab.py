@@ -107,13 +107,161 @@ def _llm_gpu_lock_path(fv_root: str) -> str:
     return os.path.join(_llm_gpu_lock_dir(fv_root), "llm.lock")
 
 
+# Keep one non-inheritable Windows job handle until this GUI exits. Only add
+# child servers immediately after FrameVision starts them, never external APIs.
+_fv_runner_job = None
+
+def _guard_chat_runner(pid):
+    global _fv_runner_job
+    if os.name != 'nt' or not pid:
+        return
+    import ctypes as c
+    from ctypes import wintypes as w
+    kernel = c.WinDLL("kernel32", use_last_error=True)
+    def api(name, result, *args):
+        f = getattr(kernel, name)
+        f.restype, f.argtypes = result, args
+        return f
+    close = api('CloseHandle', w.BOOL, w.HANDLE)
+    if not _fv_runner_job:
+        handle = api('CreateJobObjectW',w.HANDLE,c.c_void_p,w.LPCWSTR)(None,None)
+        if not handle:
+            return
+        # JOBOBJECT_EXTENDED_LIMIT_INFORMATION includes basic limits + IO + memory.
+        class Limits(c.Structure):
+            _fields_ = [('times',c.c_int64*2),('flags',w.DWORD),('working',c.c_size_t*2),
+                        ('count',w.DWORD),('affinity',c.c_size_t),('classes',w.DWORD*2),
+                        ('io',c.c_uint64*6),('memory',c.c_size_t*4)]
+        info = Limits()
+        info.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not api('SetInformationJobObject',w.BOOL,w.HANDLE,c.c_int,c.c_void_p,w.DWORD)(
+                handle,9,c.byref(info),c.sizeof(info)):
+            close(handle)
+            return
+        _fv_runner_job = handle
+    proc = api('OpenProcess',w.HANDLE,w.DWORD,w.BOOL,w.DWORD)(0x101,False,int(pid))
+    if proc:
+        try:
+            api('AssignProcessToJobObject',w.BOOL,w.HANDLE,w.HANDLE)(_fv_runner_job,proc)
+        finally:
+            close(proc)
+
+
+def _orphan_details(record, info):
+    import ntpath
+    pid = int(record['pid'])
+    runner = ntpath.normcase(record['runner'])
+    if (pid <= 4 or record.get('kind') != 'llm' or not ntpath.isabs(runner)
+            or info.get('pid') != pid or ntpath.normcase(info.get('exe') or '') != runner
+            or info.get('parentAlive') is not False or info.get('ownerAlive') is not False
+            or abs(datetime.fromisoformat(record['started_at']).timestamp()-int(info['born'])/1000)>10):
+        raise RuntimeError('No verified abandoned server. The owner may still be running or the lock may be stale.')
+    command = (info.get('command') or '').strip()
+    model = record.get('model_path') or ''
+    name = ntpath.basename(runner)
+    if name == 'magnitude.exe':
+        if not re.search(r'(?i)magnitude\.exe"?\s+serve$',command):
+            raise RuntimeError('The process is not a Magnitude server.')
+    elif name == 'llama-server.exe':
+        if not model or (' -m '+subprocess.list2cmdline([model])+' --host 127.0.0.1 --port ') not in command:
+            raise RuntimeError('The llama.cpp command does not match the saved model.')
+    else:
+        raise RuntimeError('Unknown runner. No changes made.')
+    return pid, info['exe'], model, info['born']
+
+
+def _chat_runner_alive(pid):
+    if os.name != 'nt' or pid<=4:
+        return False
+    import ctypes as c
+    from ctypes import wintypes as w
+    dll=c.WinDLL('kernel32',use_last_error=True)
+    dll.OpenProcess.restype=w.HANDLE
+    handle=dll.OpenProcess(0x100000,False,pid)
+    if not handle:
+        return c.get_last_error()==5
+    try:
+        return dll.WaitForSingleObject(w.HANDLE(handle),0)==258
+    finally:
+        dll.CloseHandle(w.HANDLE(handle))
+
+
+def _chat_load_conflict(root):
+    if _mag.port_open():
+        return 'Port 10100 is already in use. Check the Unload button before loading another copy.'
+    try:
+        record=json.loads(Path(_llm_gpu_lock_path(root)).read_bytes())
+        pid=int(record['pid'])
+        if record.get('kind')=='llm' and _chat_runner_alive(pid):
+            return f'LLM server PID {pid} is still running. Check the Unload button.'
+    except (OSError,ValueError,TypeError,KeyError):
+        pass
+    return ''
+
+
+def _probe_chat_orphan(root):
+    import subprocess
+    lock = Path(_llm_gpu_lock_path(root))
+    snapshot = lock.read_bytes() if lock.is_file() else None
+    record = json.loads(snapshot) if snapshot else {}
+    pid, owner = int(record.get('pid',0)), int(record.get('chat_owner',0))
+    fallback = not _chat_runner_alive(pid)
+    if fallback:
+        if not _mag.port_open():
+            raise RuntimeError('No previous live server found in the GPU lock or on port 10100.')
+        pid,owner=0,0
+    if owner<0:
+        raise RuntimeError('Invalid process record.')
+    # Only integer IDs are inserted. Never interpret command lines or file paths as code.
+    script = r"""
+$ErrorActionPreference='Stop'
+[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
+$target=PID_NUMBER
+if (!$target) {
+  $ids=@(Get-NetTCPConnection -State Listen -LocalPort 10100 | Select-Object -ExpandProperty OwningProcess -Unique)
+  if ($ids.Count -ne 1) { exit 3 }
+  $target=[int]$ids[0]
+}
+$p=Get-CimInstance Win32_Process -Filter "ProcessId=$target"
+if (!$p) { exit 3 }
+$parent=Get-Process -Id $p.ParentProcessId -ErrorAction SilentlyContinue
+$owner=$null
+if (OWNER_NUMBER -gt 0) { $owner=Get-Process -Id OWNER_NUMBER -ErrorAction SilentlyContinue }
+[pscustomobject]@{pid=$p.ProcessId;exe=$p.ExecutablePath;command=$p.CommandLine;
+parentAlive=[bool]$parent;ownerAlive=[bool]$owner;
+born=([DateTimeOffset]$p.CreationDate).ToUnixTimeMilliseconds()} | ConvertTo-Json -Compress
+""".replace('PID_NUMBER',str(pid)).replace('OWNER_NUMBER',str(owner))
+    exe = Path(os.environ['SystemRoot'])/'System32/WindowsPowerShell/v1.0/powershell.exe'
+    proc = subprocess.run([str(exe),'-NoProfile','-NonInteractive','-Command',script],
+                          capture_output=True,timeout=10,creationflags=subprocess.CREATE_NO_WINDOW)
+    if proc.returncode:
+        raise RuntimeError('The saved PID has exited or Windows could not verify it. No changes made.')
+    info = json.loads(proc.stdout)
+    if fallback:
+        # Without a GPU lock we cannot attribute this service to FrameVision.
+        # Only the installed CLI itself on its standard port is eligible for
+        # explicit user review. Never terminate unrelated port listeners.
+        exe = _mag.find_cli()
+        if not exe or Path(exe).name.lower()!='magnitude.exe':
+            raise RuntimeError('No installed Magnitude CLI to compare with the port owner.')
+        record = dict(kind='llm',pid=info['pid'],runner=exe,
+                      started_at=datetime.fromtimestamp(info['born']/1000).isoformat(),
+                      model_path='No matching lock. Ownership unknown. This may be a standalone Magnitude server on port 10100.')
+    return _orphan_details(record,info),snapshot
+
+
 def _write_llm_gpu_lock(fv_root: str, pid: int, model_path: str, runner_path: str = "") -> None:
     """Create a tiny lock file so the queue worker can avoid starting VRAM jobs while an LLM is loaded/loading."""
     try:
+        try:
+            _guard_chat_runner(pid)
+        except Exception:
+            pass  # Existing shutdown hooks still apply on systems blocking nested jobs.
         lock_dir = _llm_gpu_lock_dir(fv_root)
         os.makedirs(lock_dir, exist_ok=True)
         payload = {
             "kind": "llm",
+            "chat_owner": os.getpid(),
             "pid": int(pid or 0),
             "model": os.path.basename(str(model_path or "")),
             "model_path": str(model_path or ""),
@@ -132,7 +280,7 @@ def _write_llm_gpu_lock(fv_root: str, pid: int, model_path: str, runner_path: st
 def _remove_llm_gpu_lock(fv_root: str) -> None:
     try:
         p = _llm_gpu_lock_path(fv_root)
-        if os.path.exists(p):
+        if os.path.exists(p) and json.loads(Path(p).read_text(encoding="utf-8")).get("chat_owner")==os.getpid():
             os.remove(p)
     except Exception:
         pass
@@ -5213,6 +5361,188 @@ except Exception:
 TelegramAgentMixin = _telegram_agent_module.TelegramAgentMixin
 
 
+class _ChatBarLabel(QtWidgets.QLabel):
+    def setText(self, text):
+        self.setToolTip(text)
+        self._full = text
+        self._fit()
+
+    def _fit(self):
+        full = getattr(self, '_full', self.text())
+        if not hasattr(self,'_full'):
+            self._full = full
+        super().setText(self.fontMetrics().elidedText(full,QtCore.Qt.ElideRight,
+                        max(0,self.contentsRect().width()-4)))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit()
+
+
+class _ChatBar(QtWidgets.QFrame):
+    def setup(self, title, mode, model, status, load, unload, stop, blood):
+        self.parts = (title, mode, model, status, load, unload, stop, blood)
+        self.box = QtWidgets.QVBoxLayout(self)
+        self.box.setContentsMargins(8,5,8,5)
+        self.box.setSpacing(4)
+        self.variant = None
+        self.setSizePolicy(QtWidgets.QSizePolicy.Ignored,QtWidgets.QSizePolicy.Maximum)
+        for part in self.parts:
+            part.setParent(self)
+        for label in (title,status):
+            label.setSizePolicy(QtWidgets.QSizePolicy.Ignored,QtWidgets.QSizePolicy.Preferred)
+            label.setTextFormat(QtCore.Qt.PlainText)
+        self._arrange()
+
+    def resizeEvent(self,event):
+        super().resizeEvent(event)
+        self._arrange()
+
+    def showEvent(self,event):
+        super().showEvent(event)
+        self._arrange()
+
+    def _arrange(self):
+        if not hasattr(self,'parts'):
+            return
+        title,mode,model,status,load,unload,stop,blood = self.parts
+        actions = [load,unload,stop,blood]
+        for part in [mode]+actions:
+            part.ensurePolished()
+        controls = sum(max(p.minimumWidth(),p.sizeHint().width())+6 for p in actions)
+        selector = mode.sizeHint().width()+max(175,model.minimumWidth())+12
+        width = self.width()-18
+        # Keep each fixed control at its native size, including theme padding.
+        if width >= controls+selector+320:
+            rows = [[title,mode,model,status]+actions]
+        elif width >= controls+selector+136:
+            rows = [[mode,model,status]+actions]
+        elif width >= max(controls,selector+135):
+            rows = [[mode,model,status],actions]
+        elif width >= controls:
+            rows = [[mode,model],[status],actions]
+        else:
+            rows = [[mode,model],[status],[load,unload],[stop,blood]]
+        key = tuple(tuple(id(p) for p in row) for row in rows)
+        if key == self.variant:
+            return
+        self.variant = key
+        while self.box.count():
+            line = self.box.takeAt(0).layout()
+            while line.count():
+                line.takeAt(0)
+            line.deleteLater()
+        title.setVisible(title in rows[0])
+        for row in rows:
+            line = QtWidgets.QHBoxLayout()
+            line.setSpacing(6)
+            for part in row:
+                line.addWidget(part, 3 if part is model else 2 if part is status else 1 if part is title else 0)
+            self.box.addLayout(line)
+        self.updateGeometry()
+
+
+def _chat_gpu_report():
+    """Read Windows counters for diagnosis only. No process control based on memory or name."""
+    query = r"""
+[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
+$rows = Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUProcessMemory -ErrorAction SilentlyContinue
+$rows | Where-Object { $_.DedicatedUsage -ge 128MB -and $_.Name -match '^pid_\d+_' } |
+ Sort-Object DedicatedUsage -Descending | ForEach-Object {
+  $num=[int]($_.Name.Split('_')[1])
+  $app=Get-Process -Id $num -ErrorAction SilentlyContinue
+  if ($app) { '{0} MiB   {1}   PID {2}' -f [math]::Round($_.DedicatedUsage/1MB),$app.ProcessName,$num }
+ }
+"""
+    try:
+        exe = Path(os.environ['SystemRoot'])/'System32/WindowsPowerShell/v1.0/powershell.exe'
+        out = subprocess.run([str(exe),'-NoProfile','-NonInteractive','-Command',query],
+                             capture_output=True,timeout=8,creationflags=subprocess.CREATE_NO_WINDOW)
+        report = out.stdout.decode('utf-8-sig',errors='replace').strip()
+        if report:
+            rows = report.splitlines()
+            report = '\n'.join(rows[:8]+[row for row in rows[8:] if 'magnitude-inference' in row.lower()])
+            return 'Windows dedicated GPU memory (per adapter, ≥128 MiB)\n'+report
+    except Exception:
+        pass
+    return 'GPU counters unavailable or no large allocations reported. In Task Manager → Details, add Dedicated GPU memory and sort it descending.'
+
+
+def _inference_candidates(report):
+    # A counter is a lead only. Verify the actual Windows image and creation time.
+    rows = re.findall(r'(?im)^[ \t]*(\d+) MiB[ \t]+magnitude-inference(?:\.exe)?[ \t]+PID[ \t]+(\d+)[ \t]*$',report)
+    return sorted({int(pid) for mib,pid in rows if int(mib)>=128 and 4<int(pid)<2**32})
+
+
+def _inference_process(pid, approved=None):
+    """Check identity on the same Windows handle used to stop the selected worker."""
+    import ctypes as c
+    import ntpath
+    from ctypes import wintypes as w
+    kernel = c.WinDLL('kernel32',use_last_error=True)
+    def api(name, result, *args):
+        f = getattr(kernel,name)
+        f.restype, f.argtypes = result,args
+        return f
+    access = 0x1000 | 0x100000  # QUERY_LIMITED_INFORMATION and SYNCHRONIZE
+    if approved is not None:
+        access |= 1  # PROCESS_TERMINATE only after manual confirmation
+    handle = api('OpenProcess',w.HANDLE,w.DWORD,w.BOOL,w.DWORD)(access,False,pid)
+    if not handle:
+        raise c.WinError(c.get_last_error())
+    try:
+        wait = api('WaitForSingleObject',w.DWORD,w.HANDLE,w.DWORD)
+        size = w.DWORD(32768)
+        path = c.create_unicode_buffer(size.value)
+        if not api('QueryFullProcessImageNameW',w.BOOL,w.HANDLE,w.DWORD,w.LPWSTR,c.POINTER(w.DWORD))(
+                handle,0,path,c.byref(size)):
+            raise c.WinError(c.get_last_error())
+        times = [w.FILETIME() for _ in range(4)]
+        if not api('GetProcessTimes',w.BOOL,w.HANDLE,*([c.POINTER(w.FILETIME)]*4))(
+                handle,*(c.byref(t) for t in times)):
+            raise c.WinError(c.get_last_error())
+        if ntpath.basename(path.value).casefold()!='magnitude-inference.exe' or wait(handle,0)!=258:
+            raise RuntimeError('The worker exited or Windows reported a different executable.')
+        identity = (pid,path.value,(times[0].dwHighDateTime<<32)|times[0].dwLowDateTime)
+        if approved is None:
+            return identity
+        if identity != approved:
+            raise RuntimeError('Worker changed since confirmation. No process stopped.')
+        if not api('TerminateProcess',w.BOOL,w.HANDLE,w.UINT)(handle,1):
+            raise c.WinError(c.get_last_error())
+        if wait(handle,4000)!=0:
+            raise RuntimeError('Windows has not confirmed that the worker exited. Check again before loading.')
+    finally:
+        api('CloseHandle',w.BOOL,w.HANDLE)(handle)
+
+
+class _ChatGpuProbe(QtCore.QThread):
+    def __init__(self,root,parent):
+        super().__init__(parent)
+        self.root, self.match, self.error, self.report = root,None,'',''
+
+        self.worker = None
+        self.report_only = False
+
+    def run(self):
+        self.report = _chat_gpu_report()
+        if self.report_only:
+            return
+        try:
+            self.match = _probe_chat_orphan(self.root)
+        except Exception as exc:
+            self.error = str(exc)
+        if not self.match:
+            candidates = _inference_candidates(self.report)
+            if len(candidates)==1:
+                try:
+                    self.worker = _inference_process(candidates[0])
+                except Exception as exc:
+                    self.error += '\nWorker verification failed. '+str(exc)
+            elif candidates:
+                self.error += '\nMultiple Magnitude workers found. Cannot identify which one to stop.'
+
+
 class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
     framevisionFullscreenRequested = QtCore.Signal(bool)
 
@@ -6175,62 +6505,31 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         m_lay.setContentsMargins(0, 0, 0, 0)
         m_lay.setSpacing(0)
 
-        topbar = QtWidgets.QFrame()
+        topbar = _ChatBar()
         topbar.setObjectName("TopBar")
-        tb_lay = QtWidgets.QHBoxLayout(topbar)
-        tb_lay.setContentsMargins(18, 12, 18, 12)
-        tb_lay.setSpacing(10)
-
-        self.lbl_title = QtWidgets.QLabel("New Chat")
+        topbar.setStyleSheet("QPushButton { padding: 5px 9px; min-width: 0px; } QComboBox { padding: 5px 8px; }")
+        self.lbl_title = _ChatBarLabel("New Chat")
         self.lbl_title.setObjectName("ChatHeader")
         self.cmb_model_quick = QtWidgets.QComboBox()
         self.cmb_model_quick.setMinimumWidth(130)
         self.cmb_model_quick.setSizeAdjustPolicy(QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.cmb_model_quick.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
         self.lbl_title.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
-        self.lbl_status = QtWidgets.QLabel("Idle")
+        self.lbl_status = _ChatBarLabel("Idle")
         self.lbl_status.setObjectName("StatusIdle")
 
-        # Explicit Chat / Agent mode switch. Agent mode enables the existing
-        # FrameVision trigger/wizard layer; Chat mode always sends ordinary
-        # messages to the LLM without launching those workflows.
-        self.btn_mode_chat = QtWidgets.QPushButton("Chat")
-        self.btn_mode_agent = QtWidgets.QPushButton("Agent")
-        self.btn_mode_auto = QtWidgets.QPushButton("Autonomous")
-        self.btn_mode_auto.setToolTip("Ask to plan · /run to create local files · /help")
-        for _btn in (self.btn_mode_chat, self.btn_mode_agent, self.btn_mode_auto):
-            _btn.setCheckable(True)
-            _btn.setMinimumWidth(68)
-            _btn.setObjectName("ModeToggleButton")
-        self.btn_mode_chat.setToolTip("Normal LLM chat. FrameVision workflow triggers are disabled.")
-        self.btn_mode_agent.setToolTip("Agent mode. FrameVision workflow triggers and guided actions are enabled.")
-        self._mode_button_group = QtWidgets.QButtonGroup(self)
-        self._mode_button_group.setExclusive(True)
-        self._mode_button_group.addButton(self.btn_mode_chat)
-        self._mode_button_group.addButton(self.btn_mode_agent)
-        self._mode_button_group.addButton(self.btn_mode_auto)
-        self.btn_mode_auto.clicked.connect(lambda checked=False: self._set_agent_mode(False, autonomous=True))
-        self.btn_mode_chat.setChecked(True)
-        self.btn_mode_chat.clicked.connect(lambda checked=False: self._set_agent_mode(False, save=True))
-        self.btn_mode_agent.clicked.connect(lambda checked=False: self._set_agent_mode(True, save=True))
+        self.chat_mode = QtWidgets.QComboBox()
+        self.chat_mode.addItems(["Chat","Agent","Autonomous"])
+        self.chat_mode.setToolTip("Chat • conversation\nAgent • guided workflows\nAutonomous • local checks and /run tasks")
+        self.chat_mode.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToContents)
+        self.chat_mode.activated.connect(lambda i: self._set_agent_mode(i==1,autonomous=i==2))
 
         self.btn_load = QtWidgets.QPushButton("Load")
         self.btn_unload = QtWidgets.QPushButton("Unload")
-        self.btn_unload.setEnabled(False)
+        self.btn_unload.setEnabled(os.name=='nt')
         self.btn_stop = QtWidgets.QPushButton("Stop")
         self.btn_stop.setEnabled(False)
 
-        tb_lay.addWidget(self.lbl_title, 1)
-        tb_lay.addWidget(self.btn_mode_chat, 0)
-        tb_lay.addWidget(self.btn_mode_agent, 0)
-        tb_lay.addWidget(self.btn_mode_auto, 0)
-        tb_lay.addSpacing(4)
-        tb_lay.addWidget(self.cmb_model_quick, 2)
-        tb_lay.addWidget(self.lbl_status, 0)
-        tb_lay.addWidget(self.btn_load)
-        tb_lay.addWidget(self.btn_unload)
-        tb_lay.addWidget(self.btn_stop)
-        # FV_BLOODMOTION_BEGIN
         self.btn_bloodmotion = QtWidgets.QPushButton("BloodMotion")
         self.btn_bloodmotion.setToolTip("Create animation with the selected chat model")
         def _open_bloodmotion(*_):
@@ -6254,7 +6553,8 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
                     out.write(msg)
                 QtWidgets.QMessageBox.warning(self, "BloodMotion", msg)
         self.btn_bloodmotion.clicked.connect(_open_bloodmotion)
-        tb_lay.addWidget(self.btn_bloodmotion)
+        topbar.setup(self.lbl_title,self.chat_mode,self.cmb_model_quick,self.lbl_status,
+                     self.btn_load,self.btn_unload,self.btn_stop,self.btn_bloodmotion)
         # FV_BLOODMOTION_END
 
         self.chat_view = ChatScrollArea()
@@ -6435,7 +6735,8 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         self.btn_settings.clicked.connect(self._show_settings)
         self.btn_framevision_fullscreen.clicked.connect(self._toggle_framevision_fullscreen)
         self.btn_load.clicked.connect(lambda *_: self._load_selected_model(manual=True))
-        self.btn_unload.clicked.connect(self._unload_model)
+        self.btn_unload.clicked.connect(self._unload_or_recover)
+        self.btn_unload.setToolTip("Unload this model. When disconnected, check GPU memory and recover a previous server.")
         self.cmb_model_quick.currentIndexChanged.connect(self._quick_model_changed)
         self.settings_dialog.btn_refresh_models.clicked.connect(self._sync_models_from_settings)
         self.attach_files_action.triggered.connect(self._pick_attachments)
@@ -7441,39 +7742,13 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         self._awareness_enabled = bool(autonomous)
         enabled = enabled and not autonomous
         self._agent_mode_enabled = enabled
-        self.btn_mode_auto.setChecked(autonomous)
-        self.btn_mode_auto.setText("✓ Autonomous" if autonomous else "Autonomous")
-        try:
-            self.btn_mode_chat.blockSignals(True)
-            self.btn_mode_agent.blockSignals(True)
-            self.btn_mode_chat.setChecked(not enabled and not autonomous)
-            self.btn_mode_agent.setChecked(enabled)
-        finally:
-            try:
-                self.btn_mode_chat.blockSignals(False)
-                self.btn_mode_agent.blockSignals(False)
-            except Exception:
-                pass
-        # Make the selected mode unmistakable even on themes where the
-        # checked-button background is subtle.
-        try:
-            self.btn_mode_chat.setText("✓ Chat" if not enabled and not autonomous else "Chat")
-            self.btn_mode_agent.setText("✓ Agent" if enabled else "Agent")
-        except Exception:
-            pass
+        self.chat_mode.setCurrentIndex(2 if autonomous else 1 if enabled else 0)
         try:
             self.ed_prompt.setPlaceholderText(
                 "Ask a question or type /run followed by a task · /help" if autonomous else
                 "Tell the agent what you want FrameVision to do…" if enabled
                 else "Send a message to the model…"
             )
-        except Exception:
-            pass
-        try:
-            if enabled:
-                self.btn_mode_agent.setToolTip("Agent mode active. FrameVision workflow triggers and guided actions are enabled.")
-            else:
-                self.btn_mode_agent.setToolTip("Agent mode. FrameVision workflow triggers and guided actions are enabled.")
         except Exception:
             pass
         if save:
@@ -9229,9 +9504,10 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
             self.cmb_model_quick.clear()
             for i in range(self.settings_dialog.cmb_model.count()):
                 self.cmb_model_quick.addItem(
-                    self.settings_dialog.cmb_model.itemText(i),
+                    os.path.basename(self.settings_dialog.cmb_model.itemText(i)),
                     self.settings_dialog.cmb_model.itemData(i),
                 )
+                self.cmb_model_quick.setItemData(i,self.settings_dialog.cmb_model.itemText(i),QtCore.Qt.ToolTipRole)
             if current:
                 for i in range(self.cmb_model_quick.count()):
                     if (self.cmb_model_quick.itemData(i) or "") == current:
@@ -9473,6 +9749,83 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
             self._web_runtime.stop()
             self._mag_runtime = None
         self._mag_web_poll()
+
+    def _unload_or_recover(self):
+        if self._mag_task is not None or self.server_ready or self._mag_runtime is not None or (
+                self.server_process is not None and self.server_process.state()!=QtCore.QProcess.NotRunning):
+            self._unload_model()
+            return
+        self._recover_chat_runner()
+
+    def _recover_chat_runner(self):
+        title = 'Recover local LLM'
+        dlg = self
+        def busy():
+            return (self._mag_task is not None or self._mag_runtime is not None or self.server_ready
+                    or (self.server_process is not None and self.server_process.state()!=QtCore.QProcess.NotRunning) or self._assistant_jobs_active()
+                    or any(th is not None and th.isRunning() for th in
+                           (self.chat_thread,self.server_boot_thread,self._planner_skill_thread,self._telegram_agent_thread)))
+        try:
+            if os.name!='nt' or busy():
+                raise RuntimeError('Recovery requires idle Windows chat. Use Unload for a model connected to this window.')
+            def inspect_gpu(report_only=False):
+                probe = _ChatGpuProbe(self.fv_root,self)
+                probe.report_only = report_only
+                progress = QtWidgets.QProgressDialog("Checking GPU memory and local servers…", "", 0, 0, self)
+                progress.setCancelButton(None)
+                progress.setMinimumDuration(0)
+                progress.setWindowTitle(title)
+                progress.setWindowModality(QtCore.Qt.ApplicationModal)
+                probe.finished.connect(progress.accept)
+                probe.start()
+                progress.exec()
+                probe.wait()
+                progress.deleteLater()
+                probe.deleteLater()
+                return probe
+            probe = inspect_gpu()
+            if not probe.match and probe.worker:
+                pid,exe,_ = probe.worker
+                answer = QtWidgets.QMessageBox.question(self,title,
+                    f'{probe.report}\n\nStop only Magnitude inference PID {pid}?\n{exe}\n\n'
+                    'FrameVision cannot confirm which app owns this worker. Stopping it interrupts '
+                    'any requests using it. Choose Yes only if you recognize it and no job needs it.',
+                    QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,QtWidgets.QMessageBox.No)
+                if answer != QtWidgets.QMessageBox.Yes:
+                    return
+                if busy():
+                    raise RuntimeError('Chat became busy. No process stopped.')
+                _inference_process(pid,probe.worker)
+                after = inspect_gpu(True).report
+                remaining = _inference_candidates(after)
+                note = ('Magnitude inference is still listed. Its server may have restarted it. Check again before loading.'
+                        if remaining else 'Check the updated memory readings before reloading.')
+                QtWidgets.QMessageBox.information(self,title,f'Windows confirmed PID {pid} exited.\n\n{after}\n\n{note}')
+                return
+            if not probe.match:
+                QtWidgets.QMessageBox.information(self,title,probe.report+"\n\n"+probe.error+"\nNo process stopped.")
+                return
+            details, snapshot = probe.match
+            pid, exe, model, born = details
+            answer = QtWidgets.QMessageBox.question(dlg,title,
+                f'{probe.report}\n\nLocal server PID {pid}\n{exe}\n{model}\n\nStop this server and its child processes? '
+                'Any active requests will be lost. Continue only if no other app or job is using it.',
+                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,QtWidgets.QMessageBox.No)
+            if answer != QtWidgets.QMessageBox.Yes:
+                return
+            if busy() or _probe_chat_orphan(self.fv_root) != (details,snapshot):
+                raise RuntimeError('The server changed. Recovery cancelled.')
+            kill = Path(os.environ['SystemRoot'])/'System32/taskkill.exe'
+            result = subprocess.run([str(kill),'/PID',str(pid),'/T','/F'],capture_output=True,
+                                    creationflags=subprocess.CREATE_NO_WINDOW,timeout=10)
+            if result.returncode:
+                raise RuntimeError('Windows could not confirm shutdown. Check Task Manager before retrying.')
+            lock = Path(_llm_gpu_lock_path(self.fv_root))
+            if snapshot and lock.is_file() and lock.read_bytes()==snapshot and json.loads(snapshot).get('pid')==pid:
+                lock.unlink()
+            QtWidgets.QMessageBox.information(dlg,title,'Server stopped. Load the model again and use /tasks in the original Autonomous chat.')
+        except Exception as exc:
+            QtWidgets.QMessageBox.warning(dlg,title,str(exc))
 
     def _magnitude_shutdown_on_exit(self):
         # The embedded chat pane may not receive its own closeEvent when the
@@ -9743,6 +10096,12 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         root = self._magnitude_root_key()
         self._cleanup_boot_thread()
         self._stop_process_only()
+        conflict = _chat_load_conflict(self.fv_root)
+        if conflict and (model or not _mag.port_open()):
+            self.pending_generate_session_id = ""
+            self.settings_dialog.lbl_magnitude.setText(conflict)
+            self._set_status(conflict,"error")
+            return
         self._mag_cancel_pending = False
         try:
             task = MagnitudeBootThread(self.fv_root, [root], paths, model,
@@ -9830,7 +10189,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
                 task.deleteLater()
                 return
             self.server_ready = False
-            self.btn_unload.setEnabled(False)
+            self.btn_unload.setEnabled(os.name=='nt')
             self.btn_stop.setEnabled(False)
             self._apply_send_button_guard()
             if task.model and not cancelled and not task.error and current and not task.model_id:
@@ -10037,6 +10396,15 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
 
         self._cleanup_boot_thread()
         self._stop_process_only()
+        conflict = _chat_load_conflict(self.fv_root)
+        if conflict:
+            self.pending_generate_session_id = ""
+            self.btn_load.setEnabled(True)
+            self.btn_unload.setEnabled(os.name=='nt')
+            self._set_status(conflict, "error")
+            if manual:
+                QtWidgets.QMessageBox.warning(self, "Load paused", conflict)
+            return
         self._mag_backend = "llama.cpp"
         if not bool(getattr(self, "_mtp_retry_without_mtp_pending", False)):
             self._force_disable_mtp_once = False
@@ -10110,7 +10478,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
             self.server_process = None
             self._set_status(str(exc), "error")
             self.btn_load.setEnabled(True)
-            self.btn_unload.setEnabled(False)
+            self.btn_unload.setEnabled(os.name=='nt')
             self._apply_send_button_guard()
             self.btn_stop.setEnabled(False)
             self._server_mtp_args_active = False
@@ -10168,7 +10536,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         self.server_ready = False
         self.loaded_ctx_size = 0
         self.btn_load.setEnabled(True)
-        self.btn_unload.setEnabled(False)
+        self.btn_unload.setEnabled(os.name=='nt')
         self._apply_send_button_guard()
         self.btn_stop.setEnabled(False)
         mtp_was_active = bool(getattr(self, "_server_mtp_args_active", False))
@@ -10184,7 +10552,8 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         self._mtp_retry_without_mtp_pending = False
         self._force_disable_mtp_once = False
         if was_ready:
-            self._set_status("Unloaded", "idle")
+            conflict = _chat_load_conflict(self.fv_root)
+            self._set_status("Check GPU via Unload" if conflict else "Disconnected", "error" if conflict else "idle")
         else:
             tail = self.server_log_tail[-1] if self.server_log_tail else "Local server stopped."
             self._set_status(tail, "error")
@@ -10249,7 +10618,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         detail = message if not tail else f"{message}\n\nLast log line: {tail}"
         self._set_status(detail.splitlines()[0], "error")
         self.btn_load.setEnabled(True)
-        self.btn_unload.setEnabled(False)
+        self.btn_unload.setEnabled(os.name=='nt')
         self._apply_send_button_guard()
         self.btn_stop.setEnabled(False)
         self.pending_generate_session_id = ""
@@ -10299,10 +10668,11 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         self._cleanup_boot_thread()
         self._stop_process_only()
         self.btn_load.setEnabled(True)
-        self.btn_unload.setEnabled(False)
+        self.btn_unload.setEnabled(os.name=='nt')
         self._apply_send_button_guard()
         self.btn_stop.setEnabled(False)
-        self._set_status("Unloaded", "idle")
+        conflict = _chat_load_conflict(self.fv_root)
+        self._set_status("Check GPU via Unload" if conflict else "Disconnected", "error" if conflict else "idle")
         self._update_header()
 
     # ---------- message versions / edit + retry ----------
@@ -14791,7 +15161,7 @@ else:
             self._cleanup_boot_thread()
             self._stop_process_only()
             self.btn_load.setEnabled(True)
-            self.btn_unload.setEnabled(False)
+            self.btn_unload.setEnabled(os.name=='nt')
             self._apply_send_button_guard()
             self.btn_stop.setEnabled(False)
             self._set_status("Stopped", "idle")
@@ -15200,7 +15570,7 @@ else:
             self._cleanup_boot_thread()
             self._stop_process_only()
             self.btn_load.setEnabled(True)
-            self.btn_unload.setEnabled(False)
+            self.btn_unload.setEnabled(os.name=='nt')
             self._apply_send_button_guard()
             self.btn_stop.setEnabled(False)
             self._update_header()
