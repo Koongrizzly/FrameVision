@@ -67,19 +67,6 @@ def legacy(local,key):
 def queue(local,key,args,images,size,seed):
     from helpers import queue_adapter
     require(not set(args)-{'mode','prompt','width','height','steps','seed'},'Unsupported editor option')
-    if key!='h3_image':
-        require(images and 'seed' not in args and 'steps' not in args,'This editor requires attached images and automatic sampling settings')
-        router=legacy(local,key)
-        w,h=size
-        if 'width' in args:
-            w,h=args['width'],args['height']
-            require(type(w)==type(h)==int and w>0 and h>0,'Invalid dimensions')
-            ok,msg,w,h=router._validate_size(w,h,key)
-            require(ok,msg)
-        if local.stop():raise InterruptedError('Stopped')
-        result=router._queue_image_edit(args['prompt'],key,list(images),w,h)
-        require(result.queued,result.message)
-        return result.message
     require(len(images)<=16,'MiniMax H3 Image accepts up to 16 references')
     d,models,native=h3(local)
     w,h=size or (d['width'],d['height'])

@@ -1,9 +1,14 @@
 
 import json, uuid
+from contextvars import ContextVar
+
+# Only an Autonomous batch redirects its own submissions until validation finishes.
+agent_staging = ContextVar("agent_staging", default=None)
 from pathlib import Path
 from datetime import datetime
 
 def make_job_json(job_type: str, input_path: str, out_dir: str, args: dict, pending_dir: str, priority: int=500):
+    pending_dir = agent_staging.get() or pending_dir
     job = {
         "id": str(uuid.uuid4())[:8],
         "type": job_type,

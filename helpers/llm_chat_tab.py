@@ -3787,6 +3787,9 @@ class ChatCompletionThread(QtCore.QThread):
                 local = _aware.Local(root, self.isInterruptionRequested)
                 local.model_ready = getattr(self,'report_model_ready',False)
                 local.context = ctx
+                if _aware.media.queue.status_request(query):
+                    self.succeeded.emit({"content":_aware.media.queue.status(local,self.target_session_id)})
+                    return
                 def history_check(scope):
                     try:
                         from runtime.fv_agent_tasks import verified_outputs
@@ -3804,14 +3807,15 @@ class ChatCompletionThread(QtCore.QThread):
                         return self._run_streaming(time.perf_counter())
                     if getattr(self,"media_tool",None):
                         tool,images=self.media_tool
-                        result=_aware.media.request(local,tool,query,images,request_step)
-                        self.media_queued = result is not None
+                        result=None
+                        if tool=="tools":
+                            result,self.media_queued=_aware.media.request(local,self.target_session_id,query,images,request_step,self.taskProgress.emit)
                         if result is None:
                             self.messages,self.max_tokens,self.awareness_label=_aware.prepare(
                                 local,query,history,ctx,self.max_tokens)
                             if images:self.messages[0]["content"]+=" Current attachments are edit references only. No image pixels were examined and no job was queued."
                             if self.isInterruptionRequested():raise InterruptedError("Stopped")
-                            result=self._run_streaming(time.perf_counter())
+                            result=_aware.media.read_reply(self._run_streaming(time.perf_counter()))
                         self.succeeded.emit({"content":result})
                         return
                     if getattr(self,"conversational_reply",False):
@@ -3820,7 +3824,7 @@ class ChatCompletionThread(QtCore.QThread):
                             local,query,history,ctx,self.max_tokens,audio=evidence)
                         if self.isInterruptionRequested():
                             raise InterruptedError("Stopped")
-                        self.succeeded.emit({"content":self._run_streaming(time.perf_counter())})
+                        self.succeeded.emit({"content":_aware.media.read_reply(self._run_streaming(time.perf_counter()))})
                         return
                     result = tasks.run(local, self.target_session_id, query,
                         self.production_task, request_step, self.taskProgress.emit,
@@ -7841,7 +7845,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         self.chat_mode.setCurrentIndex(2 if autonomous else 1 if enabled else 0)
         try:
             self.ed_prompt.setPlaceholderText(
-                "Ask a question or name a tool · /help" if autonomous else
+                "Describe a task or ask about the queue · /help" if autonomous else
                 "Tell the agent what you want FrameVision to do…" if enabled
                 else "Send a message to the model…"
             )
@@ -14841,6 +14845,7 @@ else:
         images = [a["path"] for a in attachments if a.get("kind")=="image" and a.get("path")]
         audio = bool(attachments and not images and not command.startswith("/"))
         tool = "" if audio or command.startswith("/") or _aware.is_report(text) else _aware.media.candidate(text,bool(images))
+        if not task and not audio and not tool and not _aware.is_report(text):tool="read"
         if images and (command.startswith("/") or len(images)!=len(attachments)):
             self._set_status("Attach images with an ordinary edit request. Use Chat for visual questions.", "error")
             return
