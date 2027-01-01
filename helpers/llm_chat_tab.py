@@ -3802,6 +3802,26 @@ class ChatCompletionThread(QtCore.QThread):
                         self.reasoning_effort = "off" if self.is_qwen4 else None
                         self.enable_thinking = False
                         return self._run_streaming(time.perf_counter())
+                    if getattr(self,"media_tool",None):
+                        tool,images=self.media_tool
+                        result=_aware.media.request(local,tool,query,images,request_step)
+                        self.media_queued = result is not None
+                        if result is None:
+                            self.messages,self.max_tokens,self.awareness_label=_aware.prepare(
+                                local,query,history,ctx,self.max_tokens)
+                            if images:self.messages[0]["content"]+=" Current attachments are edit references only. No image pixels were examined and no job was queued."
+                            if self.isInterruptionRequested():raise InterruptedError("Stopped")
+                            result=self._run_streaming(time.perf_counter())
+                        self.succeeded.emit({"content":result})
+                        return
+                    if getattr(self,"conversational_reply",False):
+                        evidence = tasks.audio_evidence(local,query,self.production_task,request_step)
+                        self.messages,self.max_tokens,self.awareness_label = _aware.prepare(
+                            local,query,history,ctx,self.max_tokens,audio=evidence)
+                        if self.isInterruptionRequested():
+                            raise InterruptedError("Stopped")
+                        self.succeeded.emit({"content":self._run_streaming(time.perf_counter())})
+                        return
                     result = tasks.run(local, self.target_session_id, query,
                         self.production_task, request_step, self.taskProgress.emit,
                         local.catalog()[0], _aware.choose, _aware.excerpt, ctx)
@@ -7821,7 +7841,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         self.chat_mode.setCurrentIndex(2 if autonomous else 1 if enabled else 0)
         try:
             self.ed_prompt.setPlaceholderText(
-                "Ask · /run <task> · /render ID preview · /help" if autonomous else
+                "Ask a question or name a tool · /help" if autonomous else
                 "Tell the agent what you want FrameVision to do…" if enabled
                 else "Send a message to the model…"
             )
@@ -14817,25 +14837,23 @@ else:
         if not self._apply_send_button_guard():
             return
         command = (text.split() or [""])[0].lower()
-        task = command in ("/render","/run","/resume","/tasks","/cancel","/status")
-        if not text or (attachments and (command not in ("/render","/run","/resume") or len(attachments)!=1
-                or attachments[0].get("kind")!="audio" or not attachments[0].get("path"))):
-            self._set_status("Attach one song with /run, /resume or /render ID preview|full.", "error")
+        task = command in ("/run","/resume","/tasks","/cancel","/status")
+        images = [a["path"] for a in attachments if a.get("kind")=="image" and a.get("path")]
+        audio = bool(attachments and not images and not command.startswith("/"))
+        tool = "" if audio or command.startswith("/") or _aware.is_report(text) else _aware.media.candidate(text,bool(images))
+        if images and (command.startswith("/") or len(images)!=len(attachments)):
+            self._set_status("Attach images with an ordinary edit request. Use Chat for visual questions.", "error")
             return
-        if (command in ("/render","/run","/resume") or not _aware.is_report(text)) and (not self.server_ready or not self._same_loaded_config()):
+        if attachments and not text.strip():
+            self._set_status("What would you like to do with this file?", "error")
+            return
+        if not text or (attachments and not images and (len(attachments)!=1 or attachments[0].get("kind")!="audio"
+                or not attachments[0].get("path") or not (audio or command in ("/run","/resume")))):
+            self._set_status("Ask a question with one audio file. Use Chat for other media.", "error")
+            return
+        if (audio or command in ("/run","/resume") or not _aware.is_report(text)) and (not self.server_ready or not self._same_loaded_config()):
             self._set_status("Load the selected model and settings first, or type /help for offline reports.", "error")
             return
-        if command=="/render":
-            if not re.fullmatch(r"/render [a-f0-9]{12} (preview|full)",text) or not attachments:
-                self._set_status("Attach the same song and use /render ID preview or /render ID full.", "error")
-                return
-            scope = "the first shot in draft quality" if text.endswith("preview") else "ALL shots in high quality"
-            if QtWidgets.QMessageBox.question(self,"Submit local render?",
-                    f"Prepare {scope} at 1280×720, 24 fps with the loaded chat model and submit to Queue?\n"
-                    "The attached song is copied locally as WAV. For old tasks without a file hash, confirm this is the original track. "
-                    "Lyric plans run local Whisper. Unload the model after submission if the queue waits.",
-                    QtWidgets.QMessageBox.Yes|QtWidgets.QMessageBox.No,QtWidgets.QMessageBox.No)!=QtWidgets.QMessageBox.Yes:
-                return
         self.btn_send.setEnabled(False)
         s = self._append_user_message_to_current_session(text, attachments)
         if not s:
@@ -14861,16 +14879,18 @@ else:
         job.finished.connect(self._on_chat_finished)
         job.speedUpdated.connect(self._on_chat_speed_updated)
         self.chat_thread = job
-        if task:
-            job.production_task = str(attachments[0]["path"]) if attachments else ""
+        if task or audio or tool:
+            job.media_tool = (tool,images) if tool else None
+            job.conversational_reply = audio or bool(tool)
+            job.production_task = str(attachments[0]["path"]) if attachments and not images else ""
             job.taskProgress.connect(self._agent_task_progress)
             self._cancel_stream_voice()
         else:
             self._prepare_stream_voice(job)
         if self.voice_answer_enabled:
             _nano_voice_log(self.fv_root, f"Autonomous reply started: streaming={job.stream_voice}")
-        self._set_status("Local task…" if task else "Read-only · inspecting FrameVision…", "loading")
-        self.btn_stop.setEnabled(command in ("/render","/run","/resume") or not _aware.is_report(text))
+        self._set_status("Checking request…" if tool else "Local task…" if task else "Read-only · inspecting FrameVision…", "loading")
+        self.btn_stop.setEnabled(command in ("/run","/resume") or not _aware.is_report(text))
         job.start()
 
     @QtCore.Slot(str)
@@ -15145,7 +15165,7 @@ else:
         _nano_voice_log(self.fv_root, f"Reply dispatch: autonomous={inspecting} enabled={self.voice_answer_enabled} checked={self.chk_answer_voice.isChecked()} chars={len(reply)}")
         if inspecting:
             spoken_reply = reply
-            if hasattr(self.chat_thread,"production_task"):
+            if hasattr(self.chat_thread,"production_task") and not getattr(self.chat_thread,"conversational_reply",False):
                 spoken_reply = reply.splitlines()[0] if reply else ""
             images_payload = []
             label = getattr(self.chat_thread, "awareness_label", "")
@@ -15196,7 +15216,7 @@ else:
         self._queue_save()
         self._set_status("Ready", "ready")
         if inspecting:
-            s.messages[-1]["fv_task" if hasattr(self.chat_thread,"production_task") else "fv_read_only"] = True
+            s.messages[-1]["fv_task" if hasattr(self.chat_thread,"production_task") and not getattr(self.chat_thread,"conversational_reply",False) else "fv_read_only"] = True
             if self.voice_answer_enabled:
                 _nano_voice_log(self.fv_root, f"Autonomous reply ready: {len(spoken_reply)} characters")
         # Dispatch the final answer independently of any diagnostic footer.
@@ -15236,6 +15256,7 @@ else:
             self._set_status("Runner stopped", "error")
 
     def _on_chat_finished(self):
+        queued = getattr(self.chat_thread, "media_queued", False)
         state = self._stream_voice_state
         if state is not None and state["owner"] is self.chat_thread and not state["final"]:
             self._cancel_stream_voice()
@@ -15244,6 +15265,8 @@ else:
         self._memory_context_mode_for_next_generation = "auto"
         self._apply_send_button_guard()
         self.btn_stop.setEnabled(False)
+        if queued:
+            self._unload_llm_for_queue_job()
 
     def _stop_generation(self):
         if self.chat_thread and hasattr(self.chat_thread, "production_task"):
