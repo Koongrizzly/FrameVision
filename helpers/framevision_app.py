@@ -192,7 +192,7 @@ except Exception:
 from pathlib import Path
 import os
 from datetime import datetime
-from PySide6.QtCore import QUrl, Qt, QTimer, QUrl, Signal, QRect, QEasingCurve, QPropertyAnimation, QByteArray, QEvent
+from PySide6.QtCore import QUrl, Qt, QTimer, QUrl, Signal, QRect, QEasingCurve, QPropertyAnimation, QByteArray, QEvent, QObject
 from PySide6.QtCore import QUrl
 
 def _fv_read_ui_setting(key, default=None):
@@ -965,6 +965,350 @@ class _VisualPlaylistOrder:
         return result
 
 
+class _VisualScreensaver(QObject):
+    """Idle-time fullscreen playback of the existing visual playlist (not an OS lock)."""
+    def __init__(self, playlist, raw):
+        super().__init__(playlist.pane)
+        self.playlist = playlist
+        self.pane = playlist.pane
+        self.enabled = bool(raw.get("screensaver", False))
+        try:
+            self.minutes = max(1, min(60, int(raw.get("screensaver_minutes", 5))))
+        except (ValueError, TypeError):
+            self.minutes = 5
+        self.mouse = bool(raw.get("screensaver_mouse", True))
+        self.active = False
+        self.closed = False
+        self._armed = False
+        self._previous = None
+        self._cursor = None
+        self._eat_mouse_release = False
+        self._eat_key_release = None
+        self._last_input = self.now()
+        self._armed_since = self._last_input
+        self._status = ""
+        self._last_block = None
+        self.timer = QTimer(self)
+        self.timer.setInterval(1000)
+        self.timer.timeout.connect(self.tick)
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self)
+
+    @staticmethod
+    def now():
+        import time
+        return time.monotonic()
+
+    @staticmethod
+    def windows_idle_seconds():
+        """Use actual Windows desktop input inactivity, including input outside Qt."""
+        if os.name != "nt":
+            return None
+        try:
+            import ctypes
+            from ctypes import wintypes
+            class LASTINPUTINFO(ctypes.Structure):
+                _fields_ = [("cbSize", wintypes.UINT), ("dwTime", wintypes.DWORD)]
+            info = LASTINPUTINFO()
+            info.cbSize = ctypes.sizeof(info)
+            if not ctypes.windll.user32.GetLastInputInfo(ctypes.byref(info)):
+                return None
+            ctypes.windll.kernel32.GetTickCount.restype = wintypes.DWORD
+            ticks = ctypes.windll.kernel32.GetTickCount()
+            return ((int(ticks) - int(info.dwTime)) & 0xFFFFFFFF) / 1000.0
+        except Exception:
+            return None
+
+    def idle_seconds(self, desktop=None):
+        # Trust the OS on Windows: Qt may emit synthetic mouse/hover events
+        # while rendering, changing tabs, or updating the player.
+        if desktop is None:
+            desktop = self.windows_idle_seconds()
+        local = max(0.0, self.now() - self._last_input)
+        if desktop is None:
+            return local
+        return min(max(0.0, self.now() - self._armed_since), desktop)
+
+    def touch(self):
+        self._last_input = self.now()
+
+    def restart_countdown(self):
+        self.touch()
+        self._armed_since = self._last_input
+        self._cursor = QCursor.pos()
+
+    def log(self, message):
+        try:
+            from datetime import datetime
+            logdir = ROOT / "logs"
+            logdir.mkdir(parents=True, exist_ok=True)
+            with (logdir / "visual_screensaver.log").open("a", encoding="utf-8") as f:
+                f.write(f"{datetime.now():%Y-%m-%d %H:%M:%S} {message}\n")
+        except Exception:
+            pass
+
+    def set_status(self, message):
+        if self._status != message:
+            self._status = message
+        label = getattr(self.playlist, "screensaver_status", None)
+        if label is not None and label.text() != message:
+            label.setText(message)
+
+    def set_enabled(self, value):
+        self.enabled = bool(value)
+        self.restart_countdown()
+        self.sync()
+        self.playlist.save_options()
+        self.playlist.refresh()
+
+    def set_minutes(self, value):
+        self.minutes = max(1, min(60, int(value)))
+        self.restart_countdown()
+        self.playlist.save_options()
+        self.update_status()
+
+    def set_mouse(self, value):
+        self.mouse = bool(value)
+        self.restart_countdown()
+        self.playlist.save_options()
+        self.update_status()
+
+    def sync(self):
+        should_arm = bool(not self.closed and self.enabled and self.playlist.enabled and self.playlist.items)
+        if should_arm and not self._armed:
+            self._armed = True
+            self.restart_countdown()
+            self.timer.start()
+            self.log(f"Armed: {self.minutes} min, mouse exit={self.mouse}, files={len(self.playlist.items)}")
+        elif not should_arm and self._armed:
+            self._armed = False
+            self.timer.stop()
+            self.log("Disarmed")
+            if self.active:
+                self.dismiss()
+        elif self.active and not should_arm:
+            self.dismiss()
+        self.update_status()
+
+    def blocked_reason(self, desktop=None):
+        if self.closed or not self.enabled:
+            return "Screensaver off"
+        if not self.playlist.enabled:
+            return "Enable playlist"
+        if not self.playlist.items:
+            return "Add images or videos to playlist"
+        if not any(p.is_file() for p in self.playlist.items):
+            return "Playlist files not found"
+        app = QApplication.instance()
+        if app is None:
+            return "Application unavailable"
+        if app.activeModalWidget() is not None:
+            return "Close active dialog"
+        try:
+            window = self.pane.window()
+            if not window.isVisible():
+                return "FrameVision is hidden"
+            # With actual desktop idle available we may launch even while
+            # FrameVision is behind another app or minimized. Fallback only:
+            # do not interrupt another app based on Qt-only inactivity.
+            if desktop is None and (window.isMinimized() or app.activeWindow() not in (window, self.playlist.dialog)
+                                    or app.activeWindow() is None):
+                return "Waiting for FrameVision focus"
+            if getattr(self.pane, "_fs_win", None) is not None:
+                return "Exit manual fullscreen"
+            if (getattr(self.pane, "_compare_active", False)
+                    or getattr(self.pane, "_compare_pending", False)
+                    or getattr(self.pane, "_video_output_override", None)):
+                return "Close compare or tool preview"
+            if self.playlist.loading:
+                return "Waiting for media to load"
+            p = getattr(window, "current_path", None)
+            mode = getattr(self.pane, "_mode", None)
+            if not self.playlist.owned and p and mode != "empty" and self.playlist.kind(p) != "image":
+                return "Single-file video or music active"
+        except Exception as exc:
+            self.log(f"Activation check failed: {exc!r}")
+            return "Player unavailable"
+        return ""
+
+    def can_activate(self):
+        return bool(self._armed and not self.active and not self.blocked_reason(self.windows_idle_seconds()))
+
+    def update_status(self, desktop=None, idle=None, reason=None):
+        if self.active:
+            self.set_status("Screensaver running")
+            return
+        if desktop is None:
+            desktop = self.windows_idle_seconds()
+        if reason is None:
+            reason = self.blocked_reason(desktop)
+        if reason:
+            self.set_status(reason)
+            return
+        if idle is None:
+            idle = self.idle_seconds(desktop)
+        import math
+        remaining = max(0, math.ceil(self.minutes * 60 - idle))
+        source = "desktop idle" if desktop is not None else "app idle"
+        self.set_status(f"Starts in {remaining // 60}:{remaining % 60:02d} ({source})")
+
+    def tick(self):
+        if self.active:
+            if self.mouse and self._cursor is not None and QCursor.pos() != self._cursor:
+                self.dismiss()
+            return
+        desktop = self.windows_idle_seconds()
+        idle = self.idle_seconds(desktop)
+        reason = self.blocked_reason(desktop)
+        self.update_status(desktop, idle, reason)
+        if idle >= self.minutes * 60:
+            if reason:
+                if reason != self._last_block:
+                    self.log(f"Activation blocked: {reason}")
+                    self._last_block = reason
+            elif self._armed:
+                self._last_block = None
+                self.activate()
+
+    def activate(self):
+        if not self.can_activate():
+            return False
+        pl = self.playlist
+        pane = self.pane
+        previous_path = getattr(pane.window(), "current_path", None)
+        self._previous = {
+            "owned": pl.owned, "running": pl.running,
+            "mode": getattr(pane, "_mode", None), "path": previous_path,
+        }
+        self._cursor = QCursor.pos()
+        self.active = True
+        self.log("Starting fullscreen playlist")
+        if pl.dialog is not None and pl.dialog.isVisible():
+            pl.dialog.hide()
+        try:
+            pane.toggle_fullscreen()
+            if getattr(pane, "_fs_win", None) is None:
+                self.active = False
+                self._previous = None
+                self.restart_countdown()
+                self.log("Fullscreen failed to open")
+                self.set_status("Fullscreen failed; retrying after timeout")
+                return False
+            self._cursor = QCursor.pos()
+            if not pl.owned or pl.stopped or not pl.running:
+                if pl.owned and not pl.stopped:
+                    pl.play()
+                else:
+                    # Missing first item should not prevent an otherwise valid saver.
+                    index = pl.index if 0 <= pl.index < len(pl.items) and pl.items[pl.index].is_file() else next(
+                        i for i, p in enumerate(pl.items) if p.is_file())
+                    if not pl.owned and pl.order != "sequential":
+                        import random
+                        index = random.choice([i for i,p in enumerate(pl.items) if p.is_file()])
+                    pl.start_at(index)
+            pl.refresh()
+            return self.active
+        except Exception as exc:
+            self.log(f"Activation failed: {exc!r}")
+            self.dismiss()
+            return False
+
+    def dismiss(self, restore=True, pause=True):
+        if not self.active:
+            self.restart_countdown()
+            return
+        previous = self._previous or {}
+        self.active = False
+        self._previous = None
+        self.restart_countdown()
+        self.log("Screensaver dismissed")
+        pane = self.pane
+        pl = self.playlist
+        # The manual fullscreen toggle may now run normally without re-entering dismiss.
+        if getattr(pane, "_fs_win", None) is not None:
+            pane.toggle_fullscreen()
+        if restore and not previous.get("owned") and previous.get("mode") == "image" and previous.get("path"):
+            path = Path(previous["path"])
+            if path.is_file():
+                pl.detach()
+                pane.open(path)
+                return
+        if pause and not previous.get("running"):
+            # Don't keep a timer or movie running if the saver started it.
+            if pl.loading:
+                pl.stop()
+                try: pane.player.stop()
+                except Exception: pass
+            elif pl.owned:
+                pl.pause()
+        pl.refresh()
+
+    def eventFilter(self, obj, event):
+        try:
+            t = event.type()
+            if t == QEvent.MouseButtonRelease and self._eat_mouse_release:
+                self._eat_mouse_release = False
+                event.accept()
+                return True
+            if t == QEvent.KeyRelease and self._eat_key_release is not None and event.key() == self._eat_key_release:
+                self._eat_key_release = None
+                event.accept()
+                return True
+            if t == QEvent.MouseButtonPress and not self.active:
+                self._eat_mouse_release = False
+            if t == QEvent.KeyPress and not self.active:
+                self._eat_key_release = None
+            if not self._armed and not self.active:
+                return False
+            if t == QEvent.ShortcutOverride and self.active:
+                event.accept()
+                return True
+            if t == QEvent.KeyPress:
+                self.touch()
+                if self.active:
+                    self._eat_key_release = event.key()
+                    self.dismiss()
+                    event.accept()
+                    return True
+            elif t in (QEvent.MouseButtonPress, QEvent.MouseButtonRelease,
+                       QEvent.MouseButtonDblClick, QEvent.Wheel, QEvent.TouchBegin):
+                self.touch()
+                if self.active:
+                    if self.mouse:
+                        if t in (QEvent.MouseButtonPress, QEvent.MouseButtonDblClick):
+                            self._eat_mouse_release = True
+                        self.dismiss()
+                    event.accept()
+                    return True
+            elif t in (QEvent.MouseMove, QEvent.HoverMove, QEvent.TouchUpdate):
+                # Ignore synthetic move events emitted by fullscreen reparenting.
+                cursor = QCursor.pos()
+                if cursor != self._cursor:
+                    self.touch()
+                    if self.active and self.mouse:
+                        self.dismiss()
+                        event.accept()
+                        return True
+                    self._cursor = cursor
+                if self.active:
+                    event.accept()
+                    return True
+        except Exception:
+            pass
+        return False
+
+    def shutdown(self):
+        self.closed = True
+        self._armed = False
+        self.timer.stop()
+        if self.active:
+            self.dismiss(restore=False, pause=False)
+        app = QApplication.instance()
+        if app is not None:
+            app.removeEventFilter(self)
+
+
 class _VisualPlaylist:
     """Owns visual playlist playback, not the audio/music playlist.
 
@@ -1015,6 +1359,7 @@ class _VisualPlaylist:
         self.button.setStyleSheet("font-size: 24px; padding: 0;")
         self.button.clicked.connect(self.popup)
         pane._controls_bar_layout.insertWidget(1, self.button)
+        self.screensaver = _VisualScreensaver(self, raw)
         self.refresh()
 
     @staticmethod
@@ -1045,6 +1390,9 @@ class _VisualPlaylist:
         config["visual_playlist"] = {
             "enabled": self.enabled, "order": self.order, "repeat": self.repeat,
             "image_seconds": self.seconds, "fade": self.fade,
+            "screensaver": self.screensaver.enabled,
+            "screensaver_minutes": self.screensaver.minutes,
+            "screensaver_mouse": self.screensaver.mouse,
         }
         try:
             save_config()
@@ -1061,6 +1409,8 @@ class _VisualPlaylist:
 
     def detach(self):
         """External preview/compare/audio takes over the existing media pane."""
+        if self.screensaver.active:
+            self.screensaver.dismiss(restore=False, pause=False)
         self._cancel_work()
         self.owned = self.running = self.loading = self.stopped = False
         self.remaining = 0
@@ -1288,6 +1638,8 @@ class _VisualPlaylist:
     def stop(self):
         if not self.owned:
             return
+        if self.screensaver.active:
+            self.screensaver.dismiss(restore=False, pause=False)
         self._cancel_work()
         self.running = self.loading = False
         self.stopped = True
@@ -1342,7 +1694,8 @@ class _VisualPlaylist:
     def _advance(self, manual=False):
         if not self.owned or not self.enabled:
             return
-        index = self.sequence.next(self.index, len(self.items), self.order, self.repeat, manual)
+        repeat = "all" if self.screensaver.active and self.repeat == "none" else self.repeat
+        index = self.sequence.next(self.index, len(self.items), self.order, repeat, manual)
         if index is None:
             self.stop()
             self.message = "Playlist finished."
@@ -1432,7 +1785,7 @@ class _VisualPlaylist:
             d = QDialog(self.pane)
             self.dialog = d
             d.setWindowTitle("Visual media playlist")
-            d.resize(580, 510)
+            d.resize(580, 560)
             v = QVBoxLayout(d)
             self.enable_box = QCheckBox("Playlist enabled (images and videos)", d)
             self.enable_box.setChecked(self.enabled)
@@ -1464,7 +1817,30 @@ class _VisualPlaylist:
             self.fade_box.setChecked(self.fade)
             self.fade_box.toggled.connect(self.set_fade)
             opts.addRow("", self.fade_box)
+            self.screensaver_box = QCheckBox("Screensaver", d)
+            self.screensaver_box.setChecked(self.screensaver.enabled)
+            self.screensaver_box.setToolTip("Start the visual playlist in fullscreen after inactivity. Any key exits.")
+            self.screensaver_box.toggled.connect(self.screensaver.set_enabled)
+            self.screensaver_options = QWidget(d)
+            saver_form = QFormLayout(self.screensaver_options)
+            saver_form.setContentsMargins(12, 0, 0, 0)
+            self.screensaver_minutes = QSpinBox(d)
+            self.screensaver_minutes.setRange(1, 60)
+            self.screensaver_minutes.setSuffix(" min")
+            self.screensaver_minutes.setValue(self.screensaver.minutes)
+            self.screensaver_minutes.valueChanged.connect(self.screensaver.set_minutes)
+            saver_form.addRow("Timeout", self.screensaver_minutes)
+            self.screensaver_mouse = QCheckBox("Mouse turns off screensaver", d)
+            self.screensaver_mouse.setChecked(self.screensaver.mouse)
+            self.screensaver_mouse.setToolTip("On: moving or clicking the mouse exits. Off: mouse input is ignored; any key still exits.")
+            self.screensaver_mouse.toggled.connect(self.screensaver.set_mouse)
+            saver_form.addRow("", self.screensaver_mouse)
+            self.screensaver_status = QLabel(d)
+            self.screensaver_status.setWordWrap(True)
+            saver_form.addRow("", self.screensaver_status)
             v.addLayout(opts)
+            v.addWidget(self.screensaver_box)
+            v.addWidget(self.screensaver_options)
             self.list_widget = QListWidget(d)
             self.list_widget.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
             self.list_widget.itemDoubleClicked.connect(self.play_selected)
@@ -1495,6 +1871,7 @@ class _VisualPlaylist:
         self.dialog.activateWindow()
 
     def refresh(self, select=None):
+        self.screensaver.sync()
         self.button.setToolTip(f"Visual playlist — {'ON' if self.enabled else 'OFF'} ({len(self.items)} files)" +
                                (f"\n{self.message}" if self.message else ""))
         self.button.setStyleSheet("font-size: 24px; padding: 0;" + (" color: #22b8a7; font-weight: bold;" if self.enabled else ""))
@@ -1532,6 +1909,10 @@ class _VisualPlaylist:
         for w in [self.order_box, self.repeat_box, self.duration_box, self.fade_box, self.list_widget, *self.edit_buttons]:
             w.setEnabled(self.enabled)
         self.fade_box.setVisible(self.images_only())
+        self.screensaver_box.setEnabled(self.enabled)
+        self.screensaver_options.setVisible(self.screensaver.enabled)
+        self.screensaver_options.setEnabled(self.enabled)
+        self.screensaver_status.setEnabled(True)
         self.duration_box.setEnabled(self.enabled and (not self.items or any(self.kind(p) == "image" for p in self.items)))
         state = "Playing" if self.running else ("Stopped" if self.stopped else "Paused") if self.owned else "Ready"
         self.status_label.setText(self.message or (f"{state} • {len(self.items)} files" if self.enabled else "Playlist off — Open loads one media file."))
@@ -3600,6 +3981,12 @@ class VideoPane(QWidget):
         """Fullscreen ONLY the video label with an overlay control bar (slider + time played/left). Press Esc to exit."""
         try:
             fsw = getattr(self, '_fs_win', None)
+            playlist = getattr(self, "_visual_playlist", None)
+            saver = getattr(playlist, "screensaver", None)
+            saver_active = bool(saver and saver.active)
+            if fsw is not None and saver_active:
+                saver.dismiss()
+                return
             if fsw is not None:
                 # Restore label to original layout
                 try:
@@ -3631,14 +4018,22 @@ class VideoPane(QWidget):
                             except Exception:
                                 pass
                 finally:
-                    # Close fs window and clear refs
-                    try: fsw.close()
-                    except Exception: pass
+                    # Clear the reference first; closeEvent must not recurse.
                     self._fs_win = None
-                    self._fs_slider = None
-                    self._fs_time_lbl = None
-                    self._fs_btn_pp = None
                     self.is_fullscreen = False
+                    try:
+                        timer = getattr(self, "_fs_inactivity_timer", None)
+                        if timer is not None:timer.stop()
+                        anim = getattr(self, "_fs_opacity_anim", None)
+                        if anim is not None:anim.stop()
+                    except Exception:pass
+                    self._fs_slider = self._fs_time_lbl = self._fs_btn_pp = None
+                    self._fs_bar = self._fs_opacity_eff = self._fs_opacity_anim = self._fs_inactivity_timer = None
+                    try:
+                        fsw.unsetCursor()
+                        fsw.close()
+                        fsw.deleteLater()
+                    except Exception: pass
                 # ----- Re-center/rescale after exiting fullscreen -----
                 try:
                     # Reapply current ratio mode after the label is restored
@@ -3666,7 +4061,10 @@ class VideoPane(QWidget):
                     pass
             self._label_parent = lp; self._label_layout = ll; self._label_index = li
 
-            fsw = QWidget(None, Qt.Window | Qt.FramelessWindowHint)
+            fs_flags = Qt.Window | Qt.FramelessWindowHint
+            if saver_active:
+                fs_flags |= Qt.WindowStaysOnTopHint
+            fsw = QWidget(None, fs_flags)
             fsw.setObjectName('FrameVisionVideoFullscreen')
             try: fsw.setStyleSheet('#FrameVisionVideoFullscreen { background: black; }')
             except Exception: pass
@@ -3707,10 +4105,6 @@ class VideoPane(QWidget):
                     pp.clicked.connect(_fs_toggle)
                 except Exception:
                     pass
-                try:
-                    self.player.playbackStateChanged.connect(lambda *_: _fs_sync_pp())
-                except Exception:
-                    pass
             except Exception:
                 try:
                     self._fs_btn_pp = None
@@ -3724,7 +4118,6 @@ class VideoPane(QWidget):
             try:
                 INACT_MS = 6000
                 self._fs_bar = bar
-                from PySide6.QtCore import QTimer
                 self._fs_inactivity_timer = QTimer(fsw)
                 self._fs_inactivity_timer.setSingleShot(True)
                 def _fs_set_visible(_show: bool):
@@ -3789,6 +4182,8 @@ class VideoPane(QWidget):
                     except Exception:
                         pass
                 def _fs_bump_activity(*_a, **_k):
+                    if saver_active:
+                        return
                     try:
                         _fs_set_visible(True)
                         self._fs_inactivity_timer.start(INACT_MS)
@@ -3854,7 +4249,21 @@ class VideoPane(QWidget):
 
             fsw.closeEvent = lambda e: (self.toggle_fullscreen(), e.accept()) if getattr(self, '_fs_win', None) is not None else e.accept()
 
+            if saver_active:
+                bar.hide()
+                fsw.setFocusPolicy(Qt.StrongFocus)
+                fsw.setCursor(Qt.BlankCursor)
+                try:
+                    screen = self.window().screen()
+                    if screen is not None:fsw.setGeometry(screen.geometry())
+                except Exception:pass
+            self._fs_win = fsw
+            self.is_fullscreen = True
             fsw.showFullScreen()
+            if saver_active:
+                fsw.raise_()
+            fsw.activateWindow()
+            fsw.setFocus()
             # Start inactivity countdown now that FS overlay is visible
             try:
                 _fs_bump_activity()
@@ -3862,12 +4271,9 @@ class VideoPane(QWidget):
                 pass
 
             try:
-                from PySide6.QtCore import QUrl, QTimer
                 QTimer.singleShot(0, self._refresh_label_pixmap)
             except Exception:
                 pass
-            self._fs_win = fsw
-            self.is_fullscreen = True
             # Sync initial state
             try:
                 self._update_time_label()
@@ -7488,6 +7894,7 @@ class MainWindow(QMainWindow):
         try:
             playlist = getattr(getattr(self, "video", None), "_visual_playlist", None)
             if playlist is not None:
+                playlist.screensaver.shutdown()
                 playlist.detach()
             queue = getattr(self, "queue", None)
             if queue is not None:

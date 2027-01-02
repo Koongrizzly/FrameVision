@@ -9835,11 +9835,11 @@ def _planner_q4_session(worker, cfg, context, run):
 def _planner_q4_skill(mode):
     """Load only the shared MiniMax skill shipped for this mode."""
     names = {
-        "T2VA": "T2VA_Text_only.md",
-        "I2VA": "I2VA_First_frame.md",
-        "FL2VA": "FL2VA_First_and_last_frames.md",
-        "L2VA": "L2VA_Last_frame.md",
-        "Ref2VA": "Ref2VA_References.md",
+        "T2VA": "MiniMax_Text_only.md",
+        "I2VA": "MiniMax_I2VA_First_frame.md",
+        "FL2VA": "MiniMax_FL2VA_First_and_last_frames.md",
+        "L2VA": "MiniMax_L2VA_Last_frame.md",
+        "Ref2VA": "MiniMax_Ref2VA_References.md",
     }
     path = _root() / "assets" / "skills" / names[mode]
     try:
