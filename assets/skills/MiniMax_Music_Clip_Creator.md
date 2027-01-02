@@ -13,11 +13,41 @@ A skill is operating guidance. Only use registered actions exposed in this sessi
 
 ## Preflight
 
-Confirm the single master track, desired range, visual idea, style/theme, locations/world, camera choreography, aspect, maximum generation length, backend and reference intent. Keep existing project settings for unspecified choices. Check the requested checkpoint, LoRAs, local FFmpeg, queue and any required transcription or Director model before launch.
+Identify the master track, desired range, idea, style, director mode, aspect, maximum generation length, backend and reference intent. In Qwen mode, accept a short idea. Leave unspecified locations and camera moves blank for Qwen. Reference purpose details are optional. Keep existing project settings for unspecified choices. Check the requested checkpoint, LoRAs, local FFmpeg, queue and any required transcription or Director model before launch.
 
 - **Comfy** supports ordinary images or a separate RefPacks or RefMods mode. Verify the MiniMax environment and Ref2VA launcher.
 - **Tela** uses ordinary image references only. Check the music project's Tela settings, including Spark, effective Ref2VA checkpoint, steps, CFG, shifts and LoRAs. The helper uses Euler and requires both dimensions divisible by 32 and frames of the form 17k+5. If Turbo LoRA is empty, auto-selection may still activate Pika. Check the effective settings before promising a LoRA-free run.
-- A missing hybrid checkpoint can trigger automatic fallback to normal Ref2VA. A failed Music Director can continue with deterministic prompts. Missing Whisper can open a download dialog. If a required choice cannot be honored, stop before one-click generation. Never approve a download, substitute an engine or accept fallback on behalf of the user. If a fallback already occurred, report it and identify affected jobs.
+- A missing hybrid checkpoint can trigger automatic fallback to normal Ref2VA. With Qwen off, the standard Director may fall back to deterministic prompts. Missing Whisper can open a download dialog. If a required choice cannot be honored, stop before one-click generation. Never approve a download, substitute an engine or accept fallback on behalf of the user. If a fallback already occurred, report it and identify affected jobs.
+
+## Let Qwen LLM do it
+
+Use **Project → Creative brief → Let Qwen LLM do it** before planning. The checkbox is `check_qwen_director`. The saved project field is `qwen_director` (boolean, default `false`). Check the actual state because saved settings can carry over.
+
+- Turn it on when the user asks for Qwen4 direction or delegates the story, scene progression or dance choreography to the LLM. Turn it off for the standard workflow. Otherwise retain the current setting. Off still allows the standard Planner-configured Music Director.
+- When a registered action supports project settings, set `qwen_director` to the requested boolean and verify it in the active project before launch. The two Auto Fill switches control separate fields. Neither enables Qwen4 direction.
+- For Qwen4, check for a complete local GGUF including all shards. The helper prefers an enabled Planner **Load own llama** Qwen4 selection, then LLM Chat’s selection, then a single discoverable Qwen4 model. If several models match, have the user select one. The helper tries Magnitude first and can use llama.cpp on startup failure. Wait for running queue work to finish. If Magnitude is already running, ask the user to unload it before planning.
+
+### Interpret location and camera choices independently
+
+| Input with Qwen on | Auto Fill for that field | What to do |
+|---|---|---|
+| Blank | Either | Let Qwen supply the setting or camera treatment. Leave the field empty. |
+| Supplied | Off | Keep the user’s choice. The helper rotates a list of options by shot. |
+| Supplied | On | Treat the choices as guidance and allow Qwen to expand them. |
+
+Use **Auto Fill locations with LLM** (`auto_fill_locations`) and **Auto Fill camera / effects with LLM** (`auto_fill_camera`) only as requested. For a strict instruction such as “keep the camera still”, enter “locked-off tripod” and turn camera Auto Fill off. A selected background reference can determine the location. Resolve conflicts with the brief before rendering.
+
+### Direct the performance
+
+Put the creative intent in **Main idea / story**. Preserve supplied style, roles and constraints. For a story, describe a visible setup, change and payoff. For a dance video, specify the genre and a signature move that develops across the song. Keep pure performance free of an invented subplot.
+
+Qwen plans the overall concept, then shot events and detailed directions. It receives detected accents, section labels, available lyrics and shot timings. Check that the key action lands inside the visible edit after trimming. Look for planted feet, believable weight transfer, recovery and room in frame for footwork. Check adjacent clips for repetitive movement even after automatic duplicate checks. The native builder handles H3 syntax, subject numbering and audio rules.
+
+**Example request**
+
+> Let Qwen direct a house video. A dancer rehearses a heel pivot alone, then the whole crew echoes it at the final drop. Keep the warehouse throughout. Choose the camera moves. Show me the plan first.
+
+Enable Qwen, enter the warehouse as the location with location Auto Fill off, leave camera blank and use **Create / rebuild shot plan**. Stop for review before generation.
 
 ## Ordinary image references
 
@@ -63,8 +93,9 @@ For Comfy advanced references, choose RefPacks or RefMods, add paths or use Rest
 1. **Analyze track** for energy, estimated beats and sections. Listen or inspect supplied timing where possible. Label estimates honestly. BPM alone cannot locate a drop.
 2. **Choose timing.** Dance / beat-priority timing takes precedence when a usable grid exists. Otherwise Use Whisper lyrics for shot timing prefers feasible phrase endings when lyrics are loaded. The remaining path uses beat and energy timing. For instrumentals, Treat as instrumental clears lyrics. Also disable Whisper timing to avoid a fresh transcription during one-click creation.
 3. **Choose performance separately.** Dance action in instrumental clips adds movement direction to lyric-free shots. Leave it off for a narrative unless requested. Generate visible lyric subtitles is independent of transcription and off by default. For precise editable words, leave generated subtitles off and add them with BeatSyncFX after assembly.
-4. **Create / rebuild shot plan** when timing, song or shot boundaries change. Check Director assignments, lyrics and actual cuts. Use one clear action per shot with consistent screen direction. Vary scale and camera movement according to the phrase. One physical render may include internal visual changes.
-5. **Rebuild H3 Ref2VA prompts** when references or prompt controls change but timing should stay fixed. This reassigns references and replaces shot prompts without requesting a new Director plan. In random mode it can pick a new reference seed. Save manual edits and accepted assignments first. For one correction, edit the selected shot prompt directly and verify the saved result.
+4. **Create / rebuild shot plan** for a new project or changed timing, song or boundaries. This builds the timing first, then calls the selected Director. Inspect the shot list, reference assignments, lyrics and cuts. One render can contain internal visual changes.
+5. **Rebuild H3 Ref2VA prompts** to keep existing shot timing. With Qwen on, this requests fresh creative directions for all existing shots. With Qwen off, it recompiles saved directions without a new LLM pass and can reroll random references. Both paths replace manual prompt edits and may change assignments. Save accepted work first. For one correction, edit the selected prompt directly.
+6. Changing the checkbox alone leaves existing prompts and renders intact. To apply Qwen to an existing timeline, enable it and rebuild prompts. To keep approved prompts, generate the selected or missing shots directly. Rebuilding prompts does not rerender existing takes or update jobs already queued.
 
 For a proposed shot list give shot ID, visible start/end, lyric or cue, action, camera, selected references and generation frames. If audio analysis is unavailable, mark timing provisional. Keep plans separate from actual queued work.
 
@@ -84,6 +115,7 @@ Choose the smallest supported frame count covering required_seconds within the c
 ## Queue, recover and verify
 
 - **Generate selected shot** processes the first selected review row. Use for a targeted retry. **Generate all missing shots** rescans outputs and includes failed shots. Check pending and running jobs first. Keep accepted takes and verify the selected replacement.
+- **Create video clip** runs the selected Director automatically. With Qwen enabled, failed blueprint or shot-list batches can use intermediate fallback material. If the model cannot start or a final direction remains invalid after retries, planning stops before new shots are queued. Report the error and check the existing plan. Keep Qwen enabled for a retry unless the user chooses the standard workflow.
 - One-click queue mode analyzes, optionally transcribes, plans and queues missing shots. Assembly waits for outputs. With all outputs present it can queue assembly immediately. Check status before pressing **Assemble final music video** again.
 - Assembly rounds shared absolute boundaries once at 24 FPS. A gap or overlap exceeding one frame can stop assembly. Inspect edit boundaries and raw clip lengths. Never hide drift by stretching the entire video.
 - The final MP4 uses the original master as its only audio source, encoded to AAC at 256 kbps. Generated clip audio is discarded. Optional Lanczos 2× scales the video. The normal destination ends in _minimax_music_video.mp4 and can be overwritten on reassembly. Preserve an existing export before a new revision.
@@ -95,7 +127,9 @@ With one local audio attachment, a user can start with this message:
 
 > Use Music Clip Creator with MiniMax H3. Idea: A night courier follows a trail of lights through a sleeping port.
 
-Answer the separate style, location and camera prompts. The wizard accepts “default” or “surprise me” for creative choices. MiniMax accepts up to nine attached images and asks for reference purpose. Licon MSR belongs to LTX.
+For a Qwen request, verify that the launcher can set and confirm `qwen_director` before completing the wizard. If it cannot, use the native editor or guide the user to the checkbox and the correct planning button. Do not claim that typing “Qwen” in the idea enables it. If chat itself occupies Magnitude, prepare the brief and explain how to release the model before starting in the editor.
+
+For the standard wizard, answer the separate style, location and camera prompts. The wizard accepts “default” or “surprise me” for creative choices. MiniMax accepts up to nine attached images and asks for reference purpose. Licon MSR belongs to LTX.
 
 **Launcher limitation.** The supplied fv_assistant_router.py creates every attached MiniMax image as Character. A purpose sentence does not change that role. Use the native reference editor for mixed roles before starting generation. If the host lacks that access, explain the limitation and pause. Do not send all images as performers.
 
