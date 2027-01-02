@@ -16,6 +16,11 @@ if errorlevel 1 (
   exit /b 1
 )
 >>"%FV_INSTALL_LOG%" echo Root: "%ROOT%"
+call "%ROOT%presets\extra_env\resolve_powershell.cmd" --ensure
+if errorlevel 1 (
+  if not defined FV_JOB pause
+  exit /b 1
+)
 set "PIP_LOG=%FV_INSTALL_LOG%"
 set "PYTHONUNBUFFERED=1"
 if /I "%~1"=="--full-upgrade" set "FV_FULL_UPGRADE=1"
@@ -42,7 +47,7 @@ pause
 goto menu
 
 :logged_externals
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Continue'; & (Join-Path $env:FV_INSTALL_ROOT '.venv\Scripts\python.exe') -u (Join-Path $env:FV_INSTALL_ROOT 'scripts\download_externals.py') --all 2>&1 | ForEach-Object { $line=$_.ToString(); Write-Host $line; Add-Content -LiteralPath $env:FV_INSTALL_LOG -Value $line -Encoding UTF8 }; exit $LASTEXITCODE"
+%FV_PS% -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Continue'; & (Join-Path $env:FV_INSTALL_ROOT '.venv\Scripts\python.exe') -u (Join-Path $env:FV_INSTALL_ROOT 'scripts\download_externals.py') --all 2>&1 | ForEach-Object { $line=$_.ToString(); Write-Host $line; Add-Content -LiteralPath $env:FV_INSTALL_LOG -Value $line -Encoding UTF8 }; exit $LASTEXITCODE"
 set "FV_EXTERNAL_RC=%ERRORLEVEL%"
 >>"%FV_INSTALL_LOG%" echo External downloads exit code: %FV_EXTERNAL_RC%
 exit /b %FV_EXTERNAL_RC%
@@ -154,12 +159,12 @@ goto menu
 :ensure_aria2
 rem Provision the portable downloader before Python or any package installer.
 if exist "%ROOT%presets\bin\aria2c.exe" exit /b 0
-powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%presets\extra_env\installer_download.ps1" -BootstrapOnly -AppRoot "%ROOT%."
+%FV_PS% -NoProfile -ExecutionPolicy Bypass -File "%ROOT%presets\extra_env\installer_download.ps1" -BootstrapOnly -AppRoot "%ROOT%."
 if errorlevel 1 echo [WARN] aria2c setup failed. Direct downloads will use the Windows fallback.
 exit /b 0
 
 :download_installer_file
-powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%presets\extra_env\installer_download.ps1" -Url "%~1" -Destination "%~2" -AppRoot "%ROOT%."
+%FV_PS% -NoProfile -ExecutionPolicy Bypass -File "%ROOT%presets\extra_env\installer_download.ps1" -Url "%~1" -Destination "%~2" -AppRoot "%ROOT%."
 exit /b %ERRORLEVEL%
 
 :ensure_python
@@ -242,7 +247,7 @@ if errorlevel 1 (
 
 echo Running Python installer (silent)...
 set "PY_ARGS=/quiet InstallAllUsers=1 PrependPath=1 Include_test=0 Include_launcher=1 SimpleInstall=1"
-powershell -NoProfile -Command "Start-Process -FilePath '%PY_TMP%' -ArgumentList '%PY_ARGS%' -Verb runAs -Wait"
+%FV_PS% -NoProfile -Command "Start-Process -FilePath '%PY_TMP%' -ArgumentList '%PY_ARGS%' -Verb runAs -Wait"
 del /q "%PY_TMP%" >nul 2>nul
 exit /b 0
 
@@ -306,7 +311,7 @@ if errorlevel 1 exit /b 1
 
 echo Running Git installer (silent)...
 set "GIT_ARGS=/VERYSILENT /NORESTART /SUPPRESSMSGBOXES"
-powershell -NoProfile -Command "Start-Process -FilePath '%GIT_TMP%' -ArgumentList '%GIT_ARGS%' -Verb runAs -Wait"
+%FV_PS% -NoProfile -Command "Start-Process -FilePath '%GIT_TMP%' -ArgumentList '%GIT_ARGS%' -Verb runAs -Wait"
 del /q "%GIT_TMP%" >nul 2>nul
 exit /b 0
 
@@ -385,7 +390,7 @@ if errorlevel 1 exit /b 1
 
 echo Installing Miniconda locally to: %CONDA_DIR%
 echo This can take a few minutes...
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$p='%CONDA_TMP%'; $d='%CONDA_DIR%'; $args=@('/InstallationType=JustMe','/RegisterPython=0','/AddToPath=0','/S',('/D=' + $d)); $proc=Start-Process -FilePath $p -ArgumentList $args -Wait -PassThru; exit $proc.ExitCode"
+%FV_PS% -NoProfile -ExecutionPolicy Bypass -Command "$p='%CONDA_TMP%'; $d='%CONDA_DIR%'; $args=@('/InstallationType=JustMe','/RegisterPython=0','/AddToPath=0','/S',('/D=' + $d)); $proc=Start-Process -FilePath $p -ArgumentList $args -Wait -PassThru; exit $proc.ExitCode"
 set "CONDA_INSTALL_RC=%ERRORLEVEL%"
 del /q "%CONDA_TMP%" >nul 2>nul
 if not "%CONDA_INSTALL_RC%"=="0" exit /b %CONDA_INSTALL_RC%
@@ -485,7 +490,7 @@ exit /b 0
 
 :download_ffmpeg_bundle
 >>"%FV_INSTALL_LOG%" echo [%DATE% %TIME%] download_ffmpeg_bundle
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; $bin=(Resolve-Path 'presets\bin').Path; $tmp=Join-Path $env:TEMP ('fv_ffmpeg_' + [guid]::NewGuid().ToString('N')); New-Item -ItemType Directory -Force -Path $tmp | Out-Null; try { [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; $url='https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip'; $zip=Join-Path $tmp 'ffmpeg-master-latest-win64-gpl.zip'; Write-Host 'Downloading ffmpeg-master-latest-win64-gpl.zip'; . (Join-Path $env:FV_INSTALL_ROOT 'presets\extra_env\installer_download.ps1'); Get-FVInstallerFile $url $zip $env:FV_INSTALL_ROOT; Expand-Archive -LiteralPath $zip -DestinationPath $tmp -Force; $ffmpeg=Get-ChildItem -LiteralPath $tmp -Recurse -File -Filter 'ffmpeg.exe' | Select-Object -First 1; if(-not $ffmpeg){ throw 'ffmpeg.exe was not found inside the downloaded archive.' }; $src=$ffmpeg.DirectoryName; foreach($name in @('ffmpeg.exe','ffprobe.exe','ffplay.exe')){ $f=Join-Path $src $name; if(Test-Path $f){ Copy-Item -LiteralPath $f -Destination (Join-Path $bin $name) -Force } }; } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }"
+%FV_PS% -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; $bin=(Resolve-Path 'presets\bin').Path; $tmp=Join-Path $env:TEMP ('fv_ffmpeg_' + [guid]::NewGuid().ToString('N')); New-Item -ItemType Directory -Force -Path $tmp | Out-Null; try { [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; $url='https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip'; $zip=Join-Path $tmp 'ffmpeg-master-latest-win64-gpl.zip'; Write-Host 'Downloading ffmpeg-master-latest-win64-gpl.zip'; . (Join-Path $env:FV_INSTALL_ROOT 'presets\extra_env\installer_download.ps1'); Get-FVInstallerFile $url $zip $env:FV_INSTALL_ROOT; Expand-Archive -LiteralPath $zip -DestinationPath $tmp -Force; $ffmpeg=Get-ChildItem -LiteralPath $tmp -Recurse -File -Filter 'ffmpeg.exe' | Select-Object -First 1; if(-not $ffmpeg){ throw 'ffmpeg.exe was not found inside the downloaded archive.' }; $src=$ffmpeg.DirectoryName; foreach($name in @('ffmpeg.exe','ffprobe.exe','ffplay.exe')){ $f=Join-Path $src $name; if(Test-Path $f){ Copy-Item -LiteralPath $f -Destination (Join-Path $bin $name) -Force } }; } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }"
 if errorlevel 1 echo %NOTE%[WARN] FFmpeg download/extract failed. If this keeps failing, provide a preferred FFmpeg bundle URL.%RST%
 exit /b 0
 
@@ -610,7 +615,7 @@ for /f "usebackq delims=" %%L in (`findstr /R /C:"^ *Manufacturer:" /C:"^ *Chip 
 
 rem VRAM (GiB) from Dedicated Memory
 set "VRAM_GB="
-for /f "usebackq delims=" %%V in (`powershell -NoProfile -Command "$d=Get-Content -Raw '%DXTXT%' -ErrorAction SilentlyContinue; $m=[regex]::Match($d,'Dedicated Memory:\s*(\d+)\s*MB','IgnoreCase'); if($m.Success){ [math]::Round([double]$m.Groups[1].Value/1024,0).ToString([Globalization.CultureInfo]::InvariantCulture) }"`) do set "VRAM_GB=%%V"
+for /f "usebackq delims=" %%V in (`%FV_PS% -NoProfile -Command "$d=Get-Content -Raw '%DXTXT%' -ErrorAction SilentlyContinue; $m=[regex]::Match($d,'Dedicated Memory:\s*(\d+)\s*MB','IgnoreCase'); if($m.Success){ [math]::Round([double]$m.Groups[1].Value/1024,0).ToString([Globalization.CultureInfo]::InvariantCulture) }"`) do set "VRAM_GB=%%V"
 if defined VRAM_GB echo( VRAM: !VRAM_GB! GiB
 
 rem CUDA flag based on vendor in GPU_NAME or Manufacturer
@@ -623,7 +628,7 @@ echo( CUDA-capable: !CUDA_CAPABLE!
 
 echo(
 rem --- Disk space ---
-for /f "usebackq tokens=*" %%F in (`powershell -NoProfile -Command "[math]::Round(([IO.DriveInfo]'%CD:~0,3%').AvailableFreeSpace/1GB,0).ToString([System.Globalization.CultureInfo]::InvariantCulture)"`) do set "FREE_GB=%%F"
+for /f "usebackq tokens=*" %%F in (`%FV_PS% -NoProfile -Command "[math]::Round(([IO.DriveInfo]'%CD:~0,3%').AvailableFreeSpace/1GB,0).ToString([System.Globalization.CultureInfo]::InvariantCulture)"`) do set "FREE_GB=%%F"
 if not defined FREE_GB set "FREE_GB=0"
 echo( Free space on drive %CD:~0,3% : !FREE_GB! GiB
 
@@ -631,7 +636,7 @@ echo(
 rem --- Estimated required space (edit if needed) ---
 set "BASE_REQ_GB=6"
 set "MODELS_REQ_GB=15"
-for /f "usebackq delims=" %%R in (`powershell -NoProfile -Command "[math]::Round([double](%BASE_REQ_GB% + %MODELS_REQ_GB%),1).ToString([System.Globalization.CultureInfo]::InvariantCulture)"`) do set "REQ_GB=%%R"
+for /f "usebackq delims=" %%R in (`%FV_PS% -NoProfile -Command "[math]::Round([double](%BASE_REQ_GB% + %MODELS_REQ_GB%),1).ToString([System.Globalization.CultureInfo]::InvariantCulture)"`) do set "REQ_GB=%%R"
 if not defined REQ_GB set "REQ_GB=%BASE_REQ_GB%"
 echo( Estimated required (optional installs not included): ~!REQ_GB! GiB  ^(Base app+venv ~!BASE_REQ_GB! GiB  + Models/Zips ~!MODELS_REQ_GB! GiB^)
 
@@ -762,7 +767,7 @@ if defined GPU_NAME (
 
   rem Convert e.g. "8192 MiB" -> GiB via PowerShell
 
-  for /f "delims=" %%G in ('powershell -NoProfile -Command "$m=\"%GPU_VRAM_RAW%\"; if($m -match '\d+'){[math]::Round([double]($m -replace '\D','')/1024,1)}"') do set "GPU_VRAM_GB=%%G"
+  for /f "delims=" %%G in ('%FV_PS% -NoProfile -Command "$m=\"%GPU_VRAM_RAW%\"; if($m -match '\d+'){[math]::Round([double]($m -replace '\D','')/1024,1)}"') do set "GPU_VRAM_GB=%%G"
 
   set "CUDA_CAPABLE=YES"
 
@@ -774,7 +779,7 @@ if defined GPU_NAME (
 
 ) else (
 
-  for /f "tokens=1,2 delims=|" %%I in ('powershell -NoProfile -Command "(Get-CimInstance Win32_VideoController | Select-Object -First 1 Name,AdapterRAM) | % { '{0}|{1}' -f $_.Name, $_.AdapterRAM }"') do (
+  for /f "tokens=1,2 delims=|" %%I in ('%FV_PS% -NoProfile -Command "(Get-CimInstance Win32_VideoController | Select-Object -First 1 Name,AdapterRAM) | % { '{0}|{1}' -f $_.Name, $_.AdapterRAM }"') do (
 
     set "GPU_NAME=%%~I"
 
@@ -788,11 +793,11 @@ if defined GPU_NAME (
 
     echo( CUDA-capable: NO
 
-    for /f "delims=" %%V in ('powershell -NoProfile -Command "$b=%GPU_RAM_BYTES%; if($b -and $b -gt 0){[math]::Round([double]$b/1GB,1)}"') do set "GPU_VRAM_GB=%%V"
+    for /f "delims=" %%V in ('%FV_PS% -NoProfile -Command "$b=%GPU_RAM_BYTES%; if($b -and $b -gt 0){[math]::Round([double]$b/1GB,1)}"') do set "GPU_VRAM_GB=%%V"
 
     if defined GPU_VRAM_GB echo( VRAM: !GPU_VRAM_GB! GiB
 
-    for /f "delims=" %%V in ('powershell -NoProfile -Command "$n='%GPU_NAME%'; if($n -match '(?i)nvidia'){ 'Vendor: NVIDIA' } elseif($n -match '(?i)amd|radeon'){ 'Vendor: AMD' } elseif($n -match '(?i)intel'){ 'Vendor: Intel' } else { 'Vendor: Other' }"') do set "GPU_VENDOR_LINE=%%V"
+    for /f "delims=" %%V in ('%FV_PS% -NoProfile -Command "$n='%GPU_NAME%'; if($n -match '(?i)nvidia'){ 'Vendor: NVIDIA' } elseif($n -match '(?i)amd|radeon'){ 'Vendor: AMD' } elseif($n -match '(?i)intel'){ 'Vendor: Intel' } else { 'Vendor: Other' }"') do set "GPU_VENDOR_LINE=%%V"
 
     if defined GPU_VENDOR_LINE echo( !GPU_VENDOR_LINE!
 
@@ -810,7 +815,7 @@ echo.
 
 rem --- Disk space on install drive ---
 
-for /f "delims=" %%F in ('powershell -NoProfile -Command "$drive=(Get-Location).Path.Substring(0,1); [int]((Get-PSDrive -Name $drive).Free/1GB)"') do set "FREE_GB=%%F"
+for /f "delims=" %%F in ('%FV_PS% -NoProfile -Command "$drive=(Get-Location).Path.Substring(0,1); [int]((Get-PSDrive -Name $drive).Free/1GB)"') do set "FREE_GB=%%F"
 
 if not defined FREE_GB set "FREE_GB=0"
 
@@ -826,17 +831,17 @@ set "ZIP_BYTES=0"
 
 if exist "models" (
 
-  for /f "delims=" %%M in ('powershell -NoProfile -Command "if(Test-Path 'models'){ (Get-ChildItem -LiteralPath 'models' -Recurse -Force -File | Measure-Object -Sum Length).Sum }"') do set "MODELS_BYTES=%%M"
+  for /f "delims=" %%M in ('%FV_PS% -NoProfile -Command "if(Test-Path 'models'){ (Get-ChildItem -LiteralPath 'models' -Recurse -Force -File | Measure-Object -Sum Length).Sum }"') do set "MODELS_BYTES=%%M"
 
 )
 
-for /f "delims=" %%Z in ('powershell -NoProfile -Command "(Get-ChildItem -Path . -Filter *.zip -File -Force | Measure-Object -Sum Length).Sum"') do set "ZIP_BYTES=%%Z"
+for /f "delims=" %%Z in ('%FV_PS% -NoProfile -Command "(Get-ChildItem -Path . -Filter *.zip -File -Force | Measure-Object -Sum Length).Sum"') do set "ZIP_BYTES=%%Z"
 
 if not defined MODELS_BYTES set "MODELS_BYTES=0"
 
 if not defined ZIP_BYTES set "ZIP_BYTES=0"
 
-for /f "delims=" %%G in ('powershell -NoProfile -Command "$m=[double](%MODELS_BYTES% + %ZIP_BYTES%); [math]::Round($m/1GB,1)"') do set "PRESENT_MODELS_GB=%%G"
+for /f "delims=" %%G in ('%FV_PS% -NoProfile -Command "$m=[double](%MODELS_BYTES% + %ZIP_BYTES%); [math]::Round($m/1GB,1)"') do set "PRESENT_MODELS_GB=%%G"
 
 if not defined PRESENT_MODELS_GB set "PRESENT_MODELS_GB=0"
 
@@ -850,7 +855,7 @@ if "%PRESENT_MODELS_GB%"=="0" (
 
 )
 
-for /f "delims=" %%R in ('powershell -NoProfile -Command "[math]::Round([double](%BASE_REQ_GB% + %EST_MODELS_GB%),1)"') do set "REQ_GB=%%R"
+for /f "delims=" %%R in ('%FV_PS% -NoProfile -Command "[math]::Round([double](%BASE_REQ_GB% + %EST_MODELS_GB%),1)"') do set "REQ_GB=%%R"
 
 if not defined REQ_GB set "REQ_GB=%BASE_REQ_GB%"
 
@@ -860,11 +865,11 @@ rem Warning if not enough
 
 set "NEED_WARN="
 
-for /f "delims=" %%C in ('powershell -NoProfile -Command "if([double]%FREE_GB% -lt [double]%REQ_GB%){'WARN'}"') do set "NEED_WARN=%%C"
+for /f "delims=" %%C in ('%FV_PS% -NoProfile -Command "if([double]%FREE_GB% -lt [double]%REQ_GB%){'WARN'}"') do set "NEED_WARN=%%C"
 
 if defined NEED_WARN (
 
-  powershell -NoProfile -Command "Write-Host 'WARNING: Free space (!FREE_GB! GiB) is less than estimated required (!REQ_GB! GiB).' -ForegroundColor Yellow" 2>nul
+  %FV_PS% -NoProfile -Command "Write-Host 'WARNING: Free space (!FREE_GB! GiB) is less than estimated required (!REQ_GB! GiB).' -ForegroundColor Yellow" 2>nul
 
   echo( WARNING: Free space (!FREE_GB! GiB) is less than estimated required (!REQ_GB! GiB).
 
@@ -876,7 +881,7 @@ rem --- Recommendation ---
 
 set "RECO=Core install (option 2)"
 
-for /f "delims=" %%K in ('powershell -NoProfile -Command "$v='%GPU_VRAM_GB%'; if($v -and [double]$v -ge 4){'OK'}"') do set "VRAM_OK=%%K"
+for /f "delims=" %%K in ('%FV_PS% -NoProfile -Command "$v='%GPU_VRAM_GB%'; if($v -and [double]$v -ge 4){'OK'}"') do set "VRAM_OK=%%K"
 
 if /I "%CUDA_CAPABLE%"=="YES" if "%VRAM_OK%"=="OK" set "RECO=GPU install (option 3)"
 
@@ -993,7 +998,7 @@ if defined GPU_NAME (
 
   rem Convert e.g. "8192 MiB" -> GiB via PowerShell
 
-  for /f "delims=" %%G in ('powershell -NoProfile -Command "$m=\"%GPU_VRAM_RAW%\"; if($m -match '\d+'){[math]::Round([double]($m -replace '\D','')/1024,1)}"') do set "GPU_VRAM_GB=%%G"
+  for /f "delims=" %%G in ('%FV_PS% -NoProfile -Command "$m=\"%GPU_VRAM_RAW%\"; if($m -match '\d+'){[math]::Round([double]($m -replace '\D','')/1024,1)}"') do set "GPU_VRAM_GB=%%G"
 
   set "CUDA_CAPABLE=YES"
 
@@ -1005,7 +1010,7 @@ if defined GPU_NAME (
 
 ) else (
 
-  for /f "tokens=1,2 delims=|" %%I in ('powershell -NoProfile -Command "(Get-CimInstance Win32_VideoController | Select-Object -First 1 Name,AdapterRAM) | % { '{0}|{1}' -f $_.Name, $_.AdapterRAM }"') do (
+  for /f "tokens=1,2 delims=|" %%I in ('%FV_PS% -NoProfile -Command "(Get-CimInstance Win32_VideoController | Select-Object -First 1 Name,AdapterRAM) | % { '{0}|{1}' -f $_.Name, $_.AdapterRAM }"') do (
 
     set "GPU_NAME=%%~I"
 
@@ -1019,11 +1024,11 @@ if defined GPU_NAME (
 
     echo CUDA-capable: NO
 
-    for /f "delims=" %%V in ('powershell -NoProfile -Command "$b=%GPU_RAM_BYTES%; if($b -and $b -gt 0){[math]::Round([double]$b/1GB,1)}"') do set "GPU_VRAM_GB=%%V"
+    for /f "delims=" %%V in ('%FV_PS% -NoProfile -Command "$b=%GPU_RAM_BYTES%; if($b -and $b -gt 0){[math]::Round([double]$b/1GB,1)}"') do set "GPU_VRAM_GB=%%V"
 
     if defined GPU_VRAM_GB echo VRAM: !GPU_VRAM_GB! GiB
 
-    for /f "delims=" %%V in ('powershell -NoProfile -Command "$n='%GPU_NAME%'; if($n -match '(?i)nvidia'){ 'Vendor: NVIDIA' } elseif($n -match '(?i)amd|radeon'){ 'Vendor: AMD' } elseif($n -match '(?i)intel'){ 'Vendor: Intel' } else { 'Vendor: Other' }"') do set "GPU_VENDOR_LINE=%%V"
+    for /f "delims=" %%V in ('%FV_PS% -NoProfile -Command "$n='%GPU_NAME%'; if($n -match '(?i)nvidia'){ 'Vendor: NVIDIA' } elseif($n -match '(?i)amd|radeon'){ 'Vendor: AMD' } elseif($n -match '(?i)intel'){ 'Vendor: Intel' } else { 'Vendor: Other' }"') do set "GPU_VENDOR_LINE=%%V"
 
     if defined GPU_VENDOR_LINE echo !GPU_VENDOR_LINE!
 
@@ -1041,7 +1046,7 @@ echo.
 
 rem --- Disk space on install drive ---
 
-for /f "delims=" %%F in ('powershell -NoProfile -Command "$drive=(Get-Location).Path.Substring(0,1); [int]((Get-PSDrive -Name $drive).Free/1GB)"') do set "FREE_GB=%%F"
+for /f "delims=" %%F in ('%FV_PS% -NoProfile -Command "$drive=(Get-Location).Path.Substring(0,1); [int]((Get-PSDrive -Name $drive).Free/1GB)"') do set "FREE_GB=%%F"
 
 if not defined FREE_GB set "FREE_GB=0"
 
@@ -1057,17 +1062,17 @@ set "ZIP_BYTES=0"
 
 if exist "models" (
 
-  for /f "delims=" %%M in ('powershell -NoProfile -Command "if(Test-Path 'models'){ (Get-ChildItem -LiteralPath 'models' -Recurse -Force -File | Measure-Object -Sum Length).Sum }"') do set "MODELS_BYTES=%%M"
+  for /f "delims=" %%M in ('%FV_PS% -NoProfile -Command "if(Test-Path 'models'){ (Get-ChildItem -LiteralPath 'models' -Recurse -Force -File | Measure-Object -Sum Length).Sum }"') do set "MODELS_BYTES=%%M"
 
 )
 
-for /f "delims=" %%Z in ('powershell -NoProfile -Command "(Get-ChildItem -Path . -Filter *.zip -File -Force | Measure-Object -Sum Length).Sum"') do set "ZIP_BYTES=%%Z"
+for /f "delims=" %%Z in ('%FV_PS% -NoProfile -Command "(Get-ChildItem -Path . -Filter *.zip -File -Force | Measure-Object -Sum Length).Sum"') do set "ZIP_BYTES=%%Z"
 
 if not defined MODELS_BYTES set "MODELS_BYTES=0"
 
 if not defined ZIP_BYTES set "ZIP_BYTES=0"
 
-for /f "delims=" %%G in ('powershell -NoProfile -Command "$m=[double](%MODELS_BYTES% + %ZIP_BYTES%); [math]::Round($m/1GB,1)"') do set "PRESENT_MODELS_GB=%%G"
+for /f "delims=" %%G in ('%FV_PS% -NoProfile -Command "$m=[double](%MODELS_BYTES% + %ZIP_BYTES%); [math]::Round($m/1GB,1)"') do set "PRESENT_MODELS_GB=%%G"
 
 if not defined PRESENT_MODELS_GB set "PRESENT_MODELS_GB=0"
 
@@ -1081,7 +1086,7 @@ if "%PRESENT_MODELS_GB%"=="0" (
 
 )
 
-for /f "delims=" %%R in ('powershell -NoProfile -Command "[math]::Round([double](%BASE_REQ_GB% + %EST_MODELS_GB%),1)"') do set "REQ_GB=%%R"
+for /f "delims=" %%R in ('%FV_PS% -NoProfile -Command "[math]::Round([double](%BASE_REQ_GB% + %EST_MODELS_GB%),1)"') do set "REQ_GB=%%R"
 
 if not defined REQ_GB set "REQ_GB=%BASE_REQ_GB%"
 
@@ -1091,11 +1096,11 @@ rem Warning if not enough
 
 set "NEED_WARN="
 
-for /f "delims=" %%C in ('powershell -NoProfile -Command "if([double]%FREE_GB% -lt [double]%REQ_GB%){'WARN'}"') do set "NEED_WARN=%%C"
+for /f "delims=" %%C in ('%FV_PS% -NoProfile -Command "if([double]%FREE_GB% -lt [double]%REQ_GB%){'WARN'}"') do set "NEED_WARN=%%C"
 
 if defined NEED_WARN (
 
-  powershell -NoProfile -Command "Write-Host 'WARNING: Free space (!FREE_GB! GiB) is less than estimated required (!REQ_GB! GiB).' -ForegroundColor Yellow" 2>nul
+  %FV_PS% -NoProfile -Command "Write-Host 'WARNING: Free space (!FREE_GB! GiB) is less than estimated required (!REQ_GB! GiB).' -ForegroundColor Yellow" 2>nul
 
   echo WARNING: Free space (!FREE_GB! GiB) is less than estimated required (!REQ_GB! GiB).
 
@@ -1107,7 +1112,7 @@ rem --- Recommendation ---
 
 set "RECO=Core install (option 2)"
 
-for /f "delims=" %%K in ('powershell -NoProfile -Command "$v='%GPU_VRAM_GB%'; if($v -and [double]$v -ge 4){'OK'}"') do set "VRAM_OK=%%K"
+for /f "delims=" %%K in ('%FV_PS% -NoProfile -Command "$v='%GPU_VRAM_GB%'; if($v -and [double]$v -ge 4){'OK'}"') do set "VRAM_OK=%%K"
 
 if /I "%CUDA_CAPABLE%"=="YES" if "%VRAM_OK%"=="OK" set "RECO=GPU install (option 3)"
 
@@ -1222,7 +1227,7 @@ if defined GPU_NAME (
 
   rem Convert e.g. "8192 MiB" -> GiB via PowerShell
 
-  for /f "usebackq delims=" %%G in (`powershell -NoProfile -Command "$m='%GPU_VRAM_RAW%'; if($m -match '\\d+'){[math]::Round([double]($m -replace '\\D','')/1024,1)}"`) do set "GPU_VRAM_GB=%%G"
+  for /f "usebackq delims=" %%G in (`%FV_PS% -NoProfile -Command "$m='%GPU_VRAM_RAW%'; if($m -match '\\d+'){[math]::Round([double]($m -replace '\\D','')/1024,1)}"`) do set "GPU_VRAM_GB=%%G"
 
   set "CUDA_CAPABLE=YES"
 
@@ -1234,7 +1239,7 @@ if defined GPU_NAME (
 
 ) else (
 
-  for /f "usebackq tokens=1,2 delims=|" %%I in (`powershell -NoProfile -Command "(Get-CimInstance Win32_VideoController | Select-Object -First 1 Name,AdapterRAM) | %%{ '{0}|{1}' -f $_.Name, $_.AdapterRAM }"`) do (
+  for /f "usebackq tokens=1,2 delims=|" %%I in (`%FV_PS% -NoProfile -Command "(Get-CimInstance Win32_VideoController | Select-Object -First 1 Name,AdapterRAM) | %%{ '{0}|{1}' -f $_.Name, $_.AdapterRAM }"`) do (
 
     set "GPU_NAME=%%~I"
 
@@ -1248,13 +1253,13 @@ if defined GPU_NAME (
 
     echo CUDA-capable: NO
 
-    for /f "usebackq delims=" %%V in (`powershell -NoProfile -Command "$b=%GPU_RAM_BYTES%; if($b -and $b -gt 0){[math]::Round([double]$b/1GB,1)}"` ) do set "GPU_VRAM_GB=%%V"
+    for /f "usebackq delims=" %%V in (`%FV_PS% -NoProfile -Command "$b=%GPU_RAM_BYTES%; if($b -and $b -gt 0){[math]::Round([double]$b/1GB,1)}"` ) do set "GPU_VRAM_GB=%%V"
 
     if defined GPU_VRAM_GB echo VRAM: !GPU_VRAM_GB! GiB
 
     echo.
 
-    for /f "usebackq delims=" %%V in (`powershell -NoProfile -Command "$n='%GPU_NAME%'; if($n -match '(?i)nvidia'){ 'Vendor: NVIDIA' } elseif($n -match '(?i)amd|radeon'){ 'Vendor: AMD' } elseif($n -match '(?i)intel'){ 'Vendor: Intel' } else { 'Vendor: Other' }"`) do set "GPU_VENDOR_LINE=%%V"
+    for /f "usebackq delims=" %%V in (`%FV_PS% -NoProfile -Command "$n='%GPU_NAME%'; if($n -match '(?i)nvidia'){ 'Vendor: NVIDIA' } elseif($n -match '(?i)amd|radeon'){ 'Vendor: AMD' } elseif($n -match '(?i)intel'){ 'Vendor: Intel' } else { 'Vendor: Other' }"`) do set "GPU_VENDOR_LINE=%%V"
 
     if defined GPU_VENDOR_LINE echo !GPU_VENDOR_LINE!
 
@@ -1272,7 +1277,7 @@ echo.
 
 rem --- Disk space on install drive ---
 
-for /f "usebackq tokens=*" %%F in (`powershell -NoProfile -Command "[int]([System.IO.DriveInfo]::GetDrives() ^| ?{\$_.Name -eq (Get-Location).Path.Substring(0,3)}).AvailableFreeSpace/1GB"` ) do set "FREE_GB=%%F"
+for /f "usebackq tokens=*" %%F in (`%FV_PS% -NoProfile -Command "[int]([System.IO.DriveInfo]::GetDrives() ^| ?{\$_.Name -eq (Get-Location).Path.Substring(0,3)}).AvailableFreeSpace/1GB"` ) do set "FREE_GB=%%F"
 
 echo Free space on drive %CD:~0,3% : !FREE_GB! GiB
 
@@ -1284,17 +1289,17 @@ set "MODELS_BYTES=0"
 
 if exist "models" (
 
-  for /f "usebackq delims=" %%M in (`powershell -NoProfile -Command "if(Test-Path 'models'){ (Get-ChildItem -LiteralPath 'models' -Recurse -Force -File ^| Measure-Object -Sum Length).Sum }"` ) do set "MODELS_BYTES=%%M"
+  for /f "usebackq delims=" %%M in (`%FV_PS% -NoProfile -Command "if(Test-Path 'models'){ (Get-ChildItem -LiteralPath 'models' -Recurse -Force -File ^| Measure-Object -Sum Length).Sum }"` ) do set "MODELS_BYTES=%%M"
 
 )
 
 rem Also include top-level ZIP packs (if any)
 
-for /f "usebackq delims=" %%Z in (`powershell -NoProfile -Command "(Get-ChildItem -Path . -Filter *.zip -File -Force | Measure-Object -Sum Length).Sum"` ) do set "ZIP_BYTES=%%Z"
+for /f "usebackq delims=" %%Z in (`%FV_PS% -NoProfile -Command "(Get-ChildItem -Path . -Filter *.zip -File -Force | Measure-Object -Sum Length).Sum"` ) do set "ZIP_BYTES=%%Z"
 
 if not defined ZIP_BYTES set "ZIP_BYTES=0"
 
-for /f "usebackq delims=" %%G in (`powershell -NoProfile -Command "$m=[double](%MODELS_BYTES% + %ZIP_BYTES%); [math]::Round($m/1GB,1)"`) do set "PRESENT_MODELS_GB=%%G"
+for /f "usebackq delims=" %%G in (`%FV_PS% -NoProfile -Command "$m=[double](%MODELS_BYTES% + %ZIP_BYTES%); [math]::Round($m/1GB,1)"`) do set "PRESENT_MODELS_GB=%%G"
 
 set "EST_MODELS_GB="
 
@@ -1308,7 +1313,7 @@ if "%PRESENT_MODELS_GB%"=="0" (
 
 )
 
-for /f "usebackq delims=" %%R in (`powershell -NoProfile -Command "[math]::Round([double](%BASE_REQ_GB% + %EST_MODELS_GB%),1)"`) do set "REQ_GB=%%R"
+for /f "usebackq delims=" %%R in (`%FV_PS% -NoProfile -Command "[math]::Round([double](%BASE_REQ_GB% + %EST_MODELS_GB%),1)"`) do set "REQ_GB=%%R"
 
 echo Estimated required: ~!REQ_GB! GiB  ^(Base app+venv ~!BASE_REQ_GB! GiB  + Models/Zips ~!EST_MODELS_GB! GiB^)
 
@@ -1316,11 +1321,11 @@ rem Warning if not enough
 
 set "NEED_WARN="
 
-for /f "usebackq delims=" %%C in (`powershell -NoProfile -Command "if([double]%FREE_GB% -lt [double]%REQ_GB%){'WARN'}"` ) do set "NEED_WARN=%%C"
+for /f "usebackq delims=" %%C in (`%FV_PS% -NoProfile -Command "if([double]%FREE_GB% -lt [double]%REQ_GB%){'WARN'}"` ) do set "NEED_WARN=%%C"
 
 if defined NEED_WARN (
 
-  powershell -NoProfile -Command "Write-Host 'WARNING: Free space (!FREE_GB! GiB) is less than estimated required (!REQ_GB! GiB).' -ForegroundColor Yellow" 2>nul
+  %FV_PS% -NoProfile -Command "Write-Host 'WARNING: Free space (!FREE_GB! GiB) is less than estimated required (!REQ_GB! GiB).' -ForegroundColor Yellow" 2>nul
 
   echo WARNING: Free space (!FREE_GB! GiB) is less than estimated required (!REQ_GB! GiB).
 
@@ -1332,7 +1337,7 @@ rem --- Recommendation ---
 
 set "RECO=Core install (option 2)"
 
-for /f "usebackq delims=" %%K in (`powershell -NoProfile -Command "$v='%GPU_VRAM_GB%'; if($v -and [double]$v -ge 4){'OK'}"` ) do set "VRAM_OK=%%K"
+for /f "usebackq delims=" %%K in (`%FV_PS% -NoProfile -Command "$v='%GPU_VRAM_GB%'; if($v -and [double]$v -ge 4){'OK'}"` ) do set "VRAM_OK=%%K"
 
 if /I "%CUDA_CAPABLE%"=="YES" if "%VRAM_OK%"=="OK" set "RECO=GPU install (option 3)"
 
