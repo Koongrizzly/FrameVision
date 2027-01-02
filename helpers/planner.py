@@ -2297,6 +2297,191 @@ def _krea2_pick_vae() -> str:
     return ranked[0][1]
 
 
+def _ideogram46_planner_settings():
+    """Use the same installed checkpoints and validation as the Ideogram tab."""
+    try:
+        from helpers.ideogram46 import QUANTS, valid
+    except ImportError:
+        try:
+            from ideogram46 import QUANTS, valid
+        except ImportError:
+            return None
+    root = _root()
+    folder = root / "models" / "ideogram4_gguf"
+    settings = _planner_finish_read("ideogram46.json")
+    exe = root / "presets" / "bin" / "sd-cli.exe"
+    llm = folder / "qwen3-vl-8b-instruct-q4_k_m.gguf"
+    vae = folder / "flux2-vae.safetensors"
+    order = [settings.get("quant", "Q4_K_M"), *QUANTS]
+    model = next((folder / QUANTS[q][0] for q in order
+                  if q in QUANTS and valid(folder / QUANTS[q][0], QUANTS[q][1], True)), None)
+    if not (exe.is_file() and model and valid(llm, 1024**3, True)
+            and valid(vae, 50 * 1024 * 1024)):
+        return None
+    try:
+        steps = max(1, min(100, int(settings.get("steps", 12))))
+    except (ValueError, TypeError):
+        steps = 12
+    try:
+        cfg = max(1.0, min(20.0, float(settings.get("cfg", 1.0))))
+    except (ValueError, TypeError):
+        cfg = 1.0
+    return dict(exe=exe, model=model, llm=llm, vae=vae, steps=steps, cfg=cfg,
+                offload=bool(settings.get("offload", False)))
+
+
+def _ideogram46_runtime_ready():
+    return _ideogram46_planner_settings() is not None
+
+
+def _planner_image_command(cmd, cwd, log_func, stop_check, env=None):
+    """Run within the existing Planner job; poll cancellation even during silent loads."""
+    import threading
+    lines = queue.Queue()
+    if stop_check and stop_check():
+        raise RuntimeError("Cancelled by user.")
+    proc = subprocess.Popen(cmd, cwd=str(cwd), env=env, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+                            errors="replace", bufsize=1)
+    def read_lines():
+        try:
+            for line in proc.stdout:
+                lines.put(line.rstrip())
+        finally:
+            lines.put(None)
+    reader = threading.Thread(target=read_lines, daemon=True)
+    reader.start()
+    try:
+        while True:
+            if stop_check and stop_check():
+                raise RuntimeError("Cancelled by user.")
+            try:
+                line = lines.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            if line is None:
+                break
+            if line and log_func:
+                log_func(line)
+        while proc.poll() is None:
+            if stop_check and stop_check():
+                raise RuntimeError("Cancelled by user.")
+            time.sleep(0.1)
+        if proc.returncode:
+            raise RuntimeError(f"Image generation failed (exit code {proc.returncode}). See Planner log.")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        reader.join(timeout=2)
+        if proc.stdout:
+            proc.stdout.close()
+
+
+def _planner_image_seed(job):
+    seed = int(job.get("seed", -1) if job.get("seed") is not None else -1)
+    return random.randrange(2**31) if seed < 0 else seed
+
+
+def _run_planner_new_image(*, t2i_job, images_dir, sid, aspect_mode="landscape",
+                           log_func=None, stop_check=None):
+    """Ideogram and H3 Image use their existing portable runtime, not a nested queue."""
+    root = _root()
+    engine = t2i_job["engine"]
+    out = Path(t2i_job.get("planner_refsheet_output") or Path(images_dir) / f"{sid}.png")
+    if "{" in str(out) or "}" in str(out):
+        out = Path(images_dir) / f"{sid}.png"
+    out = out.resolve()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    refs = list(t2i_job.get("ref_images") or []) if t2i_job.get("ref_strategy") == "ideogram46_ref_edit" else []
+    if t2i_job.get("ref_strategy") == "ideogram46_ref_edit" and not refs:
+        raise RuntimeError("Ideogram 4.6 Edit requires reference images.")
+    if any(not Path(r).is_file() for r in refs):
+        raise RuntimeError("Ideogram 4.6 Edit: a reference image is missing.")
+    seed = _planner_image_seed(t2i_job)
+    width, height = (int(t2i_job.get(k) or v) for k, v in (("width", 1344), ("height", 768)))
+    prompt = str(t2i_job.get("prompt") or "")
+    with tempfile.TemporaryDirectory(prefix="planner_image_", dir=str(out.parent)) as tmp:
+        tmp = Path(tmp)
+        if engine == "ideogram46":
+            cfg = _ideogram46_planner_settings()
+            if not cfg:
+                raise RuntimeError("Ideogram 4.6 is not installed or is incomplete. Use Verify Install in its Settings tab.")
+            image = tmp / "result.png"
+            cmd = [str(cfg["exe"]), "--diffusion-model", str(cfg["model"]),
+                   "--llm", str(cfg["llm"]), "--vae", str(cfg["vae"]),
+                   "-p", prompt, "-W", str(width), "-H", str(height),
+                   "--steps", str(cfg["steps"]), "--cfg-scale", str(cfg["cfg"]),
+                   "-s", str(seed), "-o", str(image)]
+            for ref in refs:
+                cmd.extend(["-r", str(Path(ref).resolve())])
+            if cfg["offload"]:
+                cmd.append("--clip-on-cpu")
+            if log_func:
+                log_func(f"[Ideogram 4.6] {cfg['model'].name}; {width}x{height}; refs={len(refs)}")
+            _planner_image_command(cmd, cfg["exe"].parent, log_func, stop_check)
+        elif engine == "h3_image":
+            try:
+                from runtime.h3_image.engine import installed_models
+            except ImportError as exc:
+                raise RuntimeError("MiniMax H3 Image runtime is not installed. Install MiniMax H3 Image first.") from exc
+            cfg = _planner_finish_read("h3_image_settings.json")
+            installed = installed_models()
+            models = {}
+            for key in ("diffusion", "encoder", "vae"):
+                desired = str(cfg.get(key) or "")
+                choices = [str(x) for x in installed.get(key, []) if Path(x).is_file()]
+                if desired and Path(desired).is_file():
+                    models[key] = str(Path(desired).resolve())
+                elif desired:
+                    match = next((x for x in choices if Path(x).name == Path(desired).name), None)
+                    if match:
+                        models[key] = match
+                elif choices:
+                    models[key] = choices[0]
+                if key not in models:
+                    raise RuntimeError(f"MiniMax H3 Image: install/select a valid {key} checkpoint in its Settings tab.")
+            py = root / ".venv" / "Scripts" / "python.exe"
+            backend_py = root / "environments" / "h3_image_comfy" / "Scripts" / "python.exe"
+            backend_main = root / "models" / "minimax_h3_image" / "comfyui_backend" / "main.py"
+            helper = root / "runtime" / "h3_image" / "framevision_queue.py"
+            if not all(x.is_file() for x in (py, backend_py, backend_main, helper)):
+                raise RuntimeError("MiniMax H3 Image environment is incomplete. Install MiniMax H3 Image first.")
+            request = dict(mode="Generate", prompt=prompt, width=width, height=height,
+                           seed=seed, steps=int(cfg.get("steps", 6)), references=[],
+                           output_dir=str(tmp), filename_prefix="H3_Image",
+                           lowvram=bool(cfg.get("lowvram", True)),
+                           smart_framing=bool(cfg.get("smart_framing", True)),
+                           backend_python=str(backend_py), backend_main=str(backend_main),
+                           backend_url="http://127.0.0.1:8197", models=models,
+                           enhanced_details=bool(cfg.get("enhanced_details", False)),
+                           detail_influence=float(cfg.get("detail_influence", 0.25)))
+            request_file = tmp / "request.json"
+            request_file.write_text(json.dumps(request, ensure_ascii=False), encoding="utf-8")
+            env = dict(os.environ, PYTHONNOUSERSITE="1", PYTHONUTF8="1", PYTHONUNBUFFERED="1",
+                       HF_HOME=str(root / "models" / "minimax_h3_image" / "hf_cache"),
+                       TORCH_HOME=str(root / "models" / "minimax_h3_image" / "torch_cache"),
+                       TEMP=str(root / "temp"), TMP=str(root / "temp"))
+            (root / "temp").mkdir(parents=True, exist_ok=True)
+            if log_func:
+                log_func(f"[MiniMax H3 Image] {width}x{height}; steps={request['steps']}")
+            _planner_image_command([str(py), "-u", "-m", "runtime.h3_image.framevision_queue",
+                                    "--queue-request", str(request_file), "--root", str(root)],
+                                   root, log_func, stop_check, env=env)
+            outputs = sorted(tmp.rglob("*.png"), key=lambda x: x.stat().st_mtime, reverse=True)
+            if not outputs:
+                raise RuntimeError("MiniMax H3 Image returned no PNG.")
+            image = outputs[0]
+        else:
+            raise RuntimeError(f"Unsupported Planner image engine: {engine}")
+        if not image.is_file() or image.stat().st_size < 1024:
+            raise RuntimeError(f"{engine} returned no valid image.")
+        # Do not destroy a previous good image if rendering failed.
+        os.replace(str(image), str(out))
+    return dict(ok=True, files=[str(out)], out_file=str(out), backend=engine,
+                refs_used=refs, actual_image_model_reference_paths_passed=refs)
+
+
 def _krea2_runtime_ready() -> bool:
     cfg = _krea2_effective_settings()
     return bool(cfg.get('sdcli') and cfg.get('model') and cfg.get('llm') and cfg.get('vae'))
@@ -13056,6 +13241,13 @@ class PipelineWorker(QThread):
             if rs == "hidream_ref_edit" and bool(hidream_ref_edit_refs):
                 use_hidream_ref_edit = True
 
+        _ideogram_strategy = str(rec.get("ref_strategy") or self.job.encoding.get("ref_strategy") or "").strip().lower()
+        use_ideogram_ref_edit = (_ideogram_strategy == "ideogram46_ref_edit")
+        ideogram_refs = list(hidream_ref_edit_refs) if use_ideogram_ref_edit else []
+        if use_ideogram_ref_edit:
+            copied = ((manifest.get("project") or {}).get("references") or {}).get("copied_files") or []
+            if not ideogram_refs or not all(os.path.isfile(x) for x in ideogram_refs):
+                ideogram_refs = [str(x) for x in copied] or ideogram_refs
         def _pick_zimage_gguf_for_quality() -> str:
             """Pick a Z-image diffusion GGUF from models/Z-Image-Turbo GGUF based on Generation quality.
             - Low:    pick the lowest quant available (lowest Q number)
@@ -13174,6 +13366,10 @@ class PipelineWorker(QThread):
         _sel = (image_model_sel or '').lower().strip()
         if _sel.startswith("auto"):
             _eng = "krea2" if _krea2_runtime_ready() else "zimage_gguf"
+        elif "ideogram" in _sel:
+            _eng = "ideogram46"
+        elif "minimax" in _sel and "image" in _sel:
+            _eng = "h3_image"
         elif "z-image" in _sel and "low" in _sel:
             _eng = "zimage_gguf"
         elif "z-image" in _sel:
@@ -13195,7 +13391,11 @@ class PipelineWorker(QThread):
         if not _eng:
             _eng = "krea2" if _krea2_runtime_ready() else "zimage_gguf"
         # Reference-edit workflows can override the normal image model during review.
-        if bool(use_hidream_ref_edit):
+        if use_ideogram_ref_edit:
+            _eng = "ideogram46"
+            t2i_job["ref_images"] = ideogram_refs
+            t2i_job["ref_strategy"] = "ideogram46_ref_edit"
+        elif bool(use_hidream_ref_edit):
             _eng = "hidream"
             t2i_job["engine"] = "hidream"
             t2i_job["ref_images"] = list(hidream_ref_edit_refs)
@@ -13208,7 +13408,12 @@ class PipelineWorker(QThread):
 
         t2i_job["engine"] = _eng
 
-        if "qwen" in _eng:
+        if _eng in ("ideogram46", "h3_image"):
+            ww, hh = _apply_aspect_to_size(1344, 768, aspect_mode)
+            t2i_job.update(width=int(ww), height=int(hh))
+            if not use_ideogram_ref_edit:
+                t2i_job.pop("ref_strategy", None)
+        elif "qwen" in _eng:
             bw, bh = 1344, 768
             ww, hh = _apply_aspect_to_size(bw, bh, aspect_mode)
             t2i_job["width"] = int(ww)
@@ -13679,6 +13884,17 @@ class PipelineWorker(QThread):
                     manifest["shots"] = shots_map
                 except Exception:
                     pass
+
+            elif str(t2i_job.get("engine") or "").lower().strip() in ("ideogram46", "h3_image"):
+                res = _run_planner_new_image(t2i_job=t2i_job, images_dir=images_dir, sid=sid,
+                    aspect_mode=aspect_mode, log_func=lambda m: self.signals.log.emit(str(m)),
+                    stop_check=lambda: self._external_cancel_requested() or self._stop_requested)
+                out_file = res["out_file"]
+                rec2 = manifest.setdefault("shots", {}).setdefault(sid, {})
+                rec2["image_engine"] = res["backend"]
+                if use_ideogram_ref_edit:
+                    rec2.update(ref_strategy="ideogram46_ref_edit", refs_used=res["refs_used"],
+                                actual_image_model_reference_paths_passed=res["refs_used"])
 
             # Krea 2 regen path (sd-cli). Must NOT fall through to txt2img backend.
             elif str(t2i_job.get("engine") or '').lower().strip() == "krea2":
@@ -17489,7 +17705,7 @@ class PipelineWorker(QThread):
             except Exception:
                 _ref_strategy = ""
             _planner_use_qwen2511_refs = bool(_ref_strategy == "qwen2511_best" and bool(_ref_files))
-            _planner_use_direct_ref_edit = bool(_ref_strategy in ("qwen2511_best", "hidream_ref_edit") and bool(_ref_files))
+            _planner_use_direct_ref_edit = bool(_ref_strategy in ("qwen2511_best", "hidream_ref_edit", "ideogram46_ref_edit") and bool(_ref_files))
 
             # Character Bible gating:
             # - Auto Character Bible uses the main toggle and is NOT allowed in Own Storyline.
@@ -18670,7 +18886,7 @@ class PipelineWorker(QThread):
                 # Prefer project-copied refs for HiDream reference edit so review/recreate
                 # keeps working even if the user's original reference file moved later.
                 try:
-                    if ref_strategy == "hidream_ref_edit":
+                    if ref_strategy in ("hidream_ref_edit", "ideogram46_ref_edit"):
                         _ref_info_now = (manifest.get("project", {}) or {}).get("references") or {}
                         _copied_now = [str(x) for x in (_ref_info_now.get("copied_files") or []) if str(x or '').strip() and os.path.exists(str(x))]
                         if _copied_now:
@@ -18681,6 +18897,9 @@ class PipelineWorker(QThread):
                 use_qwen2511 = (ref_strategy == "qwen2511_best" and bool(ref_files))
                 use_flux_klein_edit = (ref_strategy == "flux_klein_edit" and bool(ref_files))
                 use_hidream_ref_edit = (ref_strategy == "hidream_ref_edit" and bool(ref_files))
+                use_ideogram_ref_edit = (ref_strategy == "ideogram46_ref_edit")
+                if use_ideogram_ref_edit:
+                    self.signals.log.emit(f"[REF] Using Ideogram 4.6 Edit (refs: {len(ref_files)}).")
                 use_fireedit = (ref_strategy == "fireedit" and bool(ref_files))
                 used_ref_files = list(ref_files[:2]) if use_qwen2511 else list(ref_files)
 
@@ -18713,7 +18932,7 @@ class PipelineWorker(QThread):
                     self.signals.log.emit(f"[REF] Using HiDream Reference Edit for images (refs: {len(used_ref_files)}).")
                 if use_fireedit:
                     self.signals.log.emit(f"[REF] Using FireRed Edit for images (refs: {len(used_ref_files)}).")
-                if use_qwen2511 or use_hidream_ref_edit:
+                if use_qwen2511 or use_hidream_ref_edit or use_ideogram_ref_edit:
                     bible = []  # Direct reference edit must use storyline/shot prompts only (no Character Bible lock).
                 image_records: List[Dict[str, Any]] = []
                 total = len(shots)
@@ -19646,6 +19865,10 @@ class PipelineWorker(QThread):
                     if _sel.startswith("auto"):
                         # Auto now explicitly prefers Krea 2 when it is installed.
                         _eng = "krea2" if _krea2_runtime_ready() else "zimage_gguf"
+                    elif "ideogram" in _sel:
+                        _eng = "ideogram46"
+                    elif "minimax" in _sel and "image" in _sel:
+                        _eng = "h3_image"
                     elif "z-image" in _sel and "low" in _sel:
                         _eng = "zimage_gguf"
                     elif "z-image" in _sel:
@@ -19676,6 +19899,8 @@ class PipelineWorker(QThread):
                             _eng = "fireedit"
                         elif bool(use_flux_klein_edit):
                             _eng = "flux_klein_edit"
+                        elif use_ideogram_ref_edit:
+                            _eng = "ideogram46"
                         elif bool(use_hidream_ref_edit):
                             _eng = "hidream"
                     except Exception:
@@ -19695,6 +19920,13 @@ class PipelineWorker(QThread):
                         ww, hh = _apply_aspect_to_size(bw, bh, aspect_mode)
                         t2i_job["width"] = int(ww)
                         t2i_job["height"] = int(hh)
+                    elif _eng in ("ideogram46", "h3_image"):
+                        ww, hh = _apply_aspect_to_size(1344, 768, aspect_mode)
+                        t2i_job.update(width=int(ww), height=int(hh))
+                        if use_ideogram_ref_edit:
+                            t2i_job.update(ref_images=list(used_ref_files), ref_strategy="ideogram46_ref_edit")
+                        else:
+                            t2i_job.pop("ref_strategy", None)
                     elif "qwen" in _eng:
                         # Locked-in for Qwen 2512 (Turbo LoRA friendly): Euler, 9 steps, CFG 2.5, 1344x768
                         bw, bh = 1344, 768
@@ -20290,6 +20522,15 @@ class PipelineWorker(QThread):
                                     os.remove(out_path)
                             except Exception:
                                 pass
+                        elif _eng_now in ("ideogram46", "h3_image"):
+                            res = _run_planner_new_image(t2i_job=t2i_job, images_dir=images_dir, sid=sid,
+                                aspect_mode=aspect_mode, log_func=lambda m: self.signals.log.emit(str(m)),
+                                stop_check=lambda: self._external_cancel_requested() or self._stop_requested)
+                            rec = manifest.setdefault("shots", {}).setdefault(sid, {})
+                            rec["image_engine"] = res["backend"]
+                            if use_ideogram_ref_edit:
+                                rec.update(ref_strategy="ideogram46_ref_edit", refs_used=res["refs_used"],
+                                           actual_image_model_reference_paths_passed=res["refs_used"])
                         elif _eng_now == "krea2":
                             res = _run_krea2_planner_image(
                                 t2i_job=t2i_job,
@@ -21383,11 +21624,13 @@ class PipelineWorker(QThread):
                     self.signals.log.emit("[minimax-refsheet] MiniMax refs were supplied by the user; skipping auto ref-sheet creation and using only the provided refs")
                     return
 
-                if not _krea2_runtime_ready():
-                    raise RuntimeError(
-                        "Create ref sheet(s) is enabled, but Krea 2 is not ready. "
-                        "Install/configure Krea 2 first or turn this Planner option off."
-                    )
+                sheet_engine = "ideogram46" if _ideogram46_runtime_ready() else "krea2"
+                sheet_model = "Ideogram 4.6" if sheet_engine == "ideogram46" else "Krea 2"
+                if sheet_engine == "krea2":
+                    if not _krea2_runtime_ready():
+                        raise RuntimeError("Create ref sheet(s) needs Ideogram 4.6 or Krea 2 installed.")
+                    self.signals.log.emit("[minimax-refsheet] Ideogram 4.6 not installed; using Krea 2 fallback.")
+                sheet_runner = _run_planner_new_image if sheet_engine == "ideogram46" else _run_krea2_planner_image
 
                 bible = project.get("character_bible") if isinstance(project.get("character_bible"), list) else []
                 bible = [x for x in bible if isinstance(x, dict)]
@@ -21639,16 +21882,17 @@ class PipelineWorker(QThread):
                             "This is one reference sheet of one individual, not three different characters, no extra people, no crowd, no duplicated subject."
                         )
                         self.signals.stage.emit(f"Create ref sheet(s) — {name} ({ci}/{len(candidates)})")
-                        self.signals.log.emit(f"[minimax-refsheet] FORCED recurring subject -> creating Krea 2 sheet for {name}; source={c.get('_source') or 'bible'}; clips={','.join(c.get('_clip_ids') or [])}")
-                        res = _run_krea2_planner_image(
+                        self.signals.log.emit(f"[minimax-refsheet] FORCED recurring subject -> creating {sheet_model} sheet for {name}; source={c.get('_source') or 'bible'}; clips={','.join(c.get('_clip_ids') or [])}")
+                        res = sheet_runner(
                             t2i_job={
-                                "engine": "krea2",
+                                "engine": sheet_engine,
                                 "prompt": prompt,
                                 "negative_prompt": "multiple different characters, identity mismatch, different face, different outfit, cropped body, extra limbs, extra subject, crowd",
                                 "width": 1376,
                                 "height": 768,
                                 "seed": -1,
                                 "out_file": out_file,
+                                "planner_refsheet_output": out_file,
                             },
                             images_dir=refs_dir,
                             sid=f"refsheet_{slug}",
@@ -21668,6 +21912,7 @@ class PipelineWorker(QThread):
                         "subject_number": int(subject_num),
                         "clip_ids": list(c.get("_clip_ids") or []),
                         "fingerprint": desc_fp,
+                        "image_engine": (old.get("image_engine") or "krea2") if reuse else sheet_engine,
                         "description": desc,
                     })
                     try:
@@ -30274,7 +30519,7 @@ class PlannerPane(QWidget):
         self.chk_create_ref_sheets = QCheckBox("Create ref sheet(s)")
         self.chk_create_ref_sheets.setToolTip(
             "MiniMax H3 only. After the image-to-video prompts are ready, detect recurring/important "
-            "characters or creatures from the Planner Character Bible, create one Krea 2 reference sheet "
+            "characters or creatures from the Planner Character Bible, create one Ideogram 4.6 reference sheet (Krea 2 fallback if not installed) "
             "per subject (full front + 3/4 full + close-up), then bind only the relevant sheets to each MiniMax clip. "
             "If MiniMax refs were already added by the user, auto sheet creation is skipped and only those provided refs are used."
         )
@@ -30713,6 +30958,8 @@ These prompts override the normal reused Own Storymode prompts for the video sta
             "Flux Klein 9B (little higher quality).",
             "HiDream Studio",
             "Lens",
+            "Ideogram 4.6",
+            "MiniMax H3 Image",
             "More (Maybe later)",
         ])
         # Default text-to-image engine: Auto (Krea 2)
@@ -31564,7 +31811,7 @@ These prompts override the normal reused Own Storymode prompts for the video sta
             timing += f"  ·  up to {length:g}s per clip  ·  " + ("" if e.get("q4_story") else "~") + f"{count} clips"
         row("Target",timing)
         row("Render",f"{w} × {h}  ·  {profile.get('fps','?')} fps  ·  {job.resolution_preset}")
-        row("Image model",("Krea 2 reference sheets" if e.get("create_ref_sheets_enabled") else "No separate still generation") if mm else e.get("image_model") or "Automatic")
+        row("Image model",("Ideogram 4.6 reference sheets (Krea 2 fallback)" if e.get("create_ref_sheets_enabled") else "No separate still generation") if mm else e.get("image_model") or "Automatic")
         if own:
             row("Prompts",f"Your storyline  ·  {len(prompts)} prompts" + (f"  ·  {len(split)} video prompts" if split else ""))
             row("Planning", "MiniMax video prompt list" if mm and video_lane else "Your prompts replace automatic planning")
@@ -34555,7 +34802,7 @@ These prompts override the normal reused Own Storymode prompts for the video sta
             pass
 
     def _on_toggle_create_ref_sheets(self, on: bool) -> None:
-        """Persist the MiniMax H3 automatic Krea 2 reference-sheet toggle."""
+        """Persist the MiniMax H3 automatic reference-sheet toggle."""
         try:
             s = _load_planner_settings()
             s["create_ref_sheets_enabled"] = bool(on)
@@ -36335,6 +36582,7 @@ These prompts override the normal reused Own Storymode prompts for the video sta
             "qwen2511_best": ("Using Qwen Edit for reference image creation", "__QWEN2511_REF_LOCK__"),
             "flux_klein_edit": ("Using Flux Klein Edit for reference image creation", "__FLUX_KLEIN_EDIT_REF_LOCK__"),
             "hidream_ref_edit": ("Using HiDream Edit for reference image creation", "__HIDREAM_REF_EDIT_LOCK__"),
+            "ideogram46_ref_edit": ("Using Ideogram 4.6 Edit for reference image creation", "__IDEOGRAM46_REF_EDIT_LOCK__"),
             "fireedit": ("Using FireRed Edit for reference image creation", "__FIRERED_EDIT_REF_LOCK__"),
         }
         lock = bool(has_refs and strat in hint_map)
@@ -36491,7 +36739,7 @@ These prompts override the normal reused Own Storymode prompts for the video sta
             dlg = QDialog(self)
             dlg.setWindowTitle("Reference images")
             dlg.setModal(True)
-            dlg.resize(720, 420)
+            dlg.resize(760, min(650, max(300, self.screen().availableGeometry().height() - 100)))
             root = QVBoxLayout(dlg)
             root.setContentsMargins(18, 18, 18, 18)
             root.setSpacing(10)
@@ -36501,10 +36749,18 @@ These prompts override the normal reused Own Storymode prompts for the video sta
             title.setStyleSheet("font-size: 16px; font-weight: 700;")
             root.addWidget(title)
 
-            info = QLabel("Best quality/speed default for reference images")
+            info = QLabel("Recommended: Ideogram 4.6 Edit")
             info.setWordWrap(True)
             info.setStyleSheet("color: #93c5fd; font-weight: 600; padding: 2px 0 6px 0;")
             root.addWidget(info)
+            scroll = QScrollArea(dlg)
+            scroll.setWidgetResizable(True)
+            choices = QWidget(scroll)
+            choice_layout = QVBoxLayout(choices)
+            choice_layout.setContentsMargins(0, 0, 0, 0)
+            choice_layout.setSpacing(10)
+            scroll.setWidget(choices)
+            root.addWidget(scroll)
 
             def add_choice(label: str, detail: str, value: str, primary: bool = False) -> QPushButton:
                 btn = QPushButton(label + (f"\n{detail}" if detail else ""))
@@ -36520,14 +36776,17 @@ These prompts override the normal reused Own Storymode prompts for the video sta
                     result = value
                     dlg.accept()
                 btn.clicked.connect(_choose)
-                root.addWidget(btn)
+                choice_layout.addWidget(btn)
                 return btn
 
             add_choice("A) Qwen3-VL Describe", "Fast prompt guidance; uses references to guide the story prompts.", "qwen3vl_describe")
             add_choice("B) Qwen Edit 2511", "Best attempt consistency; max 2 refs; slower; 16GB+ VRAM recommended.", "qwen2511_best")
             add_choice("C) Flux Klein Edit", "Fast reference consistency; less precise than Qwen 2511 but much faster; 12–16GB VRAM.", "flux_klein_edit")
-            add_choice("D) HiDream Edit", "Best quality/speed default for reference images; uses installed HiDream model + HiDream reference args.", "hidream_ref_edit", primary=True)
+            add_choice("D) HiDream Edit", "Uses installed HiDream model and reference images.", "hidream_ref_edit")
             add_choice("E) FireRed Edit 1.1", "Uses FireRed saved paths + settings JSON for model wiring.", "fireedit")
+            default_btn = add_choice("F) Ideogram 4.6 Edit", "Recommended for reference image creation; uses installed Ideogram model.", "ideogram46_ref_edit", primary=True)
+            default_btn.setDefault(True)
+            default_btn.setFocus()
             add_choice("Cancel / lightweight reuse", "Qwen-VL look & reuse obvious objects only.", "qwenvl_reuse")
 
             dlg.exec()
@@ -36540,8 +36799,9 @@ These prompts override the normal reused Own Storymode prompts for the video sta
                 'A) Qwen3-VL Describe → fast prompt guidance\n'
                 'B) Qwen Edit 2511 → best attempt consistency; max 2 refs; slower\n'
                 'C) Flux Klein Edit → fast reference consistency\n'
-                'D) HiDream Edit → best quality/speed default for reference images\n'
+                'D) HiDream Edit → uses installed HiDream model\n'
                 'E) FireRed Edit 1.1 → FireRed saved settings\n'
+                'F) Ideogram 4.6 Edit → recommended default\n'
                 'Cancel → lightweight reuse\n'
             )
             btn_a = msg.addButton('A) Qwen3-VL Describe', QMessageBox.AcceptRole)
@@ -36549,8 +36809,9 @@ These prompts override the normal reused Own Storymode prompts for the video sta
             btn_fx = msg.addButton('C) Flux Klein Edit', QMessageBox.AcceptRole)
             btn_hd = msg.addButton('D) HiDream Edit', QMessageBox.AcceptRole)
             btn_fr = msg.addButton('E) FireRed Edit 1.1', QMessageBox.AcceptRole)
+            btn_id = msg.addButton('F) Ideogram 4.6 Edit', QMessageBox.AcceptRole)
             btn_c = msg.addButton('Cancel (lightweight reuse)', QMessageBox.RejectRole)
-            msg.setDefaultButton(btn_hd)
+            msg.setDefaultButton(btn_id)
             msg.exec()
             clicked = msg.clickedButton()
             if clicked == btn_a:
@@ -36563,6 +36824,8 @@ These prompts override the normal reused Own Storymode prompts for the video sta
                 result = 'hidream_ref_edit'
             elif clicked == btn_fr:
                 result = 'fireedit'
+            elif clicked == btn_id:
+                result = 'ideogram46_ref_edit'
             else:
                 result = 'qwenvl_reuse'
 
@@ -36639,8 +36902,8 @@ These prompts override the normal reused Own Storymode prompts for the video sta
             self._ref_multi_angle_lora = ''
             self._ref_qwen2511_high_quality = False
 
-        elif result == 'hidream_ref_edit':
-            self._ref_strategy = 'hidream_ref_edit'
+        elif result in ('hidream_ref_edit', 'ideogram46_ref_edit'):
+            self._ref_strategy = result
             self._ref_multi_angle_lora = ''
             self._ref_qwen2511_high_quality = False
 

@@ -5266,12 +5266,12 @@ class SettingsDialog(QtWidgets.QDialog):
             <p>Attach one or more reference images when applicable. Example: <i>edit this image at 1080p: replace the background with a winter forest</i>. You can specify Flux Klein, HiDream or MiniMax H3 Image to override the automatic choice.</p>
 
             <h3>Upscale image / upscale video</h3>
-            <p>SeedVR2 7B through Tela is the image default. RelayVSR is the video default; request SeedVR2 explicitly to use it for video. Choose x2, x3 or x4.</p>
+            <p><b>RelayVSR</b> is recommended for fast upscaling (video only) and is the default for videos. SeedVR2 7B through Tela is the default for images.</p>
 
-            <p>RelayVSR uses the native x4 INT8 checkpoint for video; x2 and x3 are delivered at the requested smaller output scale. SeedVR2 uses the native Tela 7B checkpoint for images, and can be requested for video. Attach a source first, or provide it when the wizard asks.</p>
+            <p>RelayVSR uses the x4 INT8 checkpoint for all output sizes. Choose x1 to keep the original dimensions, or x2, x3 or x4 to enlarge. SeedVR2 supports x2, x3 and x4. Attach a file first or when prompted.</p>
             <ul>
                 <li><i>Upscale image x2</i> — SeedVR2 7B.</li>
-                <li><i>Upscale video x3</i> — RelayVSR.</li>
+                <li><i>RelayVSR x3</i> — fast video upscaling.</li>
                 <li><i>Upscale video with SeedVR2 x2</i> — explicitly use Tela SeedVR2 instead.</li>
             </ul>
 
@@ -12585,6 +12585,9 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         return self._wizard_first_line_has_prefix(text, ["create music","create a song","create song","generate music","make music","make a song"])
 
     def _is_seedvr2_upscale_start_command(self, text: str) -> bool:
+        if re.match(r"^(?:please\s+)?(?:use\s+)?(?:(?:tela\s+)?seed\s*vr\s*2|relay\s*vsr)(?:$|\s+(?:to\s+)?(?:upscale\b|[x×][1234]\b|[1234][x×]\b))", text, re.I):
+            return True
+        text = re.sub(r"^please\s+", "", text, flags=re.I)
         return self._wizard_first_line_has_prefix(text, ["upscale image", "upscale video","upscale this image","upscale this video","upscale"])
 
     # ----------------------------- wizard undo trigger words -----------------------------
@@ -12657,18 +12660,6 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
             return "Optional title for the track? Type `default` to skip."
         return "Restored the previous Ace-Step music step."
 
-    def _seedvr2_question_for_state(self, state: Dict[str, Any]) -> str:
-        stage = str((state or {}).get("stage") or "")
-        source_kind = str((state or {}).get("source_kind") or "image")
-        if stage == "choose_model":
-            families = list((state or {}).get("families") or [])
-            opts = ", ".join(families) if families else "3B"
-            return f"Please choose one of these SeedVR2 model groups: {opts}."
-        if stage == "choose_resolution":
-            allowed = [720, 1080, 1440] if source_kind == "video" else self._seedvr2_config().get("resolutions", [1080, 1440, 2160])
-            return f"Choose the target resolution: {', '.join(str(x) + 'p' for x in allowed)}."
-        return "Restored the previous SeedVR2 upscale step."
-
     def _undo_ace15_music_state(self, state: Dict[str, Any]) -> bool:
         stack = state.get("_undo_stack") if isinstance(state.get("_undo_stack"), list) else []
         if not stack:
@@ -12680,21 +12671,6 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         self._append_framevision_assistant_reply("Undone one step.\n\n" + self._ace15_question_for_state(prev))
         try:
             self._set_status("Waiting for Ace-Step music details", "ready")
-        except Exception:
-            pass
-        return True
-
-    def _undo_seedvr2_state(self, state: Dict[str, Any]) -> bool:
-        stack = state.get("_undo_stack") if isinstance(state.get("_undo_stack"), list) else []
-        if not stack:
-            self._append_framevision_assistant_reply("Nothing to undo in this upscale wizard yet. Type `cancel` to stop it.")
-            return True
-        prev = dict(stack.pop() or {})
-        prev["_undo_stack"] = stack
-        self._pending_seedvr2_request = prev
-        self._append_framevision_assistant_reply("Undone one step.\n\n" + self._seedvr2_question_for_state(prev))
-        try:
-            self._set_status("Waiting for SeedVR2 details", "ready")
         except Exception:
             pass
         return True
@@ -12976,32 +12952,6 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
             except Exception:
                 pass
         return out
-
-    def _looks_like_seedvr2_upscale_request(self, text: str, attachments: Optional[List[Dict[str, Any]]]) -> bool:
-        low = str(text or "").strip().lower()
-        if not low:
-            return False
-        if not self._is_seedvr2_upscale_start_command(text):
-            return False
-        if not self._media_attachment_paths_for_seedvr2(attachments):
-            return False
-        return bool(re.search(r"\b(upscale|upscaler|seed\s*vr\s*2|seedvr2|enlarge|increase\s+resolution)\b", low, flags=re.IGNORECASE))
-
-    def _seedvr2_requested_family_from_text(self, text: str, families: List[str]) -> str:
-        low = str(text or "").strip().lower()
-        fams = list(families or [])
-        for fam in fams:
-            n = fam.lower()
-            if n in low or n.replace("b", " billion") in low:
-                return fam
-        if any(tok in low for tok in ("lighter", "less vram", "low vram", "fast", "faster", "small")):
-            ranked = [fam for fam in self._seedvr2_config().get("model_families_order", ["3B", "7B", "9B"]) if fam in fams]
-            return ranked[0] if ranked else ""
-        if any(tok in low for tok in ("best", "quality", "heavy", "heavier", "large", "bigger", "big")):
-            ranked = [fam for fam in self._seedvr2_config().get("model_families_order", ["3B", "7B", "9B"]) if fam in fams]
-            return ranked[-1] if ranked else ""
-        return ""
-
 
     def _set_stop_talking_visible(self, visible: bool) -> None:
         try:
@@ -15136,6 +15086,29 @@ else:
             self._set_status("Queue job running — sending is disabled until the job is finished", "loading")
             return
 
+        # Handle explicit upscales before model discovery or autonomous planning.
+        if (self._agent_triggers_enabled() or self._awareness_enabled) and (
+            self._pending_seedvr2_request is not None or self._is_seedvr2_upscale_start_command(text)
+        ):
+            if not self._apply_send_button_guard():
+                return
+            sources = self._media_attachment_paths_for_seedvr2(attachments)
+            if len(sources) > 1:
+                self._set_status("Attach one image or video per upscale.", "error")
+                return
+            if not self._append_user_message_to_current_session(text, attachments):
+                return
+            if self._pending_seedvr2_request is not None:
+                self._handle_pending_seedvr2_message(text, attachments)
+            elif sources:
+                self._start_seedvr2_upscale_flow(sources[0], requested_text=text)
+            else:
+                self._set_pending_seedvr2_state(dict(stage="choose_source", request=text))
+                self._append_framevision_assistant_reply(
+                    "RelayVSR is recommended for fast upscaling (video only). Attach a video."
+                    if re.search(r"relay\s*vsr", text, re.I) else "Attach the image or video you want to upscale.")
+            return
+
         if self._awareness_enabled:
             self._send_awareness(text, attachments)
             return
@@ -15221,29 +15194,6 @@ else:
             if not s:
                 return
             self._start_ace15_music_flow(requested_text=text)
-            return
-
-        if self._agent_triggers_enabled() and getattr(self, "_pending_seedvr2_request", None) is not None and (text or attachments):
-            s = self._append_user_message_to_current_session(text, attachments)
-            if not s:
-                return
-            if self._handle_pending_seedvr2_message(text,attachments):
-                return
-
-        if self._agent_triggers_enabled() and self._looks_like_seedvr2_upscale_request(text, attachments):
-            s = self._append_user_message_to_current_session(text, attachments)
-            if not s:
-                return
-            src_paths = self._media_attachment_paths_for_seedvr2(attachments)
-            is_video_src = bool(src_paths and Path(src_paths[0]).suffix.lower() in {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"})
-            requested_resolution = self._seedvr2_parse_resolution_choice(text, [720, 1080, 1440] if is_video_src else None)
-            self._start_seedvr2_upscale_flow(src_paths[0], requested_text=text, requested_resolution=requested_resolution)
-            return
-
-        if self._agent_triggers_enabled() and self._is_seedvr2_upscale_start_command(text) and not self._media_attachment_paths_for_seedvr2(attachments):
-            if self._append_user_message_to_current_session(text,attachments):
-                self._set_pending_seedvr2_state(dict(stage="choose_source",request=text))
-                self._append_framevision_assistant_reply("Attach the image or video you want to upscale.")
             return
 
         # FrameVision Assistant command router.
@@ -15673,7 +15623,7 @@ else:
         menu = QtWidgets.QMenu(self)
         if is_video:
             act_continue = menu.addAction("Continue this video")
-            act_seedvr2 = menu.addAction("Upscale video")
+            act_seedvr2 = menu.addAction("Upscale video (RelayVSR — recommended for speed)")
             menu.addSeparator()
         else:
             act_continue = None
@@ -15869,42 +15819,6 @@ else:
         data = _load_json(path, {})
         return data if isinstance(data, dict) else {}
 
-    def _seedvr2_config(self) -> Dict[str, Any]:
-        reg = self._fv_assistant_registry()
-        tools = reg.get("tools") if isinstance(reg.get("tools"), dict) else {}
-        cfg = tools.get("seedvr2") if isinstance(tools.get("seedvr2"), dict) else {}
-        defaults = cfg.get("defaults") if isinstance(cfg.get("defaults"), dict) else {}
-        out = {
-            "label": str(cfg.get("label") or "SeedVR2"),
-            "folder": str(cfg.get("folder") or "models/SEEDVR2"),
-            "output_dir": str(cfg.get("output_dir") or "output/photo"),
-            "cli": str(cfg.get("cli") or "presets/extra_env/seedvr2_src/ComfyUI-SeedVR2_VideoUpscaler/inference_cli.py"),
-            "env_win": str(cfg.get("env_win") or "environments/.seedvr2/Scripts/python.exe"),
-            "env_posix": str(cfg.get("env_posix") or "environments/.seedvr2/bin/python"),
-            "runner": str(cfg.get("runner") or "helpers/seedvr2_runner.py"),
-            "resolutions": list(cfg.get("resolutions") or [1080, 1440, 2160]),
-            "model_families_order": list(cfg.get("model_families_order") or ["3B", "7B", "9B"]),
-            "model_family_labels": dict(cfg.get("model_family_labels") or {
-                "3B": "3B (good quality, lighter on VRAM)",
-                "7B": "7B (best quality, slower and VRAM heavier)",
-                "9B": "9B (detected model, slower and VRAM heavier)",
-            }),
-            "batch_size": int(defaults.get("batch_size", 2) or 2),
-            "chunk_size": int(defaults.get("chunk_size", 20) or 20),
-            "temporal_overlap": int(defaults.get("temporal_overlap", 0) or 0),
-            "prepend_frames": int(defaults.get("prepend_frames", 0) or 0),
-            "color_correction": str(defaults.get("color_correction") or "lab"),
-            "attention_mode": str(defaults.get("attention_mode") or "auto"),
-            "output_format": str(defaults.get("output_format") or "png"),
-            "video_backend": str(defaults.get("video_backend") or "ffmpeg"),
-            "open_on_success": bool(defaults.get("open_on_success", True)),
-        }
-        try:
-            out["resolutions"] = [int(x) for x in out["resolutions"] if int(x) > 0]
-        except Exception:
-            out["resolutions"] = [1080, 1440, 2160]
-        return out
-
     def _root_join(self, rel_or_abs: str) -> Path:
         p = Path(str(rel_or_abs or ""))
         if p.is_absolute():
@@ -15935,169 +15849,6 @@ else:
             self._update_header()
         except Exception:
             pass
-
-    def _seedvr2_models_dir(self) -> Path:
-        return self._root_join(str(self._seedvr2_config().get("folder") or "models/SEEDVR2"))
-
-    def _seedvr2_cli_path(self) -> Path:
-        return self._root_join(str(self._seedvr2_config().get("cli") or "presets/extra_env/seedvr2_src/ComfyUI-SeedVR2_VideoUpscaler/inference_cli.py"))
-
-    def _seedvr2_env_python(self) -> Path:
-        cfg = self._seedvr2_config()
-        if os.name == "nt":
-            return self._root_join(str(cfg.get("env_win") or "environments/.seedvr2/Scripts/python.exe"))
-        return self._root_join(str(cfg.get("env_posix") or "environments/.seedvr2/bin/python"))
-
-    def _seedvr2_runner_path(self) -> Optional[Path]:
-        candidates = []
-        try:
-            candidates.append(Path(__file__).resolve().with_name("seedvr2_runner.py"))
-        except Exception:
-            pass
-        try:
-            candidates.append(self._root_join(str(self._seedvr2_config().get("runner") or "helpers/seedvr2_runner.py")).resolve())
-        except Exception:
-            pass
-        try:
-            candidates.append((Path(self.fv_root) / "helpers" / "seedvr2_runner.py").resolve())
-        except Exception:
-            pass
-        try:
-            if getattr(sys, "frozen", False) and getattr(sys, "executable", None):
-                candidates.append((Path(sys.executable).resolve().parent / "helpers" / "seedvr2_runner.py"))
-        except Exception:
-            pass
-        try:
-            meipass = getattr(sys, "_MEIPASS", None)
-            if meipass:
-                candidates.append(Path(meipass) / "helpers" / "seedvr2_runner.py")
-        except Exception:
-            pass
-        try:
-            candidates.append(Path.cwd() / "helpers" / "seedvr2_runner.py")
-        except Exception:
-            pass
-        for cand in candidates:
-            try:
-                if cand and cand.exists():
-                    return cand
-            except Exception:
-                pass
-        return None
-
-    def _seedvr2_scan_models(self) -> List[Path]:
-        out: List[Path] = []
-        try:
-            base = self._seedvr2_models_dir()
-            if base.exists():
-                out = sorted(base.rglob("*.gguf"))
-        except Exception:
-            out = []
-        return out
-
-    def _seedvr2_model_family(self, model_path: Path) -> str:
-        low = model_path.name.lower()
-        for fam in ("9B", "7B", "3B"):
-            n = fam[:-1]
-            if re.search(rf"(^|[^0-9]){n}b([^0-9]|$)", low, flags=re.IGNORECASE):
-                return fam
-        return "other"
-
-    def _seedvr2_group_models(self, models: List[Path]) -> Dict[str, List[Path]]:
-        groups: Dict[str, List[Path]] = {}
-        for model_path in models or []:
-            fam = self._seedvr2_model_family(model_path)
-            groups.setdefault(fam, []).append(model_path)
-        for fam, items in list(groups.items()):
-            try:
-                items.sort(key=lambda p: (p.stat().st_size, p.name.lower()))
-            except Exception:
-                items.sort(key=lambda p: p.name.lower())
-            groups[fam] = items
-        return groups
-
-    def _seedvr2_pick_best_model(self, family: str, groups: Dict[str, List[Path]]) -> Optional[Path]:
-        items = list(groups.get(family) or [])
-        if not items:
-            return None
-        return items[-1]
-
-    def _seedvr2_parse_family_choice(self, text: str, available: List[str]) -> str:
-        low = str(text or "").strip().lower()
-        fams = list(available or [])
-        for fam in fams:
-            if fam.lower() in low or fam.lower().replace("b", " billion") in low:
-                return fam
-        ranked = [fam for fam in self._seedvr2_config().get("model_families_order", ["3B", "7B", "9B"]) if fam in fams]
-        if any(tok in low for tok in ("light", "lighter", "fast", "faster", "low vram", "less vram", "small", "3b")):
-            return ranked[0] if ranked else ""
-        if any(tok in low for tok in ("best", "quality", "heavier", "heavy", "large", "bigger", "big", "9b", "7b")):
-            return ranked[-1] if ranked else ""
-        if len(fams) == 1:
-            return fams[0]
-        return ""
-
-    def _seedvr2_parse_resolution_choice(self, text: str, allowed_values: Optional[List[int]] = None) -> int:
-        low = str(text or "").strip().lower().replace(" ", "")
-        allowed = set(int(x) for x in (allowed_values if allowed_values is not None else self._seedvr2_config().get("resolutions", [1080, 1440, 2160])))
-        checks = [
-            (2160, ("2160", "2160p", "4k", "uhd")),
-            (1440, ("1440", "1440p", "2k", "qhd")),
-            (1080, ("1080", "1080p", "fullhd", "fhd")),
-            (720, ("720", "720p", "hd")),
-        ]
-        for value, toks in checks:
-            if value in allowed and any(tok in low for tok in toks):
-                return value
-        for value in sorted(allowed, reverse=True):
-            if str(value) in low or f"{value}p" in low:
-                return int(value)
-        return 0
-
-    def _seedvr2_output_path_for_image(self, src_path: Path, resolution: int) -> Path:
-        outd = self._root_join(str(self._seedvr2_config().get("output_dir") or "output/photo"))
-        outd.mkdir(parents=True, exist_ok=True)
-        try:
-            raw_stem = (src_path.stem or "image")[:15]
-            safe = re.sub(r"[^A-Za-z0-9_-]+", "_", raw_stem).strip("_")
-            if not safe:
-                safe = "image"
-            stamp = time.strftime("%y%m%d", time.localtime())
-            tag = f"{safe}_seedVR2_{resolution}_{stamp}"
-        except Exception:
-            tag = f"{src_path.stem}_seedVR2_{resolution}"
-        outfile = outd / f"{tag}.png"
-        if outfile.exists():
-            n = 1
-            while True:
-                cand = outd / f"{tag}_{n:02d}.png"
-                if not cand.exists():
-                    outfile = cand
-                    break
-                n += 1
-        return outfile
-
-
-    def _seedvr2_output_path_for_video(self, src_path: Path, resolution: int) -> Path:
-        outd = self._root_join("output/upscaled/seedvr2/video")
-        outd.mkdir(parents=True, exist_ok=True)
-        try:
-            raw_stem = (src_path.stem or "video")[:18]
-            safe = re.sub(r"[^A-Za-z0-9_-]+", "_", raw_stem).strip("_") or "video"
-            stamp = time.strftime("%y%m%d", time.localtime())
-            tag = f"{safe}_seedVR2_{resolution}_{stamp}"
-        except Exception:
-            tag = f"{src_path.stem}_seedVR2_{resolution}"
-        outfile = outd / f"{tag}.mp4"
-        if outfile.exists():
-            n = 1
-            while True:
-                cand = outd / f"{tag}_{n:02d}.mp4"
-                if not cand.exists():
-                    outfile = cand
-                    break
-                n += 1
-        return outfile
 
     def _assistant_find_enqueue_callable(self):
         main_obj = None
@@ -16170,24 +15921,120 @@ else:
                 pass
         return self._assistant_write_pending_job(job)
 
+    def _queue_tela_seedvr2(self, state, scale):
+        """Use the native command and queue contract from seedvr2_gui."""
+        import importlib.util
+        from helpers import queue_adapter
+        root = Path(self.fv_root).resolve()
+        path = root / "runtime" / "fv_tela" / "backend.py"
+        if not path.is_file():
+            raise RuntimeError("Tela adapter missing. Install Tela through FrameVision first.")
+        spec = importlib.util.spec_from_file_location("fv_seedvr2_tela_adapter", path)
+        adapter = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(adapter)
+        source = Path(state["source_path"]).resolve()
+        if not source.is_file():
+            raise FileNotFoundError(source)
+        suffix = ".mp4" if state["source_kind"] == "video" else ".png"
+        output = root / "output" / "upscales" / f"{source.stem[:100]}_seedvr2_tela_x{scale}_{uuid.uuid4().hex[:10]}{suffix}"
+        program, args = adapter.seedvr2_command(
+            str(source), str(output), model=0, quant="int8", scale=scale,
+            color="lab", batch=0, overlap=2, tile=0, tile_overlap=64,
+            budget="auto", noise=1.0, seed=-1)
+        env = adapter.env()
+        output.parent.mkdir(parents=True, exist_ok=True)
+        job = dict(name="SeedVR2 (Tela)", label="SeedVR2 (Tela)", category="upscale",
+                   engine="seedvr2", seedvr2_backend="tela", input=str(source),
+                   output=str(output), outfile=str(output), out_dir=str(output.parent),
+                   cmd=[str(program), *map(str, args)], cwd=str(root),
+                   env={k: env[k] for k in ("PATH", "TELA_MODELS", "COMFYUI_MODELS",
+                       "TELA_CACHE", "TELA_OUTPUT_DIR", "NO_COLOR", "TELA_OVERWRITE")},
+                   **self._assistant_chat_result_flags())
+        enqueue = getattr(queue_adapter, "enqueue_seedvr2", None) or queue_adapter.enqueue
+        result = enqueue(job)
+        if result is False:
+            raise RuntimeError("Queue rejected the Tela job.")
+        if isinstance(result, dict):
+            result = result.get("id") or result.get("queue_id")
+        qid = result if isinstance(result, (str, Path)) else job.get("id")
+        return str(output), str(qid or "")
+
+    def _queue_relay_video(self, state, scale):
+        from helpers.queue_adapter import enqueue_tool_job
+        root = Path(self.fv_root).resolve()
+        source = Path(state["source_path"]).resolve()
+        if state["source_kind"] != "video" or not source.is_file():
+            raise ValueError("Attach an existing video for RelayVSR.")
+        missing = []
+        for rel in _aware.RELAY_FILES:
+            path = root / rel
+            if not path.is_file() or not path.stat().st_size or (
+                    path.suffix == ".safetensors" and path.stat().st_size < 50_000_000):
+                missing.append(rel)
+        if missing:
+            raise RuntimeError("Missing or incomplete RelayVSR files — " + ", ".join(missing))
+        try:
+            from runtime.fv_nvidea_vsr.core import load
+            settings = load() or {}
+        except (ImportError, OSError, ValueError):
+            settings = {}
+        residency = "dynamic" if settings.get("residency") == "dynamic" else "static"
+        encoder = settings.get("encoder", "auto")
+        if encoder not in ("libx264", "h264_nvenc", "auto"):
+            encoder = "auto"
+        out = root / "output" / "upscale" / f"{source.stem[:100]}_relayvsr_{scale}x_{uuid.uuid4().hex[:10]}.mp4"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        if out.exists():
+            raise FileExistsError(out)
+        cmd = [sys.executable, "-u", root/"runtime/fv_relayvsr/runner.py",
+               "--input", source, "--output", out, "--scale", scale,
+               "--ffmpeg", root/"presets/bin/ffmpeg.exe", "--ffprobe", root/"presets/bin/ffprobe.exe",
+               "--native", "--residency-engine", residency, "--encoder", encoder]
+        args = dict(label=f"RelayVSR — {scale}x", engine="relayvsr", cmd=list(map(str, cmd)),
+                    cwd=str(root), outfile=str(out), out_file=str(out), factor=scale,
+                    runner="direct_command", **self._assistant_chat_result_flags())
+        result = enqueue_tool_job("tools_ffmpeg", str(source), str(out.parent), args, priority=550)
+        if not result:
+            raise RuntimeError("Queue did not confirm submission.")
+        if isinstance(result, dict):
+            result = result.get("id") or result.get("queue_id")
+        return str(out), str(result) if isinstance(result, (str, Path)) else ""
+
+    def _upscale_choice(self, state, text):
+        relay = state["engine"] == "relayvsr"
+        match = re.search(r"(?<!\w)(?:[x×]\s*([1-4])|([1-4])\s*[x×])(?!\w)", text, re.I)
+        choice = text.strip().lower()
+        if match:
+            scale = int(match.group(1) or match.group(2))
+        elif choice in ("default", "use default", "1", "2", "3", "4"):
+            scale = int(choice) if choice.isdigit() else 2
+        else:
+            from helpers.assistant_media_backends import scale_from_text
+            scale = scale_from_text(text)
+        if scale in ((1,2,3,4) if relay else (2,3,4)):
+            self._finish_modern_upscale(state, scale)
+            return
+        self._set_pending_seedvr2_state(state)
+        self._append_framevision_assistant_reply(
+            "RelayVSR is recommended for fast upscaling (video only). Choose x1 (original size), x2, x3 or x4. Default is x2."
+            if relay else "SeedVR2 7B INT8 (Tela) selected. Choose x2, x3 or x4. Default is x2.")
+
     def _start_seedvr2_upscale_flow(self, image_path: str, requested_text: str = "", requested_resolution: int = 0):
-        from helpers.assistant_media_backends import VIDEO_SUFFIXES,scale_from_text,LABELS
+        from helpers.assistant_media_backends import VIDEO_SUFFIXES
         source=Path(image_path).resolve()
         if not source.is_file():
             self._append_framevision_assistant_reply("Source file not found. Attach it again.")
             return
         video=source.suffix.lower() in VIDEO_SUFFIXES
+        if not video and re.search(r"relay\s*vsr", requested_text, re.I):
+            self._set_pending_seedvr2_state(None)
+            self._append_framevision_assistant_reply("RelayVSR is video only. Attach a video or use “Upscale image x2” with SeedVR2 (Tela).")
+            return
         engine="seedvr2" if not video or re.search(r"seed\s*vr\s*2",requested_text,re.I) else "relayvsr"
         state=dict(stage="choose_scale",source_path=str(source),source_kind="video" if video else "image",engine=engine,request=requested_text)
-        self._set_pending_seedvr2_state(state)
-        scale=scale_from_text(requested_text)
-        if scale in (2,3,4):
-            self._finish_modern_upscale(state,scale)
-        else:
-            self._append_framevision_assistant_reply(f"{LABELS[engine]} selected. Choose x2, x3 or x4 (or default for x2).")
+        self._upscale_choice(state, requested_text)
 
     def _handle_pending_seedvr2_message(self, text: str, attachments=None) -> bool:
-        from helpers.assistant_media_backends import scale_from_text,LABELS
         state=getattr(self,"_pending_seedvr2_request",None)
         if not isinstance(state,dict): return False
         if self._wizard_is_cancel_command(text) or self._wizard_is_undo_command(text):
@@ -16207,30 +16054,29 @@ else:
         if state.get("source_kind")=="video":
             if re.search(r"seed\s*vr\s*2",text,re.I): state["engine"]="seedvr2"
             elif re.search(r"relay\s*vsr",text,re.I): state["engine"]="relayvsr"
-        state.setdefault("engine","relayvsr" if state.get("source_kind")=="video" else "seedvr2")
-        state["request"]=str(state.get("request",""))+" "+text
-        scale=scale_from_text(text)
-        if text.strip().lower() in ("default","use default","2","3","4"): scale=int(text) if text.strip().isdigit() else 2
-        if scale not in (2,3,4):
-            self._set_pending_seedvr2_state(state)
-            self._append_framevision_assistant_reply(f"{LABELS[state['engine']]} selected. Choose x2, x3 or x4.")
+        elif re.search(r"relay\s*vsr", text, re.I):
+            self._append_framevision_assistant_reply("RelayVSR is video only. Choose x2, x3 or x4 for SeedVR2, or cancel.")
             return True
-        self._finish_modern_upscale(state,scale)
+        state["request"] += " " + text
+        self._upscale_choice(state, text)
         return True
 
     def _finish_modern_upscale(self,state,scale):
-        from helpers.assistant_media_backends import queue_upscale,LABELS
-        engine=state["engine"]
+        engine = state["engine"]
+        label = "SeedVR2 7B INT8 (Tela)" if engine == "seedvr2" else "RelayVSR"
         try:
-            out,qid=queue_upscale(self.fv_root,state["source_path"],engine,scale,self._assistant_chat_result_flags(),state.get("request",""))
+            if engine == "seedvr2":
+                out, qid = self._queue_tela_seedvr2(state, scale)
+            else:
+                out, qid = self._queue_relay_video(state, scale)
         except Exception as exc:
             self._set_pending_seedvr2_state(None)
-            self._append_framevision_assistant_reply(f"Could not queue {LABELS[engine]}: {exc}")
+            self._append_framevision_assistant_reply(f"Could not queue {label}: {exc}")
             return
         self._set_pending_seedvr2_state(None)
-        self._append_framevision_assistant_reply(f"Queued {LABELS[engine]} ×{scale}. Output: `{out}`")
+        self._append_framevision_assistant_reply(f"Queued {label} ×{scale}. Output: `{out}`")
         count=len(self._assistant_jobs)
-        self._track_seedvr2_upscale_job(state["source_path"],LABELS[engine],scale,out,state["source_kind"])
+        self._track_seedvr2_upscale_job(state["source_path"],label,scale,out,state["source_kind"])
         if len(self._assistant_jobs)>count:
             self._assistant_jobs[-1].update(model_id=engine,queue_id=qid)
             self._save_assistant_jobs()

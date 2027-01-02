@@ -3,7 +3,7 @@ from __future__ import annotations
 import os, random, hashlib
 from urllib.request import urlopen, Request
 
-from PySide6.QtCore import Qt, QSettings, QTimer, QEventLoop, QRect, QSize, Signal
+from PySide6.QtCore import Qt, QSettings, QTimer, QEventLoop, QRect, QSize, Signal, QVariantAnimation, QEasingCurve
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import QApplication, QSplashScreen, QWidget, QDialog, QVBoxLayout, QLabel, QPushButton, QHBoxLayout
 # --- Boot overlay animation support ---
@@ -154,10 +154,55 @@ class EggSplash(QSplashScreen):
 
         self._joke_keep = None
         self._closed = False
+        self._previous_background = None
+        self._background_opacity = 0.0
+        self._background_fade = QVariantAnimation(self)
+        self._background_fade.setDuration(750)
+        self._background_fade.setStartValue(1.0)
+        self._background_fade.setEndValue(0.0)
+        self._background_fade.setEasingCurve(QEasingCurve.InOutCubic)
+        self._background_fade.valueChanged.connect(self._set_background_opacity)
+        self._background_fade.finished.connect(self._finish_background_fade)
+
+    def set_background(self, pixmap):
+        if self._closed or pixmap.isNull():
+            return
+        self._background_fade.stop()
+        self._previous_background = self.pixmap()
+        self._background_opacity = 1.0
+        # Paint the previous image over the new base image, not over child
+        # widgets: the animated overlay and loading strip remain fully visible.
+        self.setPixmap(pixmap)
+        if not self._closed:
+            self._background_fade.start()
+
+    def _set_background_opacity(self, value):
+        self._background_opacity = float(value)
+        self.update()
+
+    def _finish_background_fade(self):
+        self._previous_background = None
+        self._background_opacity = 0.0
+        self.update()
+
+    def drawContents(self, painter):
+        previous = getattr(self, "_previous_background", None)
+        opacity = getattr(self, "_background_opacity", 0.0)
+        if previous is not None and not previous.isNull() and opacity > 0.0:
+            painter.save()
+            try:
+                painter.setOpacity(opacity)
+                painter.drawPixmap(self.rect(), previous)
+            finally:
+                painter.restore()
+        super().drawContents(painter)
 
     def closeEvent(self, event):
         if not self._closed:
             self._closed = True
+            self._background_fade.stop()
+            self._previous_background = None
+            self._background_opacity = 0.0
             for timer in self.findChildren(QTimer):
                 timer.stop()
             if stop_overlay is not None:
@@ -212,9 +257,14 @@ def show_intro_if_enabled(main_window: QWidget | None = None):
             sources = []
 
         pm = _fallback_pixmap()
+        sources = list(dict.fromkeys(sources))
+        current_source = None
         if sources:
-            try: pm = _load_pixmap(random.choice(sources)) or pm
-            except Exception: pass
+            try:
+                current_source = random.choice(sources)
+                pm = _load_pixmap(current_source) or pm
+            except Exception:
+                pass
         pm = _scaled_for_screen(pm, scale_percent, fullscreen, stretch)
 
         sp = EggSplash(pm, on_time_ms=duration_ms, fullscreen=fullscreen)
@@ -226,6 +276,36 @@ def show_intro_if_enabled(main_window: QWidget | None = None):
             sp.showFullScreen()
         else:
             sp.show()
+
+        # Rotate only the background, independently of the splash lifetime.
+        # EggSplash.closeEvent stops this child timer along with the other timers.
+        if len(sources) > 1:
+            def rotate_background():
+                nonlocal current_source
+                if sp._closed or not sp.isVisible():
+                    return
+                try:
+                    next_source = random.choice([src for src in sources if src != current_source])
+                    next_pm = _scaled_for_screen(_load_pixmap(next_source), scale_percent, fullscreen, stretch)
+                    if next_pm.isNull():
+                        return
+                    sp.set_background(next_pm)
+                    current_source = next_source
+                    if fullscreen and scr:
+                        sp.move(scr.geometry().topLeft())
+                    else:
+                        size = next_pm.size()
+                        sp.move(max(geo.left(), geo.center().x() - size.width() // 2),
+                                max(geo.top(), geo.center().y() - size.height() // 2))
+                    sp.update()
+                except Exception:
+                    pass
+
+            sp._background_timer = QTimer(sp)
+            sp._background_timer.setInterval(9000)
+            sp._background_timer.timeout.connect(rotate_background)
+            sp._background_timer.start()
+
         # Start overlay on splash according to settings (safe try)
         if apply_intro_overlay_from_settings:
             try:

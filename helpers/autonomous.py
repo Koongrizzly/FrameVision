@@ -701,9 +701,21 @@ OPTIONS={'beatsync':('beatsyncfx_settings.json',('whisper_device','whisper_backe
 # Reporting metadata only. The model registry and native workflows stay untouched.
 LEGACY={'flux_klein','hidream','ltx23','ace_step_15'}
 ALIASES={'ltx':'ltx23','flux':'fluxklein','klein':'fluxklein','ace':'acestep15',
-         'acestep':'acestep15','seed':'seedvr2','beatsync':'beatsyncfx','h3':'minimax',
+         'acestep':'acestep15','relay':'relayvsr','seed':'seedvr2','beatsync':'beatsyncfx','h3':'minimax',
          'minimaxh3':'minimax','ffprobe':'ffmpeg','blood':'bloodmotion','music':'musicclipcreator',
          'timeline':'timelinedirector'}
+RELAY_FILES = (
+    'environments/relayvsr/Scripts/python.exe',
+    'presets/bin/ffmpeg.exe', 'presets/bin/ffprobe.exe',
+    'runtime/fv_relayvsr/runner.py', 'runtime/fv_relayvsr/native_inference.py',
+    'runtime/fv_relayvsr/resources.py', 'runtime/fv_relayvsr/recovery.py',
+    'runtime/fv_relayvsr/custom_nodes/grizzly_relay_stream.py',
+    'models/relayvsr/native/native_comfy/comfy/ldm/wan/model_vsr.py',
+    'models/relayvsr/native/native_comfy/main.py',
+    'models/relayvsr/native/diffusion_models/relayvsr_x4_int8_convrot.safetensors',
+    'models/relayvsr/native/vae/relayvsr_flash_vae_x4_fp32.safetensors',
+)
+
 def token(s):
     return re.sub('[^a-z0-9]','',s.lower())
 
@@ -751,6 +763,7 @@ Optional: attach one local song with /run for timing (2 seconds to 15 minutes).
 /tasks — list saved tasks in this chat
 /status ID · /resume ID · /cancel ID
 Stop pauses a running task. Files are saved under output/agent/.
+RelayVSR x2 — recommended for fast upscaling (video only). For images use Upscale image x2.
 Normal questions and the commands below are read-only.
 /skills — guides, duplicates and conflicts
 /ffmpeg — exact sizes at the FrameVision and BeatSyncFX bundle locations
@@ -857,7 +870,7 @@ class Local:
         return result,notes
 
     def check_path(self, rel, folder=False):
-        if not isinstance(rel,str) or not rel.startswith(('models/', 'environments/', 'helpers/', 'presets/bin/', 'presets/extra_env/', 'BeatSyncFX_FV/')):
+        if not isinstance(rel,str) or rel not in RELAY_FILES and rel != 'runtime/fv_tela/backend.py' and not rel.startswith(('models/', 'environments/', 'helpers/', 'presets/bin/', 'presets/extra_env/', 'BeatSyncFX_FV/')):
             return 'outside inspection scope'
         if not ordinary(self.root):return 'cannot inspect root'
         path=self.root
@@ -877,6 +890,8 @@ class Local:
             return 'folder found' if stat.S_ISDIR(st.st_mode) else 'expected a folder'
         if not stat.S_ISREG(st.st_mode):
             return 'expected a regular file'
+        if rel in RELAY_FILES and rel.endswith('.safetensors') and st.st_size<50_000_000:
+            return 'incomplete checkpoint'
         if not st.st_size:
             return 'zero-byte file'
         return f'{st.st_size:,} bytes ({st.st_size/1048576:.3f} MiB)'
@@ -902,6 +917,9 @@ class Local:
             elif key=='minimaxcomfy':category='Backend files (separate from H3 Image)'
             elif key=='tela':category='Engine'
             yield key,label,category,'native',[(p,p.startswith('models/')) for p in paths]
+        yield 'relayvsr','RelayVSR','Upscaling','Recommended for fast upscaling (video only)',[(p,False) for p in RELAY_FILES]
+        yield 'seedvr2','SeedVR2 (Tela)','Upscaling','7B INT8',[
+            ('runtime/fv_tela/backend.py',False),('models/seedvr2',True)]
         reg=self.data('scripts/fv_assistant_image_models.json')
         for section in ('models','video_models','tools'):
             rows=reg.get(section)
@@ -912,8 +930,8 @@ class Local:
                 role='legacy / optional' if key in LEGACY else 'optional'
                 if section=='models' and key==reg.get('default_image_model'):role+=' · registry default'
                 category={'models':'Image generation','video_models':'Video generation','tools':'Utility'}[section]
-                category={'seedvr2':'Upscaling','ace_step_15':'Music generation'}.get(key,category)
-                if key=='seedvr2':role+=' · CLI route only'
+                if token(key) in ('seedvr2','relayvsr'):continue
+                if key=='ace_step_15':category='Music generation'
                 paths=[(meta[k],k=='folder') for k in ('folder','default_checkpoint','env_win','cli')
                        if isinstance(meta.get(k),str) and meta[k]]
                 yield token(key),clean(meta.get('label',key)),category,role,paths
@@ -976,11 +994,13 @@ class Local:
                'Queue one or more jobs through connected tools. Attach images for edits. Named models stay fixed. /queue checks actual job files.']
         if not scope or scope in ('minimax','beatsyncfx','bloodmotion','ffmpeg','musicclipcreator','timelinedirector','minimaxcomfy'):
             lines.extend(self.action_report(scope,docs))
-        if scope and scope not in MEDIA_NAMES and scope not in ('minimax','beatsyncfx','bloodmotion','ffmpeg','musicclipcreator','timelinedirector','minimaxcomfy'):
+        if scope and scope not in MEDIA_NAMES and scope not in ('relayvsr','seedvr2','minimax','beatsyncfx','bloodmotion','ffmpeg','musicclipcreator','timelinedirector','minimaxcomfy'):
             lines.append('Planning only for this component. Use /readiness for all available actions.')
         lines+=['','Native components · runtime unverified',*rows]
+        if not scope or scope=='relayvsr':
+            lines.append('Attach one video and type “RelayVSR x2”. The native x4 INT8 model supports x1, x2, x3 and x4 output.')
         if not scope or scope=='seedvr2':
-            lines.append('SeedVR2 CLI evidence does not establish Tela support or failure.')
+            lines.append('SeedVR2 uses Tela. Attach one image or video and type “Upscale with SeedVR2 x2” (x2, x3 or x4). Tela validates the executable and weights when queuing.')
         if not scope or scope=='minimax':
             lines.append('MiniMax H3 is checked separately from the video registry. Its folder does not confirm weights.')
         if detail and not scope:
