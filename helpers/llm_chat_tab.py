@@ -3751,14 +3751,12 @@ class ChatCompletionThread(QtCore.QThread):
         # Keep the end-to-end denominator for comparable complete requests.
         # A partial/estimated count is not an authoritative decode measurement.
         tokens_per_second = float(completion_tokens) / elapsed_s if completion_tokens > 0 else 0.0
-        if getattr(self, "_autonomous_subrequest", False):
+        if getattr(self, "_autonomous_subrequest", False) and not getattr(self, "_autonomous_capture", False):
             if loop_reason or finish_reason=="length":
                 raise RuntimeError("Incomplete model response. Check context and reply limits, then resume.")
             self.taskProgress.emit(f"Local model · {tokens_per_second:.1f} tok/s")
             return content
-        if hasattr(self, "awareness_task"):
-            content = _aware.media_read_reply(content)
-        self.succeeded.emit({
+        result = {
             "content": content,
             "thinking": reasoning,
             "images": images,
@@ -3778,7 +3776,10 @@ class ChatCompletionThread(QtCore.QThread):
             "structured_output_requested": bool(self.response_format),
             "grammar_fallback": bool(grammar_fallback_reason),
             "grammar_fallback_reason": grammar_fallback_reason,
-        })
+        }
+        if getattr(self, "_autonomous_capture", False):
+            return result
+        self.succeeded.emit(result)
 
     def run(self):
         started_at = time.perf_counter()
@@ -3786,21 +3787,9 @@ class ChatCompletionThread(QtCore.QThread):
             if hasattr(self, "awareness_task"):
                 root, query, history, ctx = self.awareness_task
                 local = _aware.Local(root, self.isInterruptionRequested)
-                local.model_ready = getattr(self, "report_model_ready", False)
+                local.model_ready = True
                 local.context = ctx
-                # Older externally constructed workers may still carry the
-                # former task fields. Adapt them without invoking guided Agent.
-                images = getattr(self, "autonomous_images", None)
-                legacy_media = getattr(self, "media_tool", None)
-                if images is None:
-                    images = list(legacy_media[1]) if legacy_media else []
-                audio_path = getattr(self, "autonomous_audio_path", getattr(self, "production_task", "")) or ""
-                route = getattr(self, "autonomous_route", None)
-                if not route:
-                    old_attachments = ([{"kind":"image","path":p} for p in images] if images
-                                       else [{"kind":"audio","path":audio_path}] if audio_path else [])
-                    route = _aware.route_request(query, old_attachments)
-                self.autonomous_result_kind = route
+                self.autonomous_result_kind = "read"
 
                 def history_check(scope):
                     try:
@@ -3810,71 +3799,38 @@ class ChatCompletionThread(QtCore.QThread):
                     return verified_outputs(local, self.target_session_id, scope)
                 local.history_check = history_check
 
-                if route == "queue":
-                    self.succeeded.emit({"content": _aware.queue_status(local, self.target_session_id)})
-                    return
-                if route == "capabilities":
-                    self.succeeded.emit({"content": local.capabilities(query)})
-                    return
-                if route == "report":
-                    self.succeeded.emit({"content": local.report(query)})
-                    return
-
-                def request_step(system, user):
-                    # Only internal planner calls return raw text rather than
-                    # emitting a completed CHAT response. Restore user settings
-                    # when the autonomous decision/analysis step ends.
+                def ask(messages, internal=False):
                     saved = (self.messages, self.max_tokens, self.reasoning_effort,
                              self.enable_thinking, self.stream_voice)
                     self._autonomous_subrequest = True
+                    self._autonomous_capture = not internal
                     try:
-                        self.messages = [dict(role="system", content=system),
-                                         dict(role="user", content=user)]
-                        self.max_tokens = min(int(saved[1]), int(ctx)//3, 16384)
-                        self.reasoning_effort = "off" if self.is_qwen4 else None
-                        self.enable_thinking = False
+                        self.messages = messages
+                        self.max_tokens = min(int(saved[1]), max(128, int(ctx)//3))
                         self.stream_voice = False
+                        if internal:
+                            self.reasoning_effort = "off" if self.is_qwen4 else None
+                            self.enable_thinking = False
                         return self._run_streaming(time.perf_counter())
                     finally:
                         (self.messages, self.max_tokens, self.reasoning_effort,
                          self.enable_thinking, self.stream_voice) = saved
+                        self._autonomous_capture = False
                         self._autonomous_subrequest = False
 
-                evidence = None
-                if route == "task":
-                    from runtime import fv_agent_tasks as tasks
-                    result = tasks.run(local, self.target_session_id, query,
-                        audio_path, request_step, self.taskProgress.emit,
-                        local.catalog()[0], _aware.choose, _aware.excerpt, ctx)
-                    self.succeeded.emit({"content": result})
-                    return
-                if route == "media":
-                    result, self.media_queued = _aware.request_media(
-                        local, self.target_session_id, query, images,
-                        request_step, self.taskProgress.emit)
-                    if result is not None:
-                        # Only host-generated receipts are ever displayed as
-                        # actual queue results. No read-mode filter runs here.
-                        self.succeeded.emit({"content": result})
-                        return
-                    self.autonomous_result_kind = "read"
-                elif route == "audio":
-                    from runtime import fv_agent_tasks as tasks
-                    evidence = tasks.audio_evidence(local, query, audio_path, request_step)
-                    self.autonomous_result_kind = "audio"
+                def task_ask(system, user):
+                    return ask([dict(role="system", content=system),
+                                dict(role="user", content=user)], internal=True)
 
-                # A normal question is not a production task. Read-only and
-                # inspected-audio replies use the normal conversation transport,
-                # with fresh local facts but without any queue authority.
-                self.messages, self.max_tokens, self.awareness_label = _aware.prepare(
-                    local, query, history, ctx, self.max_tokens, audio=evidence)
-                if images:
-                    self.messages[0]["content"] += (" Current images are attached references only. "
-                        "No image pixels were examined and no job was queued. "
-                        "Do not invent visual details; use Chat vision mode if necessary.")
-                if self.isInterruptionRequested():
-                    raise InterruptedError("Stopped")
-                started_at = time.perf_counter()
+                result, self.media_queued, upscale = _aware.model_turn(
+                    local, self.target_session_id, self.messages,
+                    self.autonomous_attachments, ctx, ask, task_ask, self.taskProgress.emit)
+                if self.media_queued or upscale:
+                    self.autonomous_result_kind = "media"
+                if upscale:
+                    result["autonomous_upscale"] = upscale
+                self.succeeded.emit(result)
+                return
             # Stream internally so a repetition loop can be stopped immediately.
             # The UI still receives one completed answer, avoiding per-token redraw cost.
             self._run_streaming(started_at)
@@ -6701,7 +6657,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
 
         self.chat_mode = QtWidgets.QComboBox()
         self.chat_mode.addItems(["Chat","Agent","Autonomous"])
-        self.chat_mode.setToolTip("Chat • conversation\nAgent • guided workflows\nAutonomous • local checks and /run tasks")
+        self.chat_mode.setToolTip("Chat • conversation\nAgent • guided workflows\nAutonomous • model-led skills and tools")
         self.chat_mode.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToContents)
         self.chat_mode.activated.connect(lambda i: self._set_agent_mode(i==1,autonomous=i==2))
 
@@ -7927,7 +7883,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         self.chat_mode.setCurrentIndex(2 if autonomous else 1 if enabled else 0)
         try:
             self.ed_prompt.setPlaceholderText(
-                "Describe a task or ask about the queue · /help" if autonomous else
+                "Ask a question or describe what you want to do" if autonomous else
                 "Tell the agent what you want FrameVision to do…" if enabled
                 else "Send a message to the model…"
             )
@@ -8886,13 +8842,13 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         self._save_assistant_jobs()
         self._apply_send_button_guard()
 
-    def _track_seedvr2_upscale_job(self, source_path: str, model_name: str, resolution: int, output_path: str, source_kind: str = "image") -> None:
+    def _track_seedvr2_upscale_job(self, source_path: str, model_name: str, resolution: int, output_path: str, source_kind: str = "image", progress_text: str = "") -> None:
         s = self._current_session()
         if not s:
             return
         queued_at = time.time()
         is_video_src = str(source_kind or "image").lower() == "video"
-        msg_id = self._append_assistant_progress_message("Hang on, upscaling the video" if is_video_src else "Hang on, upscaling the image", loading=True)
+        msg_id = self._append_assistant_progress_message(progress_text or ("Hang on, upscaling the video" if is_video_src else "Hang on, upscaling the image"), loading=True)
         if not msg_id:
             return
         prompt = f"Upscale ×{int(resolution)}" if int(resolution)<=4 else f"Upscale to {int(resolution)}p"
@@ -11659,7 +11615,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
                 system_messages = [{"role": "system", "content": note}]
         return system_messages + kept
 
-    def _build_api_messages(self, session: ChatSession) -> List[Dict]:
+    def _build_api_messages(self, session: ChatSession, embed_images: bool = True) -> List[Dict]:
         messages: List[Dict] = []
         system_prompt = (session.system_prompt or "").strip()
         last_user_text = ""
@@ -11707,6 +11663,9 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
                 name = str(att.get("name", "attachment") or "attachment")
                 path = str(att.get("path", "") or "")
                 if kind == "image":
+                    if not embed_images:
+                        text_chunks.append(f"[Attached image: {name}]")
+                        continue
                     try:
                         data_url = _image_attachment_to_data_url(att)
                         if data_url:
@@ -11837,10 +11796,12 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         self._set_status(f"Generating… ({mode_label})" if mode_label else "Generating…", "loading")
 
         pending_update = self._pending_generation_update if isinstance(self._pending_generation_update, dict) else None
+        latest_user = next((m for m in reversed(s.messages) if m.get("role") == "user"), {})
+        autonomous = bool(latest_user.pop("fv_autonomous_pending", False)) and not pending_update
         if pending_update and str(pending_update.get("session_id") or "") == s.id:
             api_messages = self._build_api_messages_until(s, str(pending_update.get("assistant_message_id") or ""))
         else:
-            api_messages = self._build_api_messages(s)
+            api_messages = self._build_api_messages(s, embed_images=not autonomous)
         target_session_id = s.id
         self._active_generation_session_id = target_session_id
         self.chat_thread = ChatCompletionThread(
@@ -11867,7 +11828,21 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         if self.chat_thread.video_paths:
             self._set_status("Sampling video frames…", "loading")
         self.chat_thread.target_session_id = target_session_id
-        self._prepare_stream_voice(self.chat_thread)
+        if autonomous:
+            # Follow-up answers reuse the last attachment group in this chat;
+            # Qwen selects whether to use it. No arbitrary path arguments.
+            attachments = next((list(m.get("attachments") or []) for m in reversed(s.messages)
+                                if m.get("role") == "user" and m.get("attachments")), [])
+            self.chat_thread.awareness_task = (self.fv_root, str(latest.get("content") or ""),
+                                               [], int(self.settings_dialog.context_tokens() or 4096))
+            self.chat_thread.autonomous_attachments = attachments
+            self.chat_thread.autonomous_user_message_id = latest.get("id","")
+            self.chat_thread.video_paths = []
+            self.chat_thread.taskProgress.connect(self._agent_task_progress)
+            self._cancel_stream_voice()
+            self._set_status("Autonomous · Qwen thinking…", "loading")
+        else:
+            self._prepare_stream_voice(self.chat_thread)
         self.chat_thread.succeeded.connect(self._on_chat_succeeded)
         self.chat_thread.failed.connect(self._on_chat_failed)
         self.chat_thread.finished.connect(self._on_chat_finished)
@@ -14995,73 +14970,22 @@ else:
     def _send_awareness(self, text, attachments):
         if not self._apply_send_button_guard():
             return
-        command = (text.split() or [""])[0].lower()
-        route = _aware.route_request(text, attachments)
-        images = [a["path"] for a in attachments if a.get("kind") == "image" and a.get("path")]
-        audio_path = (str(attachments[0].get("path") or "") if len(attachments)==1
-                      and attachments[0].get("kind")=="audio" else "")
-        if images and (command.startswith("/") or len(images) != len(attachments)):
-            self._set_status("Attach images with an ordinary edit request. Use Chat for visual questions.", "error")
+        try:
+            self._validate_runner_and_model()
+        except Exception as exc:
+            self._set_status(str(exc), "error")
+            QtWidgets.QMessageBox.warning(self, "Cannot send", str(exc))
             return
-        if not text:
-            self._set_status("What would you like to do with this file?", "error")
-            return
-        if attachments and not images and not (audio_path and (route=="audio" or command in ("/run","/resume"))):
-            self._set_status("Ask a question with one audio file. Use Chat for other media.", "error")
-            return
-        needs_model = route in ("read", "audio", "media") or (route=="task" and command in ("/run","/resume"))
-        if needs_model and (not self.server_ready or not self._same_loaded_config()):
-            self._set_status("Load the selected local model first, or type /help for offline reports.", "error")
-            return
-        self.btn_send.setEnabled(False)
         s = self._append_user_message_to_current_session(text, attachments)
         if not s:
-            self._apply_send_button_guard()
             return
-        user_message = s.messages[-1]
-        user_message["fv_autonomous_route"] = route
-        user_message["fv_task" if route in ("task","media") else "fv_read_only"] = True
-        prior = [dict(role=m["role"], content=str(m.get("content") or ""))
-                 for m in s.messages[:-1][-8:] if m.get("fv_read_only")
-                 and m.get("fv_autonomous_route","read") in ("read","audio","capabilities")
-                 and m.get("role") in ("user","assistant")
-                 and not str(m.get("content") or "").startswith(
-                     "No job was submitted by this reply. Use /queue")]
-        cfg = self.settings_dialog
-        self._active_generation_session_id = s.id
+        s.messages[-1]["fv_autonomous_pending"] = True
         self._auto_retry_templates = []
-        self._last_memory_sources = []
-        job = ChatCompletionThread(self.server_url or "", [], cfg.reply_tokens(),
-            cfg.sp_temp.value(), cfg.sp_top_p.value(), cfg.sp_top_k.value(),
-            cfg.sp_repeat_penalty.value(), cfg.sp_generation_timeout.value(), self,
-            reasoning_effort=self._selected_reasoning_effort() if _is_qwen4_model(self.loaded_model_path or "") else None)
-        job.awareness_task = (self.fv_root, text, prior, int(cfg.context_tokens() or 4096))
-        job.autonomous_route = route
-        job.autonomous_images = images
-        job.autonomous_audio_path = audio_path
-        job.autonomous_user_message_id = user_message["id"]
-        job.report_model_ready = bool(self.server_ready and self._same_loaded_config())
-        job.target_session_id = s.id
-        job.succeeded.connect(self._on_chat_succeeded)
-        job.failed.connect(self._on_chat_failed)
-        job.finished.connect(self._on_chat_finished)
-        job.speedUpdated.connect(self._on_chat_speed_updated)
-        job.taskProgress.connect(self._agent_task_progress)
-        self.chat_thread = job
-        if route == "read":
-            self._prepare_stream_voice(job)
-        else:
-            # Never stream internal planner JSON or intermediate analysis.
-            self._cancel_stream_voice()
-        if self.voice_answer_enabled:
-            _nano_voice_log(self.fv_root, f"Autonomous reply started: route={route} streaming={job.stream_voice}")
-        status={"read":"Autonomous · answering question…", "audio":"Autonomous · inspecting audio…",
-                "media":"Autonomous · planning requested media jobs…", "task":"Autonomous · local task…",
-                "queue":"Autonomous · checking actual queue files…", "capabilities":"Autonomous · checking capabilities…",
-                "report":"Autonomous · inspecting FrameVision…"}
-        self._set_status(status[route], "loading")
-        self.btn_stop.setEnabled(needs_model)
-        job.start()
+        if not self._same_loaded_config() or not self.server_ready:
+            self.pending_generate_session_id = s.id
+            self._load_selected_model()
+            return
+        self._start_reply_request_for_current_session()
 
     @QtCore.Slot(str)
     def _agent_task_progress(self, message):
@@ -15086,8 +15010,13 @@ else:
             self._set_status("Queue job running — sending is disabled until the job is finished", "loading")
             return
 
-        # Handle explicit upscales before model discovery or autonomous planning.
-        if (self._agent_triggers_enabled() or self._awareness_enabled) and (
+        # No natural-language message in Autonomous may enter a guided wizard.
+        if self._awareness_enabled:
+            self._send_awareness(text, attachments)
+            return
+
+        # Preserve the legacy Agent upscale workflow unchanged.
+        if self._agent_triggers_enabled() and (
             self._pending_seedvr2_request is not None or self._is_seedvr2_upscale_start_command(text)
         ):
             if not self._apply_send_button_guard():
@@ -15109,9 +15038,6 @@ else:
                     if re.search(r"relay\s*vsr", text, re.I) else "Attach the image or video you want to upscale.")
             return
 
-        if self._awareness_enabled:
-            self._send_awareness(text, attachments)
-            return
         save_mem, mem_title, mem_body = self._extract_memory_save_text(text)
         if save_mem and mem_body:
             s = self._append_user_message_to_current_session(text, attachments)
@@ -15333,14 +15259,29 @@ else:
             reply = _hide_memory_attributions(reply)
         inspecting = hasattr(self.chat_thread, "awareness_task")
         _nano_voice_log(self.fv_root, f"Reply dispatch: autonomous={inspecting} enabled={self.voice_answer_enabled} checked={self.chk_answer_voice.isChecked()} chars={len(reply)}")
+        upscale_tracking = None
         if inspecting:
             spoken_reply = reply
-            if getattr(self.chat_thread,"autonomous_result_kind","") == "task":
-                spoken_reply = reply.splitlines()[0] if reply else ""
             images_payload = []
-            label = getattr(self.chat_thread, "awareness_label", "")
-            if label:
-                reply += "\n\n" + label
+            receipt = str(payload.get("tool_receipt") or "") if isinstance(payload, dict) else ""
+            chosen = payload.get("autonomous_upscale") if isinstance(payload, dict) else None
+            if isinstance(chosen, dict):
+                engine, scale = chosen["engine"], chosen["scale"]
+                label = "SeedVR2 (Tela)" if engine == "seedvr2" else "RelayVSR"
+                try:
+                    if self.chat_thread.isInterruptionRequested():
+                        raise InterruptedError("Stopped before submission")
+                    enqueue = self._queue_tela_seedvr2 if engine == "seedvr2" else self._queue_relay_video
+                    output, qid = enqueue(chosen, scale)
+                    self.chat_thread.media_queued = True
+                    receipt = (f"{label} ×{scale} · submitted"
+                               + (f" · job {qid}" if qid else " · queue ID not returned")
+                               + f"\nOutput target: {output}")
+                    upscale_tracking = (chosen, label, scale, output, qid)
+                except Exception as exc:
+                    receipt = f"{label} · not submitted: {exc}"
+            if receipt:
+                reply = (reply + "\n\n" if reply else "") + "[FrameVision tool result]\n" + receipt
         if not inspecting and self._try_auto_retry_after_bad_reply(reply, s.id):
             self._cancel_stream_voice()
             return
@@ -15388,17 +15329,18 @@ else:
         if inspecting:
             kind = getattr(self.chat_thread, "autonomous_result_kind", "read")
             s.messages[-1]["fv_autonomous_route"] = kind
-            s.messages[-1]["fv_task" if kind in ("task","media") else "fv_read_only"] = True
-            if kind == "read" and getattr(self.chat_thread, "autonomous_route", "") == "media":
-                # A conservative planner may decline a candidate; keep the
-                # resulting conversation in the read-only history.
-                for msg in reversed(s.messages[:-1]):
-                    if msg.get("id") == getattr(self.chat_thread, "autonomous_user_message_id", ""):
-                        msg.pop("fv_task", None)
-                        msg["fv_read_only"] = True
-                        msg["fv_autonomous_route"] = "read"
-                        break
+            for msg in reversed(s.messages[:-1]):
+                if msg.get("id") == getattr(self.chat_thread, "autonomous_user_message_id", ""):
+                    msg["fv_autonomous_route"] = kind
+                    break
             self._queue_save()
+            if upscale_tracking and self.current_session_id == s.id:
+                chosen, label, scale, output, qid = upscale_tracking
+                count = len(self._assistant_jobs)
+                self._track_seedvr2_upscale_job(chosen["source_path"], label, scale, output, chosen["source_kind"], progress_text=f"Queue · {label} ×{scale}")
+                if len(self._assistant_jobs) > count:
+                    self._assistant_jobs[-1].update(model_id=chosen["engine"], queue_id=qid)
+                    self._save_assistant_jobs()
             if self.voice_answer_enabled:
                 _nano_voice_log(self.fv_root, f"Autonomous reply ready: {len(spoken_reply)} characters")
         # Dispatch the final answer independently of any diagnostic footer.
