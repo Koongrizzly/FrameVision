@@ -462,6 +462,89 @@ def _download_plain_file(url: str, out: Path, retries: int = 3, timeout: int = 2
     return False
 
 
+
+def _node_version(exe: Path) -> Optional[str]:
+    """Accept an existing Node runtime only if it actually starts."""
+    if not exe.is_file():
+        return None
+    try:
+        result = subprocess.run(
+            [str(exe), "--version"], capture_output=True, text=True,
+            errors="replace", timeout=10,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        version = result.stdout.strip()
+        if result.returncode == 0 and re.fullmatch(r"v\d+\.\d+\.\d+", version):
+            return version
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return None
+
+
+def ensure_node_js():
+    """Install only the missing portable Windows x64 Node.js LTS runtime."""
+    import tempfile
+    bin_dir = ROOT / "presets" / "bin"
+    dest = bin_dir / "node.exe"
+    candidates = [dest, bin_dir / "node" / "node.exe"]
+    for var, suffix in (("ProgramFiles", "nodejs/node.exe"),
+                        ("ProgramFiles(x86)", "nodejs/node.exe"),
+                        ("LOCALAPPDATA", "Programs/nodejs/node.exe")):
+        if os.environ.get(var):
+            candidates.append(Path(os.environ[var]) / suffix)
+    system = shutil.which("node")
+    if system:
+        candidates.append(Path(system))
+    for exe in dict.fromkeys(candidates):
+        version = _node_version(exe)
+        if version:
+            log(f"Node.js: keeping {version} at {exe}")
+            return
+
+    # Official release index: choose the latest stable LTS with a Windows x64 binary.
+    # Do not use http_json here: its GitHub token must not be sent to nodejs.org.
+    def official_get(url):
+        request = urllib.request.Request(url, headers={"User-Agent": "FrameVision external downloader"})
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return response.read()
+
+    base = "https://nodejs.org/dist/"
+    releases = json.loads(official_get(base + "index.json"))
+    versions = [
+        item["version"] for item in releases
+        if item.get("lts") and re.fullmatch(r"v\d+\.\d+\.\d+", item.get("version", ""))
+        and "win-x64-exe" in item.get("files", [])
+    ]
+    if not versions:
+        raise RuntimeError("No Windows x64 LTS release found in official Node.js index")
+    version = max(versions, key=lambda v: tuple(map(int, v[1:].split("."))))
+    asset = "win-x64/node.exe"
+    release = base + version + "/"
+    checksums = official_get(release + "SHASUMS256.txt").decode("utf-8")
+    expected = None
+    for line in checksums.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[1].lstrip("*") == asset and re.fullmatch(r"[a-fA-F0-9]{64}", parts[0]):
+            expected = parts[0].lower()
+            break
+    if not expected:
+        raise RuntimeError("Node.js executable checksum missing from official release")
+
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".fv-node-", dir=bin_dir) as tmp:
+        staged = Path(tmp) / "node.exe"
+        log(f"Node.js: downloading {version} (Windows x64 LTS)")
+        if not _download_plain_file(release + asset, staged):
+            raise RuntimeError("Node.js download failed")
+        if _fv_sha256(staged).lower() != expected:
+            raise RuntimeError("Node.js SHA-256 verification failed")
+        if _node_version(staged) != version:
+            raise RuntimeError("Downloaded Node.js failed its version check")
+        # Replace an unusable local copy only after verifying the new executable.
+        os.replace(staged, dest)
+    log(f"Node.js: installed {version} at {dest}")
+
+
 def pull_video_timeline_transitions() -> None:
     """
     Download FrameVision Video Timeline Editor transition PNG files into:
@@ -1147,6 +1230,14 @@ def main(argv=None):
     ])
 
     if do_all:
+        resolver = ROOT / "presets" / "extra_env" / "resolve_powershell.cmd"
+        if os.name == "nt":
+            subprocess.run([os.environ.get("ComSpec", "cmd.exe"), "/d", "/c",
+                            "resolve_powershell.cmd", "--ensure"], cwd=resolver.parent, check=True)
+        try:
+            ensure_node_js()
+        except Exception as exc:
+            log(f"[WARN] Node.js: {exc}. Retry core setup when available.")
         try:
             ensure_audio_cpp()
         except Exception as exc:

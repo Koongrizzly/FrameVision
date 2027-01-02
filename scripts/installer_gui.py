@@ -13,6 +13,38 @@ ROOT = Path(__file__).resolve().parents[1]
 BIN = ROOT / 'presets' / 'bin'
 
 
+def find_powershell():
+    shell = shutil.which('powershell.exe') or shutil.which('pwsh.exe')
+    portable = BIN / 'PowerShell' / 'pwsh.exe'
+    if not shell and portable.is_file():
+        shell = str(portable)
+    return shell
+
+
+def find_node():
+    candidates = [BIN/'node.exe', BIN/'node/node.exe']
+    for var, suffix in (("ProgramFiles", "nodejs/node.exe"),
+                        ("ProgramFiles(x86)", "nodejs/node.exe"),
+                        ("LOCALAPPDATA", "Programs/nodejs/node.exe")):
+        if os.environ.get(var):
+            candidates.append(Path(os.environ[var]) / suffix)
+    system = shutil.which("node")
+    if system:
+        candidates.append(Path(system))
+    for exe in dict.fromkeys(candidates):
+        try:
+            if not exe.is_file():
+                continue
+            result = subprocess.run([str(exe), "--version"], capture_output=True,
+                                    text=True, errors="replace", timeout=10,
+                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            if result.returncode == 0 and re.fullmatch(r"v\d+\.\d+\.\d+", result.stdout.strip()):
+                return str(exe)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return None
+
+
 def check():
     missing = []
     def report(name, value, needed=False):
@@ -48,7 +80,8 @@ def check():
         report(exe,'Present' if (BIN/(exe+'.exe')).is_file() else None,True)
     audio = BIN/'audio/audiocpp_cli.exe'
     report('audio.cpp (YuE2)', 'Present' if audio.is_file() else None, True)
-    report('JavaScript (Node)',next((p for p in (BIN/'node/node.exe',BIN/'node.exe') if p.is_file()),shutil.which('node')))
+    report('JavaScript (Node)',find_node())
+    report('PowerShell', find_powershell())
     print('Review: '+', '.join(missing) if missing else 'All listed essentials detected.')
     return 0
 
@@ -127,7 +160,9 @@ def inventory():
         Path(os.getenv('ProgramFiles','C:/Program Files'))/'Git/cmd/git.exe',
         Path(os.getenv('LOCALAPPDATA',''))/'Programs/Git/cmd/git.exe') if exists(p)),None)
     add(sysgroup,'Git',git or 'Git for Windows',bool(git))
-    node=next((str(p) for p in (BIN/'node/node.exe',BIN/'node.exe') if exists(p)),shutil.which('node'))
+    shell = find_powershell()
+    add(sysgroup, 'PowerShell', shell or 'Portable Windows x64 runtime', bool(shell), True)
+    node=find_node()
     add(sysgroup,'Node.js',node or 'JavaScript runtime',bool(node),True)
     conda=shutil.which('conda')
     add(sysgroup,'Conda',conda or 'Additional environments',bool(conda),True)
