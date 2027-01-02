@@ -2,9 +2,9 @@
 from __future__ import annotations
 import math
 try:
-    from helpers import fv_agent_awareness as _aware
+    from helpers import autonomous as _aware
 except ImportError:
-    import fv_agent_awareness as _aware
+    import autonomous as _aware
 import threading
 import queue
 import wave
@@ -3645,7 +3645,7 @@ class ChatCompletionThread(QtCore.QThread):
             open_request = _aware.local_open if hasattr(self, "awareness_task") else urllib.request.urlopen
             with open_request(req, timeout=float(self.timeout_s)) as resp:
                 for raw_line in resp:
-                    if hasattr(self, "production_task") and self.isInterruptionRequested():
+                    if hasattr(self, "awareness_task") and self.isInterruptionRequested():
                         raise InterruptedError()
                     line = raw_line.decode("utf-8", errors="replace").strip()
                     if not line or line.startswith(":"):
@@ -3720,10 +3720,9 @@ class ChatCompletionThread(QtCore.QThread):
                 )
             )
             if self.response_format and grammar_failure and not grammar_fallback_reason:
-                self._run_streaming(started_at, grammar_fallback_reason=msg_text)
-                return
+                return self._run_streaming(started_at, grammar_fallback_reason=msg_text)
 
-            if hasattr(self, "production_task"):
+            if getattr(self, "_autonomous_subrequest", False) or hasattr(self, "awareness_task"):
                 raise RuntimeError("Local model request failed: " + msg_text[:180])
             self.failed.emit(msg_text)
             return
@@ -3752,11 +3751,13 @@ class ChatCompletionThread(QtCore.QThread):
         # Keep the end-to-end denominator for comparable complete requests.
         # A partial/estimated count is not an authoritative decode measurement.
         tokens_per_second = float(completion_tokens) / elapsed_s if completion_tokens > 0 else 0.0
-        if hasattr(self, "production_task"):
+        if getattr(self, "_autonomous_subrequest", False):
             if loop_reason or finish_reason=="length":
                 raise RuntimeError("Incomplete model response. Check context and reply limits, then resume.")
             self.taskProgress.emit(f"Local model · {tokens_per_second:.1f} tok/s")
             return content
+        if hasattr(self, "awareness_task"):
+            content = _aware.media_read_reply(content)
         self.succeeded.emit({
             "content": content,
             "thinking": reasoning,
@@ -3785,57 +3786,92 @@ class ChatCompletionThread(QtCore.QThread):
             if hasattr(self, "awareness_task"):
                 root, query, history, ctx = self.awareness_task
                 local = _aware.Local(root, self.isInterruptionRequested)
-                local.model_ready = getattr(self,'report_model_ready',False)
+                local.model_ready = getattr(self, "report_model_ready", False)
                 local.context = ctx
-                if _aware.media.queue.status_request(query):
-                    self.succeeded.emit({"content":_aware.media.queue.status(local,self.target_session_id)})
-                    return
+                # Older externally constructed workers may still carry the
+                # former task fields. Adapt them without invoking guided Agent.
+                images = getattr(self, "autonomous_images", None)
+                legacy_media = getattr(self, "media_tool", None)
+                if images is None:
+                    images = list(legacy_media[1]) if legacy_media else []
+                audio_path = getattr(self, "autonomous_audio_path", getattr(self, "production_task", "")) or ""
+                route = getattr(self, "autonomous_route", None)
+                if not route:
+                    old_attachments = ([{"kind":"image","path":p} for p in images] if images
+                                       else [{"kind":"audio","path":audio_path}] if audio_path else [])
+                    route = _aware.route_request(query, old_attachments)
+                self.autonomous_result_kind = route
+
                 def history_check(scope):
                     try:
                         from runtime.fv_agent_tasks import verified_outputs
                     except ImportError:
                         return []
-                    return verified_outputs(local,self.target_session_id,scope)
+                    return verified_outputs(local, self.target_session_id, scope)
                 local.history_check = history_check
-                if hasattr(self,"production_task"):
-                    from runtime import fv_agent_tasks as tasks
-                    def request_step(system, user):
-                        self.messages = [dict(role="system",content=system),dict(role="user",content=user)]
-                        self.max_tokens = min(int(self.max_tokens),int(ctx)//3,16384)
+
+                if route == "queue":
+                    self.succeeded.emit({"content": _aware.queue_status(local, self.target_session_id)})
+                    return
+                if route == "capabilities":
+                    self.succeeded.emit({"content": local.capabilities(query)})
+                    return
+                if route == "report":
+                    self.succeeded.emit({"content": local.report(query)})
+                    return
+
+                def request_step(system, user):
+                    # Only internal planner calls return raw text rather than
+                    # emitting a completed CHAT response. Restore user settings
+                    # when the autonomous decision/analysis step ends.
+                    saved = (self.messages, self.max_tokens, self.reasoning_effort,
+                             self.enable_thinking, self.stream_voice)
+                    self._autonomous_subrequest = True
+                    try:
+                        self.messages = [dict(role="system", content=system),
+                                         dict(role="user", content=user)]
+                        self.max_tokens = min(int(saved[1]), int(ctx)//3, 16384)
                         self.reasoning_effort = "off" if self.is_qwen4 else None
                         self.enable_thinking = False
+                        self.stream_voice = False
                         return self._run_streaming(time.perf_counter())
-                    if getattr(self,"media_tool",None):
-                        tool,images=self.media_tool
-                        result=None
-                        if tool=="tools":
-                            result,self.media_queued=_aware.media.request(local,self.target_session_id,query,images,request_step,self.taskProgress.emit)
-                        if result is None:
-                            self.messages,self.max_tokens,self.awareness_label=_aware.prepare(
-                                local,query,history,ctx,self.max_tokens)
-                            if images:self.messages[0]["content"]+=" Current attachments are edit references only. No image pixels were examined and no job was queued."
-                            if self.isInterruptionRequested():raise InterruptedError("Stopped")
-                            result=_aware.media.read_reply(self._run_streaming(time.perf_counter()))
-                        self.succeeded.emit({"content":result})
-                        return
-                    if getattr(self,"conversational_reply",False):
-                        evidence = tasks.audio_evidence(local,query,self.production_task,request_step)
-                        self.messages,self.max_tokens,self.awareness_label = _aware.prepare(
-                            local,query,history,ctx,self.max_tokens,audio=evidence)
-                        if self.isInterruptionRequested():
-                            raise InterruptedError("Stopped")
-                        self.succeeded.emit({"content":_aware.media.read_reply(self._run_streaming(time.perf_counter()))})
-                        return
+                    finally:
+                        (self.messages, self.max_tokens, self.reasoning_effort,
+                         self.enable_thinking, self.stream_voice) = saved
+                        self._autonomous_subrequest = False
+
+                evidence = None
+                if route == "task":
+                    from runtime import fv_agent_tasks as tasks
                     result = tasks.run(local, self.target_session_id, query,
-                        self.production_task, request_step, self.taskProgress.emit,
+                        audio_path, request_step, self.taskProgress.emit,
                         local.catalog()[0], _aware.choose, _aware.excerpt, ctx)
-                    self.succeeded.emit({"content":result})
+                    self.succeeded.emit({"content": result})
                     return
-                if _aware.is_report(query):
-                    self.succeeded.emit({"content":local.report(query)})
-                    return
+                if route == "media":
+                    result, self.media_queued = _aware.request_media(
+                        local, self.target_session_id, query, images,
+                        request_step, self.taskProgress.emit)
+                    if result is not None:
+                        # Only host-generated receipts are ever displayed as
+                        # actual queue results. No read-mode filter runs here.
+                        self.succeeded.emit({"content": result})
+                        return
+                    self.autonomous_result_kind = "read"
+                elif route == "audio":
+                    from runtime import fv_agent_tasks as tasks
+                    evidence = tasks.audio_evidence(local, query, audio_path, request_step)
+                    self.autonomous_result_kind = "audio"
+
+                # A normal question is not a production task. Read-only and
+                # inspected-audio replies use the normal conversation transport,
+                # with fresh local facts but without any queue authority.
                 self.messages, self.max_tokens, self.awareness_label = _aware.prepare(
-                    local, query, history, ctx, self.max_tokens)
+                    local, query, history, ctx, self.max_tokens, audio=evidence)
+                if images:
+                    self.messages[0]["content"] += (" Current images are attached references only. "
+                        "No image pixels were examined and no job was queued. "
+                        "Do not invent visual details; use Chat vision mode if necessary.")
                 if self.isInterruptionRequested():
                     raise InterruptedError("Stopped")
                 started_at = time.perf_counter()
@@ -4862,6 +4898,9 @@ class SettingsDialog(QtWidgets.QDialog):
         self.sp_nano_speed.setValue(1.0)
         self.sp_nano_speed.setSuffix("x")
         self.btn_nano_test = QtWidgets.QPushButton("Test voice")
+        self.btn_save_persona_voice = QtWidgets.QPushButton("Save this voice")
+        self.btn_save_persona_voice.setEnabled(False)
+        self.btn_save_persona_voice.setToolTip("Select a persona first.")
         self.chk_nano_stream = QtWidgets.QCheckBox("Stream voice answers")
         self.chk_nano_stream.setChecked(True)
         self.chk_nano_stream.setToolTip("Start speaking completed sentences while the LLM is still generating. Text-only chat is unchanged.")
@@ -4873,7 +4912,12 @@ class SettingsDialog(QtWidgets.QDialog):
         voice_layout.addRow("Voice mix", mix_host)
         voice_layout.addRow("Speaking speed", self.sp_nano_speed)
         voice_layout.addRow(self.chk_nano_stream)
-        voice_layout.addRow(self.btn_nano_test)
+        voice_buttons = QtWidgets.QWidget()
+        voice_buttons_layout = QtWidgets.QHBoxLayout(voice_buttons)
+        voice_buttons_layout.setContentsMargins(0, 0, 0, 0)
+        voice_buttons_layout.addWidget(self.btn_nano_test)
+        voice_buttons_layout.addWidget(self.btn_save_persona_voice)
+        voice_layout.addRow(voice_buttons)
         lay.addWidget(voice_box)
         stt_box = QtWidgets.QGroupBox("Voice input (CPU)")
         stt_layout = QtWidgets.QFormLayout(stt_box)
@@ -5071,6 +5115,38 @@ class SettingsDialog(QtWidgets.QDialog):
         self.lbl_nano_mix.setEnabled(enabled)
         mix = self.sl_nano_mix.value()
         self.lbl_nano_mix.setText(f"{100 - mix}% / {mix}%")
+
+    def nano_voice_settings(self):
+        return {
+            "nano_voice": self.cmb_nano_voice.currentData(),
+            "nano_voice2": self.cmb_nano_voice2.currentData(),
+            "nano_blend": self.chk_nano_blend.isChecked(),
+            "nano_mix": self.sl_nano_mix.value(),
+            "nano_speed": self.sp_nano_speed.value(),
+        }
+
+    def apply_nano_voice_settings(self, profile):
+        """Apply the exact saved controls together; never silently substitute
+        a different primary or blended voice if a voice pack is unavailable."""
+        voice = self.cmb_nano_voice.findData(profile["nano_voice"])
+        secondary = self.cmb_nano_voice2.findData(profile["nano_voice2"])
+        if voice < 0 or (profile["nano_blend"] and secondary < 0):
+            return False
+        controls = (self.cmb_nano_voice, self.cmb_nano_voice2, self.chk_nano_blend,
+                    self.sl_nano_mix, self.sp_nano_speed)
+        previous = [w.blockSignals(True) for w in controls]
+        try:
+            self.cmb_nano_voice.setCurrentIndex(voice)
+            if secondary >= 0:
+                self.cmb_nano_voice2.setCurrentIndex(secondary)
+            self.chk_nano_blend.setChecked(profile["nano_blend"])
+            self.sl_nano_mix.setValue(profile["nano_mix"])
+            self.sp_nano_speed.setValue(profile["nano_speed"])
+        finally:
+            for w, blocked in zip(controls, previous):
+                w.blockSignals(blocked)
+        self._update_nano_blend()
+        return True
 
     def nano_voice_choice(self):
         return _nano_voice_choice(
@@ -5661,6 +5737,11 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
 
         self.sessions: List[ChatSession] = []
         self.current_session_id: Optional[str] = None
+        self._persona_voice_profiles = {}
+        self._persona_voice_scope = None
+        self._persona_voice_session_id = None
+        self._default_nano_voice = {}
+        self._missing_persona_voice = False
         self._saved_model_path = ""
         self._saved_template = ("auto", "")
         self._bubble_color_auto = False
@@ -6846,6 +6927,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         self.settings_dialog.sl_nano_mix.valueChanged.connect(lambda *_: self._queue_save())
         self.settings_dialog.sp_nano_speed.valueChanged.connect(lambda *_: self._queue_save())
         self.settings_dialog.btn_nano_test.clicked.connect(self._test_nano_voice)
+        self.settings_dialog.btn_save_persona_voice.clicked.connect(self._save_persona_voice)
         self.settings_dialog.chk_nano_stream.toggled.connect(lambda *_: self._queue_save())
         self.chk_answer_voice.toggled.connect(self._answer_voice_toggled)
         self.btn_stop_talking.clicked.connect(self._stop_talking)
@@ -7978,6 +8060,13 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
             self.settings_dialog.sp_nano_speed.setValue(float(data.get("nano_speed", 1.0)))
         except (ValueError, TypeError):
             pass
+        self._default_nano_voice = self.settings_dialog.nano_voice_settings()
+        profiles = data.get("persona_voices", {})
+        if isinstance(profiles, dict):
+            for key, value in profiles.items():
+                profile = self._normalize_persona_voice(value)
+                if isinstance(key, str) and key and profile is not None:
+                    self._persona_voice_profiles[key] = profile
         self.settings_dialog.chk_telegram_stt.setChecked(bool(data.get("telegram_stt", True)))
         self.settings_dialog.chk_telegram_tts.setChecked(bool(data.get("telegram_tts", True)))
         self.settings_dialog.chk_nano_stream.setChecked(bool(data.get("nano_stream_voice", True)))
@@ -8013,6 +8102,8 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         old_settings = _load_json(self.settings_path, {})
         if not isinstance(old_settings, dict):
             old_settings = {}
+        if not self._persona_voice_scope:
+            self._default_nano_voice = self.settings_dialog.nano_voice_settings()
         settings = {
             "runner_path": self.settings_dialog.ed_runner.text().strip(),
             "magnitude_enabled": self.settings_dialog.chk_magnitude.isChecked(),
@@ -8056,11 +8147,8 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
             "stt_auto_send": self.settings_dialog.chk_stt_auto.isChecked(),
             "stt_backend": self.settings_dialog.cmb_stt_backend.currentData(),
             "tinyasr_language": self.settings_dialog.cmb_tinyasr_language.currentData(),
-            "nano_voice": self.settings_dialog.cmb_nano_voice.currentData(),
-            "nano_voice2": self.settings_dialog.cmb_nano_voice2.currentData(),
-            "nano_mix": self.settings_dialog.sl_nano_mix.value(),
-            "nano_blend": self.settings_dialog.chk_nano_blend.isChecked(),
-            "nano_speed": self.settings_dialog.sp_nano_speed.value(),
+            **self._default_nano_voice,
+            "persona_voices": self._persona_voice_profiles,
             "nano_stream_voice": self.settings_dialog.chk_nano_stream.isChecked(),
             "answer_with_voice": bool(getattr(self, "chk_answer_voice", None).isChecked()) if getattr(self, "chk_answer_voice", None) is not None else bool(getattr(self, "voice_answer_enabled", False)),
             "agent_mode_enabled": bool(getattr(self, "_agent_mode_enabled", False)),
@@ -9132,8 +9220,11 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         for s in self.sessions:
             if filter_text and filter_text not in s.title.lower():
                 continue
-            prefix = self._persona_label(s.persona_file) + " · " if s.persona_file else ""
-            item = QtWidgets.QListWidgetItem(prefix + s.title)
+            item = QtWidgets.QListWidgetItem(s.title)
+            if s.persona_file:
+                item.setToolTip(f"{s.title}\nPersona: {self._persona_label(s.persona_file)}")
+            else:
+                item.setToolTip(s.title)
             item.setData(QtCore.Qt.UserRole, s.id)
             self.lst_chats.addItem(item)
         self.lst_chats.blockSignals(False)
@@ -9224,6 +9315,98 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
             return "None"
         return os.path.splitext(key)[0]
 
+    @staticmethod
+    def _normalize_persona_voice(value):
+        if not isinstance(value, dict):
+            return None
+        try:
+            primary = value["nano_voice"]
+            secondary = value["nano_voice2"]
+            blend = value["nano_blend"]
+            mix = int(value["nano_mix"])
+            speed = float(value["nano_speed"])
+            if (not isinstance(primary, str) or not primary or
+                    not isinstance(secondary, str) or not secondary or
+                    not isinstance(blend, bool) or not math.isfinite(speed)):
+                return None
+            return {"nano_voice": primary, "nano_voice2": secondary,
+                    "nano_blend": blend, "nano_mix": max(0, min(100, mix)),
+                    "nano_speed": max(0.75, min(1.5, speed))}
+        except (KeyError, ValueError, TypeError, OverflowError):
+            return None
+
+    def _save_persona_voice(self, checked=False):
+        key = getattr(self._current_session(), "persona_file", "")
+        if not key or key not in self._persona_files():
+            return
+        profile = self._normalize_persona_voice(self.settings_dialog.nano_voice_settings())
+        if profile is None:
+            QtWidgets.QMessageBox.warning(self, "Save this voice", "Select an available voice first.")
+            return
+        profiles = dict(self._persona_voice_profiles)
+        profiles[key] = profile
+        # Commit immediately through the existing settings file, not the persona
+        # text itself (which is read into the LLM system prompt).
+        try:
+            data = _load_json(self.settings_path, {})
+            if not isinstance(data, dict):
+                data = {}
+            data.update(self._default_nano_voice)
+            data["persona_voices"] = profiles
+            _save_json_atomic(self.settings_path, data)
+        except (OSError, ValueError, TypeError) as exc:
+            QtWidgets.QMessageBox.warning(self, "Save this voice", str(exc))
+            return
+        self._persona_voice_profiles = profiles
+        self._missing_persona_voice = False
+        self._persona_caption()
+        self._queue_save()
+        label = self._persona_label(key)
+        self._set_status(f"Voice saved for {label}", "ready")
+        button = self.settings_dialog.btn_save_persona_voice
+        if button.isVisible():
+            QtWidgets.QToolTip.showText(button.mapToGlobal(button.rect().bottomLeft()),
+                                        f"Voice saved for {label}", button)
+
+    def _apply_persona_voice(self, session, force=False):
+        key = session.persona_file if session else ""
+        sid = session.id if session else None
+        old_key = self._persona_voice_scope
+        if not force and old_key == key and self._persona_voice_session_id == sid:
+            return
+        if not old_key:
+            self._default_nano_voice = self.settings_dialog.nano_voice_settings()
+        self._persona_voice_scope = key
+        self._persona_voice_session_id = sid
+        if not key and not old_key:
+            self._missing_persona_voice = False
+            return
+        profile = self._persona_voice_profiles.get(key, self._default_nano_voice)
+        applied = self.settings_dialog.apply_nano_voice_settings(profile)
+        self._missing_persona_voice = bool(key and key in self._persona_voice_profiles and not applied)
+        if not applied:
+            # Missing voice pack: return to the standard voice, retain saved
+            # profile so it can be restored when the pack becomes available.
+            self.settings_dialog.apply_nano_voice_settings(self._default_nano_voice)
+            if self._missing_persona_voice:
+                self._set_status("Saved persona voice unavailable", "error")
+
+    def _voice_settings_for_session(self, session_id=""):
+        # Background replies must not use a different newly-selected persona.
+        if not session_id or session_id == self.current_session_id:
+            profile = self.settings_dialog.nano_voice_settings()
+        else:
+            session = self._find_session(session_id)
+            key = getattr(session, "persona_file", "")
+            profile = self._persona_voice_profiles.get(key, self._default_nano_voice)
+            primary = self.settings_dialog.cmb_nano_voice.findData(profile["nano_voice"])
+            secondary = self.settings_dialog.cmb_nano_voice2.findData(profile["nano_voice2"])
+            if primary < 0 or (profile["nano_blend"] and secondary < 0):
+                profile = self._default_nano_voice
+        return (_nano_voice_choice(profile["nano_voice"], profile["nano_blend"],
+                                   profile["nano_voice2"], profile["nano_mix"]),
+                profile["nano_speed"])
+
     def _persona_caption(self):
         key = getattr(self._current_session(), "persona_file", "")
         name = self._persona_label(key)
@@ -9231,6 +9414,16 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
             name = "Missing · " + name
         self.btn_persona.setText("Persona · " + (name if len(name) <= 23 else name[:21] + "…").replace("&", "&&"))
         self.btn_persona.setToolTip(name + "\nChoose a profile to resume its chat. New Chat keeps the selected profile.")
+        button = self.settings_dialog.btn_save_persona_voice
+        valid = bool(key and key in self._persona_files())
+        button.setEnabled(valid)
+        if not valid:
+            button.setToolTip("Select a persona first.")
+        elif self._missing_persona_voice:
+            button.setToolTip(f"Saved voice unavailable for {name}. Save to replace it.")
+        else:
+            button.setToolTip(f"Save current voice, blend and speed for {name}." +
+                              (" A voice is already saved." if key in self._persona_voice_profiles else ""))
 
     def _populate_personas(self):
         menu = self.persona_menu
@@ -9248,6 +9441,10 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
             menu.addSeparator()
             for key in sorted(files, key=str.casefold):
                 option(key, key)
+        menu.addSeparator()
+        save_voice = menu.addAction("Save this voice")
+        save_voice.setEnabled(bool(current and current in files))
+        save_voice.triggered.connect(self._save_persona_voice)
         menu.addSeparator()
         menu.addAction("Import profiles…").triggered.connect(self._import_personas)
         menu.addAction("Open personas folder").triggered.connect(self._open_persona_folder)
@@ -9363,6 +9560,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         except Exception:
             pass
         self.current_session_id = s.id
+        self._apply_persona_voice(s)
         self._persona_caption()
         self._load_session_into_ui(s)
         self._render_session(s)
@@ -12882,11 +13080,12 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
             return
         self._stop_talking()
         self._voice_stop_requested = False
+        voice, speed = self._voice_settings_for_session(getattr(owner, "target_session_id", ""))
         self._stream_voice_state = {
             "owner": owner, "worker": None, "queued": "", "final": False,
             "key": None, "muted": False, "failed": False, "cache_valid": True,
-            "voice": self.settings_dialog.nano_voice_choice(),
-            "speed": self.settings_dialog.sp_nano_speed.value(),
+            "voice": voice,
+            "speed": speed,
         }
         owner.stream_voice = True
         owner.voiceSnapshot.connect(self._stream_voice_snapshot, QtCore.Qt.ConnectionType.QueuedConnection)
@@ -13334,6 +13533,11 @@ else:
             finally:
                 combo.blockSignals(old_block)
         self.settings_dialog._update_nano_blend()
+        if self._missing_persona_voice:
+            session = self._current_session()
+            if session:
+                self._apply_persona_voice(session, force=True)
+                self._persona_caption()
 
     def _ensure_nano_available(self):
         if _nano_ready(self.fv_root):
@@ -13480,7 +13684,8 @@ else:
             self._voice_stop_requested = False
             self._set_stop_talking_visible(True)
 
-            th = NanoTtsThread(_nano_model_dir(self.fv_root), self.settings_dialog.nano_voice_choice(), self.settings_dialog.sp_nano_speed.value(), spoken, out_path, self)
+            voice, speed = self._voice_settings_for_session(session_id)
+            th = NanoTtsThread(_nano_model_dir(self.fv_root), voice, speed, spoken, out_path, self)
             self._nano_pending_session_id = str(session_id or "")
             self._nano_pending_message_id = str(message_id or "")
             self._connect_desktop_nano_thread(th, voice_job_id, session_id, message_id)
@@ -14841,33 +15046,37 @@ else:
         if not self._apply_send_button_guard():
             return
         command = (text.split() or [""])[0].lower()
-        task = command in ("/run","/resume","/tasks","/cancel","/status")
-        images = [a["path"] for a in attachments if a.get("kind")=="image" and a.get("path")]
-        audio = bool(attachments and not images and not command.startswith("/"))
-        tool = "" if audio or command.startswith("/") or _aware.is_report(text) else _aware.media.candidate(text,bool(images))
-        if not task and not audio and not tool and not _aware.is_report(text):tool="read"
-        if images and (command.startswith("/") or len(images)!=len(attachments)):
+        route = _aware.route_request(text, attachments)
+        images = [a["path"] for a in attachments if a.get("kind") == "image" and a.get("path")]
+        audio_path = (str(attachments[0].get("path") or "") if len(attachments)==1
+                      and attachments[0].get("kind")=="audio" else "")
+        if images and (command.startswith("/") or len(images) != len(attachments)):
             self._set_status("Attach images with an ordinary edit request. Use Chat for visual questions.", "error")
             return
-        if attachments and not text.strip():
+        if not text:
             self._set_status("What would you like to do with this file?", "error")
             return
-        if not text or (attachments and not images and (len(attachments)!=1 or attachments[0].get("kind")!="audio"
-                or not attachments[0].get("path") or not (audio or command in ("/run","/resume")))):
+        if attachments and not images and not (audio_path and (route=="audio" or command in ("/run","/resume"))):
             self._set_status("Ask a question with one audio file. Use Chat for other media.", "error")
             return
-        if (audio or command in ("/run","/resume") or not _aware.is_report(text)) and (not self.server_ready or not self._same_loaded_config()):
-            self._set_status("Load the selected model and settings first, or type /help for offline reports.", "error")
+        needs_model = route in ("read", "audio", "media") or (route=="task" and command in ("/run","/resume"))
+        if needs_model and (not self.server_ready or not self._same_loaded_config()):
+            self._set_status("Load the selected local model first, or type /help for offline reports.", "error")
             return
         self.btn_send.setEnabled(False)
         s = self._append_user_message_to_current_session(text, attachments)
         if not s:
             self._apply_send_button_guard()
             return
-        s.messages[-1]["fv_task" if task else "fv_read_only"] = True
+        user_message = s.messages[-1]
+        user_message["fv_autonomous_route"] = route
+        user_message["fv_task" if route in ("task","media") else "fv_read_only"] = True
         prior = [dict(role=m["role"], content=str(m.get("content") or ""))
-                 for m in s.messages[:-1][-6:] if m.get("fv_read_only")
-                 and m.get("role") in ("user","assistant")]
+                 for m in s.messages[:-1][-8:] if m.get("fv_read_only")
+                 and m.get("fv_autonomous_route","read") in ("read","audio","capabilities")
+                 and m.get("role") in ("user","assistant")
+                 and not str(m.get("content") or "").startswith(
+                     "No job was submitted by this reply. Use /queue")]
         cfg = self.settings_dialog
         self._active_generation_session_id = s.id
         self._auto_retry_templates = []
@@ -14877,25 +15086,31 @@ else:
             cfg.sp_repeat_penalty.value(), cfg.sp_generation_timeout.value(), self,
             reasoning_effort=self._selected_reasoning_effort() if _is_qwen4_model(self.loaded_model_path or "") else None)
         job.awareness_task = (self.fv_root, text, prior, int(cfg.context_tokens() or 4096))
+        job.autonomous_route = route
+        job.autonomous_images = images
+        job.autonomous_audio_path = audio_path
+        job.autonomous_user_message_id = user_message["id"]
         job.report_model_ready = bool(self.server_ready and self._same_loaded_config())
         job.target_session_id = s.id
         job.succeeded.connect(self._on_chat_succeeded)
         job.failed.connect(self._on_chat_failed)
         job.finished.connect(self._on_chat_finished)
         job.speedUpdated.connect(self._on_chat_speed_updated)
+        job.taskProgress.connect(self._agent_task_progress)
         self.chat_thread = job
-        if task or audio or tool:
-            job.media_tool = (tool,images) if tool else None
-            job.conversational_reply = audio or bool(tool)
-            job.production_task = str(attachments[0]["path"]) if attachments and not images else ""
-            job.taskProgress.connect(self._agent_task_progress)
-            self._cancel_stream_voice()
-        else:
+        if route == "read":
             self._prepare_stream_voice(job)
+        else:
+            # Never stream internal planner JSON or intermediate analysis.
+            self._cancel_stream_voice()
         if self.voice_answer_enabled:
-            _nano_voice_log(self.fv_root, f"Autonomous reply started: streaming={job.stream_voice}")
-        self._set_status("Checking request…" if tool else "Local task…" if task else "Read-only · inspecting FrameVision…", "loading")
-        self.btn_stop.setEnabled(command in ("/run","/resume") or not _aware.is_report(text))
+            _nano_voice_log(self.fv_root, f"Autonomous reply started: route={route} streaming={job.stream_voice}")
+        status={"read":"Autonomous · answering question…", "audio":"Autonomous · inspecting audio…",
+                "media":"Autonomous · planning requested media jobs…", "task":"Autonomous · local task…",
+                "queue":"Autonomous · checking actual queue files…", "capabilities":"Autonomous · checking capabilities…",
+                "report":"Autonomous · inspecting FrameVision…"}
+        self._set_status(status[route], "loading")
+        self.btn_stop.setEnabled(needs_model)
         job.start()
 
     @QtCore.Slot(str)
@@ -15170,7 +15385,7 @@ else:
         _nano_voice_log(self.fv_root, f"Reply dispatch: autonomous={inspecting} enabled={self.voice_answer_enabled} checked={self.chk_answer_voice.isChecked()} chars={len(reply)}")
         if inspecting:
             spoken_reply = reply
-            if hasattr(self.chat_thread,"production_task") and not getattr(self.chat_thread,"conversational_reply",False):
+            if getattr(self.chat_thread,"autonomous_result_kind","") == "task":
                 spoken_reply = reply.splitlines()[0] if reply else ""
             images_payload = []
             label = getattr(self.chat_thread, "awareness_label", "")
@@ -15221,7 +15436,19 @@ else:
         self._queue_save()
         self._set_status("Ready", "ready")
         if inspecting:
-            s.messages[-1]["fv_task" if hasattr(self.chat_thread,"production_task") and not getattr(self.chat_thread,"conversational_reply",False) else "fv_read_only"] = True
+            kind = getattr(self.chat_thread, "autonomous_result_kind", "read")
+            s.messages[-1]["fv_autonomous_route"] = kind
+            s.messages[-1]["fv_task" if kind in ("task","media") else "fv_read_only"] = True
+            if kind == "read" and getattr(self.chat_thread, "autonomous_route", "") == "media":
+                # A conservative planner may decline a candidate; keep the
+                # resulting conversation in the read-only history.
+                for msg in reversed(s.messages[:-1]):
+                    if msg.get("id") == getattr(self.chat_thread, "autonomous_user_message_id", ""):
+                        msg.pop("fv_task", None)
+                        msg["fv_read_only"] = True
+                        msg["fv_autonomous_route"] = "read"
+                        break
+            self._queue_save()
             if self.voice_answer_enabled:
                 _nano_voice_log(self.fv_root, f"Autonomous reply ready: {len(spoken_reply)} characters")
         # Dispatch the final answer independently of any diagnostic footer.
@@ -15274,10 +15501,11 @@ else:
             self._unload_llm_for_queue_job()
 
     def _stop_generation(self):
-        if self.chat_thread and hasattr(self.chat_thread, "production_task"):
+        if self.chat_thread and hasattr(self.chat_thread, "awareness_task"):
             self.chat_thread.requestInterruption()
+            self._cancel_stream_voice()
             self.btn_stop.setEnabled(False)
-            self._set_status("Pausing task at the next checkpoint…", "loading")
+            self._set_status("Autonomous · stopping at the next checkpoint…", "loading")
             return
         if self._mag_task is not None:
             self._unload_model()
