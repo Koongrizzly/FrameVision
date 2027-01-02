@@ -9,6 +9,8 @@ and the FrameVision-imported widget.
 """
 
 import json
+from contextlib import contextmanager
+from copy import copy
 import math
 import os
 import random
@@ -217,6 +219,7 @@ class _MusicDirectorLlamaSession:
         # The plan is compact compared with a full storyline, but leave enough room
         # for a three-to-five minute song with many clip directives.
         ctx_size = max(8192, min(32768, int(math.ceil((7000 + self.shot_count * 320) / 1024.0) * 1024)))
+        ctx_size = self.cfg.get("context", ctx_size)
         template_kind, template_value = _music_director_template(
             self.cfg["model"], self.cfg.get("template_kind", "smart"), self.cfg.get("template_value", "")
         )
@@ -316,6 +319,136 @@ class _MusicDirectorLlamaSession:
                 except Exception:
                     pass
         self.proc = None
+
+
+def _qwen_settings(root):
+    """Use Planner's selection order without importing its GUI into the worker."""
+    def settings(name):
+        path = root / "presets" / "setsave" / name
+        return json.loads(path.read_text(encoding="utf-8-sig")) if path.is_file() else {}
+
+    def usable(p):
+        if (p.suffix.lower() != ".gguf" or not re.search(r"qwen[ ._-]*4(?!\d)", p.name + " " + p.parent.name, re.I)
+                or re.search(r"mmproj|projector|draft|(?:^|[-_.])mtp(?:[-_.]|$)|-(?!00001)\d{5}-of-", p.name, re.I)):
+            return False
+        try:
+            with p.open("rb") as f:
+                if f.read(4) != b"GGUF":
+                    return False
+            shard = re.search(r"-00001-of-(\d{5})\.gguf$", p.name, re.I)
+            return not shard or (int(shard[1]) > 0 and all(
+                p.with_name(p.name.replace("-00001-of-", f"-{i:05d}-of-")).is_file()
+                for i in range(2, int(shard[1]) + 1)))
+        except OSError:
+            return False
+
+    planner = settings("planner_settings.json")
+    chat = settings("llama_chat_ui.json")
+    for raw in (planner.get("own_llama_enabled") and planner.get("own_llama_model_path"), chat.get("model_path")):
+        if raw and usable(root / raw):
+            model = (root / raw).resolve()
+            break
+    else:
+        roots = [root / chat["model_root"]] if chat.get("model_root") else [
+            root / "models" / name for name in ("llama", "llm_gguf", "qwen35_gguf")]
+        choices = {p.resolve() for base in roots for p in base.rglob("*.gguf") if usable(p)}
+        if len(choices) != 1:
+            raise ValueError(("Several Qwen4 models found." if choices else "No complete Qwen4 GGUF found.")
+                             + " Select one in LLM Chat settings or Planner's Load own llama.")
+        model = choices.pop()
+
+    runner = None
+    for raw in (planner.get("own_llama_runner_path"), chat.get("runner_path"), "presets/bin/llama/llama-server.exe"):
+        if raw:
+            p = root / raw
+            folder = p if p.is_dir() else p.parent
+            runner = next((x for x in (p, folder/"llama-server.exe", folder/"llama-server")
+                           if x.is_file() and "server" in x.name.lower()), None)
+            if runner:
+                break
+    if not runner:
+        runner = next((p for p in (root/"presets"/"bin").rglob("llama-server*")
+                       if p.is_file() and p.name.lower() in ("llama-server.exe", "llama-server")), None)
+    return dict(model=str(model), runner=str(runner or ""), template_kind="jinja", context=32768,
+                log_path=str(root / "logs" / "minimax_music_director_llama.log"))
+
+
+class _QwenStream:
+    def __init__(self, base, ident):
+        self.base, self.ident = base, ident
+
+    def generate_json(self, system, user, max_tokens, temperature):
+        payload = dict(model=self.ident, stream=True, max_tokens=max_tokens, temperature=temperature,
+                       top_p=.9, reasoning_effort="none", messages=[
+                           dict(role="system", content=system), dict(role="user", content=user)])
+        request = urllib.request.Request(self.base + "/v1/chat/completions",
+            data=json.dumps(payload).encode(), headers={"Content-Type": "application/json", "Accept": "text/event-stream"})
+        parts = []
+        with urllib.request.urlopen(request, timeout=900) as response:
+            for line in response:
+                line = line.decode("utf-8").strip()
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    break
+                event = json.loads(data)
+                if event.get("error"):
+                    raise RuntimeError(str(event["error"]))
+                for choice in event.get("choices", []):
+                    if choice.get("finish_reason") == "length":
+                        raise ValueError("Qwen4 reply truncated")
+                    delta = choice.get("delta") or choice.get("message") or {}
+                    parts.append(delta.get("content") or "")
+        return _music_parse_json("".join(parts))
+
+
+@contextmanager
+def _qwen_session(root, total, progress):
+    cfg = _qwen_settings(root)
+    model = cfg["model"]
+    report = lambda msg: _safe_progress(progress, "Qwen4 · " + msg)
+    report(Path(model).name)
+    if any(p.is_file() and p.stat().st_size > 1536 for p in (root/"jobs"/"running").glob("*")):
+        raise RuntimeError("Wait for the running queue job to finish before starting Qwen4.")
+    try:
+        from helpers import magnitude_backend as mag
+    except ImportError:
+        try:
+            import magnitude_backend as mag
+        except ImportError:
+            mag = None
+    reason = "Magnitude unavailable"
+    if mag and mag.port_open():
+        raise RuntimeError("Unload Magnitude in LLM Chat or stop the standalone server before planning.")
+    if mag and mag.find_cli():
+        runtime = mag.Runtime(root, report)
+        try:
+            runtime.ensure_installed(False)
+            runtime.start(model, scan_only=False)
+            folder = Path(model).parent
+            mapping = runtime.scan([str(folder)], [str(p) for p in folder.glob("*.gguf")], selected=model)
+            ident = next((v for k, v in mapping.items() if Path(k) == Path(model)), None)
+            if not ident:
+                raise RuntimeError("Magnitude could not match the selected Qwen4 GGUF")
+            runtime.load(ident, 32768)
+        except Exception as exc:
+            reason = str(exc)
+        else:
+            yield _QwenStream(mag.BASE, ident)
+            return
+        finally:
+            runtime.stop()
+            if runtime.alive():
+                raise RuntimeError("Magnitude did not stop. Close it before starting MiniMax.")
+    if not cfg["runner"]:
+        raise RuntimeError(reason + ". Select llama-server in LLM Chat or install Magnitude.")
+    report(reason + " · Loading with llama.cpp")
+    server = _MusicDirectorLlamaSession(cfg, total)
+    try:
+        yield server.__enter__()
+    finally:
+        server.__exit__(None, None, None)
 
 
 def _clean_line(value: Any) -> str:
@@ -450,6 +583,8 @@ def _slot_targets(sections: List[Dict[str, Any]], shot_rows: List[Dict[str, Any]
                 "lyrics": row.get("lyrics", ""),
                 "internal_cut_times": row.get("internal_cut_times", []),
             })
+            if "accents_s" in row:
+                targets[-1].update(row)
             slot += 1
     if len(targets) != total:
         raise RuntimeError(f"Music blueprint produced {len(targets)} slot targets; expected {total}.")
@@ -489,8 +624,15 @@ def _music_director_task(progress, project: Any, *, root: Path, clean_lyric: Cal
     planner: blueprint -> locked creative sections -> shot list in batches -> prompt
     directions in batches. Successful earlier stages are kept when a later batch fails.
     """
-    cfg, reason = _music_director_llama_settings(root)
-    if cfg is None:
+    qwen = bool(getattr(project, "qwen_director", False))
+    if qwen:
+        # Effective auto-fill flags belong to this run only.
+        project = copy(project)
+        project.auto_fill_locations = project.auto_fill_locations or not project.locations_world.strip()
+        project.auto_fill_camera = project.auto_fill_camera or not project.camera_choreography.strip()
+    else:
+        cfg, reason = _music_director_llama_settings(root)
+    if not qwen and cfg is None:
         _safe_progress(progress, "Music Director unavailable; using deterministic fallback (" + reason + ").")
         return {"used_llm": False, "warning": reason, "shots": []}
 
@@ -501,6 +643,8 @@ def _music_director_task(progress, project: Any, *, root: Path, clean_lyric: Cal
     refs = []
     for ref in getattr(project, "references", []) or []:
         if not getattr(ref, "enabled", False):
+            continue
+        if qwen and not Path(ref.path).is_file():
             continue
         refs.append({
             "name": str(getattr(ref, "name", "") or ""),
@@ -520,6 +664,14 @@ def _music_director_task(progress, project: Any, *, root: Path, clean_lyric: Cal
             "lyrics": clean_lyric(getattr(shot, "lyrics", "")),
             "internal_cut_times": [round(float(x - shot.generation_start), 3) for x in list(getattr(shot, "internal_cuts", []) or [])[:4]],
         })
+
+        if qwen:
+            peaks = [b for b in project.analysis.beats if shot.edit_start <= b.time < shot.edit_end]
+            strongest = sorted(peaks, key=lambda b: b.strength, reverse=True)[:6]
+            shot_rows[-1].update(
+                visible_from=round(shot.trim_in, 3),
+                accents_s=sorted(round(b.time - shot.generation_start, 3) for b in strongest),
+                **getattr(project, "_qwen_constraints", {}).get(shot.index, {}))
 
     lyric_lines: List[str] = []
     if bool(getattr(project, "whisper_timing_enabled", False)):
@@ -571,13 +723,46 @@ WHISPER LYRIC CONTEXT:
     llm_generated_any = False
     fallback_shots: List[int] = []
 
-    with _MusicDirectorLlamaSession(cfg, total) as session:
+    if qwen:
+        creative_brief += """
+The timeline is fixed. start/end are song times. visible_from, accents_s and internal_cut_times
+are seconds from the generated clip start. Only visible_from through visible_from + duration survives editing.
+Use the strongest detected accents as timing suggestions. Land a readable movement inside that window.
+Follow locked_location, locked_camera and locked_references when present. Empty locked_references
+means use generic roles. generation_roles describes the active visual assets including any
+location reference. Respect these roles without adding names or subject numbers. Keep locations and camera instructions out of the action field.
+"""
+        if project.instrumental_dance_action:
+            creative_brief += "Choreograph the instrumental clips as dance. Keep them silent.\n"
+        if project.dance_timing:
+            creative_brief += "Favor clearly readable beat accents and changes of direction.\n"
+        system += """
+Direct an original video in the spirit of the brief. If it suggests a story, plan a visible setup,
+a turning point and a payoff in the section purposes. Carry a gesture, object or spatial relationship
+across cuts and change its meaning on the final return. For pure performance develop a signature
+movement instead of forcing a plot. For narrative or abstract footage let the scene itself carry rhythm.
+Honor the actual duration. For dance, describe a feasible short phrase in the requested genre:
+establish the supporting foot, shift weight, let the free foot travel, coordinate torso and arms,
+then settle or rebound on an accent. Respect inertia, floor contact and partner spacing.
+Use one clear action for short clips. Vary direction, scale and dynamics with energy. Give the
+camera enough room to read footwork. Keep physical continuity through any internal angle changes.
+No invented singing on lyric-free clips. Do not copy lyrics into visual fields. No added cuts.
+In final directions write action as vivid present-tense prose, usually 25–65 words, with a precise
+opening and a visible result. Avoid duplicate actions and generic production advice. Supply a
+specific setting and camera treatment when their auto fill is enabled. Return only the requested JSON.
+"""
+    with (_qwen_session(root, total, progress) if qwen else _MusicDirectorLlamaSession(cfg, total)) as session:
         # ---------- Stage 1: BLUEPRINT ----------
         _safe_progress(progress, f"Music Director: {duration:.1f}s track -> {total} locked MiniMax clips.")
         _safe_progress(progress, f"Music Director: creating blueprint with {section_count} creative sections...")
+        overview = shot_rows
+        if qwen:
+            # Keep detailed motion cues and cast descriptions in the local batches.
+            overview = [{k: row[k] for k in ("shot", "duration", "analysis_kind", "lyrics") if row[k]}
+                        for row in shot_rows]
         blueprint_prompt = creative_brief + f"""
 LOCKED CLIP TIMELINE SUMMARY:
-{json.dumps(shot_rows, ensure_ascii=False, indent=2)}
+{json.dumps(overview, ensure_ascii=False, indent=None if qwen else 2)}
 
 Create the WHOLE music-video blueprint only. Do NOT write individual clip actions yet.
 The raw audio analyzer may contain many micro-changes; ignore those as creative sections. Create EXACTLY {section_count} coherent creative sections for the {total} locked clips.
@@ -764,10 +949,26 @@ Return JSON only.
                 raise RuntimeError(f"Clip {beat['shot']} direction has no shot number")
             if idx != int(beat["shot"]):
                 raise RuntimeError(f"Expected clip {beat['shot']} but received {idx}")
+            if qwen:
+                timing = shot_rows[idx - 1]
+                item = dict(item)
+                for key in ("location", "camera"):
+                    if "locked_" + key in timing:
+                        item[key] = timing["locked_" + key]
+                if not isinstance(item.get("action"), str) or not item["action"].strip():
+                    raise ValueError(f"Missing Qwen action for clip {idx}")
+                if re.search(r"(?i)</?(?:picture|subject|audio|d)\b", item["action"]):
+                    raise ValueError(f"Unexpected reference or dialogue markup in clip {idx}")
+                if not _clean_line(item.get("camera")):
+                    raise ValueError(f"Missing Qwen camera for clip {idx}")
+                if not (_clean_line(item.get("location")) or section_by_index[int(beat["section_index"])].get("location")):
+                    raise ValueError(f"Missing Qwen location for clip {idx}")
             action = _clean_line(item.get("action")) or _clean_line(beat.get("beat"))
             if not action:
                 raise RuntimeError(f"Clip {idx} direction has no action")
             refs_out = [str(x).strip() for x in (item.get("reference_names") or beat.get("reference_names") or []) if str(x).strip() in valid_ref_names][:9]
+            if qwen and "locked_references" in timing:
+                refs_out = timing["locked_references"]
             sec = section_by_index.get(int(beat["section_index"]), {})
             return {
                 "shot": idx,
@@ -788,6 +989,16 @@ Return JSON only.
                 "performance_mode": str(beat.get("performance_mode") or "music-driven performance"),
                 "reference_names": list(beat.get("reference_names") or []), "fallback": True,
             }
+
+        def check_variety(rows, previous):
+            if qwen:
+                recent = {_clean_line(row["action"]).casefold().rstrip(".") for row in previous[-5:]}
+                for row in rows:
+                    key = _clean_line(row["action"]).casefold().rstrip(".")
+                    if key in recent:
+                        raise ValueError(f"Repeated choreography in clip {row['shot']}")
+                    recent.add(key)
+            return rows
 
         def one_direction(beat: Dict[str, Any], previous: List[Dict[str, Any]]) -> Dict[str, Any]:
             sec = section_by_index.get(int(beat["section_index"]), {})
@@ -812,7 +1023,8 @@ Translate the locked beat into ONE concrete MiniMax music-video direction withou
 Return JSON only: {{"shot":{{"shot":{int(beat['shot'])},"section_name":"...","action":"...","location":"...","camera":"...","performance_mode":"...","reference_names":["..."]}}}}
 """
             obj = session.generate_json(system, user, max_tokens=1400, temperature=0.26)
-            return normalize_direction(obj.get("shot") if isinstance(obj, dict) else None, beat)
+            row = normalize_direction(obj.get("shot") if isinstance(obj, dict) else None, beat)
+            return check_variety([row], previous)[0]
 
         for start in range(0, total, 5):
             chunk_beats = beats[start:start + 5]
@@ -859,7 +1071,7 @@ Return JSON only.
                     cand = obj.get("shots") if isinstance(obj, dict) else None
                     if not isinstance(cand, list) or len(cand) != len(chunk_beats):
                         raise RuntimeError(f"returned {len(cand) if isinstance(cand, list) else 0}/{len(chunk_beats)} directions")
-                    batch_dirs = [normalize_direction(item, beat) for beat, item in zip(chunk_beats, cand)]
+                    batch_dirs = check_variety([normalize_direction(item, beat) for beat, item in zip(chunk_beats, cand)], directed)
                     llm_generated_any = True
                     break
                 except Exception as exc:
@@ -873,6 +1085,8 @@ Return JSON only.
                         llm_generated_any = True
                     except Exception as exc:
                         shot_no = int(beat["shot"])
+                        if qwen:
+                            raise RuntimeError(f"Qwen4 could not direct clip {shot_no}: {exc}") from exc
                         _safe_progress(progress, f"Music Director: clip {shot_no} prompt-direction fallback used: {exc}")
                         batch_dirs.append(fallback_direction(beat))
                         if shot_no not in fallback_shots:
@@ -914,6 +1128,8 @@ def music_director_safe_task(progress, project: Any, *, root: Path, clean_lyric:
     try:
         return _music_director_task(progress, project, root=root, clean_lyric=clean_lyric, normalize_ref_kind=normalize_ref_kind)
     except Exception as exc:
+        if getattr(project, "qwen_director", False):
+            raise
         _safe_progress(progress, f"Music Director failed before a usable plan could be returned: {exc}")
         return {"used_llm": False, "warning": str(exc), "shots": []}
 

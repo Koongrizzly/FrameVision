@@ -21,6 +21,7 @@ now owns a complete persistent project manifest in its output folder and calls t
 helpers/generate_ref.py backend.
 """
 
+from copy import deepcopy
 import json
 import importlib.util
 import hashlib
@@ -813,6 +814,7 @@ class MusicProject:
     characters_subjects: str = ""
     locations_world: str = ""
     camera_choreography: str = ""
+    qwen_director: bool = False
     auto_fill_locations: bool = False
     auto_fill_camera: bool = False
     resolution: str = "832 × 480"
@@ -909,6 +911,31 @@ except ImportError:
 
 
 def _music_director_safe_task(progress, project: MusicProject) -> Dict[str, Any]:
+    if project.qwen_director:
+        # Keep the actual per-clip constraints alongside the locked timing.
+        project._qwen_constraints = {}
+        mode = _generation_reference_mode(project)
+        if mode:
+            project.references = []  # RefPacks/RefMods are bound at generation time.
+            paths = list(dict.fromkeys(_generation_asset_paths(project, mode, project.advanced_reference_settings.get(mode) or [])))
+            assets = {path: {"role": role, "description": _read_subject_description(path)[:320]}
+                      for path, role in _generation_subject_rows(project, mode, paths) if role != "Audio"}
+        for shot in project.shots:
+            row = project._qwen_constraints[shot.index] = {}
+            if project.locations_world and not project.auto_fill_locations:
+                row["locked_location"] = _creative_pool_choice(project.locations_world, shot.index, allow_commas=True)[0]
+            if project.camera_choreography and not project.auto_fill_camera:
+                row["locked_camera"] = _creative_pool_choice(project.camera_choreography, shot.index, allow_commas=True)[0]
+            if mode:
+                chosen = _randomized_generation_paths(project, shot, mode, paths)
+                row["generation_roles"] = [assets[path] for path in chosen if path in assets]
+            elif project.fixed_cast_prompt_mode or project.randomize_reference_characters:
+                row["locked_references"] = _assign_music_shot_references(project, shot)
+                if project.fixed_cast_prompt_mode or project.single_character_reference_per_clip:
+                    for ref in project.references:
+                        if ref.name in row["locked_references"] and _normalise_reference_kind(ref.kind) == "Background / Location":
+                            row["locked_location"] = ref.name
+                            break
     return _shared_music_director_safe_task(
         progress, project, root=ROOT,
         clean_lyric=_clean_whisper_lyric_text,
@@ -1742,7 +1769,10 @@ def build_h3_reference_prompt(
     else:
         story_focus, story_pool_count = _creative_pool_choice(project.main_idea, shot.index, allow_commas=False)
     story = re.sub(r"\s+", " ", story_focus.strip()) if story_focus.strip() else "the current music-video performance"
-    summary_bits = [f"[reference generation + audio reuse] Create a music-video shot for {story}."]
+    if project.qwen_director and shot.director_action:
+        summary_bits = ["[reference generation + audio reuse] " + (shot.director_section or "Music video").rstrip(".") + "."]
+    else:
+        summary_bits = [f"[reference generation + audio reuse] Create a music-video shot for {story}."]
     if story_pool_count > 1:
         summary_bits.append("This is one selected story beat from the larger project idea; keep the other listed story beats for other clips instead of combining them here.")
     if characters:
@@ -1851,7 +1881,7 @@ def build_h3_reference_prompt(
         first_pictures = ", ".join(f"<Picture {picture_no}>" for _subject_no, picture_no, _ref in picture_anchors)
         shot1.append(f"Use {first_pictures} for the specified composition/framing purpose.")
     if story_focus.strip():
-        shot1.append(re.sub(r"\s+", " ", story_focus.strip()) + ".")
+        shot1.append(re.sub(r"\s+", " ", story_focus.strip()) + ("" if project.qwen_director and story_focus.endswith((".", "!", "?")) else "."))
     section_name = str(getattr(shot, "director_section", "") or shot.section or "current").strip()
     shot1.append(f"This is the {section_name} section of the music video.")
     directed_camera = str(getattr(shot, "director_camera", "") or "").strip()
@@ -3787,6 +3817,7 @@ class MiniMaxMusicClipWidget(QWidget):
             "edit_subjects": "minimax_music_reference_details",
             "edit_world": "minimax_music_locations_world",
             "edit_camera": "minimax_music_camera_choreography",
+            "check_qwen_director": "minimax_music_qwen_director",
             "check_auto_fill_locations": "minimax_music_auto_fill_locations",
             "check_auto_fill_camera": "minimax_music_auto_fill_camera",
             "check_fixed_cast_prompt": "minimax_music_fixed_cast_prompt_mode",
@@ -4117,6 +4148,11 @@ class MiniMaxMusicClipWidget(QWidget):
         self.edit_subjects = QPlainTextEdit(brief); self.edit_subjects.setMaximumHeight(90)
         self.edit_world = QLineEdit(brief)
         self.edit_camera = QLineEdit(brief)
+        self.check_qwen_director = QCheckBox("Let Qwen LLM do it", brief)
+        self.check_qwen_director.setToolTip(
+            "Use local Qwen4 from Planner or LLM Chat for story, scenes and choreography. "
+            "Blank locations and camera moves are filled automatically. Supplied choices are locked "
+            "unless their Auto Fill box is checked. Create a shot plan or rebuild prompts to apply.")
         self.check_auto_fill_locations = QCheckBox("Auto Fill locations with LLM", brief)
         self.check_auto_fill_camera = QCheckBox("Auto Fill camera / effects with LLM", brief)
         self.edit_subjects.setToolTip("Optional continuity details for named reference images. Example: Erica is the blue-haired woman in her reference, keeps that outfit, and is always the drummer when the drum kit is present. Leave blank when MiniMax may invent role, outfit or props.")
@@ -4125,6 +4161,7 @@ class MiniMaxMusicClipWidget(QWidget):
         self.edit_camera.setToolTip("Optional camera/choreography material. With Auto Fill OFF, supplied ideas are distributed across clips. With Auto Fill ON, the LLM invents varied music-video camera positions, moves and effects for individual prompts while respecting your ideas.")
         self.check_auto_fill_locations.setToolTip("When enabled, the Planner-style Music Director creates a suitable primary location for each detected musical section. If you supplied locations, they remain mandatory creative ingredients and the LLM expands around them.")
         self.check_auto_fill_camera.setToolTip("When enabled, the Music Director creates varied camera positions, movements and music-video effects for individual clips, matched to the action and song energy. User-supplied camera ideas remain preferred ingredients.")
+        bf.addRow("", self.check_qwen_director)
         bf.addRow("Main idea / story:", self.edit_idea)
         bf.addRow("Style / theme:", self.edit_style)
         bf.addRow("Ref image purpose details:", self.edit_subjects)
@@ -4399,6 +4436,7 @@ class MiniMaxMusicClipWidget(QWidget):
         top = QHBoxLayout()
         self.btn_plan = QPushButton("Create / rebuild shot plan", self.page_director)
         self.btn_refresh_prompts = QPushButton("Rebuild H3 Ref2VA prompts", self.page_director)
+        self.btn_refresh_prompts.setToolTip("With Qwen enabled, rewrite prompts using the current shot timings. Otherwise recompile the saved directions. Both replace manual prompt edits.")
         top.addWidget(self.btn_plan); top.addWidget(self.btn_refresh_prompts); top.addStretch(1)
         note = QLabel(
             "Prompts are built in MiniMax-H3 full-reference format: subject definitions, reference retention, shot-by-shot description and explicit audio roles. "
@@ -4677,6 +4715,7 @@ class MiniMaxMusicClipWidget(QWidget):
         self.project.characters_subjects = self.edit_subjects.toPlainText().strip()
         self.project.locations_world = self.edit_world.text().strip()
         self.project.camera_choreography = self.edit_camera.text().strip()
+        self.project.qwen_director = self.check_qwen_director.isChecked()
         self.project.auto_fill_locations = bool(getattr(self, "check_auto_fill_locations", None) and self.check_auto_fill_locations.isChecked())
         self.project.auto_fill_camera = bool(getattr(self, "check_auto_fill_camera", None) and self.check_auto_fill_camera.isChecked())
         self.project.beat_sensitivity = self.spin_sensitivity.value()
@@ -4738,6 +4777,7 @@ class MiniMaxMusicClipWidget(QWidget):
         p = self.project
         self.edit_audio.setText(p.audio_path); self.edit_output.setText(p.output_dir or str(OUTPUT_ROOT)); self.edit_title.setText(p.title)
         self.edit_idea.setPlainText(p.main_idea); self.edit_style.setText(p.style_theme); self.edit_subjects.setPlainText(p.characters_subjects); self.edit_world.setText(p.locations_world); self.edit_camera.setText(p.camera_choreography)
+        self.check_qwen_director.setChecked(p.qwen_director)
         if getattr(self, "check_auto_fill_locations", None) is not None:
             self.check_auto_fill_locations.setChecked(bool(getattr(p, "auto_fill_locations", False)))
         if getattr(self, "check_auto_fill_camera", None) is not None:
@@ -4915,7 +4955,7 @@ class MiniMaxMusicClipWidget(QWidget):
             "vram_offload_chunk_mb", "vram_max_resident_weights_gb", "vram_block_check_interval",
             "vram_async_streams", "vram_video_vae_reserve_gb", "vram_audio_vae_reserve_gb",
             "vram_residency_fill", "vram_residency_target_free_gb", "vram_residency_warmup_blocks",
-            "vram_residency_refill_interval", "sage_attention", "sla_attention", "spectrum", "beat_sensitivity", "whisper_timing_enabled", "visible_lyric_subtitles", "dance_timing", "random_seed_per_clip", "instrumental_dance_action",
+            "vram_residency_refill_interval", "sage_attention", "sla_attention", "spectrum", "qwen_director", "beat_sensitivity", "whisper_timing_enabled", "visible_lyric_subtitles", "dance_timing", "random_seed_per_clip", "instrumental_dance_action",
             "randomize_reference_characters", "unlimited_random_references", "fixed_cast_prompt_mode", "help_avoid_duplicates", "single_character_reference_per_clip",
         ):
             setattr(self.project, name, getattr(old, name))
@@ -5265,15 +5305,16 @@ class MiniMaxMusicClipWidget(QWidget):
         if self.project.analysis.duration <= 0:
             self.project.analysis.duration = probe_duration(self.project.audio_path)
         try:
-            self.project.shots = build_shot_plan(self.project)
-            self.project.reference_random_seed = self._next_job_seed() if self.project.randomize_reference_characters else -1
+            draft = deepcopy(self.project) if self.project.qwen_director else self.project
+            draft.shots = build_shot_plan(draft)
+            draft.reference_random_seed = self._next_job_seed() if self.project.randomize_reference_characters else -1
         except Exception as exc:
             self._one_click_active = False
             self._set_ready("Video clip timing plan failed.")
             QMessageBox.critical(self, "Video clip planning failed", str(exc))
             return
 
-        if not self.project.shots:
+        if not draft.shots:
             self._one_click_active = False
             self._set_ready("No shots were created.")
             QMessageBox.warning(self, "No shots", "The Director did not create any shots for this track.")
@@ -5281,9 +5322,11 @@ class MiniMaxMusicClipWidget(QWidget):
 
         self._emit_music_clip_event("progress", message="MiniMax timing is locked. The Music Director is planning the complete video...")
         self._set_busy("Music Director: creating whole-video concept and clip directions...")
-        self._one_click_start_worker_when_idle(_music_director_safe_task, self._one_click_music_director_done, self.project)
+        self._start_director(draft, one_click=True)
 
     def _one_click_music_director_done(self, result: Dict[str, Any]) -> None:
+        if not self._accept_director(result):
+            return
         used_llm = _apply_music_director_result(self.project, result)
         for shot in self.project.shots:
             shot.reference_names = _assign_music_shot_references(self.project, shot)
@@ -5411,6 +5454,10 @@ class MiniMaxMusicClipWidget(QWidget):
         self.status.setText(text)
 
     def _worker_failed(self, message: str) -> None:
+        if getattr(self, "_qwen_pending", None):
+            self._qwen_pending = None
+            self._one_click_active = False
+            self._set_director_busy(False)
         # Never let a failed/cancelled one-click generation leave an armed
         # assembly flag that can fire on a later unrelated job.
         self._one_click_assemble_after_generation = False
@@ -5488,15 +5535,50 @@ class MiniMaxMusicClipWidget(QWidget):
         if self.project.analysis.duration <= 0:
             self.project.analysis.duration = probe_duration(audio)
         try:
-            self.project.shots = build_shot_plan(self.project)
-            self.project.reference_random_seed = self._next_job_seed() if self.project.randomize_reference_characters else -1
+            draft = deepcopy(self.project) if self.project.qwen_director else self.project
+            draft.shots = build_shot_plan(draft)
+            draft.reference_random_seed = self._next_job_seed() if self.project.randomize_reference_characters else -1
         except Exception as exc:
             QMessageBox.critical(self, "Planning failed", str(exc))
             return
         self._set_busy("Music Director: creating whole-video concept and clip directions...")
-        self._run_worker(_music_director_safe_task, self._music_director_done, self.project)
+        self._start_director(draft)
+
+    def _set_director_busy(self, busy):
+        for widget in (self.tabs, self.btn_create_video_clip, self.btn_generate_selected,
+                       self.btn_generate_all, self.btn_assemble):
+            widget.setEnabled(not busy)
+
+    def _start_director(self, draft, one_click=False):
+        if draft.qwen_director:
+            if not one_click and self.worker is not None and self.worker.isRunning():
+                QMessageBox.information(self, "Busy", "A job is already running.")
+                return
+            self._qwen_pending = (self.project, draft)
+            self._set_director_busy(True)
+            self._set_busy("Qwen4 · Planning scenes and choreography…")
+        if one_click:
+            self._one_click_start_worker_when_idle(_music_director_safe_task, self._one_click_music_director_done, draft)
+        else:
+            self._run_worker(_music_director_safe_task, self._music_director_done, draft)
+
+    def _accept_director(self, result):
+        pending = getattr(self, "_qwen_pending", None)
+        if pending:
+            self._qwen_pending = None
+            self._set_director_busy(False)
+            original, draft = pending
+            if original is not self.project or not draft.shots or len(result.get("shots", [])) != len(draft.shots):
+                self._one_click_active = False
+                self._worker_failed("Project changed or incomplete Qwen4 plan. No prompts applied.")
+                return False
+            self.project.shots = draft.shots
+            self.project.reference_random_seed = draft.reference_random_seed
+        return True
 
     def _music_director_done(self, result: Dict[str, Any]) -> None:
+        if not self._accept_director(result):
+            return
         used_llm = _apply_music_director_result(self.project, result)
         for shot in self.project.shots:
             shot.reference_names = _assign_music_shot_references(self.project, shot)
@@ -5507,13 +5589,20 @@ class MiniMaxMusicClipWidget(QWidget):
         if used_llm:
             concept = str((result or {}).get("concept_summary") or "").strip()
             suffix = f" Director concept: {concept}" if concept else ""
-            self._set_ready(f"Created {len(self.project.shots)} Planner-directed MiniMax shots.{suffix}")
+            director = "Qwen4" if self.project.qwen_director else "Planner"
+            self._set_ready(f"Created {len(self.project.shots)} {director}-directed MiniMax shots.{suffix}")
         else:
             warning = str((result or {}).get("warning") or "local LLM unavailable")
             self._set_ready(f"Created {len(self.project.shots)} MiniMax shots with deterministic fallback. Music Director: {warning}.")
 
     def _rebuild_prompts(self) -> None:
         self._pull_ui()
+        if self.project.qwen_director:
+            if not self.project.shots:
+                self._set_ready("Create a shot plan first to lock the song timing.")
+                return
+            self._start_director(deepcopy(self.project))
+            return
         self.project.reference_random_seed = self._next_job_seed() if self.project.randomize_reference_characters else -1
         for shot in self.project.shots:
             shot.reference_names = _assign_music_shot_references(self.project, shot)
@@ -6359,6 +6448,7 @@ class MiniMaxMusicClipWidget(QWidget):
                 self.project.single_character_reference_per_clip = bool(data.get("single_character_reference_per_clip", self.project.single_character_reference_per_clip))
                 self.project.unlimited_random_references = bool(data.get("unlimited_random_references", False))
                 self.project.randomize_reference_characters = bool(data.get("randomize_reference_characters", self.project.randomize_reference_characters))
+                self.project.qwen_director = bool(data.get("qwen_director", False))
                 self.project.auto_fill_locations = bool(data.get("auto_fill_locations", getattr(self.project, "auto_fill_locations", False)))
                 self.project.auto_fill_camera = bool(data.get("auto_fill_camera", getattr(self.project, "auto_fill_camera", False)))
                 self.project.use_framevision_queue = bool(data.get("use_framevision_queue", getattr(self.project, "use_framevision_queue", True)))
@@ -6411,6 +6501,7 @@ class MiniMaxMusicClipWidget(QWidget):
                 "single_character_reference_per_clip": self.project.single_character_reference_per_clip,
                 "unlimited_random_references": self.project.unlimited_random_references,
                 "randomize_reference_characters": self.project.randomize_reference_characters,
+                "qwen_director": self.project.qwen_director,
                 "auto_fill_locations": bool(getattr(self.project, "auto_fill_locations", False)),
                 "auto_fill_camera": bool(getattr(self.project, "auto_fill_camera", False)),
                 "use_framevision_queue": bool(getattr(self.project, "use_framevision_queue", True)),
