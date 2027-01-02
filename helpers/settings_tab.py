@@ -622,8 +622,11 @@ def _theme_row(page: QWidget, main_window: QWidget) -> QWidget:
     h2.addStretch(1)
     v.addWidget(bottom)
 
-    # -- Temperature units row -------------------------------------------------------
-    row = QWidget(container)
+    return container
+
+
+def _temperature_row(page: QWidget) -> QWidget:
+    row = QWidget(page)
     h2 = QHBoxLayout(row)
     h2.setContentsMargins(0,4,0,0)
     h2.setSpacing(8)
@@ -653,15 +656,12 @@ def _theme_row(page: QWidget, main_window: QWidget) -> QWidget:
     combo.currentIndexChanged.connect(lambda _i: _apply_units())
     h2.addWidget(combo)
     h2.addStretch(1)
-    v.addWidget(row)
+    return row
 
-
-    return container
 
 def _options_group(page: QWidget, main_window=None) -> QWidget:
     """Independent GUI and system sections, sharing the existing settings wiring."""
     s = QSettings("FrameVision", "FrameVision")
-    expanded_default = s.value("settings_options_expanded", True, type=bool)
     g = QWidget(page)
     outer = QVBoxLayout(g)
     outer.setContentsMargins(0, 0, 0, 0)
@@ -688,11 +688,14 @@ def _options_group(page: QWidget, main_window=None) -> QWidget:
         body_layout.setSpacing(6)
         layout.addWidget(body)
         outer.addWidget(section)
-        toggle.setChecked(s.value(key, expanded_default, type=bool))
+        # Each section remembers its own state; first use defaults to closed.
+        toggle.setChecked(s.value(key, False, type=bool))
         return toggle, body, body_layout, key
 
     gui = _section("GUI settings", "settings_gui_expanded")
     system = _section("System settings", "settings_system_expanded")
+    gui[2].addWidget(_theme_row(gui[1], main_window))
+    system[2].addWidget(_temperature_row(system[1]))
     content = g
     _built = {"done": False}
 
@@ -1557,13 +1560,15 @@ def _options_group(page: QWidget, main_window=None) -> QWidget:
 
     _ensure_built()
     for toggle, body, _, key in (gui, system):
-        def _apply_expand_state(is_open, toggle=toggle, body=body, key=key):
+        def _apply_expand_state(is_open, toggle=toggle, body=body, key=key, persist=True):
             body.setVisible(bool(is_open))
             toggle.setArrowType(Qt.DownArrow if is_open else Qt.RightArrow)
-            s.setValue(key, bool(is_open))
+            if persist:
+                s.setValue(key, bool(is_open))
+                s.sync()
             _force_relayout()
         toggle.toggled.connect(_apply_expand_state)
-        _apply_expand_state(toggle.isChecked())
+        _apply_expand_state(toggle.isChecked(), persist=False)
 
     return g
 
@@ -2706,7 +2711,6 @@ def install_settings_tab(main_window: QWidget) -> None:
         footer_box.addWidget(actions)
         footer_layout.addWidget(footer, 0)
 
-        lay.addWidget(_theme_row(content, main_window))
         lay.addWidget(_options_group(content, main_window))
         try:
             from PySide6.QtWidgets import QFrame

@@ -253,6 +253,7 @@ class DirectorJob(C.QThread):
     def check(self):
         if self.cancelled():raise InterruptedError('Cancelled. Open the saved project to resume.')
     def tell(self,s):
+        s=s.replace('Checking ACE / GPU availability','Checking GPU availability')
         LOG.info('[Director] %s',s)
         if self.on_progress:self.on_progress(s)
         else:self.progress.emit(s)
@@ -402,7 +403,7 @@ class DirectorJob(C.QThread):
         results=[]
         with tempfile.TemporaryDirectory(dir=folder) as temp:
             path=Path(temp)
-            self.ffmpeg(['-i',str((folder/'clip.mp4').resolve()),'-vf',vf,'-vsync','0','-q:v',2,'batch_%05d.jpg'],path)
+            self.ffmpeg(['-i',str((folder/'clip.mp4').resolve()),'-vf',vf,'-fps_mode','passthrough','-q:v',2,'batch_%05d.jpg'],path)
             for batch in range(groups):
                 self.check()
                 first=batch*6

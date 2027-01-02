@@ -398,6 +398,7 @@ class MotionWindow(W.QWidget):
             self.set_busy(True,activity);self.job.start()
         except Exception as exc:self.fail(str(exc))
     def stage_changed(self,text):
+        text=text.replace('Checking ACE / GPU availability','Checking GPU availability')
         self.activity=text;self.started=time.monotonic();self.note(text)
     def timings(self):
         stats=self.stats

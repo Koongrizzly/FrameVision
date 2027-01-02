@@ -3151,7 +3151,7 @@ class MagnitudeBootThread(QtCore.QThread):
         self.model_id = ""
         self.error = ""
         self.runtime = _mag.Runtime(
-            root, self.statusChanged.emit,
+            root, lambda text: self.statusChanged.emit(text.replace("Checking ACE / GPU availability", "Checking GPU availability")),
             lambda pid, path, exe: _write_llm_gpu_lock(root, pid, path, exe),
             lambda: _remove_llm_gpu_lock(root),
         )
@@ -3261,7 +3261,7 @@ class MagnitudeDrafterThread(QtCore.QThread):
         self.result = {}
         self.error = ""
         self.runtime = _mag.Runtime(
-            root, self.statusChanged.emit,
+            root, lambda text: self.statusChanged.emit(text.replace("Checking ACE / GPU availability", "Checking GPU availability")),
             lambda pid, path, exe: _write_llm_gpu_lock(root, pid, path, exe),
             lambda: _remove_llm_gpu_lock(root),
         )
@@ -10758,7 +10758,7 @@ class LlamaChatWindow(TelegramAgentMixin, QtWidgets.QMainWindow):
         # The worker owns ACE. Ask it to release VRAM before we spawn a
         # GPU runner; retain the temporary reservation until llm.lock exists.
         self._ace_handoff_waiting = True
-        dialog = QtWidgets.QProgressDialog("Checking ACE / GPU availability…", "Cancel", 0, 0, self)
+        dialog = QtWidgets.QProgressDialog("Checking GPU availability…", "Cancel", 0, 0, self)
         dialog.setWindowTitle("Preparing local model")
         dialog.setWindowModality(QtCore.Qt.WindowModality.WindowModal)
         dialog.setMinimumDuration(0)
